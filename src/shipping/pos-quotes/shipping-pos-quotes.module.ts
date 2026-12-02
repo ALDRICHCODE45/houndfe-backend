@@ -13,7 +13,8 @@
  *
  * The Skydropx provider has its own HTTP client (token cache + 2 req/s
  * limiter), like the slice-1 balance client; the account limit is shared
- * with the bot carrier on Skydropx's side.
+ * with the bot carrier on Skydropx's side. T4 (Log L44): the Carta Porte
+ * selector catalogs (`/shipping/carta-porte/*`) reuse that same client.
  */
 import { Logger, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -27,6 +28,7 @@ import {
 import {
   SkydropxHttpClient,
   SkydropxRateLimiter,
+  type SkydropxRequester,
 } from '../quotes/infrastructure/skydropx/skydropx-http.client';
 import {
   readSkydropxConfig,
@@ -39,6 +41,12 @@ import {
   InsuranceCommoditiesService,
   type InsuranceCommoditiesOptions,
 } from './application/insurance-commodities.service';
+import {
+  CARTA_PORTE_CATALOG_OPTIONS,
+  CARTA_PORTE_CATALOG_SOURCE,
+  CartaPorteCatalogService,
+  type CartaPorteCatalogOptions,
+} from './application/carta-porte-catalog.service';
 import type { PurchaseGuardOptions } from './domain/purchase-guard';
 import {
   SHIPPING_LABEL_MANAGERS,
@@ -55,10 +63,13 @@ import {
   LABEL_DOWNLOAD_TIMEOUT_MS,
   parseHostAllowlist,
 } from './infrastructure/safe-download-pdf';
+import { SkydropxCartaPorteCatalog } from './infrastructure/skydropx-carta-porte-catalog';
 import { SkydropxLabelProvider } from './infrastructure/skydropx-label-provider';
+import { CartaPorteCatalogController } from './presentation/carta-porte-catalog.controller';
 import { InsuranceCommoditiesController } from './presentation/insurance-commodities.controller';
 
 export const POS_QUOTE_OPTIONS = Symbol('POS_QUOTE_OPTIONS');
+export const POS_SKYDROPX_HTTP = Symbol('POS_SKYDROPX_HTTP');
 
 export interface PosQuoteOptions {
   /**
@@ -152,20 +163,16 @@ export function readTrackingReadGuardOptions(
 export function buildShippingLabelProviders(
   env: ConfigService,
   enviosPerros: EnviosPerrosClient | null,
+  /** T4 (Log L44) — the module's shared client; built here when omitted. */
+  skydropxHttp?: SkydropxRequester | null,
 ): PosShippingProvider[] {
   const providers: PosShippingProvider[] = [];
   const guard = readPurchaseGuardOptions(env);
   const readGuard = readTrackingReadGuardOptions(env);
   const quotes = readShippingQuotesConfig(env);
   const skydropx = readSkydropxConfig(env, quotes.carrierTimeoutMs);
-  if (skydropx) {
-    const http = new SkydropxHttpClient({
-      baseUrl: skydropx.baseUrl,
-      clientId: skydropx.clientId,
-      clientSecret: skydropx.clientSecret,
-      requestTimeoutMs: skydropx.requestTimeoutMs,
-      limiter: new SkydropxRateLimiter(SKYDROPX_MIN_REQUEST_INTERVAL_MS),
-    });
+  const http = skydropx ? (skydropxHttp ?? buildPosSkydropxHttp(env)) : null;
+  if (skydropx && http) {
     providers.push(
       new SkydropxLabelProvider(
         http,
@@ -198,10 +205,65 @@ export function buildShippingLabelProviders(
   return providers;
 }
 
+/**
+ * T4 (Log L44) — the POS Skydropx HTTP client (token cache + 2 req/s
+ * limiter), shared by the label adapter and the Carta Porte catalogs.
+ * Null without Skydropx credentials.
+ */
+export function buildPosSkydropxHttp(
+  env: ConfigService,
+): SkydropxHttpClient | null {
+  const skydropx = readSkydropxConfig(
+    env,
+    readShippingQuotesConfig(env).carrierTimeoutMs,
+  );
+  return skydropx
+    ? new SkydropxHttpClient({
+        baseUrl: skydropx.baseUrl,
+        clientId: skydropx.clientId,
+        clientSecret: skydropx.clientSecret,
+        requestTimeoutMs: skydropx.requestTimeoutMs,
+        limiter: new SkydropxRateLimiter(SKYDROPX_MIN_REQUEST_INTERVAL_MS),
+      })
+    : null;
+}
+
+/** T4 (Log L44) — Carta Porte catalogs over the shared Skydropx client. */
+export function buildCartaPorteCatalog(
+  env: ConfigService,
+  http: SkydropxRequester | null,
+): SkydropxCartaPorteCatalog | null {
+  const skydropx = readSkydropxConfig(
+    env,
+    readShippingQuotesConfig(env).carrierTimeoutMs,
+  );
+  return skydropx && http
+    ? new SkydropxCartaPorteCatalog(http, skydropx.requestTimeoutMs)
+    : null;
+}
+
+export function readCartaPorteCatalogOptions(
+  env: ConfigService,
+): CartaPorteCatalogOptions {
+  return {
+    baseUrl:
+      readSkydropxConfig(env, readShippingQuotesConfig(env).carrierTimeoutMs)
+        ?.baseUrl ?? null,
+    nodeEnv: env.get<string>('NODE_ENV') ?? null,
+    allowProductionReads:
+      env.get<string>('SHIPPING_ALLOW_PRODUCTION_READS') ?? null,
+  };
+}
+
 @Module({
   imports: [AuthModule, ShippingProvidersModule],
-  controllers: [InsuranceCommoditiesController],
+  controllers: [InsuranceCommoditiesController, CartaPorteCatalogController],
   providers: [
+    {
+      provide: POS_SKYDROPX_HTTP,
+      inject: [ConfigService],
+      useFactory: buildPosSkydropxHttp,
+    },
     {
       provide: POS_QUOTE_OPTIONS,
       inject: [ConfigService],
@@ -209,7 +271,7 @@ export function buildShippingLabelProviders(
     },
     {
       provide: SHIPPING_LABEL_PURCHASERS,
-      inject: [ConfigService, ENVIOS_PERROS_CLIENT],
+      inject: [ConfigService, ENVIOS_PERROS_CLIENT, POS_SKYDROPX_HTTP],
       useFactory: buildShippingLabelProviders,
     },
     {
@@ -246,6 +308,17 @@ export function buildShippingLabelProviders(
       }),
     },
     InsuranceCommoditiesService,
+    {
+      provide: CARTA_PORTE_CATALOG_SOURCE,
+      inject: [ConfigService, POS_SKYDROPX_HTTP],
+      useFactory: buildCartaPorteCatalog,
+    },
+    {
+      provide: CARTA_PORTE_CATALOG_OPTIONS,
+      inject: [ConfigService],
+      useFactory: readCartaPorteCatalogOptions,
+    },
+    CartaPorteCatalogService,
   ],
   exports: [
     SHIPPING_LABEL_PROVIDERS,

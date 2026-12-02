@@ -7,8 +7,11 @@ import type { ConfigService } from '@nestjs/config';
 import { EnviosPerrosClient } from '../providers/infrastructure/envios-perros/envios-perros.client';
 import { readShippingQuotesConfig } from '../quotes/shipping-quotes.config';
 import {
+  buildCartaPorteCatalog,
+  buildPosSkydropxHttp,
   buildShippingLabelProviders,
   POS_SHIPPING_PROVIDER_TIMEOUT_MS,
+  readCartaPorteCatalogOptions,
   readPosQuoteOptions,
 } from './shipping-pos-quotes.module';
 
@@ -227,5 +230,37 @@ describe('readPosQuoteOptions (POS_SHIPPING_PROVIDER_TIMEOUT_MS)', () => {
         env({ ...values, SHIPPING_CARRIER_TIMEOUT_MS: '8000' }),
       ).carrierTimeoutMs,
     ).toBe(8000);
+  });
+});
+
+/** T4 (Log L44) — Carta Porte selectors reuse the POS Skydropx client. */
+describe('Carta Porte catalog wiring', () => {
+  it('nothing without Skydropx credentials', () => {
+    expect(buildPosSkydropxHttp(env({}))).toBeNull();
+    expect(buildCartaPorteCatalog(env({}), null)).toBeNull();
+    expect(readCartaPorteCatalogOptions(env({}))).toMatchObject({
+      baseUrl: null,
+    });
+  });
+
+  it('the label adapter and the catalog share one Skydropx client', () => {
+    const vars = env({ ...SKY, NODE_ENV: 'development' });
+    const http = buildPosSkydropxHttp(vars);
+    expect(http).not.toBeNull();
+    const catalog = buildCartaPorteCatalog(vars, http) as unknown as {
+      http: unknown;
+    };
+    const [label] = buildShippingLabelProviders(
+      vars,
+      null,
+      http,
+    ) as unknown as Array<{ http: unknown }>;
+    expect(catalog.http).toBe(http);
+    expect(label.http).toBe(http);
+    expect(readCartaPorteCatalogOptions(vars)).toEqual({
+      baseUrl: 'https://sb-pro.skydropx.com',
+      nodeEnv: 'development',
+      allowProductionReads: null,
+    });
   });
 });
