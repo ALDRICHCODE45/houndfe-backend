@@ -589,3 +589,14 @@ The POS can start on slice 1–2 screens (settings badge, colonias, «Pasar a pe
 - Skydropx: sandbox host, credits endpoint, pickup windows, policy PDF, label formats, reconcile filter — confirmed with sandbox credentials.
 - Envíos Perros: whether labels can be listed by reference/date for reconcile (otherwise manual reconcile only).
 - Q6 credit rule: owner to re-confirm before production (configurable, no code change).
+
+### 11.6 Production-money guard (frontend request 2026-12-01, slice 4)
+
+The dev `.env` points Skydropx at the production account (`pro.skydropx.com`, real money). Sandbox is a separate domain and account (`sb-pro.skydropx.com`, own credentials).
+
+- **Money-spending calls** (label purchase, pickup request, insurance/protection, and any future paid call) are refused unless the provider environment is non-production **or** the process runs in production (`NODE_ENV=production`) **or** the explicit flag `SHIPPING_ALLOW_PRODUCTION_PURCHASES=true` is set.
+  - Skydropx is non-production only when the base URL host is the sandbox host (`sb-pro.skydropx.com`); Envíos Perros only when it is `staging-app.enviosperros.com`. Any other host (production or custom) counts as production.
+  - Refusal: `403 PRODUCTION_PURCHASE_BLOCKED { provider, environment }`, raised **before** the shipment row is written and before any provider call; logged without secrets.
+  - Checked in the provider adapter layer (single choke point), not only in controllers, so jobs and reconcile cannot bypass it.
+- **Quotes and reads against production from dev** (quote, balance, locations, tracking) are allowed only with `SHIPPING_ALLOW_PRODUCTION_READS=true`; by default a non-production process with a production base URL reports the provider as `status: "connected"`, `environment: "production"`, plus `warnings: ["PRODUCTION_PROVIDER_IN_NON_PRODUCTION"]`, and quote/balance calls to it are skipped (`unavailableProviders` reason `PRODUCTION_BLOCKED_IN_NON_PRODUCTION`, `balanceError: "PRODUCTION_BLOCKED_IN_NON_PRODUCTION"`). The owner authorizes reads explicitly.
+- Delivery: the read guard ships with slice 2 (first provider quote from the POS) and is back-ported to the slice-1 balance call; the purchase guard ships with slice 4 and also covers slice 6 (pickup, insurance). Both flags documented in §6.1 and the production checklist.
