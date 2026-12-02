@@ -7,6 +7,7 @@ import type { ConfigService } from '@nestjs/config';
 import {
   ENVIOS_PERROS_DEFAULT_BASE_URL,
   ENVIOS_PERROS_LABEL_TIMEOUT_MS,
+  ENVIOS_PERROS_QUOTE_TIMEOUT_MS,
   ENVIOS_PERROS_REQUEST_TIMEOUT_MS,
   readEnviosPerrosConfig,
 } from './envios-perros.config';
@@ -35,9 +36,11 @@ describe('readEnviosPerrosConfig', () => {
       baseUrl: 'https://app.enviosperros.com/api',
       requestTimeoutMs: ENVIOS_PERROS_REQUEST_TIMEOUT_MS,
       labelTimeoutMs: ENVIOS_PERROS_LABEL_TIMEOUT_MS,
+      quoteTimeoutMs: ENVIOS_PERROS_QUOTE_TIMEOUT_MS,
     });
     expect(ENVIOS_PERROS_REQUEST_TIMEOUT_MS).toBe(10_000);
     expect(ENVIOS_PERROS_LABEL_TIMEOUT_MS).toBe(60_000);
+    expect(ENVIOS_PERROS_QUOTE_TIMEOUT_MS).toBe(25_000);
     expect(ENVIOS_PERROS_DEFAULT_BASE_URL).toBe(
       'https://app.enviosperros.com/api',
     );
@@ -132,6 +135,64 @@ describe('readEnviosPerrosConfig', () => {
           }),
         ),
       ).toMatchObject({ requestTimeoutMs: 10_000, labelTimeoutMs: 120_000 });
+    });
+  });
+
+  describe('ENVIOS_PERROS_QUOTE_TIMEOUT_MS (live 2026-12-02, Log L41)', () => {
+    const quoteTimeout = (value: string | undefined) =>
+      readEnviosPerrosConfig(
+        env({
+          ENVIOS_PERROS_API_TOKEN: 'secret-token',
+          ENVIOS_PERROS_QUOTE_TIMEOUT_MS: value,
+        }),
+      )?.quoteTimeoutMs;
+    let warn: jest.SpyInstance;
+
+    beforeEach(() => {
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => warn.mockRestore());
+
+    it('defaults to 25 s when unset or blank, without warning', () => {
+      expect(quoteTimeout(undefined)).toBe(25_000);
+      expect(quoteTimeout('  ')).toBe(25_000);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['5000', 5000],
+      ['30000', 30_000],
+      [' 60000 ', 60_000],
+    ])('reads a valid value (%s)', (raw, expected) => {
+      expect(quoteTimeout(raw)).toBe(expected);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it.each(['4999', '60001', '0', '-25000', '25000.5', '25s', 'abc', '1e4'])(
+      'falls back to 25 s with a key-only warning on an invalid value (%s)',
+      (raw) => {
+        expect(quoteTimeout(raw)).toBe(25_000);
+        expect(warn).toHaveBeenCalledTimes(1);
+        const [[message]] = warn.mock.calls as [[string]];
+        expect(message).toContain('ENVIOS_PERROS_QUOTE_TIMEOUT_MS');
+        expect(message).not.toContain('secret-token');
+      },
+    );
+
+    it('keeps reads at 10 s and labels at their own bound', () => {
+      expect(
+        readEnviosPerrosConfig(
+          env({
+            ENVIOS_PERROS_API_TOKEN: 'tok',
+            ENVIOS_PERROS_QUOTE_TIMEOUT_MS: '40000',
+            ENVIOS_PERROS_LABEL_TIMEOUT_MS: '90000',
+          }),
+        ),
+      ).toMatchObject({
+        requestTimeoutMs: 10_000,
+        quoteTimeoutMs: 40_000,
+        labelTimeoutMs: 90_000,
+      });
     });
   });
 });

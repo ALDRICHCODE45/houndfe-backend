@@ -2,9 +2,15 @@
  * pos-orders-shipping / T2 — POS label providers come from the environment
  * only (owner D4) and never reach the bot `SHIPPING_CARRIERS` list.
  */
+import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { EnviosPerrosClient } from '../providers/infrastructure/envios-perros/envios-perros.client';
-import { buildShippingLabelProviders } from './shipping-pos-quotes.module';
+import { readShippingQuotesConfig } from '../quotes/shipping-quotes.config';
+import {
+  buildShippingLabelProviders,
+  POS_SHIPPING_PROVIDER_TIMEOUT_MS,
+  readPosQuoteOptions,
+} from './shipping-pos-quotes.module';
 
 const env = (values: Record<string, string | undefined>) =>
   ({ get: (key: string) => values[key] }) as unknown as ConfigService;
@@ -143,5 +149,83 @@ describe('buildShippingLabelProviders', () => {
     expect(
       buildShippingLabelProviders(env({ ...SKY }), null).map((p) => p.provider),
     ).toEqual(['SKYDROPX']);
+  });
+});
+
+/**
+ * Live 2026-12-02 (Log L41) — Envíos Perros `POST /v3/rates` takes ~7–7.6 s
+ * on the verified staging account. The POS fan-out gets its own bound so it
+ * waits for EP; the bot engine keeps SHIPPING_CARRIER_TIMEOUT_MS.
+ */
+describe('readPosQuoteOptions (POS_SHIPPING_PROVIDER_TIMEOUT_MS)', () => {
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => warn.mockRestore());
+
+  const timeout = (value: string | undefined, extra = {}) =>
+    readPosQuoteOptions(
+      env({ POS_SHIPPING_PROVIDER_TIMEOUT_MS: value, ...extra }),
+    ).providerTimeoutMs;
+
+  it('defaults to 30 s, independent of SHIPPING_CARRIER_TIMEOUT_MS', () => {
+    expect(POS_SHIPPING_PROVIDER_TIMEOUT_MS).toBe(30_000);
+    expect(timeout(undefined)).toBe(30_000);
+    expect(timeout('  ')).toBe(30_000);
+    expect(timeout(undefined, { SHIPPING_CARRIER_TIMEOUT_MS: '15000' })).toBe(
+      30_000,
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['5000', 5000],
+    ['45000', 45_000],
+    [' 90000 ', 90_000],
+  ])('reads a valid value (%s)', (raw, expected) => {
+    expect(timeout(raw)).toBe(expected);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each(['4999', '90001', '0', '-30000', '30000.5', '30s', 'abc', '3e4'])(
+    'falls back to 30 s with a key-only warning on an invalid value (%s)',
+    (raw) => {
+      expect(timeout(raw)).toBe(30_000);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const [[message]] = warn.mock.calls as [[string]];
+      expect(message).toContain('POS_SHIPPING_PROVIDER_TIMEOUT_MS');
+    },
+  );
+
+  it('keeps NODE_ENV and SHIPPING_ALLOW_PRODUCTION_READS', () => {
+    expect(
+      readPosQuoteOptions(
+        env({
+          NODE_ENV: 'production',
+          SHIPPING_ALLOW_PRODUCTION_READS: 'true',
+        }),
+      ),
+    ).toEqual({
+      providerTimeoutMs: 30_000,
+      nodeEnv: 'production',
+      allowProductionReads: 'true',
+    });
+    expect(readPosQuoteOptions(env({}))).toEqual({
+      providerTimeoutMs: 30_000,
+      nodeEnv: null,
+      allowProductionReads: null,
+    });
+  });
+
+  it('never changes the bot engine bound (SHIPPING_CARRIER_TIMEOUT_MS, default 15 s)', () => {
+    const values = { POS_SHIPPING_PROVIDER_TIMEOUT_MS: '45000' };
+    expect(readShippingQuotesConfig(env(values)).carrierTimeoutMs).toBe(15_000);
+    expect(
+      readShippingQuotesConfig(
+        env({ ...values, SHIPPING_CARRIER_TIMEOUT_MS: '8000' }),
+      ).carrierTimeoutMs,
+    ).toBe(8000);
   });
 });

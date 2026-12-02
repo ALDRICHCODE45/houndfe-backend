@@ -5,7 +5,11 @@
  * option VALUES may change for the bot (carrier / service), never the shape.
  * Mocked rates client only: no network.
  */
+import type { ConfigService } from '@nestjs/config';
+import { EnviosPerrosClient } from '../../providers/infrastructure/envios-perros/envios-perros.client';
+import { readEnviosPerrosConfig } from '../../providers/infrastructure/envios-perros/envios-perros.config';
 import { quoteCheapest } from '../domain/carrier-quote.engine';
+import { readShippingQuotesConfig } from '../shipping-quotes.config';
 import type { CarrierQuoteRequest } from '../domain/shipping-carrier.port';
 import { FakeShippingCarrier } from './fake-shipping-carrier';
 import {
@@ -180,5 +184,70 @@ describe('EnviosPerrosShippingCarrier (bot, Q7)', () => {
       carrierName: 'skydropx',
       option: { carrier: 'Skydropx/FedEx', totalCents: 15000 },
     });
+  });
+});
+
+/**
+ * Live 2026-12-02 (Log L41) — the EP client now gives `POST /v3/rates` its
+ * own 25 s bound (ENVIOS_PERROS_QUOTE_TIMEOUT_MS) and the POS waits up to
+ * POS_SHIPPING_PROVIDER_TIMEOUT_MS. The bot is unchanged: its engine bound
+ * (SHIPPING_CARRIER_TIMEOUT_MS, default 15 s) still cuts and aborts EP.
+ */
+describe('EnviosPerrosShippingCarrier — the bot engine bound still wins', () => {
+  const env = (values: Record<string, string | undefined>) =>
+    ({ get: (key: string) => values[key] }) as unknown as ConfigService;
+
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('a slow POST /v3/rates is cut and aborted at the bot 15 s default, not at the 25 s client bound', async () => {
+    const values = {
+      ENVIOS_PERROS_API_TOKEN: 'tok',
+      ENVIOS_PERROS_BASE_URL: STAGING,
+    };
+    const botConfig = readShippingQuotesConfig(env(values));
+    expect(botConfig.carrierTimeoutMs).toBe(15_000);
+    const epConfig = readEnviosPerrosConfig(env(values))!;
+    expect(epConfig.quoteTimeoutMs).toBe(25_000);
+
+    const fetchSignals: AbortSignal[] = [];
+    const client = new EnviosPerrosClient({
+      ...epConfig,
+      fetch: (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          fetchSignals.push(init.signal!);
+          init.signal?.addEventListener('abort', () =>
+            reject(new Error('aborted')),
+          );
+        }),
+    });
+    const ep = new EnviosPerrosShippingCarrier(client, STAGING, DEV);
+    const other = new FakeShippingCarrier('skydropx', () =>
+      Promise.resolve([
+        {
+          carrier: 'Skydropx/FedEx',
+          service: 'Express',
+          totalCents: 15000,
+          etaDays: 2,
+          rateId: 'rate-1',
+          validUntil: null,
+        },
+      ]),
+    );
+
+    let settled = false;
+    const pending = quoteCheapest([ep, other], REQUEST, {
+      timeoutMs: botConfig.carrierTimeoutMs,
+      now: () => new Date(),
+    }).finally(() => {
+      settled = true;
+    });
+    await jest.advanceTimersByTimeAsync(14_999);
+    expect(settled).toBe(false);
+    expect(fetchSignals[0].aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toMatchObject({ carrierName: 'skydropx' });
+    expect(fetchSignals).toHaveLength(1);
+    expect(fetchSignals[0].aborted).toBe(true);
   });
 });

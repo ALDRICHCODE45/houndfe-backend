@@ -4,10 +4,12 @@
  *
  * - Bearer token auth (`Authorization: Bearer <token>`), JSON headers.
  * - Every call is bounded by the caller signal and by `requestTimeoutMs`
- *   (reads / quotes, 10 s) or `labelTimeoutMs` (money-moving calls: label
- *   purchase, cancel, pickup; default 60 s). Live incident 2026-12-02
- *   (Log L37): `POST /v3/labels` quotes, charges and generates with the
- *   carrier in one call and outlasted 10 s while EP still charged it.
+ *   (reads, 10 s), `quoteTimeoutMs` (`POST /v3/rates`, default 25 s) or
+ *   `labelTimeoutMs` (money-moving calls: label purchase, cancel, pickup;
+ *   default 60 s). Live incident 2026-12-02 (Log L37): `POST /v3/labels`
+ *   quotes, charges and generates with the carrier in one call and outlasted
+ *   10 s while EP still charged it. Live 2026-12-02 (Log L41): rates take
+ *   ~7–7.6 s on the verified account and sometimes crossed 10 s.
  * - Errors are typed: `EnviosPerrosAuthError` (401/403) vs `EnviosPerrosError`
  *   (any other failure: timeout, network, 4xx/5xx, malformed answer). They
  *   never carry response bodies or the token; only the provider's own text
@@ -30,7 +32,10 @@ import {
   type ProviderBalance,
   type ProviderErrorCode,
 } from '../../domain/shipping-provider';
-import { ENVIOS_PERROS_LABEL_TIMEOUT_MS } from './envios-perros.config';
+import {
+  ENVIOS_PERROS_LABEL_TIMEOUT_MS,
+  ENVIOS_PERROS_QUOTE_TIMEOUT_MS,
+} from './envios-perros.config';
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -110,17 +115,25 @@ export interface EnviosPerrosClientOptions {
   /** API root without `/v3` (see envios-perros.config.ts). */
   baseUrl: string;
   apiToken: string;
-  /** Bound of reads and quotes. */
+  /** Bound of reads (everything but rates and money-moving calls). */
   requestTimeoutMs: number;
   /**
    * Bound of the money-moving calls (createLabel, cancelLabels,
    * requestPickup); defaults to {@link ENVIOS_PERROS_LABEL_TIMEOUT_MS}.
    */
   labelTimeoutMs?: number;
+  /**
+   * Bound of `POST /v3/rates`; defaults to
+   * {@link ENVIOS_PERROS_QUOTE_TIMEOUT_MS} (live 2026-12-02, Log L41).
+   */
+  quoteTimeoutMs?: number;
   fetch?: FetchLike;
   /** Abort signal of one call; tests replace it to observe the timeout. */
   timeoutSignal?: (ms: number) => AbortSignal;
 }
+
+/** Which timeout bounds a call: reads, `POST /v3/rates`, or money moves. */
+type CallKind = 'read' | 'quote' | 'money';
 
 const LOCATIONS_PATH = '/v3/locations';
 const BALANCE_PATH = '/v3/balance';
@@ -282,7 +295,14 @@ export class EnviosPerrosClient {
 
   /** `POST /v3/rates`; the raw answer (mapped by the POS quote adapter). */
   async rates(body: unknown, signal?: AbortSignal): Promise<unknown> {
-    const response = await this.send('POST', RATES_PATH, signal, [], body);
+    const response = await this.send(
+      'POST',
+      RATES_PATH,
+      signal,
+      [],
+      body,
+      'quote',
+    );
     return response.body;
   }
 
@@ -300,7 +320,7 @@ export class EnviosPerrosClient {
    * called directly by services: only through the guarded label adapter.
    */
   createLabel(body: unknown): Promise<EnviosPerrosRawResponse> {
-    return this.send('POST', LABELS_PATH, undefined, [403, 422], body, true);
+    return this.send('POST', LABELS_PATH, undefined, [403, 422], body, 'money');
   }
 
   /** T4 — `GET /v3/labels/{tn}/download?documentSize=`; 404 comes back raw. */
@@ -353,7 +373,7 @@ export class EnviosPerrosClient {
       undefined,
       [422],
       { trackingNumbers },
-      true,
+      'money',
     );
   }
 
@@ -372,8 +392,18 @@ export class EnviosPerrosClient {
       undefined,
       [403, 404, 422],
       body,
-      true,
+      'money',
     );
+  }
+
+  private timeoutMs(kind: CallKind): number {
+    if (kind === 'money') {
+      return this.options.labelTimeoutMs ?? ENVIOS_PERROS_LABEL_TIMEOUT_MS;
+    }
+    if (kind === 'quote') {
+      return this.options.quoteTimeoutMs ?? ENVIOS_PERROS_QUOTE_TIMEOUT_MS;
+    }
+    return this.options.requestTimeoutMs;
   }
 
   private get(
@@ -390,14 +420,10 @@ export class EnviosPerrosClient {
     signal: AbortSignal | undefined,
     tolerated: number[] = [],
     body?: unknown,
-    movesMoney = false,
+    kind: CallKind = 'read',
   ): Promise<EnviosPerrosResponse> {
     const label = `Envíos Perros ${method} ${path.split('?')[0]}`;
-    const timeout = this.timeoutSignal(
-      movesMoney
-        ? (this.options.labelTimeoutMs ?? ENVIOS_PERROS_LABEL_TIMEOUT_MS)
-        : this.options.requestTimeoutMs,
-    );
+    const timeout = this.timeoutSignal(this.timeoutMs(kind));
     let response: Response;
     let text: string;
     try {

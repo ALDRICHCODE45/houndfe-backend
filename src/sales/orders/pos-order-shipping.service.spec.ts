@@ -8,6 +8,7 @@ import { InsufficientPermissionsError } from '../../shared/domain/domain-error';
 import type { DeliveryZoneRecord } from '../../delivery-zones/domain/delivery-zone.repository';
 import { QuoteAbortedError } from '../../shipping/pos-quotes/application/quote-all-providers';
 import { EnviosPerrosLabelProvider } from '../../shipping/pos-quotes/infrastructure/envios-perros-label-provider';
+import { readPosQuoteOptions } from '../../shipping/pos-quotes/shipping-pos-quotes.module';
 import type {
   ProviderRate,
   ShippingLabelProvider,
@@ -256,6 +257,7 @@ function setup(
     lines?: FakeLine[];
     packaged?: boolean;
     nodeEnv?: string;
+    providerTimeoutMs?: number;
   } = {},
 ) {
   const store = new MemoryStore();
@@ -330,7 +332,7 @@ function setup(
     CONFIG,
     providers,
     {
-      providerTimeoutMs: 1000,
+      providerTimeoutMs: opts.providerTimeoutMs ?? 1000,
       nodeEnv: opts.nodeEnv ?? 'test',
       allowProductionReads: null,
     },
@@ -989,6 +991,102 @@ describe('PosOrderShippingService', () => {
         service.quote(SALE_ID, {}, { ...ctx, signal: controller.signal }),
       ).rejects.toBeInstanceOf(QuoteAbortedError);
       expect(store.quotes).toEqual([]);
+    });
+
+    /**
+     * Live 2026-12-02 (Log L41) — Envíos Perros `POST /v3/rates` takes
+     * ~7–7.6 s; the POS fan-out bound is POS_SHIPPING_PROVIDER_TIMEOUT_MS
+     * (default 30 s), not the bot's SHIPPING_CARRIER_TIMEOUT_MS (15 s).
+     */
+    describe('POS provider timeout (POS_SHIPPING_PROVIDER_TIMEOUT_MS)', () => {
+      const posTimeoutMs = readPosQuoteOptions({
+        get: (key: string) =>
+          ({ SHIPPING_CARRIER_TIMEOUT_MS: '15000' })[key] as never,
+      } as never).providerTimeoutMs;
+      const slowEp = (answerAfterMs: number) => {
+        const quoteAll = jest.fn(
+          (_r: unknown, signal: AbortSignal) =>
+            new Promise<ProviderRate[]>((resolve, reject) => {
+              const timer = setTimeout(() => resolve([rate()]), answerAfterMs);
+              signal.addEventListener('abort', () => {
+                clearTimeout(timer);
+                reject(new Error('aborted'));
+              });
+            }),
+        );
+        return {
+          quoteAll,
+          provider: {
+            provider: 'ENVIOS_PERROS' as const,
+            baseUrl: 'https://staging-app.enviosperros.com/api',
+            quoteAll,
+          },
+        };
+      };
+
+      beforeEach(() => jest.useFakeTimers());
+      afterEach(() => jest.useRealTimers());
+
+      it('defaults to 30 s even when SHIPPING_CARRIER_TIMEOUT_MS is 15 s', () => {
+        expect(posTimeoutMs).toBe(30_000);
+      });
+
+      it('waits for a provider answering after 20 s (past the bot 15 s bound)', async () => {
+        const ep = slowEp(20_000);
+        const { service } = setup({
+          zone: zone('FREE'),
+          providers: [ep.provider],
+          providerTimeoutMs: posTimeoutMs,
+        });
+        const pending = service.quote(SALE_ID, {}, ctx);
+        await jest.advanceTimersByTimeAsync(20_000);
+        const result = await pending;
+        expect(result.options.map((o) => o.carrier)).toEqual(['Estafeta']);
+        expect(result.unavailableProviders).not.toContainEqual(
+          expect.objectContaining({ provider: 'ENVIOS_PERROS' }),
+        );
+      });
+
+      it('a provider still silent at 30 s is PROVIDER_TIMEOUT (and aborted)', async () => {
+        const ep = slowEp(120_000);
+        const { service } = setup({
+          zone: zone('FREE'),
+          providers: [ep.provider],
+          providerTimeoutMs: posTimeoutMs,
+        });
+        let settled = false;
+        const pending = service.quote(SALE_ID, {}, ctx).finally(() => {
+          settled = true;
+        });
+        await jest.advanceTimersByTimeAsync(29_999);
+        expect(settled).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+        const result = await pending;
+        expect(result.unavailableProviders).toContainEqual({
+          provider: 'ENVIOS_PERROS',
+          reason: 'PROVIDER_TIMEOUT',
+        });
+        const signal = ep.quoteAll.mock.calls[0][1];
+        expect(signal.aborted).toBe(true);
+      });
+
+      it('a client abort still cancels at once, long before the 30 s bound (S3b)', async () => {
+        const ep = slowEp(120_000);
+        const controller = new AbortController();
+        const { service, store } = setup({
+          providers: [ep.provider],
+          providerTimeoutMs: posTimeoutMs,
+        });
+        const pending = service
+          .quote(SALE_ID, {}, { ...ctx, signal: controller.signal })
+          .catch((e: unknown) => e);
+        await jest.advanceTimersByTimeAsync(1_000);
+        controller.abort();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(await pending).toBeInstanceOf(QuoteAbortedError);
+        expect(ep.quoteAll.mock.calls[0][1].aborted).toBe(true);
+        expect(store.quotes).toEqual([]);
+      });
     });
 
     it('packageOverride needs update:ShippingCharge (403) and a reason (422), and is audited', async () => {

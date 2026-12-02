@@ -123,7 +123,7 @@ All optional. `packageOverride` (integers, cm / g) also needs `update:ShippingCh
 
 - Debounce **800 ms** and cancel the previous request with an `AbortController`. When the request is aborted the backend aborts every provider call and Skydropx poll (nothing is stored; the server answers `499 QUOTE_ABORTED`, which the aborted client never sees).
 - Re-quote **only** when the lines (product, quantity or price), the address, the declared value or the package override change. Selecting an option, toggling insurance or adjusting the charge needs no re-quote.
-- A quote can take several seconds (Skydropx polls until its quotation is complete; each provider is bounded by `SHIPPING_CARRIER_TIMEOUT_MS`, default 15 s).
+- A quote can take several seconds: Skydropx polls until its quotation is complete and Envíos Perros takes ~7–8 s to rate (live 2026-12-02). Each provider is bounded by `POS_SHIPPING_PROVIDER_TIMEOUT_MS` (default 30 s; production may use 35 s), so the **worst-case quote latency is now up to ~30 s** when a provider is slow (it then comes back as `PROVIDER_TIMEOUT` in `unavailableProviders`). Keep the spinner for the whole request (no client-side timeout shorter than the backend bound) and keep aborting the in-flight request on every edit (address, package, declared value): the abort still cancels every provider call at once.
 
 ## 4. `PUT /sales/:id/shipping-selection` — `update:Sale`
 

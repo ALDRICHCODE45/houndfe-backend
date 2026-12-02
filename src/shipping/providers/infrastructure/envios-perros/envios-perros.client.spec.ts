@@ -380,7 +380,7 @@ describe('provider text cap (verify 9dcd10f6 / D3)', () => {
  * longer bound (`labelTimeoutMs`); reads keep `requestTimeoutMs`.
  */
 describe('EnviosPerrosClient timeouts per call kind', () => {
-  function timed(labelTimeoutMs?: number) {
+  function timed(labelTimeoutMs?: number, quoteTimeoutMs?: number) {
     const asked: Array<{ path: string; ms: number }> = [];
     let lastPath = '';
     const instance = new EnviosPerrosClient({
@@ -388,6 +388,7 @@ describe('EnviosPerrosClient timeouts per call kind', () => {
       apiToken: 'secret-token',
       requestTimeoutMs: 10_000,
       ...(labelTimeoutMs === undefined ? {} : { labelTimeoutMs }),
+      ...(quoteTimeoutMs === undefined ? {} : { quoteTimeoutMs }),
       fetch: (url) => {
         lastPath = new URL(url).pathname;
         asked[asked.length - 1].path = lastPath;
@@ -415,9 +416,9 @@ describe('EnviosPerrosClient timeouts per call kind', () => {
     ]);
   });
 
-  it('reads and quotes keep requestTimeoutMs (10 s)', async () => {
-    const { instance, asked } = timed(60_000);
-    await instance.rates({});
+  it('other reads keep requestTimeoutMs (10 s)', async () => {
+    const { instance, asked } = timed(60_000, 25_000);
+    await instance.insuranceCommodities().catch(() => undefined);
     await instance.balance();
     await instance.locations('44630');
     await instance.tracking('TN1');
@@ -426,6 +427,24 @@ describe('EnviosPerrosClient timeouts per call kind', () => {
     expect(asked.map((a) => a.ms)).toEqual([
       10_000, 10_000, 10_000, 10_000, 10_000, 10_000,
     ]);
+  });
+
+  it('POST /v3/rates uses quoteTimeoutMs (live 2026-12-02, Log L41: ~7–7.6 s)', async () => {
+    const { instance, asked } = timed(60_000, 25_000);
+    await instance.rates({});
+    await instance.locations('44630');
+    await instance.balance();
+    expect(asked).toEqual([
+      { path: '/api/v3/rates', ms: 25_000 },
+      { path: '/api/v3/locations', ms: 10_000 },
+      { path: '/api/v3/balance', ms: 10_000 },
+    ]);
+  });
+
+  it('defaults quoteTimeoutMs to 25 s when not given', async () => {
+    const { instance, asked } = timed();
+    await instance.rates({});
+    expect(asked.map((a) => a.ms)).toEqual([25_000]);
   });
 
   it('defaults labelTimeoutMs to 60 s when not given', async () => {
@@ -466,7 +485,7 @@ describe('EnviosPerrosClient timeouts per call kind', () => {
         body: { trackingNumber: 'TN1' },
       });
 
-      const read = instance.rates({}).catch((e: unknown) => e);
+      const read = instance.balance().catch((e: unknown) => e);
       await jest.advanceTimersByTimeAsync(10_000);
       const error = await read;
       expect(error).toBeInstanceOf(EnviosPerrosError);
@@ -474,5 +493,63 @@ describe('EnviosPerrosClient timeouts per call kind', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('EnviosPerrosClient rates timeout (live 2026-12-02, Log L41)', () => {
+  function slow(answerAfterMs: number) {
+    return new EnviosPerrosClient({
+      baseUrl: 'https://staging-app.enviosperros.com/api',
+      apiToken: 'secret-token',
+      requestTimeoutMs: 10_000,
+      quoteTimeoutMs: 25_000,
+      timeoutSignal: (ms) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), ms);
+        return controller.signal;
+      },
+      fetch: (_url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(
+            () => resolve(jsonResponse(200, [])),
+            answerAfterMs,
+          );
+          init.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          });
+        }),
+    });
+  }
+
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('a 12 s POST /v3/rates is no longer cut at the 10 s read bound', async () => {
+    const rates = slow(12_000).rates({});
+    await jest.advanceTimersByTimeAsync(12_000);
+    await expect(rates).resolves.toEqual([]);
+  });
+
+  it('POST /v3/rates still times out at quoteTimeoutMs as PROVIDER_TIMEOUT', async () => {
+    const rates = slow(60_000)
+      .rates({})
+      .catch((e: unknown) => e);
+    await jest.advanceTimersByTimeAsync(25_000);
+    const error = await rates;
+    expect(error).toBeInstanceOf(EnviosPerrosError);
+    expect((error as EnviosPerrosError).code).toBe('PROVIDER_TIMEOUT');
+  });
+
+  it('a caller abort cancels a slow POST /v3/rates immediately', async () => {
+    const caller = new AbortController();
+    const rates = slow(60_000)
+      .rates({}, caller.signal)
+      .catch((e: unknown) => e);
+    await jest.advanceTimersByTimeAsync(1_000);
+    caller.abort();
+    const error = await rates;
+    expect(error).toBeInstanceOf(EnviosPerrosError);
+    expect((error as EnviosPerrosError).code).not.toBe('PROVIDER_TIMEOUT');
   });
 });

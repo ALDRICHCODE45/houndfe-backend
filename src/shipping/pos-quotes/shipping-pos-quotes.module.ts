@@ -15,7 +15,7 @@
  * limiter), like the slice-1 balance client; the account limit is shared
  * with the bot carrier on Skydropx's side.
  */
-import { Module } from '@nestjs/common';
+import { Logger, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AuthModule } from '../../auth/auth.module';
 import { readEnviosPerrosConfig } from '../providers/infrastructure/envios-perros/envios-perros.config';
@@ -61,11 +61,56 @@ import { InsuranceCommoditiesController } from './presentation/insurance-commodi
 export const POS_QUOTE_OPTIONS = Symbol('POS_QUOTE_OPTIONS');
 
 export interface PosQuoteOptions {
-  /** Bound of one provider quote (SHIPPING_CARRIER_TIMEOUT_MS). */
+  /**
+   * Bound of one provider quote in the POS fan-out and of the pre-purchase
+   * re-quote (POS_SHIPPING_PROVIDER_TIMEOUT_MS). Not the bot's
+   * SHIPPING_CARRIER_TIMEOUT_MS.
+   */
   providerTimeoutMs: number;
   nodeEnv: string | null;
   /** Raw SHIPPING_ALLOW_PRODUCTION_READS (contract §11.6). */
   allowProductionReads: string | null;
+}
+
+/** Default POS per-provider quote bound (live 2026-12-02, Log L41). */
+export const POS_SHIPPING_PROVIDER_TIMEOUT_MS = 30_000;
+export const POS_SHIPPING_PROVIDER_TIMEOUT_MIN_MS = 5_000;
+export const POS_SHIPPING_PROVIDER_TIMEOUT_MAX_MS = 90_000;
+
+function posProviderTimeoutMs(env: ConfigService): number {
+  const key = 'POS_SHIPPING_PROVIDER_TIMEOUT_MS';
+  const raw = env.get<string | number>(key);
+  const value = typeof raw === 'number' ? String(raw) : (raw ?? '').trim();
+  if (value === '') return POS_SHIPPING_PROVIDER_TIMEOUT_MS;
+  const parsed = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (
+    Number.isSafeInteger(parsed) &&
+    parsed >= POS_SHIPPING_PROVIDER_TIMEOUT_MIN_MS &&
+    parsed <= POS_SHIPPING_PROVIDER_TIMEOUT_MAX_MS
+  ) {
+    return parsed;
+  }
+  new Logger('PosShippingQuote').warn(
+    `${key} must be an integer between ${POS_SHIPPING_PROVIDER_TIMEOUT_MIN_MS} and ${POS_SHIPPING_PROVIDER_TIMEOUT_MAX_MS}; using ${POS_SHIPPING_PROVIDER_TIMEOUT_MS}`,
+  );
+  return POS_SHIPPING_PROVIDER_TIMEOUT_MS;
+}
+
+/**
+ * POS quote options. Live 2026-12-02 (Log L41): Envíos Perros
+ * `POST /v3/rates` takes ~7–7.6 s on the verified account, so the POS
+ * fan-out has its own bound (POS_SHIPPING_PROVIDER_TIMEOUT_MS, optional,
+ * integer 5000–90000, default 30000; invalid → default + key-only warning).
+ * The bot engine keeps SHIPPING_CARRIER_TIMEOUT_MS. The client abort (S3b)
+ * still cancels the fan-out at once.
+ */
+export function readPosQuoteOptions(env: ConfigService): PosQuoteOptions {
+  return {
+    providerTimeoutMs: posProviderTimeoutMs(env),
+    nodeEnv: env.get<string>('NODE_ENV') ?? null,
+    allowProductionReads:
+      env.get<string>('SHIPPING_ALLOW_PRODUCTION_READS') ?? null,
+  };
 }
 
 /** T4 (S10, contract §11.6) — the money guard every adapter enforces. */
@@ -160,12 +205,7 @@ export function buildShippingLabelProviders(
     {
       provide: POS_QUOTE_OPTIONS,
       inject: [ConfigService],
-      useFactory: (env: ConfigService): PosQuoteOptions => ({
-        providerTimeoutMs: readShippingQuotesConfig(env).carrierTimeoutMs,
-        nodeEnv: env.get<string>('NODE_ENV') ?? null,
-        allowProductionReads:
-          env.get<string>('SHIPPING_ALLOW_PRODUCTION_READS') ?? null,
-      }),
+      useFactory: readPosQuoteOptions,
     },
     {
       provide: SHIPPING_LABEL_PURCHASERS,
