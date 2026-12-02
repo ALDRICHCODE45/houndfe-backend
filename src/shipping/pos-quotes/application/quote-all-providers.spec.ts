@@ -123,6 +123,64 @@ describe('quoteAllProviders', () => {
     ]);
   });
 
+  describe('NO_RATES (live 2026-12-01: Envíos Perros 200 with every rate unavailable)', () => {
+    it('a provider answering zero options is listed as NO_RATES with no rejections', async () => {
+      const result = await quoteAllProviders(
+        [
+          provider('SKYDROPX', () => Promise.resolve([])),
+          provider('ENVIOS_PERROS', () => Promise.resolve([RATE])),
+        ],
+        REQUEST,
+        options(),
+      );
+      expect(result.rates).toHaveLength(1);
+      expect(result.unavailable).toEqual([
+        {
+          provider: 'SKYDROPX',
+          reason: 'NO_RATES',
+          details: { rejections: [] },
+        },
+      ]);
+    });
+
+    it('passes the provider rejections through, deduplicated and bounded to 10', async () => {
+      const many = Array.from({ length: 12 }, (_v, i) => ({
+        service: `S${i}`,
+        message: 'm',
+      }));
+      const result = await quoteAllProviders(
+        [
+          provider('SKYDROPX', () => Promise.resolve([RATE])),
+          provider('ENVIOS_PERROS', () =>
+            Promise.reject(
+              new ProviderQuoteUnavailableError('NO_RATES', {
+                rejections: [
+                  { service: 'DHL Express', message: null },
+                  { service: 'DHL Express', message: null },
+                  ...many,
+                ],
+              }),
+            ),
+          ),
+        ],
+        REQUEST,
+        options(),
+      );
+      expect(result.unavailable).toEqual([
+        {
+          provider: 'ENVIOS_PERROS',
+          reason: 'NO_RATES',
+          details: {
+            rejections: [
+              { service: 'DHL Express', message: null },
+              ...many.slice(0, 9),
+            ],
+          },
+        },
+      ]);
+    });
+  });
+
   it('aborts a provider at the timeout and reports PROVIDER_TIMEOUT', async () => {
     let seen: AbortSignal | undefined;
     const result = await quoteAllProviders(

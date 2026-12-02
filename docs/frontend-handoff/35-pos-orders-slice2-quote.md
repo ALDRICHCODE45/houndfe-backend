@@ -107,7 +107,14 @@ All optional. `packageOverride` (integers, cm / g) also needs `update:ShippingCh
 - `ownRoute`: present for FREE/SURCHARGE zones only (FREE costs 0, SURCHARGE `surchargeCents`), else `null`.
 - `customerChargeCents` excludes insurance. `insuranceCostCents` is the price for `declaredValueCents` (Envíos Perros only, when 20–300000 MXN; Skydropx always `null` for now). Without a declared value, or outside 20–300000 MXN, every option has `insuranceCostCents: null`.
 - `pickup` (§10.6): Envíos Perros from its documented rules (Estafeta none; «Económica con Recolección» `requiredAtPurchase: true`; otherwise tomorrow → today + 4 days, Mon–Fri 11:00–19:00, assuming the label is bought today). Skydropx: `available: true`, dates/windows `null` until confirmed in sandbox.
-- `unavailableProviders[].reason`: `PROVIDER_NOT_CONNECTED`, `PROVIDER_TIMEOUT`, `PROVIDER_ERROR`, `NEIGHBORHOOD_NOT_RECOGNIZED` (with `neighborhood` and `suggestions`: offer `GET /shipping/locations` and correct the address, then re-quote), `PRODUCTION_BLOCKED_IN_NON_PRODUCTION` (dev pointing at a production account without the owner flag).
+- `unavailableProviders[].reason`: `PROVIDER_NOT_CONNECTED`, `PROVIDER_TIMEOUT`, `PROVIDER_ERROR`, `NEIGHBORHOOD_NOT_RECOGNIZED` (with `neighborhood` and `suggestions`: offer `GET /shipping/locations` and correct the address, then re-quote), `PRODUCTION_BLOCKED_IN_NON_PRODUCTION` (dev pointing at a production account without the owner flag), `NO_RATES` (the provider answered but gave zero usable options; `details.rejections` lists the rates it refused as `{ service, message }`, texts verbatim from the provider and possibly `null`, deduplicated, at most 10, `[]` when it listed none — show them to the cashier, e.g. Envíos Perros «Tu cuenta no está verificada, verifica tu identidad para seguir enviando.»). A provider with some usable rates lists only those and is not reported, even if it refused others. `suggestions` are deduplicated (the provider may repeat a colonia).
+
+  ```json
+  { "provider": "ENVIOS_PERROS", "reason": "NO_RATES", "details": { "rejections": [
+    { "service": "PaqueteExpress Económica", "message": "Tu cuenta no está verificada, verifica tu identidad para seguir enviando." },
+    { "service": "Estafeta Express", "message": "El peso declarado excede el valor permitido" }
+  ] } }
+  ```
 - `package.source`: `BOX` (smallest standard box that fits) or `OVERRIDE` (`boxId`/`boxName` null).
 - Validity: 30 min, capped by the shortest provider validity.
 - A new quote resets a manual charge adjustment of the current selection back to the computed charge (logged); the current selection otherwise stays until you select again.

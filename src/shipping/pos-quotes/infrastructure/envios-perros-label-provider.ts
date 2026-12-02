@@ -7,7 +7,8 @@
  * `POST /v3/rates`, in parallel, both bound to the caller signal.
  *
  * Shapes come from the v3 public docs (enviosperros.readme.io, read
- * 2026-12-01); never called live yet. ASSUMPTIONS, isolated here:
+ * 2026-12-01); first live staging call 2026-12-01 (see below). ASSUMPTIONS,
+ * isolated here:
  *   A1 `details.shippingTotal` is the shipping price without insurance; when
  *      absent, `total − insuranceTotal` (docs: total = shipping + insurance).
  *   A2 `details.insuranceTotal` prices the insurance for `contentValue`;
@@ -23,6 +24,13 @@
  *      apart (informative only); it is not added here.
  *   A6 Parcel in whole cm rounded up and kg with gram precision (as the
  *      Skydropx adapter), `type: "Box"`.
+ *
+ * Live staging (2026-12-01): `/v3/rates` may answer 200 with EVERY entry
+ * `available:false, details:null` and a Spanish `comment` (unverified
+ * account, shipment limit, weight over the carrier maximum). Zero usable
+ * options → `NO_RATES` with those rejections; some usable → only those, the
+ * refused ones ignored. `/v3/locations` may repeat identical rows
+ * (suggestions are deduplicated).
  */
 import { parseMxnToCents } from '../../quotes/infrastructure/skydropx/skydropx-rates';
 import {
@@ -30,9 +38,11 @@ import {
   type EnviosPerrosLocation,
 } from '../../providers/infrastructure/envios-perros/envios-perros.client';
 import {
+  boundRejections,
   ProviderQuoteUnavailableError,
   type ProviderQuoteRequest,
   type ProviderRate,
+  type ProviderRateRejection,
   type ShippingLabelProvider,
 } from '../domain/shipping-label-provider.port';
 
@@ -154,8 +164,33 @@ function mapRate(
   };
 }
 
+const verbatim = (value: unknown): string | null =>
+  typeof value === 'string' ? value : null;
+
+/**
+ * What the provider listed but did not price as an option (`available:false`
+ * or no usable details): `summary` + `comment` verbatim, deduplicated, at
+ * most 10. Rows carrying neither text are skipped.
+ */
+export function enviosPerrosRejections(
+  body: unknown,
+  neighborhood: string,
+): ProviderRateRejection[] {
+  if (!Array.isArray(body)) return [];
+  const rejected = (body as unknown[]).flatMap((raw) => {
+    if (typeof raw !== 'object' || raw === null) return [];
+    if (mapRate(raw, neighborhood, false)) return [];
+    const row = raw as Record<string, unknown>;
+    const service = verbatim(row.summary);
+    const message = verbatim(row.comment);
+    return service === null && message === null ? [] : [{ service, message }];
+  });
+  return boundRejections(rejected);
+}
+
 /**
  * Available, priced MXN rates only; anything malformed is dropped.
+ * Unavailable entries (`available !== true`) are never options.
  * `insured` false (no `contentValue` sent) nulls every insurance price.
  */
 export function mapEnviosPerrosRates(
@@ -201,10 +236,18 @@ export class EnviosPerrosLabelProvider implements ShippingLabelProvider {
         suggestions: [...new Set(locations.map((l) => l.neighborhood))],
       });
     }
-    return mapEnviosPerrosRates(
+    const rates = mapEnviosPerrosRates(
       body,
       matched,
       isInsurableDeclaredValue(request.declaredValueCents),
     );
+    if (rates.length === 0) {
+      // Live 2026-12-01: HTTP 200 with every rate `available:false`
+      // (unverified account, shipment limit, weight) — never silent.
+      throw new ProviderQuoteUnavailableError('NO_RATES', {
+        rejections: enviosPerrosRejections(body, matched),
+      });
+    }
+    return rates;
   }
 }

@@ -6,6 +6,7 @@
 import type { HttpException } from '@nestjs/common';
 import type { DeliveryZoneRecord } from '../../delivery-zones/domain/delivery-zone.repository';
 import { QuoteAbortedError } from '../../shipping/pos-quotes/application/quote-all-providers';
+import { EnviosPerrosLabelProvider } from '../../shipping/pos-quotes/infrastructure/envios-perros-label-provider';
 import type {
   ProviderRate,
   ShippingLabelProvider,
@@ -787,6 +788,81 @@ describe('PosOrderShippingService', () => {
             unavailableProviders: [
               { provider: 'SKYDROPX', reason: 'PROVIDER_NOT_CONNECTED' },
               { provider: 'ENVIOS_PERROS', reason: 'PROVIDER_ERROR' },
+            ],
+          },
+        },
+      });
+      expect(store.quotes).toEqual([]);
+    });
+
+    it('live staging 2026-12-01: EP 200 with every rate unavailable → NO_RATES with its rejections', async () => {
+      const ep = new EnviosPerrosLabelProvider(
+        {
+          locations: () =>
+            Promise.resolve([
+              {
+                zipCode: '44630',
+                neighborhood: 'Providencia 1a Secc',
+                municipality: 'Guadalajara',
+                state: 'Jalisco',
+              },
+            ]),
+          rates: () =>
+            Promise.resolve([
+              {
+                summary: 'PaqueteExpress Económica',
+                available: false,
+                details: null,
+                comment:
+                  'Tu cuenta no está verificada, verifica tu identidad para seguir enviando.',
+              },
+              {
+                summary: 'DHL Express',
+                available: false,
+                details: null,
+                comment:
+                  'Tu cuenta alcanzo el limite de envíos, verifica tu identidad para seguir enviando.',
+              },
+              {
+                summary: 'Estafeta Express',
+                available: false,
+                details: null,
+                comment: 'El peso declarado excede el valor permitido',
+              },
+            ]),
+        },
+        'https://staging-app.enviosperros.com/api',
+      );
+      const { service, store } = setup({ providers: [ep] });
+      expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 503,
+        body: {
+          code: 'SHIPPING_QUOTE_UNAVAILABLE',
+          details: {
+            unavailableProviders: [
+              { provider: 'SKYDROPX', reason: 'PROVIDER_NOT_CONNECTED' },
+              {
+                provider: 'ENVIOS_PERROS',
+                reason: 'NO_RATES',
+                details: {
+                  rejections: [
+                    {
+                      service: 'PaqueteExpress Económica',
+                      message:
+                        'Tu cuenta no está verificada, verifica tu identidad para seguir enviando.',
+                    },
+                    {
+                      service: 'DHL Express',
+                      message:
+                        'Tu cuenta alcanzo el limite de envíos, verifica tu identidad para seguir enviando.',
+                    },
+                    {
+                      service: 'Estafeta Express',
+                      message: 'El peso declarado excede el valor permitido',
+                    },
+                  ],
+                },
+              },
             ],
           },
         },

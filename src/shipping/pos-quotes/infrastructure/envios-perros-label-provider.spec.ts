@@ -3,6 +3,7 @@
  * provider port, against a fake client (never the real API). Shapes from the
  * v3 public docs (`POST /v3/rates`, `GET /v3/locations`, read 2026-12-01).
  */
+import { mapEnviosPerrosLocations } from '../../providers/infrastructure/envios-perros/envios-perros.client';
 import {
   ProviderQuoteUnavailableError,
   type ProviderQuoteRequest,
@@ -306,6 +307,131 @@ describe('EnviosPerrosLabelProvider.quoteAll', () => {
     expect((error as ProviderQuoteUnavailableError).details).toEqual({
       neighborhood: 'Providencia',
       suggestions: ['Providencia 1a Secc', 'Providencia 2a Secc'],
+    });
+  });
+
+  describe('live staging answers (2026-12-01)', () => {
+    /** `POST /v3/rates` HTTP 200, every entry unavailable (verbatim). */
+    const LIVE_UNAVAILABLE_RATES = [
+      {
+        summary: 'PaqueteExpress Económica',
+        available: false,
+        details: null,
+        comment:
+          'Tu cuenta no está verificada, verifica tu identidad para seguir enviando.',
+      },
+      {
+        summary: 'DHL Express',
+        available: false,
+        details: null,
+        comment:
+          'Tu cuenta alcanzo el limite de envíos, verifica tu identidad para seguir enviando.',
+      },
+      {
+        summary: 'Estafeta Express',
+        available: false,
+        details: null,
+        comment: 'El peso declarado excede el valor permitido',
+      },
+    ];
+    /** `GET /v3/locations?zipCode=06700`: 3 identical rows, via the client mapper. */
+    const LIVE_DUPLICATE_LOCATIONS = mapEnviosPerrosLocations(
+      [1, 2, 3].map(() => ({
+        zipCode: '06700',
+        state: 'Ciudad de México',
+        city: 'Cuauhtemoc',
+        neighborhood: 'Roma Norte',
+      })),
+      '06700',
+    );
+    const ROMA = {
+      ...REQUEST,
+      destination: {
+        postalCode: '06700',
+        state: 'Ciudad de México',
+        municipality: 'Cuauhtémoc',
+        neighborhood: 'Roma Norte',
+      },
+    };
+    const quote = (rates: unknown, request = ROMA) =>
+      new EnviosPerrosLabelProvider(
+        fakeClient({
+          locations: jest.fn().mockResolvedValue(LIVE_DUPLICATE_LOCATIONS),
+          rates: jest.fn().mockResolvedValue(rates),
+        }),
+        'https://staging-app.enviosperros.com/api',
+      ).quoteAll(request, new AbortController().signal);
+
+    it('every entry unavailable → NO_RATES with each rejection verbatim', async () => {
+      const error = await quote(LIVE_UNAVAILABLE_RATES).catch(
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(ProviderQuoteUnavailableError);
+      expect((error as ProviderQuoteUnavailableError).reason).toBe('NO_RATES');
+      expect((error as ProviderQuoteUnavailableError).details).toEqual({
+        rejections: LIVE_UNAVAILABLE_RATES.map((r) => ({
+          service: r.summary,
+          message: r.comment,
+        })),
+      });
+    });
+
+    it('an empty list → NO_RATES without rejections', async () => {
+      const error = await quote([]).catch((e: unknown) => e);
+      expect((error as ProviderQuoteUnavailableError).reason).toBe('NO_RATES');
+      expect((error as ProviderQuoteUnavailableError).details).toEqual({
+        rejections: [],
+      });
+    });
+
+    it('rejections are deduplicated, bounded to 10 and null-safe', async () => {
+      const error = await quote([
+        ...LIVE_UNAVAILABLE_RATES,
+        ...LIVE_UNAVAILABLE_RATES,
+        { available: false, summary: 'Sin comentario' },
+        { available: false, details: null, comment: null, summary: null },
+        ...Array.from({ length: 10 }, (_v, i) => ({
+          summary: `Extra ${i}`,
+          available: false,
+          comment: 'x',
+        })),
+      ]).catch((e: unknown) => e);
+      const { rejections } = (error as ProviderQuoteUnavailableError)
+        .details as { rejections: unknown[] };
+      expect(rejections).toHaveLength(10);
+      expect(rejections.slice(0, 4)).toEqual([
+        ...LIVE_UNAVAILABLE_RATES.map((r) => ({
+          service: r.summary,
+          message: r.comment,
+        })),
+        { service: 'Sin comentario', message: null },
+      ]);
+    });
+
+    it('available:true without usable details is never an option', async () => {
+      const error = await quote([
+        { summary: 'UPS', available: true, details: null, comment: null },
+      ]).catch((e: unknown) => e);
+      expect((error as ProviderQuoteUnavailableError).reason).toBe('NO_RATES');
+    });
+
+    it('some available and some not → only the available ones, no error', async () => {
+      const rates = await quote([...LIVE_UNAVAILABLE_RATES, RATES[0]]);
+      expect(rates.map((r) => [r.carrier, r.service])).toEqual([
+        ['Estafeta', 'Económica'],
+      ]);
+      expect(rates[0].providerRef.neighborhood).toBe('Roma Norte');
+    });
+
+    it('duplicate location rows give one suggestion each', async () => {
+      const error = await quote(LIVE_UNAVAILABLE_RATES, {
+        ...ROMA,
+        destination: { ...ROMA.destination, neighborhood: 'Roma Sur' },
+      }).catch((e: unknown) => e);
+      expect((error as ProviderQuoteUnavailableError).details).toEqual({
+        neighborhood: 'Roma Sur',
+        suggestions: ['Roma Norte'],
+      });
     });
   });
 });

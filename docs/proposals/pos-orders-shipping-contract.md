@@ -128,7 +128,7 @@ Response `201`:
 
 - `ownRoute` is `{costCents, creditCents, customerChargeCents}` when the zone allows OWN_ROUTE, else null. For STORE_PICKUP no quote is needed.
 - `options` sorted by `customerChargeCents`, then `etaDays`, then name; `recommended` marks the cheapest (D1 preselection).
-- A provider that fails or times out is listed in `unavailableProviders` (`PROVIDER_NOT_CONNECTED`, `PROVIDER_TIMEOUT`, `PROVIDER_ERROR`, `NEIGHBORHOOD_NOT_RECOGNIZED`) instead of failing the whole quote. All providers failing with no own route → `503 SHIPPING_QUOTE_UNAVAILABLE`.
+- A provider that fails or times out is listed in `unavailableProviders` (`PROVIDER_NOT_CONNECTED`, `PROVIDER_TIMEOUT`, `PROVIDER_ERROR`, `NEIGHBORHOOD_NOT_RECOGNIZED`, `NO_RATES` with `details.rejections: [{service, message}]` when the provider answers but offers no usable rate, `PRODUCTION_BLOCKED_IN_NON_PRODUCTION`) instead of failing the whole quote. All providers failing with no own route → `503 SHIPPING_QUOTE_UNAVAILABLE`.
 - `customerChargeCents` excludes insurance; insurance is added at selection when requested (Q5).
 
 Errors: `404 SALE_NOT_FOUND`, `409 SALE_NOT_DRAFT`, `422 FULFILLMENT_REQUIRED`, `422 SHIPPING_ADDRESS_INCOMPLETE` (needs 5-digit CP, state, municipality, colonia), `422 PACKAGING_DATA_MISSING`, `422 NO_SHIPPING_BOX_FITS`, `422 SHIPPING_ORIGIN_NOT_CONFIGURED`, `422 DELIVERY_ZONE_DENIED` (when no carrier is allowed).

@@ -54,7 +54,37 @@ export type ProviderUnavailableReason =
   | 'PROVIDER_TIMEOUT'
   | 'PROVIDER_ERROR'
   | 'NEIGHBORHOOD_NOT_RECOGNIZED'
+  | 'NO_RATES'
   | 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION';
+
+/**
+ * One rate the provider listed but refused (Envíos Perros `available:false`
+ * with `summary` + `comment`, e.g. «Tu cuenta no está verificada…»). Texts
+ * pass through verbatim; null when the provider sent none.
+ */
+export interface ProviderRateRejection {
+  service: string | null;
+  message: string | null;
+}
+
+/** At most this many rejections are reported per provider. */
+export const MAX_RATE_REJECTIONS = 10;
+
+/** Exact-duplicate pairs removed, first occurrence kept, bounded. */
+export function boundRejections(
+  rejections: readonly ProviderRateRejection[],
+): ProviderRateRejection[] {
+  const seen = new Set<string>();
+  const out: ProviderRateRejection[] = [];
+  for (const { service, message } of rejections) {
+    const key = JSON.stringify([service, message]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ service, message });
+    if (out.length === MAX_RATE_REJECTIONS) break;
+  }
+  return out;
+}
 
 /** One provider that gave no options, and why (contract §2.2, §10.2). */
 export interface UnavailableProvider {
@@ -64,6 +94,17 @@ export interface UnavailableProvider {
   neighborhood?: string | null;
   /** NEIGHBORHOOD_NOT_RECOGNIZED only: the provider's colonias for the CP. */
   suggestions?: string[];
+  /** NO_RATES only: the rates the provider refused ([] when none listed). */
+  details?: { rejections: ProviderRateRejection[] };
+}
+
+export interface NeighborhoodNotRecognizedDetails {
+  neighborhood: string | null;
+  suggestions: string[];
+}
+
+export interface NoRatesDetails {
+  rejections: ProviderRateRejection[];
 }
 
 /** A provider answered but cannot quote this destination (not a failure). */
@@ -71,8 +112,13 @@ export class ProviderQuoteUnavailableError extends Error {
   override name = 'ProviderQuoteUnavailableError';
 
   constructor(
-    readonly reason: 'NEIGHBORHOOD_NOT_RECOGNIZED',
-    readonly details: { neighborhood: string | null; suggestions: string[] },
+    reason: 'NEIGHBORHOOD_NOT_RECOGNIZED',
+    details: NeighborhoodNotRecognizedDetails,
+  );
+  constructor(reason: 'NO_RATES', details: NoRatesDetails);
+  constructor(
+    readonly reason: 'NEIGHBORHOOD_NOT_RECOGNIZED' | 'NO_RATES',
+    readonly details: NeighborhoodNotRecognizedDetails | NoRatesDetails,
   ) {
     super(reason);
   }

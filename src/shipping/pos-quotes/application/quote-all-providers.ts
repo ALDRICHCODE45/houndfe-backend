@@ -8,6 +8,9 @@
  *   SHIPPING_ALLOW_PRODUCTION_READS=true → `PRODUCTION_BLOCKED_IN_NON_PRODUCTION`.
  * - A provider that fails, times out or cannot read the destination is
  *   listed in `unavailable`; the others still answer (contract §2.2).
+ * - A provider that answers zero usable options → `NO_RATES` with
+ *   `details.rejections` (the refused rates it listed, verbatim, deduplicated,
+ *   at most 10; `[]` when it listed none).
  * - Client abort (S3b): the caller signal aborts every provider call and poll
  *   at once and the whole quote rejects with `QuoteAbortedError` (nothing is
  *   stored).
@@ -23,9 +26,11 @@ import {
   type ShippingProviderCode,
 } from '../../providers/domain/shipping-provider';
 import {
+  boundRejections,
   POS_SHIPPING_PROVIDERS,
   ProviderQuoteUnavailableError,
   type ProviderQuoteRequest,
+  type ProviderRateRejection,
   type ProviderRate,
   type ShippingLabelProvider,
   type UnavailableProvider,
@@ -90,16 +95,29 @@ async function askProvider(
   }
 }
 
+function noRates(
+  provider: ShippingProviderCode,
+  rejections: readonly ProviderRateRejection[],
+): UnavailableProvider {
+  return {
+    provider,
+    reason: 'NO_RATES',
+    details: { rejections: boundRejections(rejections) },
+  };
+}
+
 function unavailableOf(
   provider: ShippingProviderCode,
   error: unknown,
 ): UnavailableProvider {
   if (error instanceof ProviderQuoteUnavailableError) {
+    const details = error.details;
+    if ('rejections' in details) return noRates(provider, details.rejections);
     return {
       provider,
-      reason: error.reason,
-      neighborhood: error.details.neighborhood,
-      suggestions: error.details.suggestions,
+      reason: 'NEIGHBORHOOD_NOT_RECOGNIZED',
+      neighborhood: details.neighborhood,
+      suggestions: details.suggestions,
     };
   }
   if (
@@ -154,11 +172,15 @@ export async function quoteAllProviders(
   const rates: QuoteAllProvidersResult['rates'] = [];
   settled.forEach((result, index) => {
     const code = asked[index].provider;
-    if (result.status === 'fulfilled') {
+    if (result.status === 'fulfilled' && result.value.length > 0) {
       for (const rate of result.value) rates.push({ provider: code, rate });
       return;
     }
-    const entry = unavailableOf(code, result.reason);
+    // Answered with zero options: never silent (live 2026-12-01).
+    const entry =
+      result.status === 'fulfilled'
+        ? noRates(code, [])
+        : unavailableOf(code, result.reason);
     // Codes only: provider messages may echo addresses.
     logger.warn(`${code} quote unavailable: ${entry.reason}`);
     unavailable.push(entry);

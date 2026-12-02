@@ -15,6 +15,7 @@ import {
   type LocationsSource,
   type ShippingProviderSource,
 } from './shipping-providers.service';
+import { mapEnviosPerrosLocations } from '../infrastructure/envios-perros/envios-perros.client';
 
 const EP_URL = 'https://staging-app.enviosperros.com/api';
 
@@ -302,6 +303,28 @@ describe('ShippingProvidersService.locations', () => {
       source: 'ENVIOS_PERROS',
     });
     expect(locations).toHaveBeenCalledWith('44630');
+  });
+
+  it('live staging 06700 (3 identical Roma Norte rows, 2026-12-01) → one colonia', async () => {
+    const raw = [1, 2, 3].map(() => ({
+      zipCode: '06700',
+      state: 'Ciudad de México',
+      city: 'Cuauhtemoc',
+      neighborhood: 'Roma Norte',
+    }));
+    const { svc } = service([epSource()], {
+      locations: {
+        locations: () =>
+          Promise.resolve(mapEnviosPerrosLocations(raw, '06700')),
+      },
+    });
+    await expect(svc.locations('06700')).resolves.toEqual({
+      zipCode: '06700',
+      state: 'Ciudad de México',
+      municipality: 'Cuauhtemoc',
+      neighborhoods: ['Roma Norte'],
+      source: 'ENVIOS_PERROS',
+    });
   });
 
   it('answers an unknown zip code with 200 and no neighborhoods', async () => {
