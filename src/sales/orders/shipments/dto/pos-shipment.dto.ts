@@ -5,7 +5,7 @@
  * reconcile reason / tracking number) are checked by the service so they
  * answer the §10.5 codes.
  */
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   Allow,
   IsIn,
@@ -23,7 +23,18 @@ import type { LabelFormat } from '../../../../shipping/pos-quotes/domain/shippin
 
 const LABEL_FORMAT_VALUES = ['thermal_4x6', 'letter'];
 
+/**
+ * A typed-in Carta Porte code is trimmed; a blank one means "not given"
+ * (the origin defaults apply), never a 400. `null` stays `null`.
+ */
+const blankAsAbsent = ({ value }: { value: unknown }): unknown => {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
 export class CartaPorteDto {
+  @Transform(blankAsAbsent)
   @IsOptional()
   @ValidateIf((_, value) => value !== null)
   @Matches(/^\d{8}$/, {
@@ -31,6 +42,7 @@ export class CartaPorteDto {
   })
   satProductCode?: string | null;
 
+  @Transform(blankAsAbsent)
   @IsOptional()
   @ValidateIf((_, value) => value !== null)
   @Matches(/^[A-Z0-9]{1,3}$/, {
@@ -39,6 +51,7 @@ export class CartaPorteDto {
   satUnitCode?: string | null;
 
   /** Same rule as `defaultSkydropxPackageType` (1–10 A–Z / 0–9). */
+  @Transform(blankAsAbsent)
   @IsOptional()
   @ValidateIf((_, value) => value !== null)
   @Matches(/^[A-Z0-9]{1,10}$/, {
