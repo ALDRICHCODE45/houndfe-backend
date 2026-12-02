@@ -114,21 +114,24 @@ export function mapProviderTrackingStatus(
     : null;
 }
 
-const HAS_OFFSET = /(Z|[+-]\d{2}:?\d{2})$/i;
+/** `YYYY-MM-DD`, optional `T`/space + time, optional (spaced) offset. */
+const PROVIDER_TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?))?\s*(Z|[+-]\d{2}:?\d{2})?$/i;
 /** ASSUMPTION: offset-less provider timestamps are Mexico City (UTC−6, no DST since 2022). */
 const MEXICO_CITY_OFFSET = '-06:00';
 
-/** ISO-ish provider timestamp → Date; null when absent or unreadable. */
+/**
+ * ISO-ish provider timestamp → Date; null when absent or unreadable.
+ * `T` or a space separates the time; without an offset (date-only included)
+ * the time is Mexico City's, never the host's or UTC.
+ */
 export function parseProviderTimestamp(value: unknown): Date | null {
   if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!/^\d{4}-\d{2}-\d{2}/.test(text)) return null;
+  const match = PROVIDER_TIMESTAMP.exec(value.trim());
+  if (!match) return null;
+  const [, day, time, offset] = match;
   // Microseconds («.000000Z») are cut to milliseconds for Date.
-  const normalized = text.replace(/(\.\d{3})\d+/, '$1');
-  const withOffset =
-    HAS_OFFSET.test(normalized) || !normalized.includes('T')
-      ? normalized
-      : `${normalized}${MEXICO_CITY_OFFSET}`;
-  const date = new Date(withOffset);
+  const clock = (time ?? '00:00:00').replace(/(\.\d{3})\d+/, '$1');
+  const date = new Date(`${day}T${clock}${offset ?? MEXICO_CITY_OFFSET}`);
   return Number.isNaN(date.getTime()) ? null : date;
 }

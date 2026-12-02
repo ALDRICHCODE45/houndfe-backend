@@ -13,7 +13,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { Test } from '@nestjs/testing';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { ClsModule } from 'nestjs-cls';
 import request from 'supertest';
 import { normalizeTestDatabaseUrl } from '../../../../../test/integration/setup/test-database-url';
@@ -25,6 +25,7 @@ import { DomainExceptionFilter } from '../../../../shared/filters/domain-excepti
 import { PrismaExceptionFilter } from '../../../../shared/filters/prisma-exception.filter';
 import { createAppValidationPipe } from '../../../../shared/listing/app-validation.pipe';
 import { DatabaseModule } from '../../../../shared/prisma/prisma.module';
+import { PrismaService } from '../../../../shared/prisma/prisma.service';
 import { TenantContextGuard } from '../../../../shared/tenant/tenant-context.guard';
 import { TenantRunnerService } from '../../../../shared/tenant/tenant-runner.service';
 import {
@@ -48,6 +49,7 @@ import { ShipmentTrackingService } from './shipment-tracking.service';
 import {
   PrismaShipmentTrackingStore,
   SHIPMENT_TRACKING_STORE,
+  type ShipmentTrackingStore,
 } from './shipment-tracking.store';
 import {
   SKYDROPX_WEBHOOK_BODY_LIMIT_BYTES,
@@ -224,7 +226,12 @@ describeDb('POS shipment tracking (PostgreSQL)', () => {
     options: {
       tenant?: Awaited<ReturnType<typeof seedTenant>>;
       provider?: 'SKYDROPX' | 'ENVIOS_PERROS';
-      status?: 'PURCHASED' | 'IN_TRANSIT' | 'DELIVERED' | 'EXCEPTION';
+      status?:
+        | 'PURCHASED'
+        | 'IN_TRANSIT'
+        | 'DELIVERED'
+        | 'EXCEPTION'
+        | 'CANCELLED';
       saleStatus?: 'CONFIRMED' | 'CANCELED';
       deliveryStatus?: 'PENDING' | 'SHIPPED' | 'DELIVERED';
       lastTrackedAt?: Date | null;
@@ -493,6 +500,130 @@ describeDb('POS shipment tracking (PostgreSQL)', () => {
       expect(now.sale.deliveryStatus).toBe('PENDING');
     });
 
+    it('a late event of an old CANCELLED shipment never touches the sale of its newer active shipment; terminal shipments with no status change never touch the sale', async () => {
+      // Shipment A cancelled, the order bought B, B is in transit.
+      const a = await seedShipment({
+        status: 'CANCELLED',
+        deliveryStatus: 'SHIPPED',
+      });
+      const tenant = a.tenant.tenantId;
+      const bTn = `TN-TRK-${randomUUID().slice(0, 12)}`;
+      const b = await db.shipment.create({
+        data: {
+          tenantId: tenant,
+          saleId: a.sale.id,
+          provider: 'SKYDROPX',
+          providerShipmentId: `sky-${randomUUID()}`,
+          carrier: 'DHL',
+          service: 'Express',
+          trackingNumber: bTn,
+          status: 'IN_TRANSIT',
+          quotedCostCents: 15000,
+          costCents: 14800,
+          labelFormat: 'thermal_4x6',
+          cartaPorte: {},
+          package: {},
+          providerRef: {},
+          purchasedAt: new Date(),
+          createdByUserId: a.tenant.userId,
+        },
+      });
+      await db.sale.update({
+        where: { id: a.sale.id },
+        data: { carrierName: 'DHL', trackingRef: bTn },
+      });
+      const runner = app.get(TenantRunnerService);
+      const ingest = (
+        shipmentId: string,
+        events: ReturnType<typeof ev>[],
+        eta: Date | null = null,
+      ) =>
+        runner.runWithTenant(tenant, () =>
+          service.ingest(
+            shipmentId,
+            { events, estimatedDeliveryAt: eta },
+            'POLL',
+          ),
+        );
+
+      // New events for A (a late «cancelled» and a stray movement).
+      const outcome = await ingest(a.shipment.id, [
+        ev('CANCELLED', 'canceled', '2026-12-02T18:00:00Z'),
+        ev('IN_TRANSIT', 'traveling', '2026-12-02T19:00:00Z'),
+      ]);
+      expect(outcome).toMatchObject({ inserted: 2, status: 'CANCELLED' });
+      let now = await state(a.shipment.id, a.sale.id);
+      expect(now.shipment.status).toBe('CANCELLED');
+      expect(now.events).toHaveLength(2);
+      expect(now.sale).toMatchObject({
+        deliveryStatus: 'SHIPPED',
+        carrierName: 'DHL',
+        trackingRef: bTn,
+      });
+
+      // The webhook path too (late Skydropx retry of A's cancellation).
+      const raw = webhookBody(a.providerShipmentId, a.tn, 'canceled');
+      expect((await postWebhook(raw, sign(raw))).status).toBe(200);
+      now = await state(a.shipment.id, a.sale.id);
+      expect(now.sale.deliveryStatus).toBe('SHIPPED');
+
+      // B still drives the sale: a new movement with a new estimate (same
+      // shipment status) refreshes the estimate; DELIVERED is applied.
+      await ingest(
+        b.id,
+        [ev('IN_TRANSIT', 'in_transit', '2026-12-02T20:00:00Z')],
+        at('2026-12-06T00:00:00Z'),
+      );
+      now = await state(b.id, a.sale.id);
+      expect(now.sale).toMatchObject({
+        deliveryStatus: 'SHIPPED',
+        estimatedDeliveryAt: at('2026-12-06T00:00:00Z'),
+      });
+      await ingest(b.id, [
+        ev('DELIVERED', 'delivered', '2026-12-03T10:00:00Z'),
+      ]);
+      now = await state(b.id, a.sale.id);
+      expect(now.sale.deliveryStatus).toBe('DELIVERED');
+    });
+
+    it('a RETURNED shipment receiving more events leaves a sale that was moved on unchanged', async () => {
+      const s = await seedShipment({
+        provider: 'ENVIOS_PERROS',
+        status: 'IN_TRANSIT',
+        deliveryStatus: 'SHIPPED',
+      });
+      const runner = app.get(TenantRunnerService);
+      const ingest = (events: ReturnType<typeof ev>[]) =>
+        runner.runWithTenant(s.tenant.tenantId, () =>
+          service.ingest(
+            s.shipment.id,
+            { events, estimatedDeliveryAt: null },
+            'POLL',
+          ),
+        );
+      await ingest([ev('RETURNED', 'return', '2026-12-02T10:00:00Z')]);
+      expect((await state(s.shipment.id, s.sale.id)).sale.deliveryStatus).toBe(
+        'PENDING',
+      );
+      // Someone marks the sale shipped again by other means; a later
+      // «return» scan of the already RETURNED shipment changes nothing.
+      await db.sale.update({
+        where: { id: s.sale.id },
+        data: { deliveryStatus: 'SHIPPED' },
+      });
+      const outcome = await ingest([
+        ev('RETURNED', 'return', '2026-12-03T10:00:00Z'),
+      ]);
+      expect(outcome).toMatchObject({
+        inserted: 1,
+        status: 'RETURNED',
+        saleDeliveryStatus: null,
+      });
+      expect((await state(s.shipment.id, s.sale.id)).sale.deliveryStatus).toBe(
+        'SHIPPED',
+      );
+    });
+
     it('a cancelled sale is never touched (the shipment still records its events)', async () => {
       const s = await seedShipment({ saleStatus: 'CANCELED' });
       const raw = webhookBody(s.providerShipmentId, s.tn, 'delivered');
@@ -642,6 +773,49 @@ describeDb('POS shipment tracking (PostgreSQL)', () => {
   });
 
   describe('poller', () => {
+    it('the due query can use the partial index shipments_tracking_due_idx (EXPLAIN of the exact SQL)', async () => {
+      const prisma = app.get(PrismaService);
+      const spy = jest.spyOn(prisma, '$queryRaw');
+      let captured: Prisma.Sql | undefined;
+      try {
+        await app
+          .get<ShipmentTrackingStore>(SHIPMENT_TRACKING_STORE)
+          .findDue(['SKYDROPX', 'ENVIOS_PERROS'], new Date(), 50);
+        const [strings, ...values] = spy.mock.calls[0] as unknown as [
+          TemplateStringsArray,
+          ...unknown[],
+        ];
+        captured = Prisma.sql(strings, ...values);
+      } finally {
+        spy.mockRestore();
+      }
+      // Tiny test tables make the planner pick anything: forbid seq / bitmap
+      // scans and sorts, so only an index matching BOTH the predicate and
+      // the ORDER BY is cheap — the plan then shows whether the partial index
+      // is USABLE for this exact SQL.
+      const explain = (sql: Prisma.Sql) =>
+        db.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe('SET LOCAL enable_seqscan = off');
+          await tx.$executeRawUnsafe('SET LOCAL enable_bitmapscan = off');
+          await tx.$executeRawUnsafe('SET LOCAL enable_sort = off');
+          const rows = await tx.$queryRaw<Array<{ 'QUERY PLAN': string }>>(
+            Prisma.sql`EXPLAIN ${sql}`,
+          );
+          return rows.map((row) => row['QUERY PLAN']).join('\n');
+        });
+      const due = captured;
+      expect(await explain(due)).toContain('shipments_tracking_due_idx');
+      // Control: the old `::text` cast makes the same query miss the index.
+      const casted = Prisma.sql(
+        due.strings.map((part) =>
+          part.replace('"status" IN (', '"status"::text IN ('),
+        ),
+        ...due.values,
+      );
+      expect(casted.sql).toContain('"status"::text IN (');
+      expect(await explain(casted)).not.toContain('shipments_tracking_due_idx');
+    });
+
     it('two replicas ticking at once pull each due shipment exactly once; fresh / terminal ones are skipped', async () => {
       const due = await seedShipment({ provider: 'ENVIOS_PERROS' });
       const stale = await seedShipment({

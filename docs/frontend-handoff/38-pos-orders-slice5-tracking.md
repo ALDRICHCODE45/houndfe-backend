@@ -43,11 +43,16 @@ Envelope as always: `{ statusCode, error, code, message, details? }`. Permission
 
 Only CONFIRMED CARRIER orders are touched; a cancelled sale is never changed (its shipment still records events).
 
+The sale follows **only its current shipment**, and only when that shipment's status **changes** (or, while it is still moving — `IN_TRANSIT` / `OUT_FOR_DELIVERY` / `EXCEPTION` — when new events refresh the carrier data / estimate):
+
+- a late event of an old **cancelled** label (e.g. the carrier reports the cancellation again after the order bought a new label) is stored in that label's `events`, but the sale keeps following the new label (e.g. stays `SHIPPED`);
+- a shipment that is already final (`DELIVERED`, `RETURNED`, `CANCELLED`) and receives more events (late scans, webhook retries) never changes the sale again.
+
 ### 3.2 Rules
 
 - **Monotonic.** A shipment never goes back (an old «en tránsito» arriving after «en ruta de entrega» changes nothing). `DELIVERED`, `RETURNED` and `CANCELLED` are final. `EXCEPTION` applies only when it is the newest movement and recovers with a newer normal movement (e.g. `EXCEPTION` → `IN_TRANSIT`).
 - **Unknown provider status.** Stored as an event with the provider's raw code and the shipment's current status (`events[].status` = the status the shipment kept); the shipment does not move. Show `description` when present.
-- **Duplicates** are dropped (same time + provider status + description + location).
+- **Duplicates** are dropped (same time + provider status + description + location). Events **without a provider time** (Skydropx webhook package events) are compared without the time: an identical repeat of the same webhook status + description is stored once, even if the carrier really repeated it later. The poller still records every timed movement, so the history fills in from polling.
 
 ### 3.3 Provider status tables
 
@@ -82,7 +87,7 @@ Suggested Spanish labels: `PURCHASED` «Guía generada», `PICKUP_REQUESTED` «R
 
 Same shape as handoff 37 §5 (`status`, `description`, `location`, `occurredAt`, `source`), newest first by `occurredAt`.
 
-- `occurredAt` is the provider's time (Skydropx tracking times without offset are read as Mexico City time). Skydropx webhook events carry no time: the backend uses the moment it received them.
+- `occurredAt` is the provider's time. A provider time without offset (`2026-12-02T10:00:00`, `2026-12-02 10:00:00` or date-only `2026-12-02`) is read as Mexico City time (UTC−6), whatever the server's time zone; times with `Z` / an offset are kept. Skydropx webhook events carry no time: the backend uses the moment it received them.
 - `location`: Envíos Perros `location.city`; Skydropx tracking `location`; webhook events `null`.
 - Polling and webhook may both report the same movement with slightly different texts (the webhook has no location/time): two rows are possible for one movement. The status is not affected.
 

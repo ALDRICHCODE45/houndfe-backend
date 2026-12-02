@@ -16,7 +16,10 @@
  *   4. map the sale (§5.1) with a conditional update that only touches a
  *      CONFIRMED `deliveryMethod = CARRIER` sale in an allowed
  *      `deliveryStatus` (never the bot ONLINE flow, never a cancelled sale,
- *      never DELIVERED back).
+ *      never DELIVERED back) — and only for a status change (or new events
+ *      of a still-moving shipment) of the sale's CURRENT shipment: a late
+ *      event of an old cancelled label never overrides a newer one
+ *      (`saleTarget`).
  *
  * Pull claims write `lastTrackedAt` with one compare-and-set UPDATE (raw SQL:
  * `updatedAt` keeps meaning «the shipment changed»), so two replicas never
@@ -116,8 +119,20 @@ export interface ShipmentTrackingStore {
 
 export const SHIPMENT_TRACKING_STORE = Symbol('SHIPMENT_TRACKING_STORE');
 
-const TRACKABLE_SQL = Prisma.join(
-  TRACKABLE_SHIPMENT_STATUSES.map((status) => Prisma.sql`${status}`),
+/**
+ * The trackable statuses as fixed enum LITERALS (not bound parameters, not a
+ * `::text` cast): `"status" IN (${TRACKABLE_SQL})` then matches the predicate
+ * of the partial index `shipments_tracking_due_idx`, so the poller's due
+ * query can use it. Safe as raw SQL: a constant list of enum identifiers,
+ * checked here.
+ */
+const TRACKABLE_SQL = Prisma.raw(
+  TRACKABLE_SHIPMENT_STATUSES.map((status) => {
+    if (!/^[A-Z_]+$/.test(status)) {
+      throw new Error(`invalid shipment status literal: ${status}`);
+    }
+    return `'${status}'`;
+  }).join(', '),
 );
 
 interface PreparedEvent {
@@ -241,10 +256,14 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
           data: { status: next },
         });
       }
-      const target =
-        next !== locked.status || fresh.length > 0
-          ? saleDeliveryFor(next)
-          : null;
+      const target = await this.saleTarget(
+        tenantId,
+        head.saleId,
+        shipmentId,
+        locked.status,
+        next,
+        fresh.length,
+      );
       const written = target
         ? await this.mapSale(tenantId, head.saleId, target, {
             carrierName: locked.carrier,
@@ -259,6 +278,43 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
         saleDeliveryStatus: written ? target : null,
       };
     });
+  }
+
+  /**
+   * The sale target of this ingestion, or null when the sale must not move:
+   *   - a status CHANGE maps the sale (§5.1);
+   *   - without a change, only a still-moving shipment (target SHIPPED) with
+   *     new events re-maps it (carrier data / new estimate); a terminal
+   *     shipment that only gains events (late scans, webhook retries) never
+   *     touches the sale again;
+   *   - never when the sale has ANOTHER active shipment (not CANCELLED /
+   *     FAILED): an old cancelled label's late events must not override the
+   *     label the order bought after it. At most one active shipment per sale
+   *     (`shipments_one_active_per_sale`), so any other active one is newer.
+   * The sale row is locked by the caller, so a concurrent purchase cannot
+   * insert that newer shipment in between.
+   */
+  private async saleTarget(
+    tenantId: string,
+    saleId: string,
+    shipmentId: string,
+    previous: ShipmentStatus,
+    next: ShipmentStatus,
+    inserted: number,
+  ): Promise<SaleDeliveryTarget | null> {
+    const target = saleDeliveryFor(next);
+    if (!target) return null;
+    const changed = next !== previous;
+    if (!changed && !(inserted > 0 && target === 'SHIPPED')) return null;
+    const newerActive = await this.tenantPrisma.getClient().shipment.count({
+      where: {
+        tenantId,
+        saleId,
+        id: { not: shipmentId },
+        status: { notIn: ['CANCELLED', 'FAILED'] },
+      },
+    });
+    return newerActive === 0 ? target : null;
   }
 
   /** Normalized events → rows; unknown statuses keep the locked status. */
@@ -371,7 +427,7 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
     return this.prisma.$queryRaw<DueShipment[]>`
       SELECT "id", "tenantId", "provider"::text AS "provider"
       FROM "shipments"
-      WHERE "status"::text IN (${TRACKABLE_SQL})
+      WHERE "status" IN (${TRACKABLE_SQL})
         AND "trackingNumber" IS NOT NULL
         AND "provider" IN (${providerList})
         AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})
@@ -387,7 +443,7 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
     const claimed = await this.prisma.$executeRaw`
       UPDATE "shipments" SET "lastTrackedAt" = ${now}
       WHERE "id" = ${candidate.id} AND "tenantId" = ${candidate.tenantId}
-        AND "status"::text IN (${TRACKABLE_SQL})
+        AND "status" IN (${TRACKABLE_SQL})
         AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})`;
     return claimed === 1;
   }

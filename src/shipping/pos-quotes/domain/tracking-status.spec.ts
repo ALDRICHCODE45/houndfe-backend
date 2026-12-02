@@ -106,7 +106,28 @@ describe('parseProviderTimestamp', () => {
     );
   });
 
+  // Host-TZ independent: CI runs in UTC, dev machines in Mexico City (jest
+  // cannot switch TZ inside a worker, so run with `TZ=UTC pnpm test ...`).
+  it('«T» and space separators, with and without offset, date-only (offset-less = Mexico City)', () => {
+    const iso = (value: string) => parseProviderTimestamp(value)?.toISOString();
+    // Without offset → Mexico City (UTC−6), whatever the separator.
+    expect(iso('2026-12-02T10:00:00')).toBe('2026-12-02T16:00:00.000Z');
+    expect(iso('2026-12-02 10:00:00')).toBe('2026-12-02T16:00:00.000Z');
+    expect(iso('2026-12-02 10:00:00.123456')).toBe('2026-12-02T16:00:00.123Z');
+    expect(iso('2026-12-02 10:00')).toBe('2026-12-02T16:00:00.000Z');
+    // With offset → kept, whatever the separator.
+    expect(iso('2026-12-02T10:00:00Z')).toBe('2026-12-02T10:00:00.000Z');
+    expect(iso('2026-12-02 10:00:00Z')).toBe('2026-12-02T10:00:00.000Z');
+    expect(iso('2026-12-02 10:00:00-05:00')).toBe('2026-12-02T15:00:00.000Z');
+    expect(iso('2026-12-02 10:00:00 +01:00')).toBe('2026-12-02T09:00:00.000Z');
+    expect(iso('2026-12-02T10:00:00-0600')).toBe('2026-12-02T16:00:00.000Z');
+    // Date only → midnight in Mexico City.
+    expect(iso('2026-12-02')).toBe('2026-12-02T06:00:00.000Z');
+  });
+
   it('garbage, empty or non-strings → null', () => {
+    expect(parseProviderTimestamp('2026-12-02 ayer')).toBeNull();
+    expect(parseProviderTimestamp('2026-12-02X10:00:00')).toBeNull();
     expect(parseProviderTimestamp('ayer')).toBeNull();
     expect(parseProviderTimestamp('')).toBeNull();
     expect(parseProviderTimestamp(null)).toBeNull();
