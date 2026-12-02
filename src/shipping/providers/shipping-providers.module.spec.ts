@@ -150,4 +150,31 @@ describe('ShippingProvidersModule DI wiring', () => {
       environment: 'production',
     });
   });
+  it('reads NODE_ENV and SHIPPING_ALLOW_PRODUCTION_READS into the read guard (contract §11.6)', async () => {
+    const blocked = await compile({
+      ENVIOS_PERROS_API_TOKEN: 'ep-token',
+      NODE_ENV: 'development',
+    });
+    await expect(
+      blocked.service.listProviders('t1', false),
+    ).resolves.toMatchObject({
+      warnings: ['PRODUCTION_PROVIDER_IN_NON_PRODUCTION'],
+    });
+    await expect(blocked.service.locations('44630')).rejects.toMatchObject({
+      status: 503,
+      response: { details: { reason: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION' } },
+    });
+    for (const values of [
+      { NODE_ENV: 'production' },
+      { NODE_ENV: 'development', SHIPPING_ALLOW_PRODUCTION_READS: 'true' },
+    ]) {
+      const allowed = await compile({
+        ENVIOS_PERROS_API_TOKEN: 'ep-token',
+        ...values,
+      });
+      await expect(
+        allowed.service.listProviders('t1', false),
+      ).resolves.toMatchObject({ warnings: [] });
+    }
+  });
 });

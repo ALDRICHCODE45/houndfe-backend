@@ -58,16 +58,22 @@ function service(
     origin = { contactEmail: 'tienda@example.com' },
     locations = null,
     balanceTimeoutMs = 5000,
+    nodeEnv = 'test',
+    allowProductionReads,
   }: {
     origin?: { contactEmail: string | null } | null;
     locations?: LocationsSource | null;
     balanceTimeoutMs?: number;
+    nodeEnv?: string;
+    allowProductionReads?: string;
   } = {},
 ) {
   const { prisma, findUnique } = prismaWith(origin);
   return {
     svc: new ShippingProvidersService(sources, locations, prisma, {
       balanceTimeoutMs,
+      nodeEnv,
+      allowProductionReads,
     }),
     findUnique,
   };
@@ -130,14 +136,17 @@ describe('ShippingProvidersService.listProviders', () => {
     const skyBalance = jest
       .fn<Promise<ProviderBalance>, [AbortSignal]>()
       .mockResolvedValue({ amountCents: 900, currency: 'MXN' });
-    const { svc } = service([
-      epSource(),
-      skySource({
-        baseUrl: 'https://api-pro.skydropx.com',
-        webhookConfigured: true,
-        balance: skyBalance,
-      }),
-    ]);
+    const { svc } = service(
+      [
+        epSource(),
+        skySource({
+          baseUrl: 'https://api-pro.skydropx.com',
+          webhookConfigured: true,
+          balance: skyBalance,
+        }),
+      ],
+      { allowProductionReads: 'true' },
+    );
     const result = await svc.listProviders('tenant-1', true);
     expect(result.providers[0]).toMatchObject({
       balance: { amountCents: 125000, currency: 'MXN' },
@@ -284,7 +293,7 @@ describe('ShippingProvidersService.locations', () => {
 
   it('answers contract §10.2 from Envíos Perros, without duplicate colonias', async () => {
     const locations = jest.fn().mockResolvedValue(ROWS);
-    const { svc } = service([], { locations: { locations } });
+    const { svc } = service([epSource()], { locations: { locations } });
     await expect(svc.locations('44630')).resolves.toEqual({
       zipCode: '44630',
       state: 'Jalisco',
@@ -296,7 +305,7 @@ describe('ShippingProvidersService.locations', () => {
   });
 
   it('answers an unknown zip code with 200 and no neighborhoods', async () => {
-    const { svc } = service([], {
+    const { svc } = service([epSource()], {
       locations: { locations: () => Promise.resolve([]) },
     });
     await expect(svc.locations('99999')).resolves.toEqual({
@@ -312,7 +321,7 @@ describe('ShippingProvidersService.locations', () => {
     'rejects zip code %j with 400 ZIP_CODE_INVALID before calling the provider',
     async (zip) => {
       const locations = jest.fn();
-      const { svc } = service([], { locations: { locations } });
+      const { svc } = service([epSource()], { locations: { locations } });
       const { status, body } = await httpError(svc.locations(zip));
       expect(status).toBe(400);
       expect(body).toMatchObject({
@@ -325,7 +334,7 @@ describe('ShippingProvidersService.locations', () => {
   );
 
   it('answers 503 LOCATIONS_UNAVAILABLE when Envíos Perros is not connected', async () => {
-    const { svc } = service([], { locations: null });
+    const { svc } = service([epSource()], { locations: null });
     const { status, body } = await httpError(svc.locations('44630'));
     expect(status).toBe(503);
     expect(body).toMatchObject({
@@ -342,7 +351,7 @@ describe('ShippingProvidersService.locations', () => {
   ])(
     'answers 503 LOCATIONS_UNAVAILABLE when the provider fails (%s)',
     async (error) => {
-      const { svc } = service([], {
+      const { svc } = service([epSource()], {
         locations: { locations: () => Promise.reject(error) },
       });
       const { status, body } = await httpError(svc.locations('44630'));
@@ -350,4 +359,274 @@ describe('ShippingProvidersService.locations', () => {
       expect(body).toMatchObject({ code: 'LOCATIONS_UNAVAILABLE' });
     },
   );
+});
+
+describe('ShippingProvidersService production read guard (contract §11.6)', () => {
+  const SKY_PROD = 'https://api-pro.skydropx.com';
+  const SKY_PROD_ALT = 'https://pro.skydropx.com';
+  const SKY_SANDBOX = 'https://sb-pro.skydropx.com';
+  const EP_PROD = 'https://app.enviosperros.com/api';
+  const EP_CUSTOM = 'https://ep.example.com/api';
+  const MONEY = { amountCents: 900, currency: 'MXN' };
+
+  function balanceFake() {
+    return jest
+      .fn<Promise<ProviderBalance>, [AbortSignal]>()
+      .mockResolvedValue(MONEY);
+  }
+
+  describe('GET /shipping/providers', () => {
+    it('skips the balance call of a production provider in a non-production process', async () => {
+      const skyBalance = balanceFake();
+      const epBalance = balanceFake();
+      const { svc } = service(
+        [
+          epSource({ balance: epBalance }),
+          skySource({ baseUrl: SKY_PROD, balance: skyBalance }),
+        ],
+        { nodeEnv: 'development' },
+      );
+      const result = await svc.listProviders('tenant-1', true);
+      expect(skyBalance).toHaveBeenCalledTimes(0);
+      expect(epBalance).toHaveBeenCalledTimes(1);
+      expect(result.providers[1]).toMatchObject({
+        provider: 'SKYDROPX',
+        status: 'connected',
+        environment: 'production',
+        balance: null,
+        balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+      });
+      expect(result.providers[0]).toMatchObject({
+        environment: 'staging',
+        balance: MONEY,
+        balanceError: null,
+      });
+      expect(result.warnings).toEqual([
+        'PRODUCTION_PROVIDER_IN_NON_PRODUCTION',
+      ]);
+    });
+
+    it('adds the warning once when both providers are production, and blocks both', async () => {
+      const skyBalance = balanceFake();
+      const epBalance = balanceFake();
+      const { svc } = service(
+        [
+          epSource({ baseUrl: EP_PROD, balance: epBalance }),
+          skySource({ baseUrl: SKY_PROD, balance: skyBalance }),
+        ],
+        { nodeEnv: 'development', origin: { contactEmail: null } },
+      );
+      const result = await svc.listProviders('tenant-1', true);
+      expect(skyBalance).toHaveBeenCalledTimes(0);
+      expect(epBalance).toHaveBeenCalledTimes(0);
+      expect(result.warnings).toEqual([
+        'ORIGIN_CONTACT_EMAIL_MISSING',
+        'PRODUCTION_PROVIDER_IN_NON_PRODUCTION',
+      ]);
+      for (const view of result.providers) {
+        expect(view).toMatchObject({
+          status: 'connected',
+          environment: 'production',
+          balance: null,
+          balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+        });
+      }
+    });
+
+    it('blocks the pro.skydropx.com production host too', async () => {
+      const skyBalance = balanceFake();
+      const { svc } = service(
+        [skySource({ baseUrl: SKY_PROD_ALT, balance: skyBalance })],
+        { nodeEnv: 'development' },
+      );
+      const result = await svc.listProviders('tenant-1', true);
+      expect(skyBalance).toHaveBeenCalledTimes(0);
+      expect(result.providers[0]).toMatchObject({
+        environment: 'production',
+        balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+      });
+      expect(result.warnings).toEqual([
+        'PRODUCTION_PROVIDER_IN_NON_PRODUCTION',
+      ]);
+    });
+
+    it('treats a custom host as production', async () => {
+      const epBalance = balanceFake();
+      const { svc } = service(
+        [epSource({ baseUrl: EP_CUSTOM, balance: epBalance })],
+        { nodeEnv: 'development' },
+      );
+      const result = await svc.listProviders('tenant-1', true);
+      expect(epBalance).toHaveBeenCalledTimes(0);
+      expect(result.providers[0]).toMatchObject({
+        environment: 'custom',
+        balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+      });
+      expect(result.warnings).toEqual([
+        'PRODUCTION_PROVIDER_IN_NON_PRODUCTION',
+      ]);
+    });
+
+    it('warns without balance too, and never calls the provider', async () => {
+      const skyBalance = balanceFake();
+      const { svc } = service(
+        [skySource({ baseUrl: SKY_PROD, balance: skyBalance })],
+        { nodeEnv: 'development' },
+      );
+      const result = await svc.listProviders('tenant-1', false);
+      expect(skyBalance).toHaveBeenCalledTimes(0);
+      expect(result.providers[0]).toMatchObject({
+        status: 'connected',
+        environment: 'production',
+        balance: null,
+        balanceError: null,
+      });
+      expect(result.warnings).toEqual([
+        'PRODUCTION_PROVIDER_IN_NON_PRODUCTION',
+      ]);
+    });
+
+    it('fails closed when nodeEnv and the flag are not given', async () => {
+      const skyBalance = balanceFake();
+      const prisma = prismaWith({ contactEmail: 'a@b.mx' }).prisma;
+      const svc = new ShippingProvidersService(
+        [skySource({ baseUrl: SKY_PROD, balance: skyBalance })],
+        null,
+        prisma,
+        { balanceTimeoutMs: 5000 },
+      );
+      const result = await svc.listProviders('tenant-1', true);
+      expect(skyBalance).toHaveBeenCalledTimes(0);
+      expect(result.providers[0]).toMatchObject({
+        balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+      });
+    });
+
+    it('does not warn for a production provider that is not configured', async () => {
+      const { svc } = service([epSource(), skySource({ baseUrl: null })], {
+        nodeEnv: 'development',
+      });
+      const result = await svc.listProviders('tenant-1', true);
+      expect(result.warnings).toEqual([]);
+    });
+
+    it.each([
+      ['SHIPPING_ALLOW_PRODUCTION_READS=true', 'development', 'true'],
+      ['NODE_ENV=production', 'production', undefined],
+    ])(
+      'calls a production provider with %s, without the warning',
+      async (_label, nodeEnv, allowProductionReads) => {
+        const skyBalance = balanceFake();
+        const { svc } = service(
+          [skySource({ baseUrl: SKY_PROD, balance: skyBalance })],
+          { nodeEnv, allowProductionReads },
+        );
+        const result = await svc.listProviders('tenant-1', true);
+        expect(skyBalance).toHaveBeenCalledTimes(1);
+        expect(result.providers[0]).toMatchObject({
+          environment: 'production',
+          balance: MONEY,
+          balanceError: null,
+        });
+        expect(result.warnings).toEqual([]);
+      },
+    );
+
+    it('calls a staging (sandbox) provider in a non-production process', async () => {
+      const skyBalance = balanceFake();
+      const { svc } = service(
+        [skySource({ baseUrl: SKY_SANDBOX, balance: skyBalance })],
+        { nodeEnv: 'development' },
+      );
+      const result = await svc.listProviders('tenant-1', true);
+      expect(skyBalance).toHaveBeenCalledTimes(1);
+      expect(result.providers[0]).toMatchObject({
+        environment: 'staging',
+        balance: MONEY,
+      });
+      expect(result.warnings).toEqual([]);
+    });
+
+    it.each(['TRUE', '1', 'yes'])(
+      'keeps blocking with flag %j (only "true" enables)',
+      async (allowProductionReads) => {
+        const skyBalance = balanceFake();
+        const { svc } = service(
+          [skySource({ baseUrl: SKY_PROD, balance: skyBalance })],
+          { nodeEnv: 'development', allowProductionReads },
+        );
+        await svc.listProviders('tenant-1', true);
+        expect(skyBalance).toHaveBeenCalledTimes(0);
+      },
+    );
+  });
+
+  describe('GET /shipping/locations', () => {
+    const ROW = {
+      zipCode: '44630',
+      neighborhood: 'Providencia 1a Secc',
+      municipality: 'Guadalajara',
+      state: 'Jalisco',
+    };
+
+    it.each([EP_PROD, EP_CUSTOM])(
+      'answers 503 LOCATIONS_UNAVAILABLE without calling Envíos Perros at %s in a non-production process',
+      async (baseUrl) => {
+        const locations = jest.fn().mockResolvedValue([ROW]);
+        const { svc } = service([epSource({ baseUrl })], {
+          locations: { locations },
+          nodeEnv: 'development',
+        });
+        const { status, body } = await httpError(svc.locations('44630'));
+        expect(status).toBe(503);
+        expect(body).toMatchObject({
+          statusCode: 503,
+          error: 'LOCATIONS_UNAVAILABLE',
+          code: 'LOCATIONS_UNAVAILABLE',
+          details: { reason: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION' },
+        });
+        expect(locations).toHaveBeenCalledTimes(0);
+      },
+    );
+
+    it('still validates the zip code first (400 beats the guard)', async () => {
+      const locations = jest.fn();
+      const { svc } = service([epSource({ baseUrl: EP_PROD })], {
+        locations: { locations },
+        nodeEnv: 'development',
+      });
+      const { status } = await httpError(svc.locations('4463'));
+      expect(status).toBe(400);
+      expect(locations).toHaveBeenCalledTimes(0);
+    });
+
+    it.each([
+      ['SHIPPING_ALLOW_PRODUCTION_READS=true', 'development', 'true'],
+      ['NODE_ENV=production', 'production', undefined],
+    ])(
+      'calls production Envíos Perros with %s',
+      async (_label, nodeEnv, allowProductionReads) => {
+        const locations = jest.fn().mockResolvedValue([ROW]);
+        const { svc } = service([epSource({ baseUrl: EP_PROD })], {
+          locations: { locations },
+          nodeEnv,
+          allowProductionReads,
+        });
+        await expect(svc.locations('44630')).resolves.toMatchObject({
+          neighborhoods: ['Providencia 1a Secc'],
+        });
+        expect(locations).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('calls staging Envíos Perros in a non-production process', async () => {
+      const locations = jest.fn().mockResolvedValue([ROW]);
+      const { svc } = service([epSource()], {
+        locations: { locations },
+        nodeEnv: 'development',
+      });
+      await svc.locations('44630');
+      expect(locations).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -6,6 +6,8 @@
  * ENVIOS_PERROS_API_TOKEN is present) and a Skydropx client used only for
  * the credits balance. Nothing here touches `SHIPPING_CARRIERS`: the bot
  * quote engine is unchanged until Envíos Perros joins it in T6 (owner Q7).
+ * NODE_ENV and SHIPPING_ALLOW_PRODUCTION_READS feed the production read guard
+ * (contract §11.6).
  */
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -88,9 +90,14 @@ export function buildShippingProviderSources(
   providers: [
     {
       provide: SHIPPING_PROVIDERS_OPTIONS,
-      useValue: {
+      inject: [ConfigService],
+      useFactory: (env: ConfigService): ShippingProvidersOptions => ({
         balanceTimeoutMs: ShippingProvidersService.DEFAULT_BALANCE_TIMEOUT_MS,
-      } satisfies ShippingProvidersOptions,
+        // Production read guard (contract §11.6).
+        nodeEnv: env.get<string>('NODE_ENV') ?? null,
+        allowProductionReads:
+          env.get<string>('SHIPPING_ALLOW_PRODUCTION_READS') ?? null,
+      }),
     },
     {
       provide: ENVIOS_PERROS_CLIENT,

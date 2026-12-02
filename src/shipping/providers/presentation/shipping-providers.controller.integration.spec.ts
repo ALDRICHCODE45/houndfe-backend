@@ -32,6 +32,7 @@ import {
   ShippingProvidersService,
   type LocationsSource,
   type ShippingProviderSource,
+  type ShippingProvidersOptions,
 } from '../application/shipping-providers.service';
 import { ShippingProvidersController } from './shipping-providers.controller';
 
@@ -83,9 +84,39 @@ describeDb('shipping provider routes (PostgreSQL)', () => {
     },
   ];
 
-  beforeAll(async () => {
-    normalizeTestDatabaseUrl(process.env.DATABASE_URL, '[shipping-providers]');
-    db = new PrismaClient();
+  // Same routes, but both providers point at production hosts in a
+  // non-production process (production read guard, contract §11.6).
+  let guardedApp: INestApplication;
+  const prodLocations = jest.fn<
+    ReturnType<LocationsSource['locations']>,
+    [string]
+  >();
+  const prodEpBalance = jest.fn();
+  const prodSkyBalance = jest.fn();
+  const productionSources: ShippingProviderSource[] = [
+    {
+      ...sources[0],
+      baseUrl: 'https://app.enviosperros.com/api',
+      balance: (signal) =>
+        prodEpBalance(signal) as ReturnType<
+          NonNullable<ShippingProviderSource['balance']>
+        >,
+    },
+    {
+      ...sources[1],
+      baseUrl: 'https://api-pro.skydropx.com',
+      balance: (signal) =>
+        prodSkyBalance(signal) as ReturnType<
+          NonNullable<ShippingProviderSource['balance']>
+        >,
+    },
+  ];
+
+  async function buildApp(
+    providerSources: ShippingProviderSource[],
+    locationsSource: LocationsSource,
+    options: ShippingProvidersOptions,
+  ): Promise<INestApplication> {
     const moduleRef = await Test.createTestingModule({
       imports: [
         PassportModule.register({ defaultStrategy: 'jwt' }),
@@ -95,12 +126,9 @@ describeDb('shipping provider routes (PostgreSQL)', () => {
       controllers: [ShippingProvidersController],
       providers: [
         ShippingProvidersService,
-        { provide: SHIPPING_PROVIDER_SOURCES, useValue: sources },
-        { provide: SHIPPING_LOCATIONS_SOURCE, useValue: { locations } },
-        {
-          provide: SHIPPING_PROVIDERS_OPTIONS,
-          useValue: { balanceTimeoutMs: 200 },
-        },
+        { provide: SHIPPING_PROVIDER_SOURCES, useValue: providerSources },
+        { provide: SHIPPING_LOCATIONS_SOURCE, useValue: locationsSource },
+        { provide: SHIPPING_PROVIDERS_OPTIONS, useValue: options },
         JwtStrategy,
         JwtAuthGuard,
         TenantContextGuard,
@@ -112,17 +140,34 @@ describeDb('shipping provider routes (PostgreSQL)', () => {
         },
       ],
     }).compile();
-    app = moduleRef.createNestApplication();
-    app.useGlobalPipes(createAppValidationPipe());
-    app.useGlobalFilters(
+    const nest = moduleRef.createNestApplication();
+    nest.useGlobalPipes(createAppValidationPipe());
+    nest.useGlobalFilters(
       new DomainExceptionFilter(),
       new PrismaExceptionFilter(),
     );
-    await app.init();
+    await nest.init();
+    return nest;
+  }
+
+  beforeAll(async () => {
+    normalizeTestDatabaseUrl(process.env.DATABASE_URL, '[shipping-providers]');
+    db = new PrismaClient();
+    app = await buildApp(
+      sources,
+      { locations },
+      { balanceTimeoutMs: 200, nodeEnv: 'test' },
+    );
+    guardedApp = await buildApp(
+      productionSources,
+      { locations: prodLocations },
+      { balanceTimeoutMs: 200, nodeEnv: 'test', allowProductionReads: null },
+    );
   });
 
   afterAll(async () => {
     await app?.close();
+    await guardedApp?.close();
     await db.tenant.deleteMany({ where: { id: { in: tenants } } });
     await db.user.deleteMany({ where: { id: { in: users } } });
     await db.$disconnect();
@@ -131,6 +176,9 @@ describeDb('shipping provider routes (PostgreSQL)', () => {
   beforeEach(() => {
     locations.mockReset();
     epBalance.mockReset();
+    prodLocations.mockReset();
+    prodEpBalance.mockReset();
+    prodSkyBalance.mockReset();
   });
 
   async function seedTenant(
@@ -334,6 +382,73 @@ describeDb('shipping provider routes (PostgreSQL)', () => {
         .set(t.auth);
       expect(res.status).toBe(403);
       expect(locations).not.toHaveBeenCalled();
+    });
+  });
+  describe('production read guard (contract §11.6)', () => {
+    const guarded = () => request(guardedApp.getHttpServer() as Server);
+
+    it('GET /shipping/providers?withBalance=true reports production providers connected, warns once, and calls neither', async () => {
+      const t = await seedTenant();
+      await db.shippingOrigin.create({
+        data: { ...ORIGIN, tenantId: t.tenantId, contactEmail: 'a@b.mx' },
+      });
+      const res = await guarded()
+        .get('/shipping/providers?withBalance=true')
+        .set(t.auth);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        providers: [
+          {
+            provider: 'ENVIOS_PERROS',
+            status: 'connected',
+            environment: 'production',
+            balance: null,
+            balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+          },
+          {
+            provider: 'SKYDROPX',
+            status: 'connected',
+            environment: 'production',
+            balance: null,
+            balanceError: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+          },
+        ],
+        warnings: ['PRODUCTION_PROVIDER_IN_NON_PRODUCTION'],
+      });
+      expect(prodEpBalance).not.toHaveBeenCalled();
+      expect(prodSkyBalance).not.toHaveBeenCalled();
+    });
+
+    it('GET /shipping/providers without balance still warns', async () => {
+      const t = await seedTenant();
+      await db.shippingOrigin.create({
+        data: { ...ORIGIN, tenantId: t.tenantId, contactEmail: 'a@b.mx' },
+      });
+      const res = await guarded().get('/shipping/providers').set(t.auth);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        warnings: ['PRODUCTION_PROVIDER_IN_NON_PRODUCTION'],
+      });
+      expect(
+        (res.body as { providers: { balanceError: unknown }[] }).providers.map(
+          (p) => p.balanceError,
+        ),
+      ).toEqual([null, null]);
+    });
+
+    it('GET /shipping/locations answers 503 LOCATIONS_UNAVAILABLE with the reason, without calling Envíos Perros', async () => {
+      const t = await seedTenant();
+      const res = await guarded()
+        .get('/shipping/locations?zipCode=44630')
+        .set(t.auth);
+      expect(res.status).toBe(503);
+      expect(res.body).toMatchObject({
+        statusCode: 503,
+        error: 'LOCATIONS_UNAVAILABLE',
+        code: 'LOCATIONS_UNAVAILABLE',
+        details: { reason: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION' },
+      });
+      expect(prodLocations).not.toHaveBeenCalled();
     });
   });
 });

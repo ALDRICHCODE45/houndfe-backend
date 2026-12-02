@@ -51,19 +51,25 @@ export class ShippingProviderError extends Error {
   }
 }
 
-/** Known API hosts per provider (contract §6.1, §10.1). */
+/**
+ * Known API hosts per provider and environment (contract §6.1, §10.1, §11.6).
+ * Any host not listed is `custom` (the production guard treats it as
+ * production).
+ */
 const HOSTS: Record<
   ShippingProviderCode,
-  { production: string; staging: string }
+  { production: readonly string[]; staging: readonly string[] }
 > = {
   ENVIOS_PERROS: {
-    production: 'app.enviosperros.com',
-    staging: 'staging-app.enviosperros.com',
+    production: ['app.enviosperros.com'],
+    staging: ['staging-app.enviosperros.com'],
   },
   SKYDROPX: {
-    production: 'api-pro.skydropx.com',
-    // Sandbox host of docs/shipping-quotes.md §6.1 (to confirm live).
-    staging: 'sb-pro.skydropx.com',
+    // The Skydropx docs show examples on pro.skydropx.com/api/v1.
+    production: ['api-pro.skydropx.com', 'pro.skydropx.com'],
+    // Sandbox host of docs/shipping-quotes.md §6.1; the exact sandbox API
+    // host is still to be confirmed by the owner (more may be added).
+    staging: ['sb-pro.skydropx.com'],
   },
 };
 
@@ -83,7 +89,7 @@ export function deriveProviderEnvironment(
     return 'custom';
   }
   const known = HOSTS[provider];
-  if (host === known.production) return 'production';
-  if (host === known.staging) return 'staging';
+  if (known.production.includes(host)) return 'production';
+  if (known.staging.includes(host)) return 'staging';
   return 'custom';
 }

@@ -18,8 +18,12 @@ describe('deriveProviderEnvironment', () => {
 
   it.each([
     ['https://api-pro.skydropx.com', 'production'],
+    ['https://pro.skydropx.com/api/v1', 'production'],
+    ['https://PRO.skydropx.com', 'production'],
     ['https://sb-pro.skydropx.com', 'staging'],
     ['https://skydropx.example.com', 'custom'],
+    ['https://pro.skydropx.com.evil.example', 'custom'],
+    ['https://sb.skydropx.com', 'custom'],
   ])('Skydropx %s → %s', (baseUrl, expected) => {
     expect(deriveProviderEnvironment('SKYDROPX', baseUrl)).toBe(expected);
   });

@@ -7,6 +7,14 @@
  *                   is `balance: null` + `balanceError`, never a failed answer.
  *   locations     — contract §10.2, from Envíos Perros `GET /v3/locations`.
  *
+ * Production read guard (contract §11.6, S10): in a non-production process a
+ * provider whose base URL is not its staging host is still reported
+ * `connected` (with the warning PRODUCTION_PROVIDER_IN_NON_PRODUCTION) but is
+ * never called — balance answers `balanceError:
+ * PRODUCTION_BLOCKED_IN_NON_PRODUCTION`, locations answers
+ * `503 LOCATIONS_UNAVAILABLE` with that reason — unless
+ * SHIPPING_ALLOW_PRODUCTION_READS=true.
+ *
  * Errors use the shipping envelope `{ statusCode, error, code, message }`
  * (`error` and `code` carry the same stable code).
  */
@@ -28,6 +36,11 @@ import {
   type ProviderStatus,
   type ShippingProviderCode,
 } from '../domain/shipping-provider';
+import {
+  isProductionCallAllowed,
+  PRODUCTION_BLOCKED_IN_NON_PRODUCTION,
+  PRODUCTION_PROVIDER_IN_NON_PRODUCTION,
+} from '../domain/production-guard';
 import type { EnviosPerrosLocation } from '../infrastructure/envios-perros/envios-perros.client';
 
 /** What each provider supports (contract §10.1); not what slice 1 ships. */
@@ -68,13 +81,23 @@ export interface LocationsSource {
 
 export interface ShippingProvidersOptions {
   balanceTimeoutMs: number;
+  /** Raw NODE_ENV; absent counts as non-production (guard fails closed). */
+  nodeEnv?: string | null;
+  /** Raw SHIPPING_ALLOW_PRODUCTION_READS; only `'true'` enables. */
+  allowProductionReads?: string | null;
 }
 
 export const SHIPPING_PROVIDER_SOURCES = Symbol('SHIPPING_PROVIDER_SOURCES');
 export const SHIPPING_LOCATIONS_SOURCE = Symbol('SHIPPING_LOCATIONS_SOURCE');
 export const SHIPPING_PROVIDERS_OPTIONS = Symbol('SHIPPING_PROVIDERS_OPTIONS');
 
-export type ShippingProviderWarning = 'ORIGIN_CONTACT_EMAIL_MISSING';
+export type ShippingProviderWarning =
+  | 'ORIGIN_CONTACT_EMAIL_MISSING'
+  | typeof PRODUCTION_PROVIDER_IN_NON_PRODUCTION;
+
+export type ProviderBalanceError =
+  | ProviderErrorCode
+  | typeof PRODUCTION_BLOCKED_IN_NON_PRODUCTION;
 
 export interface ShippingProviderView {
   provider: ShippingProviderCode;
@@ -83,7 +106,7 @@ export interface ShippingProviderView {
   capabilities: ProviderCapabilities;
   webhookConfigured: boolean;
   balance: ProviderBalance | null;
-  balanceError: ProviderErrorCode | null;
+  balanceError: ProviderBalanceError | null;
 }
 
 export interface ShippingProvidersResponse {
@@ -105,9 +128,16 @@ function shippingHttpError(
   status: HttpStatus,
   code: string,
   message: string,
+  details?: Record<string, unknown>,
 ): HttpException {
   return new HttpException(
-    { statusCode: status, error: code, code, message },
+    {
+      statusCode: status,
+      error: code,
+      code,
+      message,
+      ...(details ? { details } : {}),
+    },
     status,
   );
 }
@@ -137,6 +167,10 @@ export class ShippingProvidersService {
       ),
       this.warningsFor(tenantId),
     ]);
+    const blocked = this.sources.some(
+      (source) => source.baseUrl !== null && !this.readAllowed(source),
+    );
+    if (blocked) warnings.push(PRODUCTION_PROVIDER_IN_NON_PRODUCTION);
     return { providers, warnings };
   }
 
@@ -153,6 +187,20 @@ export class ShippingProvidersService {
         HttpStatus.SERVICE_UNAVAILABLE,
         'LOCATIONS_UNAVAILABLE',
         'Envíos Perros is not connected',
+      );
+    }
+    const enviosPerros = this.sources.find(
+      (source) => source.provider === 'ENVIOS_PERROS',
+    ) ?? { provider: 'ENVIOS_PERROS' as const, baseUrl: null };
+    if (!this.readAllowed(enviosPerros)) {
+      this.logger.warn(
+        `Envíos Perros locations skipped: ${PRODUCTION_BLOCKED_IN_NON_PRODUCTION}`,
+      );
+      throw shippingHttpError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'LOCATIONS_UNAVAILABLE',
+        'Envíos Perros points at production in a non-production environment',
+        { reason: PRODUCTION_BLOCKED_IN_NON_PRODUCTION },
       );
     }
     let rows: EnviosPerrosLocation[];
@@ -193,6 +241,10 @@ export class ShippingProvidersService {
       balanceError: null,
     };
     if (withBalance && connected && source.balance) {
+      if (!this.readAllowed(source)) {
+        view.balanceError = PRODUCTION_BLOCKED_IN_NON_PRODUCTION;
+        return view;
+      }
       const outcome = await this.balanceOf(source.provider, source.balance);
       view.balance = outcome.balance;
       view.balanceError = outcome.balanceError;
@@ -231,6 +283,20 @@ export class ShippingProvidersService {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** §11.6: may this process read from the provider's environment? */
+  private readAllowed(
+    source: Pick<ShippingProviderSource, 'provider' | 'baseUrl'>,
+  ): boolean {
+    return isProductionCallAllowed({
+      providerEnvironment: deriveProviderEnvironment(
+        source.provider,
+        source.baseUrl,
+      ),
+      nodeEnv: this.options.nodeEnv,
+      allowFlag: this.options.allowProductionReads,
+    });
   }
 
   /** §11.2: the store email is the label fallback; warn early when missing. */
