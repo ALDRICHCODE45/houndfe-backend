@@ -2,7 +2,8 @@
  * INFRASTRUCTURE: PrismaEligibleSalesReader — delivery-routes / T4.
  *
  * Tenant-qualified read adapter for the eligible-sales selector:
- *   - confirmed sales with `deliveryStatus IN (PENDING, SHIPPED)`
+ *   - confirmed sales with `deliveryStatus IN (PENDING, SHIPPED)`, legacy
+ *     (no `deliveryMethod`) or OWN_ROUTE orders only (pos-orders-shipping T3)
  *   - `q` search over customer first/last name, folio numeric suffix and
  *     the shipping address (street / neighborhood / municipality / city /
  *     zipCode)
@@ -81,6 +82,12 @@ export class PrismaEligibleSalesReader implements IEligibleSalesReader {
         tenantId: input.tenantId,
         status: 'CONFIRMED',
         deliveryStatus: { in: ['PENDING', 'SHIPPED'] },
+        // pos-orders-shipping / T3 (contract §5.1) — own routes take legacy
+        // deliveries (no method) and OWN_ROUTE orders only: never a CARRIER
+        // order (the carrier delivers it) nor a STORE_PICKUP one.
+        AND: [
+          { OR: [{ deliveryMethod: null }, { deliveryMethod: 'OWN_ROUTE' }] },
+        ],
       },
     ];
     if (input.saleScope) {

@@ -112,7 +112,8 @@ describe('SalesService — sales history redesign (T1)', () => {
 
       const result = await service.listSales({ page: 1, limit: 20 } as never);
 
-      expect(result.data).toEqual([ROW]);
+      // pos-orders-shipping / T3 — a counter sale row gains `order: null`.
+      expect(result.data).toEqual([{ ...ROW, order: null }]);
       // Envelope keys are unchanged apart from the new nested keys.
       expect(Object.keys(result).sort()).toEqual(
         ['counts', 'data', 'filterSummary', 'pagination', 'summary'].sort(),

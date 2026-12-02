@@ -1,6 +1,8 @@
 import {
+  ListSalesDeliveryMethod,
   ListSalesDeliveryStatus,
   ListSalesPaymentMethod,
+  ListSalesShipmentStatus,
   ListSalesPaymentStatus,
   ListSalesStatus,
 } from './list-sales-query.dto';
@@ -38,4 +40,13 @@ export interface SalesListExtendedFilter extends SalesListBaseFilter {
    * absent = no filter. Page filter only: never part of the base filters.
    */
   overdueBefore?: Date;
+  /**
+   * pos-orders-shipping / T3 (contract §10.3) — order filters. `ANY` = every
+   * order (`deliveryMethod IS NOT NULL`). Page filters only.
+   */
+  deliveryMethod?: ListSalesDeliveryMethod[];
+  /** STORE_PICKUP, PENDING, `pickupBy` before this instant (service cut-off). */
+  pickupOverdueBefore?: Date;
+  /** Slice 3: only `NONE` (= CARRIER orders; no shipments exist yet). */
+  shipmentStatus?: ListSalesShipmentStatus[];
 }

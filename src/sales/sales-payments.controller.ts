@@ -3,6 +3,8 @@ import {
   Body,
   Controller,
   Headers,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -18,6 +20,7 @@ import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface
 import { SalesService } from './sales.service';
 import { AddSalePaymentDto } from './dto/add-sale-payment.dto';
 import { UpdateSalePaymentReferenceDto } from './dto/update-sale-payment-reference.dto';
+import { HandoverOrderDto } from './dto/handover-order.dto';
 
 @Controller('sales')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -39,6 +42,32 @@ export class SalesPaymentsController {
     }
 
     return this.salesService.addPayment(
+      id,
+      user.userId,
+      dto,
+      normalizedIdempotencyKey,
+    );
+  }
+
+  /**
+   * pos-orders-shipping / T3 (contract §3.4) — store pickup handover: the
+   * optional `payments[]` settle the balance in the same transaction, then
+   * the order is DELIVERED. Any staff member with `update:Sale`.
+   */
+  @Post(':id/handover')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'Sale'])
+  handover(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: HandoverOrderDto,
+    @Headers('idempotency-key') idempotencyKey: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    const normalizedIdempotencyKey = idempotencyKey?.trim();
+    if (!normalizedIdempotencyKey) {
+      throw new BadRequestException('IDEMPOTENCY_KEY_REQUIRED');
+    }
+    return this.salesService.handoverOrder(
       id,
       user.userId,
       dto,

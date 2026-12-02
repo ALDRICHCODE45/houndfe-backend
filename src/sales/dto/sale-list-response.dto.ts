@@ -1,4 +1,5 @@
 import type { StaffSaleHoldView } from '../domain/sale-hold';
+import type { OrderListView } from '../orders/pos-order-read';
 import type { SaleCancelReason } from '../domain/sale.entity';
 import type { SaleListItemPreview } from '../domain/sale.repository';
 import type { SaleShippingAddressDto } from './sale-shipping-address.dto';
@@ -35,6 +36,12 @@ export interface SaleListRowDto {
    * declared IN_STORE. Always present on the wire (optional only for typing).
    */
   hold?: StaffSaleHoldView | null;
+  /**
+   * pos-orders-shipping / T3 (contract §10.3) — `{ deliveryMethod, pickupBy,
+   * openDebtCents, shipment: null, actions }`; null for a counter/bot sale.
+   * Always present on the wire (optional only for typing).
+   */
+  order?: OrderListView | null;
   /**
    * sales-history-redesign S1 (contract §1) — at most 3 lines in creation
    * order (`createdAt`, then `id`), names from the line snapshot.

@@ -17,7 +17,21 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'crypto';
-import { Sale, type SaleCancelReason } from './domain/sale.entity';
+import {
+  Sale,
+  type SaleCancelReason,
+  type SaleDeliveryMethod,
+} from './domain/sale.entity';
+import {
+  orderActions,
+  toOrderDetailView,
+  type OrderCaller,
+} from './orders/pos-order-read';
+import {
+  POS_ORDER_CHARGE_GUARD,
+  type OrderChargeGuard,
+  type PreparedOrderCharge,
+} from './orders/pos-order-charge.guard';
 import type { SaleItem, SaleItemProps } from './domain/sale-item.entity';
 import { CustomerPetError } from '../customer-pets/domain/customer-pet-error';
 import { businessToday } from '../inventory/domain/fefo-allocator';
@@ -147,6 +161,17 @@ const DEFAULT_BUSINESS_TIMEZONE = 'America/Mexico_City';
  * month (`() => Date`). Bound to the system clock in `SalesModule`; tests
  * inject a fixed one. Absent → system clock.
  */
+/** pos-orders-shipping / T3 — `POST /sales/:id/handover` response. */
+export interface HandoverOrderResult {
+  saleId: string;
+  deliveryStatus: 'DELIVERED';
+  totalCents: number;
+  paidCents: number;
+  debtCents: number;
+  paymentStatus: 'PAID' | 'PARTIAL' | 'CREDIT' | null;
+  paymentIds: string[];
+}
+
 export const SALES_CLOCK = Symbol('SALES_CLOCK');
 
 /**
@@ -715,6 +740,12 @@ export class SalesService {
     @Optional()
     @Inject(SALES_CLOCK)
     private readonly clock?: () => Date,
+    // pos-orders-shipping / T3 — order checks of the charge (selection,
+    // quote expiry/staleness). Optional like the ledger; an order draft
+    // fails closed (`ORDER_CHARGE_UNAVAILABLE`) when it is not wired.
+    @Optional()
+    @Inject(POS_ORDER_CHARGE_GUARD)
+    private readonly orderChargeGuard?: OrderChargeGuard,
   ) {}
 
   private now(): Date {
@@ -727,6 +758,16 @@ export class SalesService {
       this.config?.get<string>('PROMOTIONS_BUSINESS_TIMEZONE') ??
       DEFAULT_BUSINESS_TIMEZONE
     );
+  }
+
+  private requireOrderChargeGuard(): OrderChargeGuard {
+    if (!this.orderChargeGuard) {
+      throw new BusinessRuleViolationError(
+        'ORDER_CHARGE_UNAVAILABLE',
+        'ORDER_CHARGE_UNAVAILABLE',
+      );
+    }
+    return this.orderChargeGuard;
   }
 
   private requireSaleStock(): SaleStockService {
@@ -1890,6 +1931,24 @@ export class SalesService {
   /**
    * Get all draft sales for a user.
    */
+  /**
+   * pos-orders-shipping / T3 — one draft for the POS reload (same shape as
+   * the `GET /sales/drafts` rows). A missing, non-draft or foreign draft is
+   * `404 SALE_NOT_FOUND`; `canManageOrders` (update:ShippingCharge) may read
+   * another user's draft, as it may edit its order fields.
+   */
+  async getDraft(saleId: string, userId: string, canManageOrders = false) {
+    const draft = await this.saleRepo.findDraftResponseById(saleId);
+    if (
+      !draft ||
+      draft.status !== 'DRAFT' ||
+      (draft.userId !== userId && !canManageOrders)
+    ) {
+      throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
+    }
+    return draft;
+  }
+
   async getUserDrafts(userId: string) {
     // drafts-customer-summary — each row also carries `customer` and
     // `shippingAddress` (same shape as the single-draft responses).
@@ -1929,7 +1988,12 @@ export class SalesService {
     return this.paymentMethodResolver.listActive(tenantId);
   }
 
-  async listSales(query: ListSalesQueryDto): Promise<SaleListResponseDto> {
+  async listSales(
+    query: ListSalesQueryDto,
+    // pos-orders-shipping / T3 — the caller's ability, for each order row's
+    // `actions` (none without it).
+    caller?: OrderCaller | null,
+  ): Promise<SaleListResponseDto> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
@@ -1946,6 +2010,11 @@ export class SalesService {
     );
     const extendedFilters = this.toSalesListExtendedFilter(query);
     if (query.overdue === true) extendedFilters.overdueBefore = overdueBefore;
+    // pos-orders-shipping / T3 (§10.3) — same local-today cut-off: `pickupBy`
+    // (a DATE) before today's local date in the business timezone.
+    if (query.pickupOverdue === true) {
+      extendedFilters.pickupOverdueBefore = overdueBefore;
+    }
     const baseFilters: SalesListBaseFilter = {
       q: extendedFilters.q,
       cashierUserId: extendedFilters.cashierUserId,
@@ -1999,7 +2068,25 @@ export class SalesService {
     const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
 
     return {
-      data,
+      // pos-orders-shipping / T3 (§10.3) — `order` + the caller's actions.
+      data: data.map((row) => ({
+        ...row,
+        order: row.order
+          ? {
+              ...row.order,
+              shipment: null,
+              actions: orderActions(
+                {
+                  status: row.status,
+                  deliveryMethod: row.order.deliveryMethod,
+                  deliveryStatus: row.deliveryStatus,
+                  openDebtCents: row.order.openDebtCents,
+                },
+                caller,
+              ),
+            }
+          : null,
+      })),
       pagination: { page, limit, total, totalPages },
       counts: {
         all: kpiTotal,
@@ -2358,10 +2445,16 @@ export class SalesService {
       confirmedFrom: query.confirmedFrom,
       confirmedTo: query.confirmedTo,
       petId: query.petId?.toLowerCase(),
+      deliveryMethod: query.deliveryMethod,
+      shipmentStatus: query.shipmentStatus,
     };
   }
 
-  async getSaleDetail(saleId: string): Promise<SaleDetailResponseDto> {
+  async getSaleDetail(
+    saleId: string,
+    // pos-orders-shipping / T3 — the caller's ability, for `order.actions`.
+    caller?: OrderCaller | null,
+  ): Promise<SaleDetailResponseDto> {
     if (
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
         saleId,
@@ -2409,6 +2502,18 @@ export class SalesService {
       shippingAddress: sale.shippingAddress ?? null,
       // pay-in-store-pickup / T1 — null unless the bot declared IN_STORE.
       hold: sale.hold ?? null,
+      // pos-orders-shipping / T3 (§10.4) — null for a counter/bot sale.
+      order: sale.order
+        ? toOrderDetailView(
+            sale.order,
+            {
+              status: sale.status,
+              deliveryStatus: sale.deliveryStatus,
+              openDebtCents: sale.status === 'CANCELED' ? 0 : sale.debtCents,
+            },
+            caller,
+          )
+        : null,
       items: sale.items,
       // Custom Payment Methods (custom-payment-methods / WU2 — D10):
       // spread the three catalog fields only when non-null so legacy rows
@@ -3490,6 +3595,10 @@ export class SalesService {
         changeDueCents: number;
         paymentStatus: 'PAID' | 'PARTIAL' | 'CREDIT';
         confirmedAt: string;
+        shippingChargeCents?: number;
+        deliveryMethod?: SaleDeliveryMethod;
+        fulfillmentMode?: 'DELIVERY' | 'PICKUP';
+        deliveryStatus?: 'PENDING';
       };
     }
     if (idempotency.kind === 'conflict') {
@@ -3537,17 +3646,21 @@ export class SalesService {
           'SALE_ALREADY_CONFIRMED',
         );
       }
-      // pos-orders-shipping / T2 — an order draft («Pasar a pedido») carries
-      // a shipping charge this path does not add to totalCents; until slice 3
-      // (T3) charges orders, refuse it before any price/stock/folio/payment
-      // write (the transaction rolls back; no SUCCEEDED idempotency slot).
+      // pos-orders-shipping / T3 (contract §3.1, §3.3) — an order draft
+      // («Pasar a pedido»): the legacy `delivery` flag conflicts with its
+      // method; customer, selection and quote expiry are checked before any
+      // price/stock/folio/payment write (a failure rolls the transaction
+      // back; no SUCCEEDED idempotency slot).
+      let order: PreparedOrderCharge | null = null;
       if (sale.deliveryMethod !== null) {
-        throw shippingHttpError(
-          HttpStatus.UNPROCESSABLE_ENTITY,
-          'ORDER_CHARGE_NOT_AVAILABLE',
-          'Charging an order (draft with a delivery method) is not available yet; remove the fulfillment to charge it as a counter sale',
-          { deliveryMethod: sale.deliveryMethod },
-        );
+        if (dto.delivery === true) {
+          throw shippingHttpError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'DELIVERY_FLAG_CONFLICT',
+            'The draft already has a delivery method; do not send delivery:true',
+          );
+        }
+        order = await this.requireOrderChargeGuard().prepare(sale, this.now());
       }
 
       // Capture the live delivery facts inside the confirmation transaction.
@@ -3629,7 +3742,26 @@ export class SalesService {
       //   orderDiscountCents = appliedOrderPromotion?.discountAmountCents ?? 0
       //   totalCents = max(0, subtotalCents − orderDiscountCents)
       //   discountCents = min(subtotalCents, orderDiscountCents)
-      const { subtotalCents, discountCents, totalCents } = sale.previewTotals();
+      const {
+        subtotalCents,
+        discountCents,
+        totalCents: merchandiseTotalCents,
+      } = sale.previewTotals();
+
+      // pos-orders-shipping / T3 — the order quote must still match the draft
+      // as charged (recomputed lines, refreshed address); the order total is
+      // the bot formula: merchandise + shipping charge.
+      if (order) {
+        await this.requireOrderChargeGuard().assertFresh(order, sale);
+      }
+      const shippingChargeCents = order?.shippingChargeCents ?? 0;
+      const totalCents = merchandiseTotalCents + shippingChargeCents;
+      if (!Number.isSafeInteger(totalCents) || totalCents > 2_147_483_647) {
+        throw new BusinessRuleViolationError(
+          'INVALID_SHIPPING_CHARGE',
+          'INVALID_SHIPPING_CHARGE',
+        );
+      }
 
       const tenderedCents = normalizedPayments.reduce(
         (acc, payment) => acc + payment.amountCents,
@@ -3776,7 +3908,18 @@ export class SalesService {
         // conditional-write rule of the prisma repo (`only write
         // explicitly-provided fields`) never silently inherits a
         // stale `'DELIVERED'` on a flagged charge.
-        deliveryStatus: sale.deliveryStatus,
+        deliveryStatus: order ? 'PENDING' : sale.deliveryStatus,
+        // pos-orders-shipping / T3 — the order's shipping charge, backed by
+        // its POS quote record (the sales CHECKs), and its fulfillment mode.
+        ...(order
+          ? {
+              shippingChargeCents: order.shippingChargeCents,
+              fulfillmentMode: order.fulfillmentMode,
+              ...(order.shippingQuoteRecordId
+                ? { shippingQuoteRecordId: order.shippingQuoteRecordId }
+                : {}),
+            }
+          : {}),
         // Work Unit 5 — W1 fix: the charge-time recompute may have changed
         // per-line state (promotionId / discountAmountCents / unitPriceCents)
         // since the last `save`. Persist the recomputed SaleItem rows in the
@@ -3814,6 +3957,7 @@ export class SalesService {
         tenantId,
         actorId,
         folio,
+        ...(order ? { subtotalCents, discountCents, shippingChargeCents } : {}),
         totalCents,
         paidCents,
         debtCents,
@@ -3852,6 +3996,16 @@ export class SalesService {
         changeDueCents,
         paymentStatus,
         confirmedAt: confirmedAt.toISOString(),
+        // pos-orders-shipping / T3 — additive, orders only (plain drafts keep
+        // the exact legacy shape).
+        ...(order
+          ? {
+              shippingChargeCents,
+              deliveryMethod: order.deliveryMethod,
+              fulfillmentMode: order.fulfillmentMode,
+              deliveryStatus: 'PENDING' as const,
+            }
+          : {}),
       };
 
       await this.saleRepo.markChargeIdempotencySucceeded(
@@ -5032,7 +5186,6 @@ export class SalesService {
     }
 
     return this.saleRepo.runInTransaction(async () => {
-      const tenantId = this.tenantPrisma.getTenantId();
       // Cash-register closing / T4 — session fence (tenant/owner/OPEN) and,
       // with it, the fail-closed missing-ledger guard. Runs before the sale
       // lock. A replayed idempotency key returns above and never reaches
@@ -5050,11 +5203,16 @@ export class SalesService {
       // bot's configured cashier, never the person at the register, and the
       // route already requires `update:Sale`. A PARTIAL/PAID result takes the
       // sale out of the hold-expiry flow (T2 only expires CREDIT, 0 paid).
+      //
+      // pos-orders-shipping / T3 — a POS order (`deliveryMethod` set) is
+      // fulfilled later (route, carrier, counter pickup) and its balance is
+      // collected by whoever is at the register then, like a bot sale.
       if (
         !sale ||
         (authMode === 'owner' &&
           sale.userId !== actorId &&
-          sale.channel !== 'ONLINE')
+          sale.channel !== 'ONLINE' &&
+          sale.deliveryMethod === null)
       ) {
         throw new BusinessRuleViolationError(
           'SALE_NOT_FOUND',
@@ -5067,109 +5225,13 @@ export class SalesService {
           'SALE_NOT_CONFIRMABLE_FOR_PAYMENT',
         );
       }
-      // Custom Payment Methods (custom-payment-methods / WU2 — D5):
-      // owner mode resolves each non-credit entry with `paymentMethodId`
-      // via the resolver and snapshots it under `metadataJson.catalog`.
-      // Reviewer mode stays unchanged (origin key only).
-      let paymentsToPersist: Array<{
-        method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
-        amountCents: number;
-        reference?: string;
-        metadataJson?: unknown;
-        paymentMethodId?: string;
-      }>;
-      if (authMode === 'reviewer') {
-        paymentsToPersist = normalizedPayments.map((payment) => ({
-          ...payment,
-          method: 'transfer' as const,
-          metadataJson: {
-            origin: { kind: 'bot', channel: sale.channel },
-          },
-        }));
-      } else {
-        const ownerPayments: typeof normalizedPayments = [];
-        for (const payment of normalizedPayments) {
-          if (!payment.paymentMethodId) {
-            ownerPayments.push(payment);
-            continue;
-          }
-          const resolved = await this.paymentMethodResolver.resolveActive({
-            paymentMethodId: payment.paymentMethodId,
-            tenantId,
-            expectedCategory: payment.method,
-          });
-          const snapshot: {
-            paymentMethodId: string;
-            name: string;
-            subtitle?: string;
-          } = {
-            paymentMethodId: payment.paymentMethodId,
-            name: resolved.name,
-          };
-          if (resolved.subtitle !== null) {
-            snapshot.subtitle = resolved.subtitle;
-          }
-          ownerPayments.push({
-            ...payment,
-            metadataJson: { catalog: snapshot },
-          });
-        }
-        paymentsToPersist = ownerPayments;
-      }
-
-      const updated = await this.saleRepo.persistCollectedPayments({
-        saleId,
-        userId: authMode === 'reviewer' ? null : actorId,
-        payments: paymentsToPersist,
-      });
-
-      // Cash-register closing / T4 — later collection: `changeDueCents` is
-      // always 0 on this path, the created rows keep the resolved catalog /
-      // bot-origin snapshots, and the movement lands in the SAME ambient
-      // transaction as the SalePayment rows.
-      if (cashSessionId !== undefined) {
-        await this.requireCashLedger().recordPayments({
-          sessionId: cashSessionId,
-          actorId,
-          saleId,
-          payments: paymentsToPersist.map((payment, index) => ({
-            paymentId: updated.paymentIds[index],
-            method: payment.method,
-            amountCents: payment.amountCents,
-            metadataJson: payment.metadataJson,
-          })),
-          changeDueCents: 0,
-          occurredAt: new Date(),
-        });
-      }
-
-      const eventPayments = paymentsToPersist.map((payment, index) => ({
-        paymentId: updated.paymentIds[index],
-        method: payment.method,
-        amountCents: payment.amountCents,
-        reference: payment.reference ?? null,
-      }));
-
-      await this.publishPaymentReceivedEvents({
-        saleId,
-        tenantId,
-        actorId: authMode === 'reviewer' ? null : actorId,
-        payments: eventPayments,
-        paidCents: updated.paidCents,
-        debtCents: updated.debtCents,
-        occurredAt: new Date(),
-        resultingPaymentStatus: updated.paymentStatus,
-      });
-
-      if (updated.debtCents === 0) {
-        await this.publishSaleFullyPaidEvent({
-          saleId,
-          tenantId,
-          folio: sale.folio ?? 'N/A',
-          totalCents: updated.totalCents,
-          paidAt: new Date(),
-        });
-      }
+      const updated = await this.collectPayments(
+        sale,
+        actorId,
+        normalizedPayments,
+        authMode,
+        cashSessionId,
+      );
 
       const payload = {
         saleId,
@@ -5188,6 +5250,279 @@ export class SalesService {
 
       return payload;
     });
+  }
+
+  /**
+   * pos-orders-shipping / T3 (contract §3.4, owner Q2) — `POST
+   * /sales/:id/handover`: a STORE_PICKUP order (CONFIRMED, PENDING) is handed
+   * over at the counter. Optional `payments[]` (the `POST /sales/:id/payments`
+   * tenders and cash-session rules, through the same collection core) are
+   * applied in the SAME transaction; a balance still due afterwards is `422
+   * ORDER_BALANCE_DUE {openDebtCents}` and rolls everything back. Already
+   * DELIVERED → 200 with the current state, nothing applied. Any staff member
+   * with `update:Sale` (not only the order's cashier). No sweep, no
+   * auto-cancel.
+   */
+  async handoverOrder(
+    saleId: string,
+    actorId: string,
+    dto: {
+      payments?: Array<{
+        method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+        amountCents: number;
+        reference?: string;
+        paymentMethodId?: string;
+      }>;
+      cashSessionId?: string;
+    },
+    idempotencyKey: string,
+  ): Promise<HandoverOrderResult> {
+    const cashSessionId = dto.cashSessionId;
+    const normalizedPayments =
+      dto.payments && dto.payments.length > 0
+        ? normalizeCollectionRequestPayments({ payments: dto.payments })
+        : [];
+    const requestHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          saleId,
+          actorId,
+          payments: sortPaymentsForHash(normalizedPayments),
+          ...(cashSessionId === undefined ? {} : { cashSessionId }),
+        }),
+      )
+      .digest('hex');
+
+    // One ambient transaction for the slot and the writes: a rejected
+    // handover (balance due, session fence, tender) leaves no slot behind.
+    return this.tenantPrisma.runInTransaction(async () => {
+      const idempotency = await this.saleRepo.acquireHandoverIdempotency(
+        saleId,
+        idempotencyKey,
+        requestHash,
+      );
+      if (idempotency.kind === 'replay') {
+        return idempotency.payload as HandoverOrderResult;
+      }
+      if (idempotency.kind === 'conflict') {
+        throw new BusinessRuleViolationError(
+          'IDEMPOTENCY_KEY_CONFLICT',
+          'IDEMPOTENCY_KEY_CONFLICT',
+        );
+      }
+      if (idempotency.kind === 'in_flight') {
+        throw new BusinessRuleViolationError(
+          'IDEMPOTENCY_KEY_IN_FLIGHT',
+          'IDEMPOTENCY_KEY_IN_FLIGHT',
+        );
+      }
+
+      return this.saleRepo.runInTransaction(async () => {
+        if (cashSessionId !== undefined) {
+          await this.requireCashLedger().assertOpenSession(
+            cashSessionId,
+            actorId,
+          );
+        }
+        const sale = await this.saleRepo.findByIdForUpdate(saleId);
+        if (!sale) {
+          throw new BusinessRuleViolationError(
+            'SALE_NOT_FOUND',
+            'SALE_NOT_FOUND',
+          );
+        }
+        const isPickup =
+          sale.status === 'CONFIRMED' && sale.deliveryMethod === 'STORE_PICKUP';
+        let payload: HandoverOrderResult;
+        if (isPickup && sale.deliveryStatus === 'DELIVERED') {
+          payload = {
+            saleId,
+            deliveryStatus: 'DELIVERED',
+            totalCents: sale.totalCents,
+            paidCents: sale.paidCents,
+            debtCents: sale.debtCents,
+            paymentStatus: sale.paymentStatus,
+            paymentIds: [],
+          };
+        } else {
+          if (!isPickup || sale.deliveryStatus !== 'PENDING') {
+            throw shippingHttpError(
+              HttpStatus.UNPROCESSABLE_ENTITY,
+              'HANDOVER_NOT_ALLOWED',
+              'Only a confirmed store-pickup order pending delivery can be handed over',
+              {
+                deliveryMethod: sale.deliveryMethod,
+                deliveryStatus: sale.deliveryStatus,
+              },
+            );
+          }
+          let balance = {
+            totalCents: sale.totalCents,
+            paidCents: sale.paidCents,
+            debtCents: sale.debtCents,
+            paymentStatus: sale.paymentStatus,
+            paymentIds: [] as string[],
+          };
+          if (normalizedPayments.length > 0) {
+            balance = await this.collectPayments(
+              sale,
+              actorId,
+              normalizedPayments,
+              'owner',
+              cashSessionId,
+            );
+          }
+          if (balance.debtCents > 0) {
+            throw shippingHttpError(
+              HttpStatus.UNPROCESSABLE_ENTITY,
+              'ORDER_BALANCE_DUE',
+              'The order has a balance due; collect it to hand it over',
+              { openDebtCents: balance.debtCents },
+            );
+          }
+          if (!(await this.saleRepo.markPickupHandedOver(saleId))) {
+            throw shippingHttpError(
+              HttpStatus.UNPROCESSABLE_ENTITY,
+              'HANDOVER_NOT_ALLOWED',
+              'Only a confirmed store-pickup order pending delivery can be handed over',
+              {
+                deliveryMethod: sale.deliveryMethod,
+                deliveryStatus: sale.deliveryStatus,
+              },
+            );
+          }
+          payload = { saleId, deliveryStatus: 'DELIVERED', ...balance };
+        }
+        await this.saleRepo.markHandoverIdempotencySucceeded(
+          idempotency.token,
+          saleId,
+          payload,
+        );
+        return payload;
+      });
+    });
+  }
+
+  /**
+   * The shared collection core of `POST /sales/:id/payments` and of the
+   * pickup handover (pos-orders-shipping / T3): catalog snapshots (owner) or
+   * bot origin (reviewer), the SalePayment rows and recomputed balance, the
+   * cash-ledger movement of a session-bound collection and the payment
+   * events — all in the caller's transaction, on a locked CONFIRMED sale.
+   */
+  private async collectPayments(
+    sale: Sale,
+    actorId: string,
+    normalizedPayments: CollectionPaymentEntry[],
+    authMode: AddPaymentAuthMode,
+    cashSessionId: string | undefined,
+  ) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    // Custom Payment Methods (custom-payment-methods / WU2 — D5):
+    // owner mode resolves each non-credit entry with `paymentMethodId`
+    // via the resolver and snapshots it under `metadataJson.catalog`.
+    // Reviewer mode stays unchanged (origin key only).
+    let paymentsToPersist: Array<{
+      method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+      amountCents: number;
+      reference?: string;
+      metadataJson?: unknown;
+      paymentMethodId?: string;
+    }>;
+    if (authMode === 'reviewer') {
+      paymentsToPersist = normalizedPayments.map((payment) => ({
+        ...payment,
+        method: 'transfer' as const,
+        metadataJson: {
+          origin: { kind: 'bot', channel: sale.channel },
+        },
+      }));
+    } else {
+      const ownerPayments: typeof normalizedPayments = [];
+      for (const payment of normalizedPayments) {
+        if (!payment.paymentMethodId) {
+          ownerPayments.push(payment);
+          continue;
+        }
+        const resolved = await this.paymentMethodResolver.resolveActive({
+          paymentMethodId: payment.paymentMethodId,
+          tenantId,
+          expectedCategory: payment.method,
+        });
+        const snapshot: {
+          paymentMethodId: string;
+          name: string;
+          subtitle?: string;
+        } = {
+          paymentMethodId: payment.paymentMethodId,
+          name: resolved.name,
+        };
+        if (resolved.subtitle !== null) {
+          snapshot.subtitle = resolved.subtitle;
+        }
+        ownerPayments.push({
+          ...payment,
+          metadataJson: { catalog: snapshot },
+        });
+      }
+      paymentsToPersist = ownerPayments;
+    }
+
+    const updated = await this.saleRepo.persistCollectedPayments({
+      saleId: sale.id,
+      userId: authMode === 'reviewer' ? null : actorId,
+      payments: paymentsToPersist,
+    });
+
+    // Cash-register closing / T4 — later collection: `changeDueCents` is
+    // always 0 on this path, the created rows keep the resolved catalog /
+    // bot-origin snapshots, and the movement lands in the SAME ambient
+    // transaction as the SalePayment rows.
+    if (cashSessionId !== undefined) {
+      await this.requireCashLedger().recordPayments({
+        sessionId: cashSessionId,
+        actorId,
+        saleId: sale.id,
+        payments: paymentsToPersist.map((payment, index) => ({
+          paymentId: updated.paymentIds[index],
+          method: payment.method,
+          amountCents: payment.amountCents,
+          metadataJson: payment.metadataJson,
+        })),
+        changeDueCents: 0,
+        occurredAt: new Date(),
+      });
+    }
+
+    const eventPayments = paymentsToPersist.map((payment, index) => ({
+      paymentId: updated.paymentIds[index],
+      method: payment.method,
+      amountCents: payment.amountCents,
+      reference: payment.reference ?? null,
+    }));
+
+    await this.publishPaymentReceivedEvents({
+      saleId: sale.id,
+      tenantId,
+      actorId: authMode === 'reviewer' ? null : actorId,
+      payments: eventPayments,
+      paidCents: updated.paidCents,
+      debtCents: updated.debtCents,
+      occurredAt: new Date(),
+      resultingPaymentStatus: updated.paymentStatus,
+    });
+
+    if (updated.debtCents === 0) {
+      await this.publishSaleFullyPaidEvent({
+        saleId: sale.id,
+        tenantId,
+        folio: sale.folio ?? 'N/A',
+        totalCents: updated.totalCents,
+        paidAt: new Date(),
+      });
+    }
+
+    return updated;
   }
 
   /**

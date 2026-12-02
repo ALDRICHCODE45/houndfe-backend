@@ -4627,6 +4627,16 @@ describe('PrismaSaleRepository', () => {
         const rest: Record<string, unknown> = { ...row };
         delete rest.customer;
         delete rest.shippingAddress;
+        // pos-orders-shipping / T3 — additive order fields; a counter draft
+        // has no shipping, so `totalCents` stays the preview total.
+        expect(rest).toMatchObject({
+          merchandiseTotalCents: legacy[i].totalCents,
+          shippingChargeCents: 0,
+          order: null,
+        });
+        delete rest.merchandiseTotalCents;
+        delete rest.shippingChargeCents;
+        delete rest.order;
         expect(rest).toEqual(legacy[i]);
       });
       expect(result[1].subtotalCents).toBe(15000);

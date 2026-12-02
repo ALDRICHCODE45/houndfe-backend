@@ -12,6 +12,11 @@ import type {
   SalesListBaseFilter,
   SalesListExtendedFilter,
 } from '../dto/sales-list-filter.types';
+import type {
+  OrderDetailFacts,
+  OrderDetailView,
+  OrderListFacts,
+} from '../orders/pos-order-read';
 import type { Prisma } from '@prisma/client';
 
 /** sales-history-redesign S1 — one line of a `GET /sales` row preview. */
@@ -133,6 +138,15 @@ export type DraftShippingAddressSummary = {
 export type DraftSaleResponse = ReturnType<Sale['toResponse']> & {
   customer: DraftCustomerSummary | null;
   shippingAddress: DraftShippingAddressSummary | null;
+  /**
+   * pos-orders-shipping / T3 — the preview total of the lines; `totalCents`
+   * is `merchandiseTotalCents + shippingChargeCents` (what the charge will
+   * collect). Optional only so older repository mocks type-check.
+   */
+  merchandiseTotalCents?: number;
+  shippingChargeCents?: number;
+  /** pos-orders-shipping / T3 — the order block; null for a counter draft. */
+  order?: OrderDetailView | null;
 };
 
 /**
@@ -230,6 +244,35 @@ export interface ISaleRepository {
     saleId: string,
     payload: unknown,
   ): Promise<void>;
+
+  /**
+   * pos-orders-shipping / T3 — `sale_handover` slot of `POST
+   * /sales/:id/handover`. Called inside the handover transaction
+   * (conflict-safe acquire), so a rejected handover rolls the slot back.
+   */
+  acquireHandoverIdempotency(
+    saleId: string,
+    key: string,
+    requestHash: string,
+  ): Promise<
+    | { kind: 'acquired'; token: string }
+    | { kind: 'replay'; payload: unknown }
+    | { kind: 'conflict' }
+    | { kind: 'in_flight' }
+  >;
+
+  markHandoverIdempotencySucceeded(
+    token: string,
+    saleId: string,
+    payload: unknown,
+  ): Promise<void>;
+
+  /**
+   * pos-orders-shipping / T3 — conditional STORE_PICKUP handover flip:
+   * `{ id, tenant, CONFIRMED, STORE_PICKUP, PENDING }` → `DELIVERED`.
+   * Returns false when no row matched (the caller re-checked under lock).
+   */
+  markPickupHandedOver(saleId: string): Promise<boolean>;
 
   /**
    * customer-collection / T2 — `customer_collection` slot (`saleId` stays
@@ -528,6 +571,11 @@ export interface ISaleRepository {
       paymentMethods: string[];
       /** Snapshot plus source status; null when the sale has no snapshot. */
       shippingAddress: SaleShippingAddressView | null;
+      /**
+       * pos-orders-shipping / T3 — order facts (null for a counter sale);
+       * the service adds the caller's `actions`. Absent on older mocks.
+       */
+      order?: OrderListFacts | null;
       /** pay-in-store-pickup / T1 — null without a payment intent. Absent on older repository mocks. */
       hold?: StaffSaleHoldView | null;
       /**
@@ -667,6 +715,11 @@ export interface ISaleRepository {
     shippingAddress?: SaleShippingAddressView | null;
     /** pay-in-store-pickup / T1 — null without a payment intent. Absent on older repository mocks. */
     hold?: StaffSaleHoldView | null;
+    /**
+     * pos-orders-shipping / T3 — selection + adjustments of a POS order; null
+     * for a counter/bot sale. Absent on older repository mocks.
+     */
+    order?: OrderDetailFacts | null;
     items: Array<{
       productName: string;
       variantName: string | null;

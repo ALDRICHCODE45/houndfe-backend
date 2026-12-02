@@ -2,7 +2,7 @@
 
 Contract: `docs/proposals/pos-orders-shipping-contract.md` v1 (§1, §2, §10.5, §10.6, §10.8, §11.1, §11.3, §11.6). Previous slice: [34-pos-orders-slice1-providers.md](34-pos-orders-slice1-providers.md). Everything is additive: `PUT/DELETE /sales/drafts/:id/shipping-address` and the bot routes keep their exact behaviour; `POST /sales/drafts/:id/charge` is unchanged for drafts without a delivery method (below).
 
-**Not yet (slice 3): charging an order.** The selection writes the shipping charge on the draft, but the charge does not include it yet. Until slice 3, `POST /sales/drafts/:id/charge` on a draft with a `deliveryMethod` (CARRIER, OWN_ROUTE or STORE_PICKUP) answers **`422 ORDER_CHARGE_NOT_AVAILABLE`** `{ details: { deliveryMethod } }` and writes nothing (no folio, stock, payment or cash movement; the idempotency key is not marked succeeded). This code is **temporary**: slice 3 replaces it with the real order charge. To charge such a draft as a plain counter sale today, `DELETE /sales/:id/fulfillment` first. Drafts without a delivery method and the legacy `delivery: true` flag charge exactly as before. The `totalCents` in these responses is for display (`merchandiseTotalCents + shippingChargeCents`).
+**Superseded by slice 3 ([36-pos-orders-slice3-charge.md](36-pos-orders-slice3-charge.md)): `422 ORDER_CHARGE_NOT_AVAILABLE` is gone.** `POST /sales/drafts/:id/charge` on a draft with a `deliveryMethod` now charges the order (`totalCents = merchandiseTotalCents + shippingChargeCents`, selection/quote checks, partial payment allowed). Drafts without a delivery method and the legacy `delivery: true` flag charge exactly as before. Also from slice 3: `PUT /sales/:id/fulfillment` is a no-op when nothing changes (same method, resolved address and `pickupBy`: the selection and adjustment are kept), and draft reads carry `merchandiseTotalCents`, `shippingChargeCents`, `totalCents` (merchandise + shipping) and the `order` block.
 
 All routes work on a **draft** of the caller's tenant (`404 SALE_NOT_FOUND` for another tenant, and for an `:id` that is not a UUID).
 
@@ -42,7 +42,7 @@ Store pickup: step 2 with `STORE_PICKUP` (no address, optional `pickupBy`), no q
 
 - Zones (owner Q1): FREE and SURCHARGE → `CARRIER`, `OWN_ROUTE`, `STORE_PICKUP`; CARRIER_ONLY, DENIED and no/inactive zone (`PENDING`) → `CARRIER`, `STORE_PICKUP`.
 - `STORE_PICKUP`: `fulfillmentMode: "PICKUP"`, `destination: null`, `zoneStatus: null`; the draft address is left untouched (not used).
-- Every call clears the previous selection and charge (re-quote after changing the method).
+- Every call that changes something clears the previous selection and charge (re-quote after changing the method). Since slice 3, re-sending the same method, resolved address and `pickupBy` is a no-op that keeps them (handoff 36 §6).
 - The chosen address is copied to the draft the same way as `PUT /sales/drafts/:id/shipping-address`, and when it sets or changes the draft address it records the same `sale.shipping-address.set` timeline event.
 
 `DELETE /sales/:id/fulfillment` (`update:Sale`) → `204`: back to a counter sale (method, selection and charge cleared; the address stays).
@@ -194,7 +194,7 @@ Body: `{ statusCode, error, code, message, details? }` (`error` = `code`). Malfo
 | 〃 | 422 | `ADJUSTMENT_REASON_REQUIRED` | `{ minLength: 3, maxLength: 200 }` |
 | 〃 | 422 | `SHIPPING_SELECTION_REQUIRED` | — |
 
-| `POST /sales/drafts/:id/charge` | 422 | `ORDER_CHARGE_NOT_AVAILABLE` | `{ deliveryMethod }` — **temporary until slice 3**; the draft has a delivery method |
+| ~~`POST /sales/drafts/:id/charge`~~ | ~~422~~ | ~~`ORDER_CHARGE_NOT_AVAILABLE`~~ | **Removed in slice 3** (see handoff 36): order drafts are charged as orders |
 
 Three different `403`s: the permission guard (`error: "INSUFFICIENT_PERMISSIONS"`, no `code`), `SALE_UPDATE_FORBIDDEN` (draft owner rule) and `FORBIDDEN` (package override). Tell them apart by `code` / `error`.
 

@@ -17,6 +17,7 @@ import type { Prisma } from '@prisma/client';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { shippingAddressColumns } from '../infrastructure/shipping-address-snapshot.mapper';
 import type { ShippingAddressSnapshot } from '../domain/shipping-address-snapshot';
+import { loadOrderDetailFacts, type OrderDetailFacts } from './pos-order-read';
 
 export type OrderDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
 
@@ -129,6 +130,8 @@ export interface PosOrderStore {
   findQuote(saleId: string, tokenHash: string): Promise<StoredPosQuote | null>;
   /** The POS quote of this sale by row id (the current selection). */
   findQuoteById(saleId: string, id: string): Promise<StoredPosQuote | null>;
+  /** T3 — selection / adjustments / contact of an order row (reads). */
+  findOrderFacts(row: OrderRow): Promise<OrderDetailFacts>;
   /**
    * Runs `work` in one transaction with the sale row locked and re-read;
    * `row` is null when the sale is gone.
@@ -250,6 +253,16 @@ export class PrismaPosOrderStore implements PosOrderStore {
 
   findQuoteById(saleId: string, id: string): Promise<StoredPosQuote | null> {
     return this.quoteWhere({ id, saleId });
+  }
+
+  findOrderFacts(row: OrderRow): Promise<OrderDetailFacts> {
+    if (row.deliveryMethod === null) {
+      throw new Error('findOrderFacts() is only for order rows');
+    }
+    return loadOrderDetailFacts(this.tenantPrisma, this.tenantId(), {
+      ...row,
+      deliveryMethod: row.deliveryMethod,
+    });
   }
 
   private quoteWhere(

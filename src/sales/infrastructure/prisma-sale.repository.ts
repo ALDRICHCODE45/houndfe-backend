@@ -48,6 +48,14 @@ import type {
   SalesListExtendedFilter,
 } from '../dto/sales-list-filter.types';
 import { toStaffSaleHoldView } from '../domain/sale-hold';
+import {
+  loadOrderDetailFacts,
+  toOrderDetailView,
+  toOrderListFacts,
+  type OrderDetailView,
+} from '../orders/pos-order-read';
+
+type SaleDeliveryMethodColumn = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
 
 /**
  * Customer summary joined on every draft response read (single draft and
@@ -246,7 +254,8 @@ type IdempotencyOperation =
   | 'sale_hold_expire'
   | 'bot_sale_register'
   | 'sale_refund_settlement'
-  | 'customer_collection';
+  | 'customer_collection'
+  | 'sale_handover';
 
 /** Externally consumed acquire outcome shared by every public acquire method. */
 type IdempotencyAcquireOutcome =
@@ -955,6 +964,64 @@ export class PrismaSaleRepository implements ISaleRepository {
       // duplication.
       ...sale.previewTotals(),
       ...toDraftSummaries(saleData),
+      // pos-orders-shipping / T3 — order totals + block (after the preview
+      // totals: `totalCents` includes the order's shipping charge).
+      ...(await this.draftOrderFields(saleData, sale)),
+    };
+  }
+
+  /**
+   * pos-orders-shipping / T3 — draft reads: `merchandiseTotalCents`
+   * (the preview total), the order's `shippingChargeCents` and `totalCents =
+   * merchandise + shipping` (what the charge collects; equal to the preview
+   * total for a counter draft, whose shipping is 0), plus the `order` block
+   * (null without a delivery method) so the POS restores order mode.
+   */
+  private async draftOrderFields(
+    row: {
+      id: string;
+      customerId: string | null;
+      shippingAddressId: string | null;
+      deliveryMethod: SaleDeliveryMethodColumn | null;
+      pickupBy: Date | null;
+      shippingQuoteRecordId: string | null;
+      selectedShippingOptionId: string | null;
+      shippingChargeCents: number;
+      shippingChargeComputedCents: number | null;
+      shippingInsuranceChargedToCustomer: boolean | null;
+      deliveryStatus: string;
+    },
+    sale: Sale,
+  ): Promise<{
+    merchandiseTotalCents: number;
+    shippingChargeCents: number;
+    totalCents: number;
+    order: OrderDetailView | null;
+  }> {
+    const merchandiseTotalCents = sale.previewTotals().totalCents;
+    const shippingChargeCents = row.shippingChargeCents ?? 0;
+    return {
+      merchandiseTotalCents,
+      shippingChargeCents,
+      totalCents: merchandiseTotalCents + shippingChargeCents,
+      order: row.deliveryMethod
+        ? toOrderDetailView(
+            await loadOrderDetailFacts(
+              this.tenantPrisma,
+              this.requireTenantId(),
+              {
+                ...row,
+                deliveryMethod: row.deliveryMethod,
+              },
+            ),
+            {
+              status: 'DRAFT',
+              deliveryStatus: row.deliveryStatus,
+              openDebtCents: 0,
+            },
+            null,
+          )
+        : null,
     };
   }
 
@@ -971,15 +1038,22 @@ export class PrismaSaleRepository implements ISaleRepository {
   async findDraftResponsesByUserId(
     userId: string,
   ): Promise<DraftSaleResponse[]> {
-    return (await this.loadDraftsByUserId(userId)).map(
-      ({ sale, summaries }) => ({ ...sale.toResponse(), ...summaries }),
+    const drafts = await this.loadDraftsByUserId(userId);
+    return Promise.all(
+      drafts.map(async ({ sale, summaries, row }) => ({
+        ...sale.toResponse(),
+        ...summaries,
+        ...(await this.draftOrderFields(row, sale)),
+      })),
     );
   }
 
-  private async loadDraftsByUserId(
-    userId: string,
-  ): Promise<
-    Array<{ sale: Sale; summaries: ReturnType<typeof toDraftSummaries> }>
+  private async loadDraftsByUserId(userId: string): Promise<
+    Array<{
+      sale: Sale;
+      summaries: ReturnType<typeof toDraftSummaries>;
+      row: Parameters<PrismaSaleRepository['draftOrderFields']>[0];
+    }>
   > {
     const prisma = this.tenantPrisma.getClient();
     // See findById above for why we pass `where: { tenantId }` on the
@@ -1011,6 +1085,7 @@ export class PrismaSaleRepository implements ISaleRepository {
 
     return sales.map((saleData) => ({
       summaries: toDraftSummaries(saleData),
+      row: saleData,
       sale: Sale.fromPersistence({
         id: (saleData as any).id,
         userId: (saleData as any).userId,
@@ -1991,6 +2066,37 @@ export class PrismaSaleRepository implements ISaleRepository {
       });
     }
 
+    // pos-orders-shipping / T3 (§10.3) — order filters.
+    if (input.deliveryMethod?.length) {
+      const requested: string[] = input.deliveryMethod;
+      const methods = (
+        ['CARRIER', 'OWN_ROUTE', 'STORE_PICKUP'] as const
+      ).filter((method) => requested.includes(method));
+      andClauses.push(
+        requested.includes('ANY')
+          ? { deliveryMethod: { not: null } }
+          : { deliveryMethod: { in: [...methods] } },
+      );
+    }
+
+    if (input.pickupOverdueBefore) {
+      // STORE_PICKUP still PENDING whose `pickupBy` day is before the local
+      // today (service cut-off: 00:00Z of today's date in the business
+      // timezone; `pickupBy` is a DATE column).
+      andClauses.push({
+        status: 'CONFIRMED',
+        deliveryMethod: 'STORE_PICKUP',
+        deliveryStatus: 'PENDING',
+        pickupBy: { lt: input.pickupOverdueBefore },
+      });
+    }
+
+    if (input.shipmentStatus?.length) {
+      // Slice 3: no shipment exists yet, so `NONE` (the only accepted value)
+      // is every CARRIER order. Slice 4 (T4) adds the shipment states.
+      andClauses.push({ deliveryMethod: 'CARRIER' });
+    }
+
     if (input.petId) {
       // customer-pets / T3 — at least one line for the pet (EXISTS, so a sale
       // with two lines for it is one row and the count/aggregate stay exact).
@@ -2087,6 +2193,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       hold: toStaffSaleHoldView(row),
       itemsPreview: previews.get(row.id)?.items ?? [],
       itemsCount: previews.get(row.id)?.count ?? 0,
+      // pos-orders-shipping / T3 (§10.3) — null for a counter/bot sale.
+      order: toOrderListFacts(row),
     }));
   }
 
@@ -2597,6 +2705,13 @@ export class PrismaSaleRepository implements ISaleRepository {
       // pay-in-store-pickup / T1 — null unless the bot declared IN_STORE.
       // T6 (S10) — kept on a CANCELED sale, plus `expiredAt`.
       hold: toStaffSaleHoldView(sale),
+      // pos-orders-shipping / T3 (§10.4) — null for a counter/bot sale.
+      order: sale.deliveryMethod
+        ? await loadOrderDetailFacts(this.tenantPrisma, tenantId, {
+            ...sale,
+            deliveryMethod: sale.deliveryMethod,
+          })
+        : null,
       items: sale.items.map((item) => {
         // Column-derived BXGY discriminator (design.md Decision 6). Same
         // predicate the domain SaleItem.isBuyXGetYReward() reads — we
@@ -2782,6 +2897,37 @@ export class PrismaSaleRepository implements ISaleRepository {
     payload: unknown,
   ): Promise<void> {
     return this.markIdempotencySucceeded(token, saleId, payload);
+  }
+
+  /** pos-orders-shipping / T3 — `sale_handover` slot (in the handover tx). */
+  async acquireHandoverIdempotency(
+    saleId: string,
+    key: string,
+    requestHash: string,
+  ) {
+    return this.acquireIdempotency('sale_handover', saleId, key, requestHash);
+  }
+
+  async markHandoverIdempotencySucceeded(
+    token: string,
+    saleId: string,
+    payload: unknown,
+  ): Promise<void> {
+    return this.markIdempotencySucceeded(token, saleId, payload);
+  }
+
+  async markPickupHandedOver(saleId: string): Promise<boolean> {
+    const written = await this.tenantPrisma.getClient().sale.updateMany({
+      where: {
+        id: saleId,
+        tenantId: this.requireTenantId(),
+        status: 'CONFIRMED',
+        deliveryMethod: 'STORE_PICKUP',
+        deliveryStatus: 'PENDING',
+      },
+      data: { deliveryStatus: 'DELIVERED' },
+    });
+    return written.count === 1;
   }
 
   /**

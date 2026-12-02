@@ -86,7 +86,26 @@ describe('SalesQueryController', () => {
 
     expect(result).toEqual(response);
     expect(query.resolveLegacyAlias).toHaveBeenCalled();
-    expect(service.listSales).toHaveBeenCalledWith(query);
+    expect(service.listSales).toHaveBeenCalledWith(query, null);
+  });
+
+  // pos-orders-shipping / T3 — the caller's ability drives `order.actions`.
+  it('forwards the request ability to the list and the detail', async () => {
+    const ability = { can: jest.fn(() => true) };
+    service.listSales.mockResolvedValue({ data: [] });
+    service.getSaleDetail.mockResolvedValue({ id: 'x' });
+    const query = { resolveLegacyAlias: jest.fn() };
+
+    await controller.list(query as any, { ability });
+    await controller.detail('b5e2b8fd-bdfd-471f-b687-ec340d578885', {
+      ability,
+    });
+
+    expect(service.listSales).toHaveBeenCalledWith(query, ability);
+    expect(service.getSaleDetail).toHaveBeenCalledWith(
+      'b5e2b8fd-bdfd-471f-b687-ec340d578885',
+      ability,
+    );
   });
 
   it('delegates GET /sales/:id to service', async () => {
@@ -97,7 +116,7 @@ describe('SalesQueryController', () => {
     const result = await controller.detail(id);
 
     expect(result).toEqual(response);
-    expect(service.getSaleDetail).toHaveBeenCalledWith(id);
+    expect(service.getSaleDetail).toHaveBeenCalledWith(id, null);
   });
 
   it('delegates 404 errors from service without masking', async () => {

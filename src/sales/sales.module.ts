@@ -68,6 +68,13 @@ import { PromotionsModule } from '../promotions/promotions.module';
 // Symbol-port seam; sales never depends on the catalog repository
 // port directly.
 import { AdminPaymentMethodModule } from '../admin/payment-methods/admin-payment-method.module';
+// pos-orders-shipping / T3 — the order charge re-checks the POS quote's box
+// (packaging + standard boxes).
+import { ShippingPackagingModule } from '../shipping/packaging/shipping-packaging.module';
+import {
+  POS_ORDER_CHARGE_GUARD,
+  PrismaOrderChargeGuard,
+} from './orders/pos-order-charge.guard';
 
 @Module({
   imports: [
@@ -82,6 +89,7 @@ import { AdminPaymentMethodModule } from '../admin/payment-methods/admin-payment
     CashRegisterModule,
     ChatbotRequestWrapperModule,
     TenantModule,
+    ShippingPackagingModule,
   ],
   controllers: [
     SalesController,
@@ -152,6 +160,8 @@ import { AdminPaymentMethodModule } from '../admin/payment-methods/admin-payment
       useClass: PrismaReceiptReviewRepository,
     },
     SaleEventListener,
+    // pos-orders-shipping / T3 — order checks of POST /sales/drafts/:id/charge.
+    { provide: POS_ORDER_CHARGE_GUARD, useClass: PrismaOrderChargeGuard },
   ],
   exports: [
     SalesService,

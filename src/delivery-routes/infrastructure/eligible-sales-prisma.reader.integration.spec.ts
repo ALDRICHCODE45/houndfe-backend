@@ -81,7 +81,10 @@ describeIfDb(
     });
 
     /** Seed a customer address in `addressTenantId` and a baseline-tenant sale snapshotting it. */
-    async function seedSale(addressTenantId: string = tenantId) {
+    async function seedSale(
+      addressTenantId: string = tenantId,
+      deliveryMethod: 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP' | null = null,
+    ) {
       const customerId = randomUUID();
       await prisma.customer.create({
         data: { id: customerId, firstName: 'María', tenantId: addressTenantId },
@@ -129,9 +132,19 @@ describeIfDb(
           channel: 'ONLINE',
           deliveryStatus: 'PENDING',
           folio: `F-${randomUUID().slice(0, 8)}`,
+          ...(deliveryMethod
+            ? {
+                channel: 'POS' as const,
+                deliveryMethod,
+                fulfillmentMode:
+                  deliveryMethod === 'STORE_PICKUP'
+                    ? ('PICKUP' as const)
+                    : ('DELIVERY' as const),
+              }
+            : {}),
         },
       });
-      return { addressId };
+      return { addressId, saleId };
     }
 
     async function readAddress() {
@@ -208,6 +221,27 @@ describeIfDb(
         changedFields: [],
       });
       expect(JSON.stringify(address)).not.toContain('Foreign Ave');
+    });
+    // pos-orders-shipping / T3 (contract §5.1) — own routes never take a
+    // CARRIER order (the carrier delivers it) nor a STORE_PICKUP order (the
+    // customer collects it); OWN_ROUTE orders and legacy sales stay.
+    it('excludes CARRIER and STORE_PICKUP orders; keeps OWN_ROUTE orders and legacy (null) sales', async () => {
+      const legacy = await seedSale(tenantId, null);
+      const ownRoute = await seedSale(tenantId, 'OWN_ROUTE');
+      await seedSale(tenantId, 'CARRIER');
+      await seedSale(tenantId, 'STORE_PICKUP');
+
+      const page = await reader.findEligibleSales({
+        tenantId,
+        page: 1,
+        limit: 20,
+        saleScope: null,
+      });
+
+      expect(page.rows.map((row) => row.id).sort()).toEqual(
+        [legacy.saleId, ownRoute.saleId].sort(),
+      );
+      expect(page.total).toBe(2);
     });
   },
 );

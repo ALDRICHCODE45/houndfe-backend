@@ -19,9 +19,12 @@
  *     package; selection and adjustment re-verify it (`409
  *     SHIPPING_QUOTE_STALE {changed}`, `409 SHIPPING_QUOTE_EXPIRED`).
  *   - A new quote or selection resets a manual adjustment and logs it.
- *   - The sale `totalCents` is NOT changed here: the charge integration of
- *     orders is T3. Responses show `totalCents = merchandise + shipping` for
- *     display only.
+ *   - The sale `totalCents` is NOT changed here; the order charge (T3,
+ *     `PrismaOrderChargeGuard` + `SalesService.chargeDraft`) charges
+ *     `merchandise + shipping`, the same total these responses and the draft
+ *     reads show.
+ *   - T3: re-sending the same fulfillment (same method, resolved address and
+ *     pickupBy) is a no-op that keeps the selection, quote and adjustment.
  */
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -45,9 +48,7 @@ import {
 import {
   buildPosOptions,
   computeSelectionCharge,
-  findQuoteStaleness,
   ownRouteCharge,
-  posCreditLines,
   resolveZoneMethods,
   type InsuranceSelection,
   type PickupInfo,
@@ -88,6 +89,12 @@ import {
   SALE_REPOSITORY,
   type ISaleRepository,
 } from '../domain/sale.repository';
+import { orderShippingView, type OrderShippingView } from './pos-order-read';
+import {
+  assertQuoteFresh,
+  assertQuoteNotExpired,
+  orderCreditLines,
+} from './pos-quote-freshness';
 import {
   POS_ORDER_STORE,
   type AddressRow,
@@ -288,10 +295,24 @@ export class PosOrderShippingService {
         ? new Date(`${input.pickupBy}T00:00:00.000Z`)
         : null;
 
-    const previousAddressId = await this.store.withLockedDraft(
+    const { previousAddressId, unchanged } = await this.store.withLockedDraft(
       saleId,
       async (locked, tx) => {
         const row = requireEditableDraft(locked, actor);
+        // pos-orders-shipping / T3 — re-sending the same fulfillment (same
+        // method, same resolved address, same pickupBy) is a no-op: the
+        // selection, its quote and any adjustment survive (no reset row).
+        if (
+          row.deliveryMethod === input.method &&
+          (address
+            ? row.shippingAddressId === address.id
+            : isoDate(row.pickupBy) === isoDate(pickupBy))
+        ) {
+          return {
+            previousAddressId: row.shippingAddressId,
+            unchanged: true,
+          };
+        }
         await this.logResetIfAdjusted(
           tx,
           row,
@@ -310,7 +331,7 @@ export class PosOrderShippingService {
             : {}),
           ...CLEARED_SELECTION,
         });
-        return row.shippingAddressId;
+        return { previousAddressId: row.shippingAddressId, unchanged: false };
       },
     );
     if (address && address.id !== previousAddressId) {
@@ -326,7 +347,11 @@ export class PosOrderShippingService {
       );
     }
     const after = (await this.store.findSale(saleId))!;
-    return this.fulfillmentView(after, zoneStatus, methods);
+    const shipping =
+      unchanged && after.shippingQuoteRecordId
+        ? orderShippingView(await this.store.findOrderFacts(after))
+        : null;
+    return this.fulfillmentView(after, zoneStatus, methods, shipping);
   }
 
   // ── DELETE /sales/:id/fulfillment ─────────────────────────────────────
@@ -807,17 +832,7 @@ export class PosOrderShippingService {
 
   /** POS draft prices (net of line and order discounts) → credit lines. */
   private creditLines(sale: Sale): PosCreditLine[] {
-    return posCreditLines(
-      sale.items.map((item) => ({
-        productId: item.productId,
-        variantId: item.variantId,
-        quantity: item.quantity,
-        netCents:
-          item.subtotalCents -
-          (item.isBuyXGetYReward() ? (item.discountAmountCents ?? 0) : 0),
-      })),
-      sale.appliedOrderPromotion?.discountAmountCents ?? 0,
-    );
+    return orderCreditLines(sale);
   }
 
   private async boxPackage(sale: Sale): Promise<ResolvedPackage> {
@@ -896,59 +911,20 @@ export class PosOrderShippingService {
         'Shipping quote not found',
       );
     }
-    if (this.clock().getTime() >= quote.expiresAt.getTime()) {
-      throw err(
-        HttpStatus.CONFLICT,
-        'SHIPPING_QUOTE_EXPIRED',
-        'The shipping quote expired; quote again',
-        {
-          expiredAt: quote.expiresAt.toISOString(),
+    assertQuoteNotExpired(quote, this.clock());
+    await assertQuoteFresh(
+      quote,
+      {
+        lines: this.creditLines(sale),
+        destination: {
+          zipCode: row.destination.zipCode?.trim() ?? '',
+          state: row.destination.state,
+          municipality: row.destination.municipality,
+          neighborhood: row.destination.neighborhood,
         },
-      );
-    }
-    const stored = {
-      lines: readJson<PosCreditLine[]>(quote.lines),
-      destination: readJson<QuoteDestination>(quote.destination),
-      declaredValueCents: quote.declaredValueCents,
-      package: readJson<StoredPackage>(quote.package),
-    };
-    const current = {
-      lines: this.creditLines(sale),
-      destination: {
-        zipCode: row.destination.zipCode?.trim() ?? '',
-        state: row.destination.state,
-        municipality: row.destination.municipality,
-        neighborhood: row.destination.neighborhood,
       },
-    };
-    const changed = findQuoteStaleness(stored, current);
-    // The box follows the lines: re-checked only when the lines did not
-    // change (a new box catalog or packaging data). An override is fixed.
-    if (!changed.includes('LINES') && stored.package.source === 'BOX') {
-      let currentPackage: PosQuotePackage | null = null;
-      try {
-        currentPackage = await this.boxPackage(sale);
-      } catch {
-        currentPackage = null;
-      }
-      const packageChanged =
-        currentPackage === null ||
-        findQuoteStaleness(stored, {
-          ...current,
-          package: currentPackage,
-        }).includes('PACKAGE');
-      if (packageChanged) changed.push('PACKAGE');
-    }
-    if (changed.length > 0) {
-      throw err(
-        HttpStatus.CONFLICT,
-        'SHIPPING_QUOTE_STALE',
-        'The draft changed since the quote; quote again',
-        {
-          changed,
-        },
-      );
-    }
+      () => this.boxPackage(sale).catch(() => null),
+    );
     return quote;
   }
 
@@ -979,6 +955,7 @@ export class PosOrderShippingService {
     row: OrderRow,
     zoneStatus: PosZoneStatus | null,
     methods: PosDeliveryMethod[] | null,
+    shipping: OrderShippingView | null = null,
   ) {
     const hasAddress = row.deliveryMethod !== 'STORE_PICKUP';
     return {
@@ -990,7 +967,9 @@ export class PosOrderShippingService {
       destination: hasAddress ? row.destination : null,
       zoneStatus,
       allowedMethods: methods ?? ['CARRIER', 'OWN_ROUTE', 'STORE_PICKUP'],
-      shipping: null,
+      // T3 — the kept selection on an unchanged (no-op) call; else null (a
+      // real change clears it).
+      shipping,
     };
   }
 

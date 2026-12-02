@@ -3,6 +3,7 @@ import type { SaleCancelReason } from '../domain/sale.entity';
 import type { SaleRefundMethod } from '../domain/sale.repository';
 import type { SaleShippingAddressDto } from './sale-shipping-address.dto';
 import type { StaffSaleHoldView } from '../domain/sale-hold';
+import type { OrderDetailView } from '../orders/pos-order-read';
 
 export type SaleTimelineEventType =
   | 'SALE_REGISTERED'
@@ -173,6 +174,12 @@ export interface SaleDetailResponseDto {
    * present on GET /sales/:id (optional only so older fixtures type-check).
    */
   hold?: StaffSaleHoldView | null;
+  /**
+   * pos-orders-shipping / T3 (contract §10.4) — the «pedido» block; null for
+   * a counter/bot sale. Always present on GET /sales/:id (optional only so
+   * older fixtures type-check).
+   */
+  order?: OrderDetailView | null;
   items: SaleDetailItemDto[];
   payments: SaleDetailPaymentDto[];
   timeline: SaleDetailTimelineEventDto[];

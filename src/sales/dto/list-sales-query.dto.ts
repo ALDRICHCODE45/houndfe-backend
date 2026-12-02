@@ -51,6 +51,24 @@ export enum ListSalesDeliveryStatus {
   NOT_APPLICABLE = 'NOT_APPLICABLE',
 }
 
+/** pos-orders-shipping / T3 (§10.3) — `ANY` = every order. */
+export enum ListSalesDeliveryMethod {
+  CARRIER = 'CARRIER',
+  OWN_ROUTE = 'OWN_ROUTE',
+  STORE_PICKUP = 'STORE_PICKUP',
+  ANY = 'ANY',
+}
+
+/**
+ * pos-orders-shipping / T3 (§10.3) — slice 3 accepts only `NONE` (a CARRIER
+ * order without an active shipment; no shipment exists before slice 4). The
+ * other contract values (`PURCHASING`, `PURCHASE_UNKNOWN`, `ACTIVE`,
+ * `DELIVERED`, `CANCELLED`) arrive with T4.
+ */
+export enum ListSalesShipmentStatus {
+  NONE = 'NONE',
+}
+
 /**
  * Payment method values valid for the GET /sales paymentMethod filter.
  *
@@ -123,6 +141,26 @@ export class ListSalesQueryDto {
   @IsOptional()
   @CsvEnum(ListSalesPaymentMethod, { max: 50, field: 'paymentMethod' })
   paymentMethod?: MultiValue<ListSalesPaymentMethod>;
+
+  /** pos-orders-shipping / T3 (§10.3) — repeatable / CSV; `ANY` = orders. */
+  @IsOptional()
+  @CsvEnum(ListSalesDeliveryMethod, { max: 10, field: 'deliveryMethod' })
+  deliveryMethod?: MultiValue<ListSalesDeliveryMethod>;
+
+  /** pos-orders-shipping / T3 (§10.3) — only `NONE` until slice 4. */
+  @IsOptional()
+  @CsvEnum(ListSalesShipmentStatus, { max: 10, field: 'shipmentStatus' })
+  shipmentStatus?: MultiValue<ListSalesShipmentStatus>;
+
+  /**
+   * pos-orders-shipping / T3 (§10.3, owner Q2) — `true`: STORE_PICKUP orders
+   * still PENDING whose `pickupBy` day is before today's local date in the
+   * business timezone. A page filter, like `overdue`.
+   */
+  @IsOptional()
+  @Transform(({ value }) => toBoolean(value))
+  @IsBoolean()
+  pickupOverdue: boolean = false;
 
   @IsOptional()
   @CsvString({ max: 200, field: 'folio' })

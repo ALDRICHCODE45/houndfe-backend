@@ -477,7 +477,10 @@ describe('PosOrderShippingService', () => {
 
     it('clears the previous selection and logs a reset of an adjusted charge', async () => {
       const { service, store } = setup();
+      // A real change (OWN_ROUTE → CARRIER); the same method and address is
+      // a no-op (T3, covered below).
       Object.assign(store.row!, {
+        deliveryMethod: 'OWN_ROUTE',
         shippingQuoteRecordId: 'q',
         selectedShippingOptionId: 'opt_1',
         shippingChargeComputedCents: 3000,
@@ -497,6 +500,48 @@ describe('PosOrderShippingService', () => {
           newCents: 0,
         }),
       ]);
+    });
+
+    // pos-orders-shipping / T3 — idempotent when nothing changes.
+    it('same method + same resolved address → no write, selection kept, shipping returned', async () => {
+      const { service, store } = setup();
+      Object.assign(store.row!, {
+        shippingQuoteRecordId: 'q',
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeComputedCents: 3000,
+        shippingChargeCents: 1000,
+      });
+      const before = { ...store.row! };
+      Object.assign(store, {
+        findOrderFacts: jest.fn().mockResolvedValue({
+          deliveryMethod: 'CARRIER',
+          quote: {
+            id: 'q',
+            expiresAt: new Date('2026-12-01T19:30:00.000Z'),
+            options: [{ optionId: 'opt_1', provider: 'ENVIOS_PERROS' }],
+            ownRoute: null,
+          },
+          selectedShippingOptionId: 'opt_1',
+          shippingChargeCents: 1000,
+          shippingChargeComputedCents: 3000,
+          shippingInsuranceChargedToCustomer: null,
+          adjustments: [],
+        }),
+      });
+
+      const view = await service.setFulfillment(SALE_ID, CASHIER, {
+        method: 'CARRIER',
+      });
+
+      expect(store.row).toEqual(before);
+      expect(store.adjustments).toEqual([]);
+      expect(view.shipping).toMatchObject({
+        quoteId: 'q',
+        selectedOptionId: 'opt_1',
+        provider: 'ENVIOS_PERROS',
+        chargeCents: 1000,
+        computedChargeCents: 3000,
+      });
     });
 
     it('DELETE clears method, selection and charge', async () => {

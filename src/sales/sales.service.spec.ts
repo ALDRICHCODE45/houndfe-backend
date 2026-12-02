@@ -3066,46 +3066,182 @@ describe('SalesService', () => {
       ).rejects.toThrow('SALE_ALREADY_CONFIRMED');
     });
 
-    // pos-orders-shipping / T2 fix D1 — order drafts wait for slice 3 (T3).
-    it('rejects an order draft (deliveryMethod set) with 422 ORDER_CHARGE_NOT_AVAILABLE before any save', async () => {
-      const sale = Sale.fromPersistence({
-        id: 'sale-charge-order',
-        userId: 'user-1',
-        status: 'DRAFT',
-        deliveryMethod: 'CARRIER',
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        items: [
-          {
-            id: 'item-1',
-            saleId: 'sale-charge-order',
-            productId: 'prod-1',
-            variantId: null,
-            productName: 'Prod 1',
-            variantName: null,
-            quantity: 2,
-            unitPriceCents: 1000,
-            unitPriceCurrency: 'MXN',
-          },
-        ],
-      });
-      saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+    // pos-orders-shipping / T3 (S4, contract §3.1–§3.3) — order drafts.
+    describe('order drafts (deliveryMethod set)', () => {
+      const buildOrderDraft = (
+        id: string,
+        deliveryMethod: 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP',
+      ) =>
+        Sale.fromPersistence({
+          id,
+          userId: 'user-1',
+          customerId: 'customer-1',
+          status: 'DRAFT',
+          deliveryMethod,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          items: [
+            {
+              id: `${id}-item-1`,
+              saleId: id,
+              productId: 'prod-1',
+              variantId: null,
+              productName: 'Prod 1',
+              variantName: null,
+              quantity: 2,
+              unitPriceCents: 1000,
+              unitPriceCurrency: 'MXN',
+            },
+          ],
+        });
 
-      const error = (await service
-        .chargeDraft(
+      function wireGuard(prepared: Record<string, unknown> | Error) {
+        const guard = {
+          prepare: jest.fn(() =>
+            prepared instanceof Error
+              ? Promise.reject(prepared)
+              : Promise.resolve(prepared),
+          ),
+          assertFresh: jest.fn(() => Promise.resolve()),
+        };
+        Object.assign(service, { orderChargeGuard: guard });
+        return guard;
+      }
+
+      it('CARRIER: total = merchandise + shipping, partial payment, quote-backed, PENDING delivery', async () => {
+        const sale = buildOrderDraft('sale-order-carrier', 'CARRIER');
+        setupHappyPathDraft(sale);
+        const guard = wireGuard({
+          deliveryMethod: 'CARRIER',
+          fulfillmentMode: 'DELIVERY',
+          shippingChargeCents: 500,
+          shippingQuoteRecordId: 'quote-row-1',
+        });
+
+        const result = await service.chargeDraft(
           sale.id,
           'user-1',
-          { method: 'cash', amountCents: 2000 },
-          'idem-order',
-        )
-        .catch((e: unknown) => e)) as HttpException;
+          { method: 'cash', amountCents: 1000 },
+          'idem-order-carrier',
+        );
 
-      expect(error.getStatus()).toBe(422);
-      expect(error.getResponse()).toMatchObject({
-        code: 'ORDER_CHARGE_NOT_AVAILABLE',
-        details: { deliveryMethod: 'CARRIER' },
+        expect(result).toMatchObject({
+          subtotalCents: 2000,
+          totalCents: 2500,
+          paidCents: 1000,
+          debtCents: 1500,
+          paymentStatus: 'PARTIAL',
+          shippingChargeCents: 500,
+          deliveryMethod: 'CARRIER',
+          fulfillmentMode: 'DELIVERY',
+          deliveryStatus: 'PENDING',
+        });
+        expect(guard.prepare).toHaveBeenCalledTimes(1);
+        expect(guard.assertFresh).toHaveBeenCalledTimes(1);
+        expect(saleRepo.persistChargeConfirmation).toHaveBeenCalledWith(
+          expect.objectContaining({
+            subtotalCents: 2000,
+            totalCents: 2500,
+            paidCents: 1000,
+            debtCents: 1500,
+            paymentStatus: 'PARTIAL',
+            shippingChargeCents: 500,
+            shippingQuoteRecordId: 'quote-row-1',
+            fulfillmentMode: 'DELIVERY',
+            deliveryStatus: 'PENDING',
+          }),
+        );
       });
-      expect(saleRepo.persistChargeConfirmation.mock.calls).toEqual([]);
+
+      it('STORE_PICKUP: no shipping, PICKUP + PENDING, credit allowed', async () => {
+        const sale = buildOrderDraft('sale-order-pickup', 'STORE_PICKUP');
+        setupHappyPathDraft(sale);
+        wireGuard({
+          deliveryMethod: 'STORE_PICKUP',
+          fulfillmentMode: 'PICKUP',
+          shippingChargeCents: 0,
+          shippingQuoteRecordId: null,
+        });
+
+        const result = await service.chargeDraft(
+          sale.id,
+          'user-1',
+          { method: 'credit', amountCents: 0 } as never,
+          'idem-order-pickup',
+        );
+
+        expect(result).toMatchObject({
+          totalCents: 2000,
+          paidCents: 0,
+          debtCents: 2000,
+          paymentStatus: 'CREDIT',
+          shippingChargeCents: 0,
+          fulfillmentMode: 'PICKUP',
+          deliveryStatus: 'PENDING',
+        });
+        const persisted = saleRepo.persistChargeConfirmation.mock
+          .calls[0][0] as Record<string, unknown>;
+        expect(persisted).toMatchObject({
+          shippingChargeCents: 0,
+          fulfillmentMode: 'PICKUP',
+          deliveryStatus: 'PENDING',
+        });
+        expect(persisted).not.toHaveProperty('shippingQuoteRecordId');
+      });
+
+      it('delivery:true on an order draft → 422 DELIVERY_FLAG_CONFLICT before the guard or any write', async () => {
+        const sale = buildOrderDraft('sale-order-flag', 'OWN_ROUTE');
+        setupHappyPathDraft(sale);
+        const guard = wireGuard({});
+
+        const error = (await service
+          .chargeDraft(
+            sale.id,
+            'user-1',
+            { method: 'cash', amountCents: 2000, delivery: true } as never,
+            'idem-order-flag',
+          )
+          .catch((e: unknown) => e)) as HttpException;
+
+        expect(error.getStatus()).toBe(422);
+        expect(error.getResponse()).toMatchObject({
+          code: 'DELIVERY_FLAG_CONFLICT',
+        });
+        expect(guard.prepare).not.toHaveBeenCalled();
+        expect(saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+      });
+
+      it('a guard rejection (e.g. SHIPPING_SELECTION_REQUIRED) propagates before any write', async () => {
+        const sale = buildOrderDraft('sale-order-nosel', 'CARRIER');
+        setupHappyPathDraft(sale);
+        wireGuard(new Error('SHIPPING_SELECTION_REQUIRED'));
+
+        await expect(
+          service.chargeDraft(
+            sale.id,
+            'user-1',
+            { method: 'cash', amountCents: 2000 },
+            'idem-order-nosel',
+          ),
+        ).rejects.toThrow('SHIPPING_SELECTION_REQUIRED');
+        expect(saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+        expect(productsService.chargeStock).not.toHaveBeenCalled();
+      });
+
+      it('fails closed when the order charge guard is not wired', async () => {
+        const sale = buildOrderDraft('sale-order-noguard', 'CARRIER');
+        setupHappyPathDraft(sale);
+
+        await expect(
+          service.chargeDraft(
+            sale.id,
+            'user-1',
+            { method: 'cash', amountCents: 2000 },
+            'idem-order-noguard',
+          ),
+        ).rejects.toThrow('ORDER_CHARGE_UNAVAILABLE');
+        expect(saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+      });
     });
 
     it('accepts custom-priced item even when current list price changed', async () => {

@@ -79,6 +79,8 @@ const ROW_KEYS = [
   'hold',
   'itemsPreview',
   'itemsCount',
+  // pos-orders-shipping / T3 (§10.3) — null for a counter/bot sale.
+  'order',
 ].sort();
 
 describeIfDb('Sales history redesign — GET /sales + customer monthly (PostgreSQL)', () => {

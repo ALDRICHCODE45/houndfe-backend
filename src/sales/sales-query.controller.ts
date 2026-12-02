@@ -13,6 +13,7 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UseFilters,
   UseGuards,
 } from '@nestjs/common';
@@ -31,6 +32,12 @@ import { AssignSellerDto } from './dto/assign-seller.dto';
 import { CancelSaleDto } from './dto/cancel-sale.dto';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
+import type { OrderCaller } from './orders/pos-order-read';
+
+/** The permissions guard attaches the caller's CASL ability. */
+interface RequestWithAbility {
+  ability?: OrderCaller;
+}
 
 @Controller('sales')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -41,9 +48,9 @@ export class SalesQueryController {
 
   @Get()
   @RequirePermissions(['read', 'Sale'])
-  list(@Query() query: ListSalesQueryDto) {
+  list(@Query() query: ListSalesQueryDto, @Req() req?: RequestWithAbility) {
     query.resolveLegacyAlias();
-    return this.salesService.listSales(query);
+    return this.salesService.listSales(query, req?.ability ?? null);
   }
 
   /**
@@ -97,8 +104,12 @@ export class SalesQueryController {
 
   @Get(':id')
   @RequirePermissions(['read', 'Sale'])
-  detail(@Param('id', new ParseUUIDPipe()) id: string) {
-    return this.salesService.getSaleDetail(id);
+  detail(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Req() req?: RequestWithAbility,
+  ) {
+    // pos-orders-shipping / T3 — the ability drives `order.actions`.
+    return this.salesService.getSaleDetail(id, req?.ability ?? null);
   }
 
   @Patch(':id/due-date')

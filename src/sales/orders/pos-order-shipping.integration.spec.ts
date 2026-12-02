@@ -645,6 +645,120 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     });
   });
 
+  // pos-orders-shipping / T3 (frontend, owner design B) — re-sending the same
+  // fulfillment is a no-op: the selection, quote and adjustment survive.
+  describe('PUT /sales/:id/fulfillment is idempotent when nothing changes', () => {
+    async function selectedWithAdjustment() {
+      const s = await seed();
+      await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+      const q = await quote(s, s.cashier.auth).expect(201);
+      await select(s, s.cashier.auth, {
+        quoteId: q.body.quoteId,
+        optionId: 'opt_2',
+      }).expect(200);
+      await charge(s, s.manager.auth, {
+        chargeCents: 1000,
+        reason: 'Cliente frecuente',
+      }).expect(200);
+      const before = await db.sale.findUniqueOrThrow({
+        where: { id: s.saleId },
+      });
+      return { s, before };
+    }
+    const audit = (saleId: string) =>
+      db.saleShippingChargeAdjustment.findMany({
+        where: { saleId },
+        orderBy: { createdAt: 'asc' },
+      });
+
+    it('same method + same resolved address (explicit or default) → no write, selection and adjustment kept, current state returned', async () => {
+      const { s, before } = await selectedWithAdjustment();
+      const auditBefore = await audit(s.saleId);
+
+      const implicit = await fulfillment(s, s.cashier.auth, {
+        method: 'CARRIER',
+      }).expect(200);
+      const explicit = await fulfillment(s, s.cashier.auth, {
+        method: 'CARRIER',
+        shippingAddressId: s.addressId,
+      }).expect(200);
+
+      const after = await db.sale.findUniqueOrThrow({
+        where: { id: s.saleId },
+      });
+      expect(after).toMatchObject({
+        deliveryMethod: 'CARRIER',
+        shippingQuoteRecordId: before.shippingQuoteRecordId,
+        selectedShippingOptionId: 'opt_2',
+        shippingChargeCents: 1000,
+        shippingChargeComputedCents: before.shippingChargeComputedCents,
+      });
+      expect(after.updatedAt).toEqual(before.updatedAt);
+      expect(await audit(s.saleId)).toEqual(auditBefore);
+      for (const res of [implicit, explicit]) {
+        expect(res.body).toMatchObject({
+          saleId: s.saleId,
+          deliveryMethod: 'CARRIER',
+          shippingAddressId: s.addressId,
+          shipping: {
+            quoteId: before.shippingQuoteRecordId,
+            selectedOptionId: 'opt_2',
+            chargeCents: 1000,
+            computedChargeCents: before.shippingChargeComputedCents,
+          },
+        });
+      }
+    });
+
+    it('a real change (method, address or pickupBy) keeps the reset: selection cleared + reset audit row', async () => {
+      const { s } = await selectedWithAdjustment();
+      const auditBefore = (await audit(s.saleId)).length;
+
+      const res = await fulfillment(s, s.cashier.auth, {
+        method: 'STORE_PICKUP',
+      }).expect(200);
+
+      expect(res.body.shipping).toBeNull();
+      const after = await db.sale.findUniqueOrThrow({
+        where: { id: s.saleId },
+      });
+      expect(after).toMatchObject({
+        deliveryMethod: 'STORE_PICKUP',
+        shippingQuoteRecordId: null,
+        selectedShippingOptionId: null,
+        shippingChargeCents: 0,
+      });
+      const rows = await audit(s.saleId);
+      expect(rows).toHaveLength(auditBefore + 1);
+      expect(rows[rows.length - 1]).toMatchObject({
+        kind: 'CHARGE',
+        reason: 'Reset: fulfillment changed',
+      });
+
+      // STORE_PICKUP: same pickupBy → no-op; another pickupBy → a write.
+      await fulfillment(s, s.cashier.auth, {
+        method: 'STORE_PICKUP',
+        pickupBy: '2026-12-10',
+      }).expect(200);
+      const pinned = await db.sale.findUniqueOrThrow({
+        where: { id: s.saleId },
+      });
+      await fulfillment(s, s.cashier.auth, {
+        method: 'STORE_PICKUP',
+        pickupBy: '2026-12-10',
+      }).expect(200);
+      expect(
+        (await db.sale.findUniqueOrThrow({ where: { id: s.saleId } }))
+          .updatedAt,
+      ).toEqual(pinned.updatedAt);
+      const moved = await fulfillment(s, s.cashier.auth, {
+        method: 'STORE_PICKUP',
+        pickupBy: '2026-12-11',
+      }).expect(200);
+      expect(moved.body.pickupBy).toBe('2026-12-11');
+    });
+  });
+
   it('a non-UUID :id is 404 SALE_NOT_FOUND on every order route (§10.5)', async () => {
     const s = await seed();
     const bad = { saleId: 'not-a-uuid' };

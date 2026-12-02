@@ -20,6 +20,7 @@ import {
   UseFilters,
   UseGuards,
   Headers,
+  Req,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
@@ -67,6 +68,27 @@ export class SalesController {
   @RequirePermissions(['read', 'Sale'])
   getUserDrafts(@CurrentUser() user: AuthenticatedUser) {
     return this.salesService.getUserDrafts(user.userId);
+  }
+
+  /**
+   * pos-orders-shipping / T3 — GET /sales/drafts/:id: one draft, same shape
+   * as the `GET /sales/drafts` rows (incl. `merchandiseTotalCents` and the
+   * `order` block) so the POS restores a draft after a reload. Owner only
+   * (404 otherwise), unless the caller holds `update:ShippingCharge` (the
+   * manager who may edit any order draft).
+   */
+  @Get(':id')
+  @RequirePermissions(['read', 'Sale'])
+  getDraft(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Req() req: { ability?: { can(action: string, subject: string): boolean } },
+  ) {
+    return this.salesService.getDraft(
+      id,
+      user.userId,
+      req.ability?.can('update', 'ShippingCharge') ?? false,
+    );
   }
 
   /**
