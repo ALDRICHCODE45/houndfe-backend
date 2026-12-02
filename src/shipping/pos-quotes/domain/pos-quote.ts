@@ -148,22 +148,58 @@ function localDate(at: Date, plusDays: number): string {
 }
 
 /**
- * Envíos Perros documented rules (v3 docs, «Información para recolecciones»):
- * Estafeta has no pickup; PaqueteExpress / TresGuerras «Económica con
- * Recolección» need it at purchase; otherwise from the day after the label up
- * to 4 days after it, Monday–Friday 11:00–19:00. The label date is unknown at
- * quote time, so the dates assume a label bought today (CDMX); the shipment
- * recomputes them from the real label date (T4).
+ * Envíos Perros documented pickup windows (docs «Recolecciones», read
+ * 2026-12-02): the carrier comes within ONE of them; `pickupAt` must fall
+ * inside one (any time 11:00–19:00 does).
+ */
+export const ENVIOS_PERROS_PICKUP_WINDOWS: ReadonlyArray<{
+  from: string;
+  to: string;
+}> = Object.freeze([
+  { from: '11:00', to: '16:00' },
+  { from: '12:00', to: '17:00' },
+  { from: '13:00', to: '18:00' },
+  { from: '14:00', to: '19:00' },
+]);
+
+/** 403 «no puede ser solicitada con más de 3 días de anticipación». */
+const ENVIOS_PERROS_PICKUP_MAX_DAYS_AHEAD = 3;
+/** «No puede ser solicitada después de 4 días de haber sido generada». */
+const ENVIOS_PERROS_PICKUP_MAX_DAYS_AFTER_LABEL = 4;
+
+/**
+ * Docs «Recolecciones»: «Estafeta y J&T no cuentan con servicio de
+ * recolección». Carrier names compared on letters / digits only («J&T
+ * Express», «JTExpress», «J & T»).
+ */
+export function enviosPerrosCarrierHasPickup(carrier: string): boolean {
+  const key = carrier
+    .normalize('NFD')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toLowerCase();
+  return !(key === 'estafeta' || key === 'jt' || key.startsWith('jtexpress'));
+}
+
+/**
+ * Envíos Perros documented rules (v3 docs «Recolecciones» + requestPickupV3,
+ * read 2026-12-02): Estafeta and J&T have no pickup; PaqueteExpress /
+ * TresGuerras «Económica con Recolección» need it at purchase; otherwise
+ * from the day after the label, Monday–Friday, in one of the four windows
+ * (11–16, 12–17, 13–18, 14–19), never more than 3 days ahead of today and
+ * never after label + 4 days. The label date is unknown at quote time, so
+ * the dates assume a label bought now (CDMX); the shipment recomputes them
+ * from the real label date (T4). `now` defaults to the label date.
  */
 export function enviosPerrosPickupRules(
   rate: Pick<
     ProviderRate,
     'carrier' | 'pickupAvailable' | 'pickupRequiredAtPurchase'
   >,
-  now: Date,
+  labelAt: Date,
+  now: Date = labelAt,
 ): PickupInfo {
   const available =
-    rate.pickupAvailable && rate.carrier.trim().toLowerCase() !== 'estafeta';
+    rate.pickupAvailable && enviosPerrosCarrierHasPickup(rate.carrier);
   if (!available) {
     return {
       available: false,
@@ -174,13 +210,18 @@ export function enviosPerrosPickupRules(
       windows: null,
     };
   }
+  const afterLabel = localDate(
+    labelAt,
+    ENVIOS_PERROS_PICKUP_MAX_DAYS_AFTER_LABEL,
+  );
+  const ahead = localDate(now, ENVIOS_PERROS_PICKUP_MAX_DAYS_AHEAD);
   return {
     available: true,
     requiredAtPurchase: rate.pickupRequiredAtPurchase,
-    earliestDate: localDate(now, 1),
-    latestDate: localDate(now, 4),
+    earliestDate: localDate(labelAt, 1),
+    latestDate: ahead < afterLabel ? ahead : afterLabel,
     weekdaysOnly: true,
-    windows: [{ from: '11:00', to: '19:00' }],
+    windows: ENVIOS_PERROS_PICKUP_WINDOWS.map((w) => ({ ...w })),
   };
 }
 

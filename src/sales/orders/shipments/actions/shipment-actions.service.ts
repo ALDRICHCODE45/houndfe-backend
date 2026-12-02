@@ -8,7 +8,10 @@
  *      (`shipment_cancel`: replay / conflict / in flight, no provider call).
  *   2. Only PURCHASED, PICKUP_REQUESTED, EXCEPTION (the provider decides) and
  *      CANCEL_REQUESTED (a later call reconciles an unconfirmed cancel);
- *      else 409 SHIPMENT_NOT_CANCELLABLE {status, reason}. A new key while
+ *      else 409 SHIPMENT_NOT_CANCELLABLE {status, reason}. A provider with a
+ *      documented cancel window (Envíos Perros: 3 calendar days) past it →
+ *      409 SHIPMENT_NOT_CANCELLABLE {reason CANCEL_WINDOW_EXPIRED,
+ *      cancellableUntil} (EP audit 2026-12-02). A new key while
  *      another key's cancel is still in flight → 409
  *      SHIPMENT_CANCEL_IN_PROGRESS {shipmentId} (checked under the row
  *      locks: two concurrent cancels never reach the provider twice).
@@ -101,8 +104,52 @@ export type NotCancellableReason =
   | 'IN_TRANSIT'
   | 'PROVIDER_REFUSED'
   | 'CANCELLATIONS_DISABLED'
+  | 'CANCEL_WINDOW_EXPIRED'
   | 'NOT_PURCHASED'
   | 'ALREADY_CANCELLED';
+
+const CANCEL_WINDOW_TIME_ZONE = 'America/Mexico_City';
+
+/** Calendar day (YYYY-MM-DD) in Mexico City, shifted by `plusDays`. */
+function mexicoCityDay(at: Date, plusDays = 0): string {
+  const day = new Intl.DateTimeFormat('en-CA', {
+    timeZone: CANCEL_WINDOW_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(at);
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + plusDays)).toISOString().slice(0, 10);
+}
+
+/**
+ * EP audit item 7 — a provider with a documented cancel window (Envíos
+ * Perros: «no deben haber transcurrido más de 3 días naturales tras su
+ * creación») refuses locally, before any write or call, once the Mexico
+ * City calendar day is past label day + window. Lenient on purpose (the
+ * provider still decides inside the window). CANCEL_REQUESTED is never
+ * blocked: asking again only reconciles an earlier cancel.
+ */
+function assertInsideCancelWindow(
+  shipment: ShipmentRecord,
+  windowDays: number | null | undefined,
+  now: Date,
+): void {
+  if (!windowDays || shipment.status === 'CANCEL_REQUESTED') return;
+  const labelAt = shipment.purchasedAt ?? shipment.createdAt;
+  const cancellableUntil = mexicoCityDay(labelAt, windowDays);
+  if (mexicoCityDay(now) <= cancellableUntil) return;
+  throw err(
+    HttpStatus.CONFLICT,
+    'SHIPMENT_NOT_CANCELLABLE',
+    'The provider no longer cancels this label (cancel window expired)',
+    {
+      status: shipment.status,
+      reason: 'CANCEL_WINDOW_EXPIRED' satisfies NotCancellableReason,
+      cancellableUntil,
+    },
+  );
+}
 
 function notCancellableReason(status: ShipmentStatus): NotCancellableReason {
   if (status === 'CANCELLED') return 'ALREADY_CANCELLED';
@@ -197,7 +244,7 @@ function rejectedHttp(
         HttpStatus.BAD_GATEWAY,
         'PROVIDER_ERROR',
         'The provider refused the request; nothing changed',
-        { provider },
+        { provider, message: error.providerMessage },
       );
   }
 }
@@ -234,6 +281,7 @@ export class ShipmentActionsService {
     const shipment = await this.requireShipment(shipmentId);
     assertCancellable(shipment);
     const manager = this.managerFor(shipment.provider);
+    assertInsideCancelWindow(shipment, manager.cancelWindowDays, this.clock());
     this.assertGuard(manager, 'cancel');
 
     const begun = await this.store.beginCancel(
@@ -281,6 +329,7 @@ export class ShipmentActionsService {
         kind: 'cancelled',
         refundStatus: result.refund.status,
         refundedCents,
+        refundDaysRemaining: result.refund.daysRemaining ?? null,
         at: now,
         event: this.event(
           'CANCELLED',

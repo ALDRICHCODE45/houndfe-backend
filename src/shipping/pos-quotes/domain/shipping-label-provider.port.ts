@@ -99,8 +99,14 @@ export interface UnavailableProvider {
   neighborhood?: string | null;
   /** NEIGHBORHOOD_NOT_RECOGNIZED only: the provider's colonias for the CP. */
   suggestions?: string[];
-  /** NO_RATES only: the rates the provider refused ([] when none listed). */
-  details?: { rejections: ProviderRateRejection[] };
+  /**
+   * NO_RATES: the rates the provider refused ([] when none listed).
+   * PROVIDER_ERROR (EP audit): the provider's own text and HTTP status, only
+   * when it sent one.
+   */
+  details?:
+    | { rejections: ProviderRateRejection[] }
+    | { status: number | null; message: string };
 }
 
 export interface NeighborhoodNotRecognizedDetails {
@@ -214,6 +220,40 @@ export interface PurchaseRequest {
   insurance: PurchaseInsurance | null;
 }
 
+/** A purchase request before the shipment row exists (no reference yet). */
+export type PurchaseDraft = Omit<PurchaseRequest, 'reference'>;
+
+export type PurchaseRequestInvalidCode =
+  | 'CONTACT_PHONE_INVALID'
+  | 'LABEL_FIELD_INVALID';
+
+/** Which provider limit a label field breaks (LABEL_FIELD_INVALID). */
+export type LabelFieldRule = 'MIN_LENGTH' | 'MAX_LENGTH' | 'FORMAT';
+
+/**
+ * EP compliance audit (2026-12-02) — our own data cannot be sent as is and
+ * truncating it would be wrong (a phone that is not 10 digits, a street
+ * shorter than 3, an exterior number / Sepomex colonia over the limit).
+ * Raised by `validatePurchase` BEFORE the PURCHASING row or any provider
+ * call: nothing was bought, nothing was written.
+ */
+export class PurchaseRequestInvalidError extends Error {
+  override name = 'PurchaseRequestInvalidError';
+
+  constructor(
+    readonly code: PurchaseRequestInvalidCode,
+    message: string,
+    readonly details: {
+      party: 'sender' | 'recipient';
+      field?: string;
+      rule?: LabelFieldRule;
+      limit?: number;
+    },
+  ) {
+    super(message);
+  }
+}
+
 /** A label the provider confirmed as bought. */
 export interface PurchasedLabel {
   /** Skydropx shipment id; Envíos Perros uses the tracking number. */
@@ -313,6 +353,12 @@ export interface ShippingLabelPurchaser extends ShippingLabelProvider {
   /** @throws ProductionPurchaseBlockedError (no HTTP call). */
   assertPurchaseAllowed(): void;
   /**
+   * Provider field limits checked before anything is written or called.
+   * @throws PurchaseRequestInvalidError. Optional: providers without own
+   * limits omit it.
+   */
+  validatePurchase?(draft: PurchaseDraft): void;
+  /**
    * Buys the label. @throws ProductionPurchaseBlockedError before any call,
    * ProviderPurchaseRejectedError (definite), ProviderPurchaseUnknownError.
    */
@@ -395,14 +441,20 @@ export interface CancelLabelRequest {
 export type CancelLabelResult =
   | {
       kind: 'cancelled';
-      refund: { status: 'PENDING' | 'REFUNDED'; refundedCents: number | null };
+      refund: {
+        status: 'PENDING' | 'REFUNDED';
+        refundedCents: number | null;
+        /** Days until the refund reaches the balance, when the provider says. */
+        daysRemaining?: number | null;
+      };
     }
   | { kind: 'pending' };
 
 export type CancelRefusalReason =
   | 'IN_TRANSIT'
   | 'PROVIDER_REFUSED'
-  | 'CANCELLATIONS_DISABLED';
+  | 'CANCELLATIONS_DISABLED'
+  | 'CANCEL_WINDOW_EXPIRED';
 
 /** The provider definitely refused to cancel (the label stays valid). */
 export class ProviderCancelRefusedError extends Error {
@@ -496,6 +548,11 @@ export class ProviderActionUnknownError extends Error {
 export interface ShippingLabelManager {
   readonly provider: ShippingProviderCode;
   readonly baseUrl: string;
+  /**
+   * Calendar days (Mexico City) after the label purchase during which the
+   * provider still cancels it; null / absent = no documented limit.
+   */
+  readonly cancelWindowDays?: number | null;
   /** @throws ProductionPurchaseBlockedError (no HTTP call). */
   assertPurchaseAllowed(): void;
   /**

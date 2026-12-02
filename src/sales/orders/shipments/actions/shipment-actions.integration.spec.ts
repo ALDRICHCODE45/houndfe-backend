@@ -408,6 +408,38 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
   };
   const REASON = { reason: 'El cliente canceló el pedido' };
 
+  it('EP audit: the provider refund daysRemaining is kept on providerRef (rate reference intact) and exposed as refund.daysRemaining', async () => {
+    const { shipmentId, manager } = await seedShipment();
+    cancel.mockResolvedValueOnce({
+      kind: 'cancelled',
+      refund: { status: 'PENDING', refundedCents: null, daysRemaining: 7 },
+    });
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'd-1',
+      REASON,
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.refund).toEqual({
+      status: 'PENDING',
+      refundedCents: null,
+      daysRemaining: 7,
+    });
+    const row = await db.shipment.findUniqueOrThrow({
+      where: { id: shipmentId },
+    });
+    expect(row.providerRef).toEqual({
+      ...OPTION.providerRef,
+      refundDaysRemaining: 7,
+    });
+    const read = await request(server())
+      .get(`/shipments/${shipmentId}`)
+      .set(manager.auth as Record<string, string>);
+    expect(read.body.refund.daysRemaining).toBeGreaterThanOrEqual(0);
+    expect(read.body.refund.daysRemaining).toBeLessThanOrEqual(7);
+  });
+
   it('cancel: 200 CANCELLED with refund pending, audit + events, slot SUCCEEDED; order stays CONFIRMED + PENDING and buys again', async () => {
     const { tenantId, saleId, shipmentId, manager, tn } = await seedShipment();
     const res = await post(
@@ -735,8 +767,9 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
       .get(`/shipments/${shipmentId}`)
       .set(manager.auth as Record<string, string>);
     expect(read.status).toBe(200);
-    // Label bought Wed 2026-12-02 → up to Sun 6; the earliest day is the day
-    // after the label but never before the (real) clock of this route.
+    // Label bought Wed 2026-12-02 → up to Sun 6 and at most 3 days ahead of
+    // today (EP audit); the earliest day is the day after the label but
+    // never before the (real) clock of this route.
     expect(read.body.pickup).toEqual({
       status: null,
       date: null,
@@ -747,14 +780,22 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
         available: true,
         requiredAtPurchase: false,
         earliestDate: String(read.body.pickup?.rules?.earliestDate),
-        latestDate: '2026-12-06',
+        latestDate: String(read.body.pickup?.rules?.latestDate),
         weekdaysOnly: true,
-        windows: [{ from: '11:00', to: '19:00' }],
+        windows: [
+          { from: '11:00', to: '16:00' },
+          { from: '12:00', to: '17:00' },
+          { from: '13:00', to: '18:00' },
+          { from: '14:00', to: '19:00' },
+        ],
       },
     });
     const earliest = String(read.body.pickup.rules.earliestDate);
     expect(earliest).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(earliest >= '2026-12-03').toBe(true);
+    const latest = String(read.body.pickup.rules.latestDate);
+    expect(latest).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(latest <= '2026-12-06').toBe(true);
     const res = await post(
       `/shipments/${shipmentId}/pickup`,
       manager.auth,
@@ -768,9 +809,14 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
         available: true,
         requiredAtPurchase: false,
         earliestDate: '2026-12-03',
-        latestDate: '2026-12-06',
+        latestDate: '2026-12-05',
         weekdaysOnly: true,
-        windows: [{ from: '11:00', to: '19:00' }],
+        windows: [
+          { from: '11:00', to: '16:00' },
+          { from: '12:00', to: '17:00' },
+          { from: '13:00', to: '18:00' },
+          { from: '14:00', to: '19:00' },
+        ],
       },
     });
   });
@@ -790,8 +836,13 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
       code: 'PICKUP_DATE_OUT_OF_RANGE',
       details: {
         earliestDate: '2026-12-03',
-        latestDate: '2026-12-06',
-        windows: [{ from: '11:00', to: '19:00' }],
+        latestDate: '2026-12-05',
+        windows: [
+          { from: '11:00', to: '16:00' },
+          { from: '12:00', to: '17:00' },
+          { from: '13:00', to: '18:00' },
+          { from: '14:00', to: '19:00' },
+        ],
       },
     });
     expect(

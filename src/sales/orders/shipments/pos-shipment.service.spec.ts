@@ -12,7 +12,9 @@ import {
   ProviderDocumentNotAvailableError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
+  PurchaseRequestInvalidError,
   type ProviderRate,
+  type PurchaseDraft,
   type PurchasedLabel,
   type PurchaseLookupResult,
   type PurchaseRequest,
@@ -585,6 +587,70 @@ describe('PosShipmentService.purchase — preconditions (§10.5)', () => {
     expect(result.body).toMatchObject({
       code: 'CONTACT_EMAIL_REQUIRED',
       details: { party: 'sender' },
+    });
+  });
+
+  it('EP audit: provider field limits fail BEFORE the price check, the PURCHASING row and the label call (422 CONTACT_PHONE_INVALID {party})', async () => {
+    const validatePurchase = jest.fn<void, [PurchaseDraft]>(() => {
+      throw new PurchaseRequestInvalidError(
+        'CONTACT_PHONE_INVALID',
+        'The recipient phone must have 10 digits',
+        { party: 'recipient', field: 'phone' },
+      );
+    });
+    const provider = fakeProvider({ validatePurchase });
+    const { service, store } = setup(provider);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 422,
+      body: {
+        code: 'CONTACT_PHONE_INVALID',
+        details: { party: 'recipient', field: 'phone' },
+      },
+    });
+    // The draft is exactly what would be bought (stored option reference).
+    expect(validatePurchase.mock.calls[0][0]).toMatchObject({
+      rateRef: { courier: 'Estafeta', neighborhood: 'Providencia 1a Secc' },
+      destination: { phone: '3312345678', postalCode: '44630' },
+      origin: { email: 'tienda@example.com' },
+      contentDescription: 'Croquetas 2kg',
+    });
+    expect(validatePurchase.mock.calls[0][0]).not.toHaveProperty('reference');
+    expect(provider.quoteAll).not.toHaveBeenCalled();
+    expect(store.begin).not.toHaveBeenCalled();
+    expect(store.shipments).toEqual([]);
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+
+  it('EP audit: LABEL_FIELD_INVALID keeps {party, field, rule, limit}', async () => {
+    const provider = fakeProvider({
+      validatePurchase: jest.fn(() => {
+        throw new PurchaseRequestInvalidError(
+          'LABEL_FIELD_INVALID',
+          'exteriorNumber is too long',
+          {
+            party: 'recipient',
+            field: 'exteriorNumber',
+            rule: 'MAX_LENGTH',
+            limit: 16,
+          },
+        );
+      }),
+    });
+    const { service } = setup(provider);
+    expect(
+      await failure(service.purchase('sale-1', 'u1', BODY, 'k1')),
+    ).toMatchObject({
+      status: 422,
+      body: {
+        code: 'LABEL_FIELD_INVALID',
+        details: {
+          party: 'recipient',
+          field: 'exteriorNumber',
+          rule: 'MAX_LENGTH',
+          limit: 16,
+        },
+      },
     });
   });
 

@@ -14,6 +14,13 @@ import {
 } from './shipment-pickup-rules';
 
 const LABEL_AT = new Date('2026-12-02T17:00:00.000Z'); // Wed 11:00 CDMX
+/** EP audit — the documented pickup windows («Recolecciones»). */
+const EP_WINDOWS = [
+  { from: '11:00', to: '16:00' },
+  { from: '12:00', to: '17:00' },
+  { from: '13:00', to: '18:00' },
+  { from: '14:00', to: '19:00' },
+];
 const EP_PICKUP: PickupInfo = {
   available: true,
   requiredAtPurchase: false,
@@ -44,22 +51,28 @@ const shipment = (
 });
 
 describe('pickupRulesView (§10.6, shipment `pickup.rules`)', () => {
-  it('Envíos Perros: recomputed from the label date (day after → +4 days), Mon–Fri 11:00–19:00', () => {
+  it('Envíos Perros: recomputed from the label date (day after → +4 days, at most 3 days ahead), Mon–Fri, the 4 documented windows', () => {
     expect(pickupRulesView(shipment(), ep(), LABEL_AT)).toEqual({
       available: true,
       requiredAtPurchase: false,
       earliestDate: '2026-12-03',
-      latestDate: '2026-12-06',
+      latestDate: '2026-12-05',
       weekdaysOnly: true,
-      windows: [{ from: '11:00', to: '19:00' }],
+      windows: EP_WINDOWS,
     });
+  });
+
+  it('J&T (no pickup at Envíos Perros, docs) without a stored option → available false', () => {
+    expect(
+      shipmentPickupRules(shipment({ carrier: 'J&T Express' }), null, LABEL_AT),
+    ).toMatchObject({ available: false, windows: null });
   });
 
   it('a later label date shifts the window; the earliest day is never before today', () => {
     const labelAt = new Date('2026-12-04T23:00:00.000Z'); // Fri 17:00 CDMX
     expect(
       pickupRulesView(shipment({ purchasedAt: labelAt }), ep(), labelAt),
-    ).toMatchObject({ earliestDate: '2026-12-05', latestDate: '2026-12-08' });
+    ).toMatchObject({ earliestDate: '2026-12-05', latestDate: '2026-12-07' });
     expect(
       pickupRulesView(
         shipment({ purchasedAt: labelAt }),
@@ -186,6 +199,8 @@ describe('the view rules are exactly what the pickup validator accepts', () => {
     ['the day after latestDate', '2026-12-07', null, null],
     ['a weekend day inside the range', '2026-12-05', null, null],
     ['a window outside', '2026-12-03', '09:00', null],
+    // EP audit: the pickup falls in ONE documented window, never 11–19.
+    ['a range spanning two windows', '2026-12-03', '11:00', '19:00'],
   ])('%s → PICKUP_DATE_OUT_OF_RANGE', (_label, date, windowFrom, windowTo) => {
     expect(pickupRequestViolation(rules, { date, windowFrom, windowTo })).toBe(
       'PICKUP_DATE_OUT_OF_RANGE',

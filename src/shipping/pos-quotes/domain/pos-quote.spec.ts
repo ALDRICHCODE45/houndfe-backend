@@ -20,6 +20,12 @@ import {
 import type { ProviderRate } from './shipping-label-provider.port';
 
 const NOW = new Date('2026-12-01T18:00:00.000Z'); // Tuesday, 12:00 in CDMX
+const EP_WINDOWS = [
+  { from: '11:00', to: '16:00' },
+  { from: '12:00', to: '17:00' },
+  { from: '13:00', to: '18:00' },
+  { from: '14:00', to: '19:00' },
+];
 
 function rate(partial: Partial<ProviderRate>): ProviderRate {
   return {
@@ -230,9 +236,11 @@ describe('buildPosOptions (D1: all rates, cheapest recommended)', () => {
       available: true,
       requiredAtPurchase: false,
       earliestDate: '2026-12-02',
-      latestDate: '2026-12-05',
+      // EP audit: at most 3 days ahead of today (403 «más de 3 días de
+      // anticipación») and never after label + 4 days.
+      latestDate: '2026-12-04',
       weekdaysOnly: true,
-      windows: [{ from: '11:00', to: '19:00' }],
+      windows: EP_WINDOWS,
     });
     expect(sky.pickup).toEqual({
       available: true,
@@ -250,6 +258,24 @@ describe('enviosPerrosPickupRules', () => {
     expect(
       enviosPerrosPickupRules(rate({ carrier: 'Estafeta' }), NOW),
     ).toMatchObject({ available: false, earliestDate: null, windows: null });
+  });
+
+  it.each(['J&T Express', 'JTExpress', 'J & T'])(
+    'J&T (%s) has no pickup either (docs «Recolecciones»)',
+    (carrier) => {
+      expect(
+        enviosPerrosPickupRules(rate({ carrier, pickupAvailable: true }), NOW),
+      ).toMatchObject({ available: false, windows: null });
+    },
+  );
+
+  it('the four documented pickup windows (11–16, 12–17, 13–18, 14–19)', () => {
+    expect(
+      enviosPerrosPickupRules(
+        rate({ carrier: 'DHL', pickupAvailable: true }),
+        NOW,
+      ).windows,
+    ).toEqual(EP_WINDOWS);
   });
 
   it('«Económica con Recolección» needs the pickup at purchase', () => {

@@ -137,6 +137,11 @@ export interface ShipmentRecord {
   cancelledAt?: Date | null;
   /** T6 (FE) — last provider tracking pull (poll or refresh). */
   lastTrackedAt?: Date | null;
+  /**
+   * The rate reference stored at purchase (JSON); EP audit: also
+   * `refundDaysRemaining` once a cancel answered it. Optional for fixtures.
+   */
+  providerRef?: unknown;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -192,7 +197,16 @@ export interface ShipmentView {
      */
     rules: PickupInfo | null;
   } | null;
-  refund: { status: ShipmentRefundStatus; refundedCents: number | null } | null;
+  refund: {
+    status: ShipmentRefundStatus;
+    refundedCents: number | null;
+    /**
+     * EP audit — days until a PENDING refund reaches the provider balance:
+     * the provider's answer at cancel time minus the whole days since
+     * `cancelledAt` (never below 0); null when unknown or not pending.
+     */
+    daysRemaining: number | null;
+  } | null;
   /** T6 (§4.5) — set once a cancel was requested. */
   cancellation: {
     reason: string | null;
@@ -253,6 +267,26 @@ function lastEventView(
     : null;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** EP audit item 7 — see `ShipmentView.refund.daysRemaining`. */
+function refundDaysRemaining(
+  record: ShipmentRecord,
+  now: Date | undefined,
+): number | null {
+  if (record.refundStatus !== 'PENDING') return null;
+  const ref = record.providerRef;
+  const reported =
+    typeof ref === 'object' && ref !== null && !Array.isArray(ref)
+      ? (ref as Record<string, unknown>).refundDaysRemaining
+      : undefined;
+  if (typeof reported !== 'number' || !Number.isFinite(reported)) return null;
+  const since = record.cancelledAt ?? null;
+  if (!now || !since) return Math.max(0, reported);
+  const elapsed = Math.floor((now.getTime() - since.getTime()) / DAY_MS);
+  return Math.max(0, reported - Math.max(0, elapsed));
+}
+
 /** `events` newest first. */
 export function toShipmentView(
   record: ShipmentRecord,
@@ -302,7 +336,11 @@ export function toShipmentView(
     refund:
       record.refundStatus === 'NONE'
         ? null
-        : { status: record.refundStatus, refundedCents: record.refundedCents },
+        : {
+            status: record.refundStatus,
+            refundedCents: record.refundedCents,
+            daysRemaining: refundDaysRemaining(record, pickupContext?.now),
+          },
     cancellation: record.cancelRequestedAt
       ? {
           reason: record.cancelReason ?? null,

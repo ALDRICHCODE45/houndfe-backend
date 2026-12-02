@@ -13,7 +13,9 @@
  *      row or provider call (the adapter re-checks inside `purchase`).
  *   4. Label format, contact emails (§11.2), Carta Porte (never guessed),
  *      insurance from the selection (§11.3; the body only carries provider
- *      data), pickup-at-purchase, the destination address.
+ *      data), pickup-at-purchase, the destination address, then the
+ *      provider's own field limits (`validatePurchase`: 422
+ *      CONTACT_PHONE_INVALID / LABEL_FIELD_INVALID, EP audit 2026-12-02).
  *   5. Price check (Q4): re-quote the selected option; any increase → `409
  *      SHIPPING_COST_CHANGED` unless `acceptCostCents === currentCostCents`;
  *      a decrease buys. The customer charge never changes. L18: after an
@@ -46,12 +48,14 @@ import {
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
   ProviderQuoteUnavailableError,
+  PurchaseRequestInvalidError,
   SHIPPING_LABEL_PURCHASERS,
   type CartaPorte,
   type CartaPorteField,
   type LabelFormat,
   type ProviderRate,
   type PurchasedLabel,
+  type PurchaseDraft,
   type PurchaseInsurance,
   type PurchaseParty,
   type ShipmentLookup,
@@ -332,7 +336,7 @@ function rejectionHttp(
         HttpStatus.BAD_GATEWAY,
         'PROVIDER_ERROR',
         'The provider refused the label; nothing was bought',
-        { provider, shipmentId },
+        { provider, message: error.details.message ?? null, shipmentId },
       );
   }
 }
@@ -432,6 +436,23 @@ export class PosShipmentService {
       widthCm: pkg.widthCm,
       heightCm: pkg.heightCm,
     };
+    // EP audit (2026-12-02) — provider field limits (phone, street, numbers,
+    // colonia…) BEFORE the price check, the PURCHASING row and the label
+    // call: our own data, so nothing is written or bought.
+    const draft: PurchaseDraft = {
+      tenantId: this.store.tenantId(),
+      rateRef: option.providerRef,
+      carrier: option.carrier,
+      service: option.service,
+      origin: senderParty,
+      destination,
+      parcel,
+      contentDescription: facts.itemNames[0] ?? 'Mercancía',
+      labelFormat: input.labelFormat,
+      cartaPorte,
+      insurance,
+    };
+    this.validateDraft(provider, draft);
 
     // Q4 — the price is re-checked right before buying.
     const current = await this.requote(provider, option, {
@@ -547,18 +568,9 @@ export class PosShipmentService {
     let label: PurchasedLabel;
     try {
       label = await provider.purchase({
-        tenantId: this.store.tenantId(),
+        ...draft,
         reference: shipment.id,
         rateRef: current.providerRef,
-        carrier: option.carrier,
-        service: option.service,
-        origin: senderParty,
-        destination,
-        parcel,
-        contentDescription: facts.itemNames[0] ?? 'Mercancía',
-        labelFormat: input.labelFormat,
-        cartaPorte,
-        insurance,
       });
     } catch (error) {
       return this.recordFailure(shipment, token, provider.provider, error);
@@ -1054,6 +1066,21 @@ export class PosShipmentService {
     }
   }
 
+  /** EP audit — `PurchaseRequestInvalidError` → 422 with its own code. */
+  private validateDraft(
+    provider: ShippingLabelPurchaser,
+    draft: PurchaseDraft,
+  ): void {
+    try {
+      provider.validatePurchase?.(draft);
+    } catch (error) {
+      if (!(error instanceof PurchaseRequestInvalidError)) throw error;
+      throw err(HttpStatus.UNPROCESSABLE_ENTITY, error.code, error.message, {
+        ...error.details,
+      });
+    }
+  }
+
   private cartaPorte(
     provider: ShippingLabelPurchaser,
     facts: PurchaseFacts,
@@ -1246,7 +1273,13 @@ export class PosShipmentService {
         HttpStatus.BAD_GATEWAY,
         'PROVIDER_ERROR',
         'The provider did not answer the price check; nothing was bought',
-        { provider: provider.provider },
+        {
+          provider: provider.provider,
+          // EP audit — the provider's own text (e.g. a 422 rule) when any.
+          ...(error instanceof ShippingProviderError && error.providerMessage
+            ? { message: error.providerMessage }
+            : {}),
+        },
       );
     }
     const match = rates.find(

@@ -200,6 +200,14 @@ class MemoryActionStore implements ShipmentActionStore {
         refundStatus: finish.refundStatus,
         refundedCents: finish.refundedCents,
         cancelledAt: finish.at,
+        ...(finish.refundDaysRemaining != null
+          ? {
+              providerRef: {
+                ...((this.shipment.providerRef as object | null) ?? {}),
+                refundDaysRemaining: finish.refundDaysRemaining,
+              },
+            }
+          : {}),
       });
       this.saleBackToPending += 1;
     } else if (finish.kind === 'pending') {
@@ -365,6 +373,104 @@ describe('ShipmentActionsService.cancel (§4.5)', () => {
     expect(manager.assertPurchaseAllowed).toHaveBeenCalled();
   });
 
+  describe('EP audit item 7 — 3-calendar-day cancel window, refund days', () => {
+    const epWindow = () => {
+      const manager = fakeManager();
+      (manager as { cancelWindowDays?: number }).cancelWindowDays = 3;
+      return manager;
+    };
+
+    it('a label bought more than 3 calendar days ago (CDMX) → 409 SHIPMENT_NOT_CANCELLABLE {CANCEL_WINDOW_EXPIRED}, nothing written, no call', async () => {
+      const store = new MemoryActionStore();
+      // Sat 2026-11-28 23:30 CDMX → Wed 2026-12-02 is 4 calendar days later.
+      store.shipment.purchasedAt = new Date('2026-11-29T05:30:00.000Z');
+      const { service, manager } = setup(epWindow(), store);
+      expect(
+        await failure(service.cancel('shp-1', 'u', REASON, 'k1')),
+      ).toMatchObject({
+        status: 409,
+        body: {
+          code: 'SHIPMENT_NOT_CANCELLABLE',
+          details: {
+            status: 'PURCHASED',
+            reason: 'CANCEL_WINDOW_EXPIRED',
+            cancellableUntil: '2026-12-01',
+          },
+        },
+      });
+      expect(manager.cancel).not.toHaveBeenCalled();
+      expect(store.shipment.status).toBe('PURCHASED');
+      expect(store.slots.size).toBe(0);
+    });
+
+    it('exactly 3 calendar days after the label is still cancellable (the provider decides)', async () => {
+      const store = new MemoryActionStore();
+      // Sun 2026-11-29 00:10 CDMX → Wed 2026-12-02 = 3 calendar days.
+      store.shipment.purchasedAt = new Date('2026-11-29T06:10:00.000Z');
+      const { service, manager } = setup(epWindow(), store);
+      await service.cancel('shp-1', 'u', REASON, 'k1');
+      expect(manager.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it('CANCEL_REQUESTED (reconcile an unconfirmed cancel) is never blocked by the window', async () => {
+      const store = new MemoryActionStore();
+      store.shipment.purchasedAt = new Date('2026-11-20T18:00:00.000Z');
+      store.shipment.status = 'CANCEL_REQUESTED';
+      store.shipment.cancelFromStatus = 'PURCHASED';
+      store.shipment.cancelRequestedAt = NOW;
+      const { service, manager } = setup(epWindow(), store);
+      await service.cancel('shp-1', 'u', REASON, 'k1');
+      expect(manager.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it('a provider without a documented window (Skydropx) is not checked locally', async () => {
+      const store = new MemoryActionStore();
+      store.shipment.provider = 'SKYDROPX';
+      store.shipment.purchasedAt = new Date('2026-11-20T18:00:00.000Z');
+      const { service, manager } = setup(fakeManager('SKYDROPX'), store);
+      await service.cancel('shp-1', 'u', REASON, 'k1');
+      expect(manager.cancel).toHaveBeenCalledTimes(1);
+    });
+
+    it('the provider refusing for the window → 409 {reason CANCEL_WINDOW_EXPIRED, message}', async () => {
+      const { service, manager } = setup(epWindow());
+      manager.cancel.mockRejectedValue(
+        new ProviderCancelRefusedError(
+          'CANCEL_WINDOW_EXPIRED',
+          'La guía no puede ser cancelada pasados 3 días de su creación',
+        ),
+      );
+      expect(
+        await failure(service.cancel('shp-1', 'u', REASON, 'k1')),
+      ).toMatchObject({
+        status: 409,
+        body: {
+          code: 'SHIPMENT_NOT_CANCELLABLE',
+          details: {
+            status: 'PURCHASED',
+            reason: 'CANCEL_WINDOW_EXPIRED',
+            message:
+              'La guía no puede ser cancelada pasados 3 días de su creación',
+          },
+        },
+      });
+    });
+
+    it('refund.daysRemaining from the provider answer is exposed on the shipment', async () => {
+      const { service, manager } = setup(epWindow());
+      manager.cancel.mockResolvedValue({
+        kind: 'cancelled',
+        refund: { status: 'PENDING', refundedCents: null, daysRemaining: 7 },
+      });
+      const result = await service.cancel('shp-1', 'u', REASON, 'k1');
+      expect(result.body.refund).toEqual({
+        status: 'PENDING',
+        refundedCents: null,
+        daysRemaining: 7,
+      });
+    });
+  });
+
   it('a refund confirmed without amount (Skydropx approved) records the label cost', async () => {
     const manager = fakeManager('SKYDROPX');
     manager.cancel.mockResolvedValue({
@@ -378,6 +484,7 @@ describe('ShipmentActionsService.cancel (§4.5)', () => {
     expect(result.body.refund).toEqual({
       status: 'REFUNDED',
       refundedCents: 14800,
+      daysRemaining: null,
     });
   });
 
@@ -670,6 +777,10 @@ describe('ShipmentActionsService.pickup (§4.6, §10.6)', () => {
       { date: '2026-12-03', windowFrom: '17:00', windowTo: '20:00' },
     ],
     [
+      'a range spanning two documented windows',
+      { date: '2026-12-03', windowFrom: '11:00', windowTo: '19:00' },
+    ],
+    [
       'a window ending before it starts',
       { date: '2026-12-03', windowFrom: '15:00', windowTo: '12:00' },
     ],
@@ -685,8 +796,13 @@ describe('ShipmentActionsService.pickup (§4.6, §10.6)', () => {
           code: 'PICKUP_DATE_OUT_OF_RANGE',
           details: {
             earliestDate: '2026-12-03',
-            latestDate: '2026-12-06',
-            windows: [{ from: '11:00', to: '19:00' }],
+            latestDate: '2026-12-05',
+            windows: [
+              { from: '11:00', to: '16:00' },
+              { from: '12:00', to: '17:00' },
+              { from: '13:00', to: '18:00' },
+              { from: '14:00', to: '19:00' },
+            ],
           },
         },
       });
@@ -822,7 +938,7 @@ describe('ShipmentActionsService.pickup (§4.6, §10.6)', () => {
         code: 'PICKUP_DATE_OUT_OF_RANGE',
         details: {
           earliestDate: '2026-12-03',
-          latestDate: '2026-12-06',
+          latestDate: '2026-12-05',
           message: 'La hora seleccionada ya ha pasado.',
         },
       },
@@ -894,7 +1010,7 @@ describe('ShipmentActionsService.pickup (§4.6, §10.6)', () => {
     }).pickup!.rules!;
     expect(rules).toMatchObject({
       earliestDate: '2026-12-03',
-      latestDate: '2026-12-06',
+      latestDate: '2026-12-05',
     });
     const outside = [
       { date: '2026-12-02' }, // before earliestDate

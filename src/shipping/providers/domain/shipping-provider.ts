@@ -57,7 +57,9 @@ export type ProviderErrorCode =
 /**
  * A provider call failed. `status` is the HTTP status the provider answered,
  * or null (timeout, network, malformed answer). The message never carries a
- * response body or a credential.
+ * response body or a credential. `providerMessage` is the provider's own
+ * human text of a non-2xx answer (`message` / `error`, bounded), never the
+ * raw body.
  */
 export class ShippingProviderError extends Error {
   override name = 'ShippingProviderError';
@@ -66,6 +68,7 @@ export class ShippingProviderError extends Error {
     readonly code: ProviderErrorCode,
     message: string,
     readonly status: number | null = null,
+    readonly providerMessage: string | null = null,
   ) {
     super(message);
   }

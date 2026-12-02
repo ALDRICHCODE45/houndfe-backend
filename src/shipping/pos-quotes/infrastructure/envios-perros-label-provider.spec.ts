@@ -99,11 +99,13 @@ describe('Envíos Perros rate mapping', () => {
         depth: 30,
         width: 21,
         height: 15,
-        weight: 2.501,
+        // EP audit: kg with 2 decimals (rounded up), at least 1.
+        weight: 2.51,
         contentValue: 1500,
       },
       originZipCode: '06000',
       destinationZipCode: '44630',
+      holdAtLocation: false,
     });
   });
 

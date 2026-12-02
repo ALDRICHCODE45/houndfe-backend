@@ -43,6 +43,8 @@ export const SHIPMENT_RECORD_SELECT = {
   cancelRequestedAt: true,
   cancelledAt: true,
   lastTrackedAt: true,
+  /** EP audit — carries `refundDaysRemaining` after a cancel. */
+  providerRef: true,
   createdAt: true,
   updatedAt: true,
 } as const satisfies Prisma.ShipmentSelect;

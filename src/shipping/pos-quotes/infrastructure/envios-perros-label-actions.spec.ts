@@ -98,7 +98,7 @@ describe('EnviosPerrosLabelProvider.cancel', () => {
     const { fetch, provider } = setup(jsonResponse(200, ACCEPTED));
     await expect(provider.cancel(CANCEL)).resolves.toEqual({
       kind: 'cancelled',
-      refund: { status: 'PENDING', refundedCents: null },
+      refund: { status: 'PENDING', refundedCents: null, daysRemaining: 7 },
     });
     expect(fetch).toHaveBeenCalledTimes(1);
     const [url, init] = fetch.mock.calls[0] as [string, RequestInit];
@@ -121,7 +121,8 @@ describe('EnviosPerrosLabelProvider.cancel', () => {
       .cancel(CANCEL)
       .catch((e: unknown) => e)) as ProviderCancelRefusedError;
     expect(error).toBeInstanceOf(ProviderCancelRefusedError);
-    expect(error.reason).toBe('PROVIDER_REFUSED');
+    // EP audit item 7: the 3-day window has its own reason.
+    expect(error.reason).toBe('CANCEL_WINDOW_EXPIRED');
     expect(error.providerMessage).toBe(
       'La guía no puede ser cancelada pasados 3 días de su creación',
     );

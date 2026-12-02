@@ -117,6 +117,8 @@ describe('EnviosPerrosShippingCarrier (bot, Q7)', () => {
       package: { type: 'Box', depth: 30, width: 20, height: 15, weight: 2.5 },
       originZipCode: '06000',
       destinationZipCode: '44630',
+      // EP audit: home delivery only (docs default = ocurre only).
+      holdAtLocation: false,
     });
   });
 

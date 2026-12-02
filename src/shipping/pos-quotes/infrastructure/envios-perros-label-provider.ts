@@ -22,9 +22,27 @@
  *   A4 Rates are not reserved (docs: «consultarlo con frecuencia»): no
  *      validity is set; the purchase re-checks the price (T4).
  *   A5 `extendedZoneCost` not included in `total` is charged by the carrier
- *      apart (informative only); it is not added here.
- *   A6 Parcel in whole cm rounded up and kg with gram precision (as the
- *      Skydropx adapter), `type: "Box"`.
+ *      apart (informative only); it is not added here. When the rate has a
+ *      positive one it is recorded on the option reference
+ *      (`extendedZoneCostCents`, `extendedZoneIncludedInTotal`), stored with
+ *      the quote and the shipment (EP audit 2026-12-02).
+ *   A6 Parcel in whole cm rounded up, `type: "Box"`. Weight in kg with 2
+ *      decimals rounded up and at least 1 kg (live staging 2026-12-02:
+ *      0.8 → 422 «El campo peso del paquete debe ser de al menos 1.»).
+ *      The provider charges max(real, L×W×H/5000) (volumetric weight); the
+ *      box builder is not changed for it: the price quoted already is the
+ *      provider's own.
+ *   A7 `holdAtLocation: false` is always sent (docs default `true` = «sólo
+ *      servicios con entrega ocurre»; omitted == false in staging, but the
+ *      schema is what binds): every option is home delivery, so the label
+ *      is bought with `holdAtLocation: false` too.
+ *   A8 Postal codes always 5 digits: a 4-digit code gets its leading zero
+ *      (docs: «4460 debe enviarse como 04460»), in rates, locations and
+ *      labels.
+ *   A9 `details.pickup` decides pickup availability when present; absent →
+ *      the documented carrier rule (all but Estafeta and J&T).
+ *   Not used: `discountCode` / `applyBestDiscount` (no coupon in v1; the
+ *   quoted price is the one bought, Q4).
  *
  * Live staging (2026-12-01): `/v3/rates` may answer 200 with EVERY entry
  * `available:false, details:null` and a Spanish `comment` (unverified
@@ -56,7 +74,10 @@ import {
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
   ProviderQuoteUnavailableError,
+  PurchaseRequestInvalidError,
   type CartaPorteField,
+  type LabelFieldRule,
+  type PurchaseDraft,
   type LabelFormat,
   type LabelFormatSupport,
   type ProviderQuoteRequest,
@@ -87,6 +108,7 @@ import {
   mapProviderTrackingStatus,
   parseProviderTimestamp,
 } from '../domain/tracking-status';
+import { enviosPerrosCarrierHasPickup } from '../domain/pos-quote';
 
 /** What this adapter needs from `EnviosPerrosClient`; tests fake it. */
 export interface EnviosPerrosQuoteClient {
@@ -166,6 +188,17 @@ export function isInsurableDeclaredValue(
   );
 }
 
+/** A8 — 5-digit postal code: a 4-digit one gets its leading zero. */
+export function toEnviosPerrosZipCode(code: string): string {
+  const value = code.trim();
+  return /^\d{4}$/.test(value) ? `0${value}` : value;
+}
+
+/** A6 — kg with 2 decimals rounded up, at least 1 kg (provider minimum). */
+export function toEnviosPerrosWeightKg(weightG: number): number {
+  return Math.max(1, Math.ceil(Math.max(0, weightG) / 10) / 100);
+}
+
 export function toEnviosPerrosRateRequest(request: ProviderQuoteRequest) {
   const cm = (value: number) => Math.max(1, Math.ceil(value));
   const declared = request.declaredValueCents;
@@ -176,11 +209,13 @@ export function toEnviosPerrosRateRequest(request: ProviderQuoteRequest) {
       depth: cm(request.parcel.lengthCm),
       width: cm(request.parcel.widthCm),
       height: cm(request.parcel.heightCm),
-      weight: Math.max(1, Math.ceil(request.parcel.weightG)) / 1000,
+      weight: toEnviosPerrosWeightKg(request.parcel.weightG),
       ...(insurable ? { contentValue: declared / 100 } : {}),
     },
-    originZipCode: request.origin.postalCode,
-    destinationZipCode: request.destination.postalCode,
+    originZipCode: toEnviosPerrosZipCode(request.origin.postalCode),
+    destinationZipCode: toEnviosPerrosZipCode(request.destination.postalCode),
+    // A7 — home delivery only (the documented default is ocurre only).
+    holdAtLocation: false,
   };
 }
 
@@ -225,6 +260,7 @@ function mapRate(
     cost = total === null ? null : total - (insurance ?? 0);
   }
   if (cost === null || cost < 0) return null;
+  const zoneCost = cents(d.extendedZoneCost);
   return {
     carrier: courier,
     service,
@@ -232,10 +268,28 @@ function mapRate(
     costCents: cost,
     insuranceCostCents: insured ? insurance : null,
     validUntil: null,
-    pickupAvailable: d.pickup === true,
+    // A9 — the rate's own flag when present, else the documented rule.
+    pickupAvailable:
+      typeof d.pickup === 'boolean'
+        ? d.pickup
+        : enviosPerrosCarrierHasPickup(courier),
     pickupRequiredAtPurchase:
       normalize(service) === normalize(PICKUP_AT_PURCHASE_SERVICE),
-    providerRef: { courier, service, neighborhood },
+    providerRef: {
+      courier,
+      service,
+      neighborhood,
+      // A5 — recorded (informative), never added to the cost.
+      ...(zoneCost !== null && zoneCost > 0
+        ? {
+            extendedZoneCostCents: zoneCost,
+            extendedZoneIncludedInTotal:
+              typeof d.extendedZoneIncludedInTotal === 'boolean'
+                ? d.extendedZoneIncludedInTotal
+                : null,
+          }
+        : {}),
+    },
   };
 }
 
@@ -288,10 +342,20 @@ export function mapEnviosPerrosRates(
 // ── T4 — label purchase (createlabelv3, read 2026-12-02) ─────────────────────
 //
 // ASSUMPTIONS (docs only, never called live; to confirm in staging):
-//   P1 Text limits are applied by truncation (company/name 30, phone 10
-//      digits — the last 10 of any formatted number —, exteriorNumber 16,
-//      neighborhood 35, references 25, description 25), so a long store
-//      name or reference never fails the purchase.
+//   P1 Field limits (createlabelv3 `AddressBase` / `ShipmentPackage`, EP
+//      audit 2026-12-02). Truncated where a shorter text is still right:
+//      company / name ≤ 30 (company «Particular» when there is none, as the
+//      docs suggest), references ≤ 25, package description ≤ 25 (required:
+//      «Mercancía» when empty). REFUSED before anything is written or
+//      called where truncating would be wrong (`validatePurchase`,
+//      `PurchaseRequestInvalidError`): phone not exactly 10 digits after
+//      normalizing (+52 / 521 / 0052 prefixes, spaces, dashes, brackets) →
+//      CONTACT_PHONE_INVALID; street < 3, exteriorNumber / interiorNumber
+//      > 16, neighborhood > 35 (it must be the Sepomex text verbatim), zip
+//      code not 4–5 digits → LABEL_FIELD_INVALID. Lengths count characters
+//      (code points), not bytes. `email` is always sent (the sender's is
+//      required by the service; the recipient falls back to it) and
+//      `notifyEmail` is never sent.
 //   P2 `references` is required for the destination; when the address has
 //      none, «Sin referencias» is sent (also for the origin).
 //   P3 `shippingTotal` is the real shipping cost (insurance excluded);
@@ -303,26 +367,118 @@ export function mapEnviosPerrosRates(
 //      field or an «RFC … seguro» message → insurance RFC; anything else →
 //      validation with the provider's own fields/message. 403 («Tu cuenta
 //      tiene una limitación de seguridad») is a definite refusal reported as
-//      validation. Other 4xx → definite PROVIDER_ERROR.
+//      validation. Other 4xx → definite PROVIDER_ERROR with the provider
+//      text.
 //   P6 No label listing exists in v3: reconcile is manual only.
+//   P7 `holdAtLocation: false` (A7) at the top level: never ocurre.
 
 const NO_REFERENCES = 'Sin referencias';
+const NO_COMPANY = 'Particular';
+const NO_DESCRIPTION = 'Mercancía';
 
-const cut = (value: string, max: number): string => value.slice(0, max);
+const chars = (value: string): string[] => Array.from(value);
 
-const digits10 = (phone: string): string => phone.replace(/\D/g, '').slice(-10);
+/** At most `max` characters (code points), trimmed. */
+const cut = (value: string, max: number): string =>
+  chars(value.trim()).slice(0, max).join('').trim();
+
+/**
+ * A Mexican phone as the 10 digits Envíos Perros takes, or null: spaces,
+ * dashes, brackets and dots are dropped; a `00` international prefix, the
+ * country code 52 and the old mobile `1` after it are removed.
+ */
+export function normalizeMxPhone(
+  raw: string | null | undefined,
+): string | null {
+  let digits = (raw ?? '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.length === 13 && digits.startsWith('521')) {
+    digits = digits.slice(3);
+  } else if (digits.length === 12 && digits.startsWith('52')) {
+    digits = digits.slice(2);
+  }
+  return /^\d{10}$/.test(digits) ? digits : null;
+}
+
+type PartyRole = 'sender' | 'recipient';
+
+/** P1 — what cannot be truncated; the first violation, or null. */
+function partyViolation(
+  role: PartyRole,
+  party: PurchaseParty,
+  neighborhood: string,
+): PurchaseRequestInvalidError | null {
+  if (normalizeMxPhone(party.phone) === null) {
+    return new PurchaseRequestInvalidError(
+      'CONTACT_PHONE_INVALID',
+      `The ${role} phone must be a 10-digit Mexican number`,
+      { party: role, field: 'phone' },
+    );
+  }
+  const field = (
+    name: string,
+    rule: LabelFieldRule,
+    limit?: number,
+  ): PurchaseRequestInvalidError =>
+    new PurchaseRequestInvalidError(
+      'LABEL_FIELD_INVALID',
+      `The ${role} ${name} does not fit the Envíos Perros label (${rule}${limit === undefined ? '' : ` ${limit}`})`,
+      {
+        party: role,
+        field: name,
+        rule,
+        ...(limit === undefined ? {} : { limit }),
+      },
+    );
+  if (!/^\d{5}$/.test(toEnviosPerrosZipCode(party.postalCode))) {
+    return field('zipCode', 'FORMAT');
+  }
+  if (chars(party.street.trim()).length < 3) {
+    return field('street', 'MIN_LENGTH', 3);
+  }
+  if (chars(party.exteriorNumber.trim()).length > 16) {
+    return field('exteriorNumber', 'MAX_LENGTH', 16);
+  }
+  if (party.interiorNumber && chars(party.interiorNumber.trim()).length > 16) {
+    return field('interiorNumber', 'MAX_LENGTH', 16);
+  }
+  if (chars(neighborhood.trim()).length > 35) {
+    return field('neighborhood', 'MAX_LENGTH', 35);
+  }
+  return null;
+}
+
+/** The Sepomex colonia sent for the destination (matched at quote time). */
+const destinationNeighborhood = (request: PurchaseDraft): string =>
+  refText(request.rateRef.neighborhood, request.destination.neighborhood);
+
+/**
+ * P1 — Envíos Perros label limits that truncation cannot fix. Pure; the
+ * first violation (sender first) is thrown.
+ * @throws PurchaseRequestInvalidError
+ */
+export function assertEnviosPerrosLabelRequest(request: PurchaseDraft): void {
+  const violation =
+    partyViolation('sender', request.origin, request.origin.neighborhood) ??
+    partyViolation(
+      'recipient',
+      request.destination,
+      destinationNeighborhood(request),
+    );
+  if (violation) throw violation;
+}
 
 function toParty(party: PurchaseParty, neighborhood: string) {
   return {
-    company: cut(party.company, 30),
+    company: cut(party.company, 30) || NO_COMPANY,
     name: cut(party.name, 30),
-    phone: digits10(party.phone),
+    phone: normalizeMxPhone(party.phone) ?? '',
     email: party.email,
-    street: party.street,
-    exteriorNumber: cut(party.exteriorNumber, 16),
-    interiorNumber: party.interiorNumber ? cut(party.interiorNumber, 16) : null,
-    neighborhood: cut(neighborhood, 35),
-    zipCode: party.postalCode,
+    street: party.street.trim(),
+    exteriorNumber: party.exteriorNumber.trim(),
+    interiorNumber: party.interiorNumber?.trim() || null,
+    neighborhood: neighborhood.trim(),
+    zipCode: toEnviosPerrosZipCode(party.postalCode),
     references: cut(party.references?.trim() || NO_REFERENCES, 25),
     ...(party.rfc ? { rfc: party.rfc } : {}),
     save: false,
@@ -332,7 +488,7 @@ function toParty(party: PurchaseParty, neighborhood: string) {
 const refText = (value: unknown, fallback: string): string =>
   typeof value === 'string' && value.trim() !== '' ? value : fallback;
 
-export function toEnviosPerrosLabelRequest(request: PurchaseRequest) {
+export function toEnviosPerrosLabelRequest(request: PurchaseDraft) {
   const cm = (value: number) => Math.max(1, Math.ceil(value));
   const { cartaPorte, insurance } = request;
   return {
@@ -340,17 +496,14 @@ export function toEnviosPerrosLabelRequest(request: PurchaseRequest) {
     service: refText(request.rateRef.service, request.service),
     origin: toParty(request.origin, request.origin.neighborhood),
     // The Sepomex colonia matched at quote time (§2.3), verbatim.
-    destination: toParty(
-      request.destination,
-      refText(request.rateRef.neighborhood, request.destination.neighborhood),
-    ),
+    destination: toParty(request.destination, destinationNeighborhood(request)),
     package: {
       type: 'Box',
-      description: cut(request.contentDescription, 25),
+      description: cut(request.contentDescription, 25) || NO_DESCRIPTION,
       depth: cm(request.parcel.lengthCm),
       width: cm(request.parcel.widthCm),
       height: cm(request.parcel.heightCm),
-      weight: Math.max(1, Math.ceil(request.parcel.weightG)) / 1000,
+      weight: toEnviosPerrosWeightKg(request.parcel.weightG),
       ...(insurance
         ? { contentValue: insurance.declaredValueCents / 100 }
         : {}),
@@ -384,6 +537,8 @@ export function toEnviosPerrosLabelRequest(request: PurchaseRequest) {
           },
         }
       : {}),
+    // P7 — never ocurre (documented default true).
+    holdAtLocation: false,
   };
 }
 
@@ -539,11 +694,14 @@ export function mapEnviosPerrosTracking(body: unknown): TrackingResult {
 //
 // Cancel: `DELETE /v3/labels {trackingNumbers}` → 200 `{ cancelations:
 // [{reference, status: "ACCEPTED", cancelationStarted, daysRemaining}],
-// errors: { <tn>: "<texto>" } }`; 422 `{message, errors}` (unknown label).
-// The label is void at once; the refund reaches the balance «después de un
-// periodo de gracia» (no endpoint reports it) → refund PENDING. Only within
-// 3 calendar days of the label. «Si una guía ya está cancelada, se devolverá
-// la información actual» → a repeated cancel is safe.
+// errors: { <tn>: "<texto>" } }`; 422 `{message, errors}` (unknown label);
+// 500 `{error}` (uncertain → UNKNOWN). The label is void at once; the refund
+// reaches the balance «después de un periodo de gracia» (no endpoint
+// reports it) → refund PENDING, with `daysRemaining` when the answer has it.
+// Only within 3 calendar days of the label (`cancelWindowDays`, pre-checked
+// by the service; the provider text «pasados 3 días» →
+// CANCEL_WINDOW_EXPIRED). «Si una guía ya está cancelada, se devolverá la
+// información actual» → a repeated cancel is safe.
 // Pickup: `POST /v3/labels/{tn}/pickup {pickupAt: "YYYY-MM-DDTHH:MM"}` →
 // 200 `{folio, pickups: [{reference, windowStartAt, windowEndAt}]}`; 403
 // business refusals (texts mapped below); 404 unknown label; 422 format.
@@ -555,6 +713,20 @@ export function mapEnviosPerrosTracking(body: unknown): TrackingResult {
 // todas las solicitudes … incluyendo la solicitada»).
 
 const IN_TRANSIT_TEXT = /recolect|tr[aá]nsito|en camino|entregad/i;
+/** «La guía no puede ser cancelada pasados 3 días de su creación». */
+const CANCEL_WINDOW_TEXT =
+  /pasad[oa]s?\s+\d+\s+d[ií]as|d[ií]as\s+de\s+su\s+creaci[oó]n/i;
+
+function cancelRefusal(text: string): ProviderCancelRefusedError {
+  return new ProviderCancelRefusedError(
+    CANCEL_WINDOW_TEXT.test(text)
+      ? 'CANCEL_WINDOW_EXPIRED'
+      : IN_TRANSIT_TEXT.test(text)
+        ? 'IN_TRANSIT'
+        : 'PROVIDER_REFUSED',
+    text,
+  );
+}
 
 function isActionsClient(client: unknown): client is EnviosPerrosActionsClient {
   const c = client as Partial<EnviosPerrosActionsClient>;
@@ -586,6 +758,7 @@ function actionFailure(error: unknown, label: string): Error {
     return new ProviderActionRejectedError(
       'PROVIDER_ERROR',
       `${label} refused (${status})`,
+      error.providerMessage,
     );
   }
   return new ProviderActionUnknownError(`${label} failed`);
@@ -597,17 +770,27 @@ export function mapEnviosPerrosCancel(
   trackingNumber: string,
 ): CancelLabelResult {
   if (status === 422) {
-    throw new ProviderCancelRefusedError('PROVIDER_REFUSED', messageOf(body));
+    const message = messageOf(body);
+    if (message !== null) throw cancelRefusal(message);
+    throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
   }
   const root = asObject(body);
   const errors = asObject(root?.errors);
-  const errorText = errors ? verbatim(errors[trackingNumber]) : null;
-  if (errorText !== null) {
-    throw new ProviderCancelRefusedError(
-      IN_TRANSIT_TEXT.test(errorText) ? 'IN_TRANSIT' : 'PROVIDER_REFUSED',
-      errorText,
-    );
-  }
+  const errorEntries = errors
+    ? Object.entries(errors).flatMap(([key, value]) => {
+        const text =
+          verbatim(value) ?? (Array.isArray(value) ? verbatim(value[0]) : null);
+        return text === null ? [] : [[key, text] as const];
+      })
+    : [];
+  const hasCancelations =
+    Array.isArray(root?.cancelations) && root.cancelations.length > 0;
+  // C1 — keyed by our tracking number; one label per call, so a single
+  // error without cancelations is ours whatever its key.
+  const errorText =
+    errorEntries.find(([key]) => key === trackingNumber)?.[1] ??
+    (errorEntries.length === 1 && !hasCancelations ? errorEntries[0][1] : null);
+  if (errorText !== null) throw cancelRefusal(errorText);
   const list = Array.isArray(root?.cancelations)
     ? (root.cancelations as unknown[]).flatMap((row) => {
         const item = asObject(row);
@@ -624,9 +807,17 @@ export function mapEnviosPerrosCancel(
   }
   const state = (label(mine.status) ?? '').toUpperCase();
   if (state === 'ACCEPTED' || state === 'CANCELED' || state === 'CANCELLED') {
+    const days = mine.daysRemaining;
     return {
       kind: 'cancelled',
-      refund: { status: 'PENDING', refundedCents: null },
+      refund: {
+        status: 'PENDING',
+        refundedCents: null,
+        // EP audit item 7 — when the answer says it.
+        ...(typeof days === 'number' && Number.isFinite(days) && days >= 0
+          ? { daysRemaining: Math.ceil(days) }
+          : {}),
+      },
     };
   }
   return { kind: 'pending' };
@@ -737,6 +928,8 @@ export class EnviosPerrosLabelProvider
    * cannot carry a pickup date in the label call.
    */
   readonly supportsPickupAtPurchase = false;
+  /** cancelLabelsV3: «no deben haber transcurrido más de 3 días naturales». */
+  readonly cancelWindowDays = 3;
   readonly downloadPolicy: (lookup: ShipmentLookup) => Promise<Buffer>;
 
   constructor(
@@ -780,9 +973,36 @@ export class EnviosPerrosLabelProvider
     assertPurchaseAllowed(this.provider, this.baseUrl, this.guard);
   }
 
+  /**
+   * EP audit P1 — the limits truncation cannot fix, before the PURCHASING
+   * row (the service calls it first) and again inside `purchase`.
+   * @throws PurchaseRequestInvalidError
+   */
+  validatePurchase(draft: PurchaseDraft): void {
+    assertEnviosPerrosLabelRequest(draft);
+  }
+
   async purchase(request: PurchaseRequest): Promise<PurchasedLabel> {
     // S10: before ANY HTTP call (single choke point for money).
     this.assertPurchaseAllowed();
+    try {
+      this.validatePurchase(request);
+    } catch (error) {
+      if (!(error instanceof PurchaseRequestInvalidError)) throw error;
+      // Nothing was called: a definite rejection (never UNKNOWN).
+      const prefix =
+        error.details.party === 'sender' ? 'origin' : 'destination';
+      throw new ProviderPurchaseRejectedError(
+        'PROVIDER_VALIDATION',
+        'The label data does not fit the Envíos Perros limits',
+        {
+          fields: {
+            [`${prefix}.${error.details.field ?? 'unknown'}`]: [error.message],
+          },
+          message: error.message,
+        },
+      );
+    }
     const client = this.labelClient();
     let response: EnviosPerrosRawResponse;
     try {
@@ -829,9 +1049,9 @@ export class EnviosPerrosLabelProvider
 
   /**
    * T6 — `POST /v3/labels/{tn}/pickup`. Treated as money-moving (a pickup
-   * may be charged): guard first, ZERO calls when it refuses. The window
-   * start is the requested `windowFrom`, else 11:00 (documented windows
-   * Mon–Fri 11:00–19:00).
+   * may be charged): guard first, ZERO calls when it refuses. `pickupAt` is
+   * the requested `windowFrom`, else 11:00 (documented windows 11–16,
+   * 12–17, 13–18, 14–19, Mon–Fri; validated by the service).
    */
   async requestPickup(request: PickupLabelRequest): Promise<RequestedPickup> {
     this.assertPurchaseAllowed();
@@ -919,6 +1139,7 @@ export class EnviosPerrosLabelProvider
       return new ProviderPurchaseRejectedError(
         'PROVIDER_ERROR',
         `Envíos Perros refused the label (${status})`,
+        { message: error.providerMessage },
       );
     }
     return new ProviderPurchaseUnknownError('Envíos Perros label call failed');
@@ -936,7 +1157,10 @@ export class EnviosPerrosLabelProvider
     signal: AbortSignal,
   ): Promise<ProviderRate[]> {
     const [locations, body] = await Promise.all([
-      this.client.locations(request.destination.postalCode, signal),
+      this.client.locations(
+        toEnviosPerrosZipCode(request.destination.postalCode),
+        signal,
+      ),
       this.client.rates(toEnviosPerrosRateRequest(request), signal),
     ]);
     const matched = matchNeighborhood(

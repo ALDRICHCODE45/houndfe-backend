@@ -96,6 +96,36 @@ describe('quoteAllProviders', () => {
     ]);
   });
 
+  it('EP audit: a provider refusal with its own text keeps it (PROVIDER_ERROR details.message, status)', async () => {
+    const result = await quoteAllProviders(
+      [
+        provider('SKYDROPX', () => Promise.resolve([RATE])),
+        provider('ENVIOS_PERROS', () =>
+          Promise.reject(
+            new ShippingProviderError(
+              'PROVIDER_ERROR',
+              'Envíos Perros POST /v3/rates answered 422',
+              422,
+              'El campo peso del paquete debe ser de al menos 1.',
+            ),
+          ),
+        ),
+      ],
+      REQUEST,
+      options(),
+    );
+    expect(result.unavailable).toEqual([
+      {
+        provider: 'ENVIOS_PERROS',
+        reason: 'PROVIDER_ERROR',
+        details: {
+          status: 422,
+          message: 'El campo peso del paquete debe ser de al menos 1.',
+        },
+      },
+    ]);
+  });
+
   it('reports NEIGHBORHOOD_NOT_RECOGNIZED with its suggestions', async () => {
     const result = await quoteAllProviders(
       [

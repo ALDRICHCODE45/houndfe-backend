@@ -6,7 +6,12 @@
  * - Every call is bounded by `requestTimeoutMs` and by the caller signal.
  * - Errors are typed: `EnviosPerrosAuthError` (401/403) vs `EnviosPerrosError`
  *   (any other failure: timeout, network, 4xx/5xx, malformed answer). They
- *   never carry response bodies or the token.
+ *   never carry response bodies or the token; only the provider's own text
+ *   (`message` / `error`, bounded) as `providerMessage` (EP audit
+ *   2026-12-02).
+ * - Rate limit: 500 calls/min per token (`x-ratelimit-limit` /
+ *   `x-ratelimit-remaining` headers, getting-started docs); not read here —
+ *   the tracking poller spaces Envíos Perros calls (≈300/min).
  *
  * Slice 1 implements locations (Sepomex colonias) and balance; T2 adds rates
  * (`POST /v3/rates`, raw answer mapped by the POS quote adapter) and the
@@ -31,8 +36,9 @@ export class EnviosPerrosError extends ShippingProviderError {
     message: string,
     status: number | null,
     code: ProviderErrorCode = 'PROVIDER_ERROR',
+    providerMessage: string | null = null,
   ) {
-    super(code, message, status);
+    super(code, message, status, providerMessage);
   }
 }
 
@@ -40,9 +46,41 @@ export class EnviosPerrosError extends ShippingProviderError {
 export class EnviosPerrosAuthError extends EnviosPerrosError {
   override name = 'EnviosPerrosAuthError';
 
-  constructor(message: string, status: number) {
-    super(message, status, 'PROVIDER_AUTH_FAILED');
+  constructor(
+    message: string,
+    status: number,
+    providerMessage?: string | null,
+  ) {
+    super(message, status, 'PROVIDER_AUTH_FAILED', providerMessage ?? null);
   }
+}
+
+/** Longest provider text kept on an error (never the raw body). */
+const PROVIDER_MESSAGE_MAX = 300;
+
+/**
+ * EP compliance audit (2026-12-02) — the human text of a non-2xx answer:
+ * documented shapes are 422 `{message, errors}` / `{message}`, 403 / 404 /
+ * 503 `{message}` and cancel 500 `{error}`. Anything else (HTML, empty,
+ * non-JSON) → null. Bounded; the rest of the body is never kept.
+ */
+export function enviosPerrosErrorText(text: string): string | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof body !== 'object' || body === null) return null;
+  const record = body as Record<string, unknown>;
+  const raw =
+    typeof record.message === 'string'
+      ? record.message
+      : typeof record.error === 'string'
+        ? record.error
+        : null;
+  const trimmed = raw?.trim() ?? '';
+  return trimmed === '' ? null : trimmed.slice(0, PROVIDER_MESSAGE_MAX);
 }
 
 /** One Sepomex colonia as Envíos Perros spells it (used verbatim on labels). */
@@ -360,6 +398,7 @@ export class EnviosPerrosClient {
       throw new EnviosPerrosAuthError(
         `${label} answered ${response.status}`,
         response.status,
+        enviosPerrosErrorText(text),
       );
     }
     const ok = response.status >= 200 && response.status < 300;
@@ -367,6 +406,8 @@ export class EnviosPerrosClient {
       throw new EnviosPerrosError(
         `${label} answered ${response.status}`,
         response.status,
+        'PROVIDER_ERROR',
+        enviosPerrosErrorText(text),
       );
     }
     let parsed: unknown = null;

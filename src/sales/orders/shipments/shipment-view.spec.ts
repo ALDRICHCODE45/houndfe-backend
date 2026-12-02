@@ -185,6 +185,41 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
       // A cancelled label cannot be reprinted.
       labelUrl: null,
     });
+    expect(view.refund).toEqual({
+      status: 'PENDING',
+      refundedCents: null,
+      daysRemaining: null,
+    });
+  });
+
+  it('EP audit: refund.daysRemaining counts down from the provider answer at cancel time', () => {
+    const cancelled = shipmentRecord({
+      status: 'CANCELLED',
+      refundStatus: 'PENDING',
+      cancelRequestedAt: new Date('2026-11-30T18:00:00.000Z'),
+      cancelledAt: new Date('2026-11-30T18:00:00.000Z'),
+      providerRef: { courier: 'DHL', refundDaysRemaining: 7 },
+    });
+    // Without a clock: the provider value as reported.
+    expect(toShipmentView(cancelled, []).refund?.daysRemaining).toBe(7);
+    // Two whole days later: 5 left.
+    expect(
+      toShipmentView(cancelled, [], { option: null, now: NOW }).refund
+        ?.daysRemaining,
+    ).toBe(5);
+    // Never negative; a refunded label has nothing pending.
+    expect(
+      toShipmentView(cancelled, [], {
+        option: null,
+        now: new Date('2026-12-30T18:00:00.000Z'),
+      }).refund?.daysRemaining,
+    ).toBe(0);
+    expect(
+      toShipmentView({ ...cancelled, refundStatus: 'REFUNDED' }, [], {
+        option: null,
+        now: NOW,
+      }).refund?.daysRemaining,
+    ).toBeNull();
   });
 
   describe('T6 (§10.6): pickup.rules recomputed from the label date', () => {
@@ -216,9 +251,14 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
           available: true,
           requiredAtPurchase: false,
           earliestDate: '2026-12-03',
-          latestDate: '2026-12-06',
+          latestDate: '2026-12-05',
           weekdaysOnly: true,
-          windows: [{ from: '11:00', to: '19:00' }],
+          windows: [
+            { from: '11:00', to: '16:00' },
+            { from: '12:00', to: '17:00' },
+            { from: '13:00', to: '18:00' },
+            { from: '14:00', to: '19:00' },
+          ],
         },
       });
     });
@@ -230,7 +270,7 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
           option: EP_OPTION,
           now: labelAt,
         }).pickup?.rules,
-      ).toMatchObject({ earliestDate: '2026-12-05', latestDate: '2026-12-08' });
+      ).toMatchObject({ earliestDate: '2026-12-05', latestDate: '2026-12-07' });
     });
 
     it('a requested pickup keeps its fields and carries the rules', () => {

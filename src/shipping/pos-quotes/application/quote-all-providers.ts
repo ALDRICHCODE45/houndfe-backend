@@ -127,6 +127,14 @@ function unavailableOf(
   ) {
     return { provider, reason: 'PROVIDER_TIMEOUT' };
   }
+  // EP audit — the provider's own text of a refusal (e.g. a 422 rule).
+  if (error instanceof ShippingProviderError && error.providerMessage) {
+    return {
+      provider,
+      reason: 'PROVIDER_ERROR',
+      details: { status: error.status, message: error.providerMessage },
+    };
+  }
   return { provider, reason: 'PROVIDER_ERROR' };
 }
 

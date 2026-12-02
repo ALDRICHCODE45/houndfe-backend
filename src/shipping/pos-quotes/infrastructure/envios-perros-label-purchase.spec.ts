@@ -158,7 +158,7 @@ describe('toEnviosPerrosLabelRequest', () => {
       courier: 'Estafeta',
       service: 'Económica',
       origin: {
-        company: 'Croquetas del Centro SA de CV ',
+        company: 'Croquetas del Centro SA de CV',
         name: 'Ana Tienda',
         phone: '5512345678',
         email: 'tienda@example.com',
@@ -191,10 +191,11 @@ describe('toEnviosPerrosLabelRequest', () => {
         depth: 30,
         width: 21,
         height: 15,
-        weight: 2.501,
+        weight: 2.51,
         satProductCode: '10121800',
         satUnitCode: 'H87',
       },
+      holdAtLocation: false,
     });
   });
 

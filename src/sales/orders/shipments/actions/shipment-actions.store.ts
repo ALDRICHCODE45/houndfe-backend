@@ -75,6 +75,12 @@ export type CancelFinish =
       kind: 'cancelled';
       refundStatus: ShipmentRefundStatus;
       refundedCents: number | null;
+      /**
+       * EP audit — days until the refund reaches the provider balance, as
+       * the provider answered; kept on `providerRef.refundDaysRemaining`
+       * (no column). Null / absent: unknown.
+       */
+      refundDaysRemaining?: number | null;
       at: Date;
       event: NewShipmentEvent;
     }
@@ -167,6 +173,11 @@ const json = (value: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 
 const dateOnly = (date: string): Date => new Date(`${date}T00:00:00.000Z`);
+
+const asRecord = (value: unknown): Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 
 @Injectable()
 export class PrismaShipmentActionStore implements ShipmentActionStore {
@@ -363,6 +374,14 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
               refundStatus: finish.refundStatus,
               refundedCents: finish.refundedCents,
               cancelledAt: finish.at,
+              ...(typeof finish.refundDaysRemaining === 'number'
+                ? {
+                    providerRef: json({
+                      ...asRecord(locked?.providerRef),
+                      refundDaysRemaining: finish.refundDaysRemaining,
+                    }),
+                  }
+                : {}),
             }
           : restoreStatus !== null
             ? {

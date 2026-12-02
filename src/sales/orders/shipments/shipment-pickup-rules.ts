@@ -7,7 +7,8 @@
  *
  * - Envíos Perros: `enviosPerrosPickupRules` recomputed from the real label
  *   date (from the day after it, and never before today, up to 4 days after
- *   it, Mon–Fri 11:00–19:00).
+ *   it and at most 3 days ahead of today, Mon–Fri, in one of the documented
+ *   windows 11–16 / 12–17 / 13–18 / 14–19). Estafeta and J&T: none.
  * - Skydropx: only the past is refused locally (`earliestDate` = today); the
  *   rest stays `null` (the adapter reads the provider coverage).
  * - «Económica con Recolección» (`requiredAtPurchase`) cannot get a pickup
@@ -15,6 +16,7 @@
  */
 import type { ShippingProviderCode } from '@prisma/client';
 import {
+  enviosPerrosCarrierHasPickup,
   enviosPerrosPickupRules,
   type PickupInfo,
 } from '../../../shipping/pos-quotes/domain/pos-quote';
@@ -84,7 +86,7 @@ export function shipmentPickupRules(
   const available = option?.pickup
     ? option.pickup.available && !option.pickup.requiredAtPurchase
     : shipment.provider === 'SKYDROPX' ||
-      shipment.carrier.trim().toLowerCase() !== 'estafeta';
+      enviosPerrosCarrierHasPickup(shipment.carrier);
   if (!available) {
     return {
       ...labels,
@@ -105,6 +107,7 @@ export function shipmentPickupRules(
         pickupRequiredAtPurchase: false,
       },
       shipment.purchasedAt ?? shipment.createdAt,
+      now,
     );
     if (ep.available) {
       return {
