@@ -129,6 +129,11 @@ export interface ShipmentUpdate {
   reconcileReason?: string | null;
   reconciledByUserId?: string | null;
   reconciledAt?: Date | null;
+  /**
+   * The whole provider reference JSON (rate ref + markers such as S5
+   * `labelPending` / `providerWorkflowStatus`); callers merge, never drop.
+   */
+  providerRef?: Prisma.InputJsonValue;
 }
 
 export interface NewShipmentEvent {

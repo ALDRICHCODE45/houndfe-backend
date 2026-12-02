@@ -109,6 +109,26 @@ export interface ShipmentTrackingStore {
     staleBefore: Date,
     now: Date,
   ): Promise<boolean>;
+  /**
+   * S5 (L45) — cross-tenant: uncertain purchases of `providers` with a
+   * provider shipment id (PURCHASE_UNKNOWN, or PURCHASING created before
+   * `purchasingBefore`), created after `createdAfter`, not looked at since
+   * `staleBefore` (`lastTrackedAt`), oldest look first.
+   */
+  findPendingLabels(
+    providers: readonly ShippingProviderCode[],
+    staleBefore: Date,
+    purchasingBefore: Date,
+    createdAfter: Date,
+    limit: number,
+  ): Promise<DueShipment[]>;
+  /** S5 — cross-tenant compare-and-set of `lastTrackedAt`; false when lost. */
+  claimPendingLabel(
+    candidate: DueShipment,
+    staleBefore: Date,
+    purchasingBefore: Date,
+    now: Date,
+  ): Promise<boolean>;
   /** Cross-tenant: shipments of the provider with that id / tracking number. */
   findWebhookShipments(
     provider: ShippingProviderCode,
@@ -466,6 +486,45 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
       UPDATE "shipments" SET "lastTrackedAt" = ${now}
       WHERE "id" = ${candidate.id} AND "tenantId" = ${candidate.tenantId}
         AND "status" IN (${TRACKABLE_SQL})
+        AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})`;
+    return claimed === 1;
+  }
+
+  findPendingLabels(
+    providers: readonly ShippingProviderCode[],
+    staleBefore: Date,
+    purchasingBefore: Date,
+    createdAfter: Date,
+    limit: number,
+  ): Promise<DueShipment[]> {
+    if (providers.length === 0) return Promise.resolve([]);
+    const providerList = Prisma.join(
+      providers.map((p) => Prisma.sql`${p}::"ShippingProviderCode"`),
+    );
+    return this.prisma.$queryRaw<DueShipment[]>`
+      SELECT "id", "tenantId", "provider"::text AS "provider"
+      FROM "shipments"
+      WHERE ("status" = 'PURCHASE_UNKNOWN'
+          OR ("status" = 'PURCHASING' AND "createdAt" <= ${purchasingBefore}))
+        AND "providerShipmentId" IS NOT NULL
+        AND "provider" IN (${providerList})
+        AND "createdAt" >= ${createdAfter}
+        AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})
+      ORDER BY "lastTrackedAt" ASC NULLS FIRST, "id"
+      LIMIT ${limit}`;
+  }
+
+  async claimPendingLabel(
+    candidate: DueShipment,
+    staleBefore: Date,
+    purchasingBefore: Date,
+    now: Date,
+  ): Promise<boolean> {
+    const claimed = await this.prisma.$executeRaw`
+      UPDATE "shipments" SET "lastTrackedAt" = ${now}
+      WHERE "id" = ${candidate.id} AND "tenantId" = ${candidate.tenantId}
+        AND ("status" = 'PURCHASE_UNKNOWN'
+          OR ("status" = 'PURCHASING' AND "createdAt" <= ${purchasingBefore}))
         AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})`;
     return claimed === 1;
   }

@@ -215,6 +215,14 @@ export interface ShipmentView {
     cancelledAt: string | null;
   } | null;
   failure: { code: string; message: string | null } | null;
+  /**
+   * S5 async labels (Log L45) — why an uncertain purchase is still open:
+   * `LABEL_PENDING` = the provider confirmed the purchase (charged) and is
+   * still generating the label (show «Generando guía en Skydropx», resolved
+   * automatically); null otherwise (`PURCHASE_UNKNOWN` without it = truly
+   * uncertain, «Resultado incierto»).
+   */
+  pendingReason: 'LABEL_PENDING' | null;
   reconciliation: {
     resolution: string;
     reason: string | null;
@@ -287,6 +295,22 @@ function refundDaysRemaining(
   return Math.max(0, reported - Math.max(0, elapsed));
 }
 
+/** S5 (L45) — `ShipmentView.pendingReason`. */
+export function shipmentPendingReason(
+  record: Pick<ShipmentRecord, 'status' | 'providerRef'>,
+): 'LABEL_PENDING' | null {
+  if (record.status !== 'PURCHASE_UNKNOWN' && record.status !== 'PURCHASING') {
+    return null;
+  }
+  const ref = record.providerRef;
+  return typeof ref === 'object' &&
+    ref !== null &&
+    !Array.isArray(ref) &&
+    (ref as Record<string, unknown>).labelPending === true
+    ? 'LABEL_PENDING'
+    : null;
+}
+
 /** `events` newest first. */
 export function toShipmentView(
   record: ShipmentRecord,
@@ -352,6 +376,7 @@ export function toShipmentView(
     failure: record.failureCode
       ? { code: record.failureCode, message: record.failureMessage }
       : null,
+    pendingReason: shipmentPendingReason(record),
     reconciliation: record.reconcileResolution
       ? {
           resolution: record.reconcileResolution,

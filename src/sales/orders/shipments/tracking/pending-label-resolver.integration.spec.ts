@@ -1,0 +1,376 @@
+/**
+ * pos-orders-shipping / T4 follow-up (S5, Log L45) — the Skydropx
+ * pending-label resolver against REAL PostgreSQL, end to end through the
+ * shared tracking tick: cross-tenant candidate query, the `lastTrackedAt`
+ * compare-and-set claim, the shipment's own tenant, the status
+ * compare-and-set + idempotency slot settlement and the label storage.
+ * The provider is a FAKE (`findPurchase` / `downloadLabel` only): nothing is
+ * ever called and nothing is ever bought.
+ */
+import { randomUUID } from 'node:crypto';
+import { Test } from '@nestjs/testing';
+import { PrismaClient } from '@prisma/client';
+import { ClsModule } from 'nestjs-cls';
+import { normalizeTestDatabaseUrl } from '../../../../../test/integration/setup/test-database-url';
+import { DatabaseModule } from '../../../../shared/prisma/prisma.module';
+import { TenantRunnerService } from '../../../../shared/tenant/tenant-runner.service';
+import {
+  SHIPPING_LABEL_PURCHASERS,
+  SHIPPING_TRACKERS,
+  type PurchaseLookupResult,
+  type ShipmentLookup,
+  type ShippingLabelPurchaser,
+  type ShippingTrackingProvider,
+} from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import { POS_QUOTE_OPTIONS } from '../../../../shipping/pos-quotes/shipping-pos-quotes.module';
+import {
+  PosShipmentService,
+  SHIPMENT_CLOCK,
+  SHIPMENT_FILE_STORAGE,
+} from '../pos-shipment.service';
+import {
+  PrismaShipmentStore,
+  SHIPMENT_PURCHASE_OPERATION,
+  SHIPMENT_STORE,
+} from '../shipment.store';
+import {
+  LABEL_RESOLVE_EVERY_MS,
+  ShipmentTrackingScheduler,
+  TRACKING_POLL_OPTIONS,
+} from './shipment-tracking.scheduler';
+import { ShipmentTrackingService } from './shipment-tracking.service';
+import {
+  PrismaShipmentTrackingStore,
+  SHIPMENT_TRACKING_STORE,
+} from './shipment-tracking.store';
+
+const describeDb =
+  process.env.SKIP_DB_INTEGRATION === '1' ? describe.skip : describe;
+const PDF = Buffer.from('%PDF-1.7 skydropx label');
+
+describeDb('Skydropx pending-label resolver (PostgreSQL)', () => {
+  let db: PrismaClient;
+  let scheduler: ShipmentTrackingScheduler;
+  const tenants: string[] = [];
+  const users: string[] = [];
+  const stored = new Map<string, Buffer>();
+  /** providerShipmentId → what the fake provider answers. */
+  const answers = new Map<string, PurchaseLookupResult>();
+  const findPurchase = jest.fn(
+    async (lookup: ShipmentLookup): Promise<PurchaseLookupResult> => {
+      // Slow enough for two concurrent ticks to overlap.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return (
+        (lookup.providerShipmentId &&
+          answers.get(lookup.providerShipmentId)) || { kind: 'unknown' }
+      );
+    },
+  );
+  const purchase = jest.fn();
+  const purchaser: ShippingLabelPurchaser = {
+    provider: 'SKYDROPX',
+    baseUrl: 'https://sb-pro.skydropx.com',
+    labelFormats: {
+      purchase: ['thermal_4x6', 'letter'],
+      reprint: 'purchased_only',
+    },
+    requiredCartaPorte: ['satProductCode', 'packageType'],
+    supportsInsurance: false,
+    supportsPickupAtPurchase: false,
+    assertPurchaseAllowed: () => undefined,
+    quoteAll: () => Promise.resolve([]),
+    purchase: (r) => purchase(r) as never,
+    findPurchase: (lookup) => findPurchase(lookup),
+    downloadLabel: () => Promise.resolve(PDF),
+    downloadPolicy: null,
+  };
+  const tracker: ShippingTrackingProvider = {
+    provider: 'SKYDROPX',
+    baseUrl: 'https://sb-pro.skydropx.com',
+    assertReadAllowed: () => undefined,
+    track: () => Promise.resolve({ events: [], estimatedDeliveryAt: null }),
+  };
+
+  beforeAll(async () => {
+    normalizeTestDatabaseUrl(process.env.DATABASE_URL, '[pending-labels]');
+    db = new PrismaClient();
+    const moduleRef = await Test.createTestingModule({
+      imports: [ClsModule.forRoot({ global: true }), DatabaseModule],
+      providers: [
+        ShipmentTrackingScheduler,
+        ShipmentTrackingService,
+        TenantRunnerService,
+        PosShipmentService,
+        {
+          provide: SHIPMENT_TRACKING_STORE,
+          useClass: PrismaShipmentTrackingStore,
+        },
+        { provide: SHIPMENT_STORE, useClass: PrismaShipmentStore },
+        { provide: SHIPMENT_CLOCK, useValue: () => new Date() },
+        { provide: SHIPPING_LABEL_PURCHASERS, useValue: [purchaser] },
+        { provide: SHIPPING_TRACKERS, useValue: [tracker] },
+        {
+          provide: SHIPMENT_FILE_STORAGE,
+          useValue: {
+            putPrivate: (input: { key: string; bytes: Buffer }) => {
+              stored.set(input.key, input.bytes);
+              return Promise.resolve();
+            },
+            getPrivate: () => Promise.resolve(null),
+            delete: () => Promise.resolve(),
+            remove: () => Promise.resolve(),
+          },
+        },
+        {
+          provide: POS_QUOTE_OPTIONS,
+          useValue: {
+            providerTimeoutMs: 2000,
+            nodeEnv: 'test',
+            allowProductionReads: null,
+          },
+        },
+        {
+          provide: TRACKING_POLL_OPTIONS,
+          useValue: {
+            batchSize: 50,
+            maxBatches: 4,
+            spacingMs: { SKYDROPX: 0, ENVIOS_PERROS: 0 },
+            sleep: () => Promise.resolve(),
+          },
+        },
+      ],
+    }).compile();
+    scheduler = moduleRef.get(ShipmentTrackingScheduler);
+  });
+
+  afterAll(async () => {
+    if (db) {
+      await db.shipmentTrackingEvent.deleteMany({
+        where: { tenantId: { in: tenants } },
+      });
+      await db.saleIdempotency.deleteMany({
+        where: { tenantId: { in: tenants } },
+      });
+      await db.shipment.deleteMany({ where: { tenantId: { in: tenants } } });
+      await db.tenant.deleteMany({ where: { id: { in: tenants } } });
+      await db.user.deleteMany({ where: { id: { in: users } } });
+      await db.$disconnect();
+    }
+  });
+
+  beforeEach(() => {
+    findPurchase.mockClear();
+    purchase.mockClear();
+    answers.clear();
+    stored.clear();
+  });
+
+  /**
+   * A CONFIRMED, paid CARRIER order whose Skydropx purchase ended
+   * PURCHASE_UNKNOWN with the label pending (as live sale #2, L45), plus
+   * its SUCCEEDED `shipment_purchase` slot.
+   */
+  async function seedPending(
+    options: { provider?: 'SKYDROPX' | 'ENVIOS_PERROS' } = {},
+  ) {
+    const tenantId = randomUUID();
+    tenants.push(tenantId);
+    await db.tenant.create({
+      data: { id: tenantId, name: 'Croquetas IT', slug: `pl-${tenantId}` },
+    });
+    const userId = randomUUID();
+    users.push(userId);
+    await db.user.create({
+      data: {
+        id: userId,
+        email: `${userId}@pending-labels.invalid`,
+        name: 'Cajero',
+        hashedPassword: 'not-a-login-hash',
+      },
+    });
+    const sale = await db.sale.create({
+      data: {
+        tenantId,
+        userId,
+        status: 'CONFIRMED',
+        confirmedAt: new Date(),
+        deliveryMethod: 'CARRIER',
+        fulfillmentMode: 'DELIVERY',
+        deliveryStatus: 'PENDING',
+        totalCents: 18425,
+        paidCents: 18425,
+        debtCents: 0,
+      },
+    });
+    const providerShipmentId = `01afda5b-${randomUUID()}`;
+    const shipment = await db.shipment.create({
+      data: {
+        tenantId,
+        saleId: sale.id,
+        provider: options.provider ?? 'SKYDROPX',
+        providerShipmentId,
+        carrier: 'Sendex by Coordi',
+        service: 'Sin recolección',
+        status: 'PURCHASE_UNKNOWN',
+        quotedCostCents: 8425,
+        labelFormat: 'thermal_4x6',
+        cartaPorte: {
+          satProductCode: '10121800',
+          satUnitCode: 'H87',
+          packageType: '4G',
+        },
+        package: {},
+        providerRef: {
+          rateId: 'rate-1',
+          labelPending: true,
+          providerWorkflowStatus: 'in_progress',
+        },
+        createdByUserId: userId,
+        createdAt: new Date(Date.now() - 6 * 60_000),
+      },
+    });
+    const key = `key-${randomUUID()}`;
+    await db.saleIdempotency.create({
+      data: {
+        tenantId,
+        operation: SHIPMENT_PURCHASE_OPERATION,
+        key,
+        requestHash: 'h',
+        status: 'SUCCEEDED',
+        saleId: sale.id,
+        responseJson: { shipmentId: shipment.id },
+      },
+    });
+    return { tenantId, sale, shipment, providerShipmentId, key };
+  }
+
+  const slotOf = (tenantId: string, key: string) =>
+    db.saleIdempotency.findUniqueOrThrow({
+      where: {
+        tenantId_operation_key: {
+          tenantId,
+          operation: SHIPMENT_PURCHASE_OPERATION,
+          key,
+        },
+      },
+    });
+
+  const callsFor = (providerShipmentId: string) =>
+    findPurchase.mock.calls.filter(
+      ([lookup]) => lookup.providerShipmentId === providerShipmentId,
+    ).length;
+
+  it('label ready → PURCHASED (provider_found, real cost from total, label stored, slot SUCCEEDED, SYSTEM event); never buys', async () => {
+    const s = await seedPending();
+    answers.set(s.providerShipmentId, {
+      kind: 'purchased',
+      label: {
+        providerShipmentId: s.providerShipmentId,
+        trackingNumber: 'SDX-IT-123456',
+        trackingUrl: 'https://track.example.test/SDX-IT-123456',
+        costCents: 8300,
+        insuranceCostCents: null,
+        policyNumber: null,
+      },
+    });
+    const result = await scheduler.tick(new Date());
+    expect(result.labels.purchased).toBeGreaterThanOrEqual(1);
+    expect(callsFor(s.providerShipmentId)).toBe(1);
+    const shipment = await db.shipment.findUniqueOrThrow({
+      where: { id: s.shipment.id },
+    });
+    expect(shipment).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'SDX-IT-123456',
+      trackingUrl: 'https://track.example.test/SDX-IT-123456',
+      costCents: 8300,
+      reconcileResolution: 'provider_found',
+      reconciledByUserId: null,
+      labelStorageKey: `pos-shipments/${s.tenantId}/${s.shipment.id}/label-thermal_4x6.pdf`,
+    });
+    expect(shipment.purchasedAt).not.toBeNull();
+    expect(shipment.lastTrackedAt).not.toBeNull();
+    expect(stored.get(shipment.labelStorageKey!)?.equals(PDF)).toBe(true);
+    expect((await slotOf(s.tenantId, s.key)).status).toBe('SUCCEEDED');
+    const events = await db.shipmentTrackingEvent.findMany({
+      where: { shipmentId: s.shipment.id },
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        status: 'PURCHASED',
+        description: 'Guía generada por Skydropx',
+        source: 'SYSTEM',
+      }),
+    ]);
+    expect(purchase).not.toHaveBeenCalled();
+  });
+
+  it('definite failure → FAILED (provider_absent) and the slot FAILED (the same key may buy again)', async () => {
+    const s = await seedPending();
+    answers.set(s.providerShipmentId, {
+      kind: 'not_purchased',
+      message: 'La dirección de destino no es válida',
+    });
+    await scheduler.tick(new Date());
+    expect(
+      await db.shipment.findUniqueOrThrow({ where: { id: s.shipment.id } }),
+    ).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'RECONCILED_NOT_PURCHASED',
+      failureMessage: 'La dirección de destino no es válida',
+      reconcileResolution: 'provider_absent',
+      trackingNumber: null,
+    });
+    expect((await slotOf(s.tenantId, s.key)).status).toBe('FAILED');
+  });
+
+  it('still pending → left PURCHASE_UNKNOWN (markers refreshed); not asked again before the claim gap, asked again after it', async () => {
+    const s = await seedPending();
+    answers.set(s.providerShipmentId, {
+      kind: 'label_pending',
+      providerShipmentId: s.providerShipmentId,
+      workflowStatus: 'pending',
+    });
+    const now = new Date();
+    await scheduler.tick(now);
+    const after = await db.shipment.findUniqueOrThrow({
+      where: { id: s.shipment.id },
+    });
+    expect(after).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      providerRef: {
+        rateId: 'rate-1',
+        labelPending: true,
+        providerWorkflowStatus: 'pending',
+      },
+    });
+    expect(after.lastTrackedAt?.getTime()).toBe(now.getTime());
+    expect((await slotOf(s.tenantId, s.key)).status).toBe('SUCCEEDED');
+    expect(callsFor(s.providerShipmentId)).toBe(1);
+    await scheduler.tick(new Date(now.getTime() + 30_000));
+    expect(callsFor(s.providerShipmentId)).toBe(1);
+    await scheduler.tick(new Date(now.getTime() + LABEL_RESOLVE_EVERY_MS));
+    expect(callsFor(s.providerShipmentId)).toBe(2);
+  });
+
+  it('two concurrent ticks (two replicas) ask the provider once per shipment', async () => {
+    const s = await seedPending();
+    answers.set(s.providerShipmentId, {
+      kind: 'label_pending',
+      providerShipmentId: s.providerShipmentId,
+      workflowStatus: 'in_progress',
+    });
+    const now = new Date();
+    await Promise.all([scheduler.tick(now), scheduler.tick(now)]);
+    expect(callsFor(s.providerShipmentId)).toBe(1);
+  });
+
+  it('Envíos Perros uncertain purchases are never looked up (no lookup endpoint)', async () => {
+    const s = await seedPending({ provider: 'ENVIOS_PERROS' });
+    await scheduler.tick(new Date());
+    expect(callsFor(s.providerShipmentId)).toBe(0);
+    expect(
+      await db.shipment.findUniqueOrThrow({ where: { id: s.shipment.id } }),
+    ).toMatchObject({ status: 'PURCHASE_UNKNOWN', lastTrackedAt: null });
+  });
+});

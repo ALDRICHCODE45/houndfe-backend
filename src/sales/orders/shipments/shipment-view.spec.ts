@@ -103,10 +103,39 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
         },
       ],
       purchasedAt: '2026-12-02T17:00:00.000Z',
+      pendingReason: null,
       lastTrackedAt: null,
       createdAt: '2026-12-02T16:59:00.000Z',
       updatedAt: '2026-12-02T17:00:00.000Z',
     });
+  });
+
+  it.each<[string, Partial<ShipmentRecord>, 'LABEL_PENDING' | null]>([
+    [
+      'PURCHASE_UNKNOWN with labelPending',
+      { status: 'PURCHASE_UNKNOWN', providerRef: { labelPending: true } },
+      'LABEL_PENDING',
+    ],
+    [
+      'PURCHASING with labelPending',
+      { status: 'PURCHASING', providerRef: { labelPending: true } },
+      'LABEL_PENDING',
+    ],
+    [
+      'PURCHASE_UNKNOWN without the marker',
+      { status: 'PURCHASE_UNKNOWN', providerRef: { rateId: 'r' } },
+      null,
+    ],
+    [
+      'PURCHASED keeps no pending reason even with a stale marker',
+      { status: 'PURCHASED', providerRef: { labelPending: true } },
+      null,
+    ],
+    ['no providerRef', { status: 'PURCHASE_UNKNOWN' }, null],
+  ])('S5 (L45) pendingReason: %s', (_name, partial, reason) => {
+    expect(toShipmentView(shipmentRecord(partial), []).pendingReason).toBe(
+      reason,
+    );
   });
 
   it('T6 (FE): lastTrackedAt = the last provider pull (poll / refresh), even without new events', () => {

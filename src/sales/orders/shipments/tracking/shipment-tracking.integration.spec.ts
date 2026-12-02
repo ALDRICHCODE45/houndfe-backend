@@ -28,13 +28,19 @@ import { DatabaseModule } from '../../../../shared/prisma/prisma.module';
 import { PrismaService } from '../../../../shared/prisma/prisma.service';
 import { TenantContextGuard } from '../../../../shared/tenant/tenant-context.guard';
 import { TenantRunnerService } from '../../../../shared/tenant/tenant-runner.service';
+import { POS_QUOTE_OPTIONS } from '../../../../shipping/pos-quotes/shipping-pos-quotes.module';
 import {
+  SHIPPING_LABEL_PURCHASERS,
   SHIPPING_TRACKERS,
   type ShippingTrackingProvider,
   type TrackingLookup,
   type TrackingResult,
 } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
-import { SHIPMENT_CLOCK } from '../pos-shipment.service';
+import {
+  PosShipmentService,
+  SHIPMENT_CLOCK,
+  SHIPMENT_FILE_STORAGE,
+} from '../pos-shipment.service';
 import { PrismaShipmentStore, SHIPMENT_STORE } from '../shipment.store';
 import {
   ShipmentTrackingController,
@@ -122,6 +128,19 @@ describeDb('POS shipment tracking (PostgreSQL)', () => {
         },
         { provide: SHIPMENT_STORE, useClass: PrismaShipmentStore },
         { provide: SHIPMENT_CLOCK, useValue: () => new Date() },
+        // S5 (L45) — the tick's pending-label step; no purchaser here, so
+        // it never resolves anything in this spec.
+        PosShipmentService,
+        { provide: SHIPPING_LABEL_PURCHASERS, useValue: [] },
+        { provide: SHIPMENT_FILE_STORAGE, useValue: {} },
+        {
+          provide: POS_QUOTE_OPTIONS,
+          useValue: {
+            providerTimeoutMs: 2000,
+            nodeEnv: 'test',
+            allowProductionReads: null,
+          },
+        },
         {
           provide: SHIPPING_TRACKERS,
           useValue: [tracker('SKYDROPX'), tracker('ENVIOS_PERROS')],

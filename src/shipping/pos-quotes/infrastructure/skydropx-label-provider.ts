@@ -23,6 +23,7 @@ import {
   ProviderCancelRefusedError,
   ProviderPickupRefusedError,
   ProviderDocumentNotAvailableError,
+  ProviderLabelPendingError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
   type CartaPorteField,
@@ -130,12 +131,13 @@ class QuotationIdRecorder implements SkydropxRequester {
 // provider shipment id.
 //
 // ASSUMPTIONS (never called live; to confirm in sandbox):
-//   K1 The label may be produced asynchronously: while the answer has no
-//      tracking number the adapter polls `GET /api/v1/shipments/{id}` within
-//      the purchase bound; a still-pending shipment at the bound is UNKNOWN
-//      (the id is kept for reconcile).
-//   K2 `workflow_status` in {failed, error, cancelled} or an `error_detail`
-//      without a tracking number = nothing bought (definite).
+//   K1 CONFIRMED in sandbox (Log L45, 2026-12-02): label generation is
+//      asynchronous and may take 5+ minutes. While the label is not ready
+//      the adapter polls `GET /api/v1/shipments/{id}` within the purchase
+//      bound; at the bound a «label pending» shipment (table below) is
+//      `ProviderLabelPendingError` (bought, not ready) and anything else not
+//      ready is UNKNOWN (the id is kept for reconcile / the resolver).
+//   K2 See the classification table below (replaces the T4 guess).
 //   K3 `label_url` is downloadable without the API token (the token is never
 //      sent to that host). T4 verify D1: the URL is untrusted — `https:`
 //      only, host allowlist (`SKYDROPX_LABEL_HOSTS`, default
@@ -151,7 +153,59 @@ class QuotationIdRecorder implements SkydropxRequester {
 
 const SHIPMENTS_PATH = '/api/v1/shipments';
 const NO_REFERENCES = 'Sin referencias';
+
+// ── S5 async labels (Log L45) — Skydropx shipment classification ──────────
+//
+// OpenAPI (sb-pro.skydropx.com/es-MX/api-docs.json, read 2026-12-02):
+//   - `data.attributes.workflow_status`: string «Estado del envío», NO enum;
+//     examples `pending` (POST /api/v1/shipments, GET /api/v1/shipments),
+//     `success` (GET /api/v1/shipments/{id}), `completed` (v2 orders).
+//   - `data.attributes.payment_status`: string «Estado del pago», NO enum;
+//     example `paid`.
+//   - `data.attributes.error_detail`: nullable object «Detalles del error
+//     cuando el envío falla» {error_code, error_message,
+//     error_message_detail}, each nullable.
+//   - `included[].attributes` (package): `tracking_number` and `label_url`
+//     nullable; `tracking_status` example `created`.
+// Observed live (sandbox, L45): `workflow_status: in_progress`,
+// `payment_status: paid`, `error_detail: null`, package `tracking_number:
+// null`, `tracking_status: in_creation`, `label_url: null` for 5+ minutes
+// while the credits were already charged.
+//
+// | tracking | label_url | workflow / payment / error_detail          | kind          |
+// |----------|-----------|--------------------------------------------|---------------|
+// | yes      | yes       | no failure signal                          | ready         |
+// | no       | any       | workflow failed|error|cancelled|canceled,    | failed        |
+// |          |           | or payment refunded|failed|cancelled|        |               |
+// |          |           | canceled, or error_detail with any text    |               |
+// | yes      | any       | any failure signal (contradictory)         | unknown       |
+// | yes      | no        | no failure signal                          | label_pending |
+// | no       | -         | workflow pending|in_progress|processing|    | label_pending |
+// |          |           | created + payment paid + no error          |               |
+// | anything else (e.g. `success` without tracking, unpaid)  | unknown       |
+//
+// `ready` → purchased; `label_pending` → definitely bought (charged), label
+// not ready: never FAILED, never bought again, resolved later; `failed` →
+// nothing bought (definite); `unknown` → a person decides (reconcile).
 const FAILED_WORKFLOWS = new Set(['failed', 'error', 'cancelled', 'canceled']);
+const FAILED_PAYMENTS = new Set([
+  'refunded',
+  'failed',
+  'cancelled',
+  'canceled',
+]);
+const PENDING_WORKFLOWS = new Set([
+  'pending',
+  'in_progress',
+  'processing',
+  'created',
+]);
+
+export type SkydropxShipmentKind =
+  | 'ready'
+  | 'label_pending'
+  | 'failed'
+  | 'unknown';
 
 export interface SkydropxPurchaseOptions {
   guard: PurchaseGuardOptions;
@@ -306,9 +360,13 @@ const text = (value: unknown): string | null =>
 
 interface ShipmentState {
   id: string;
+  /** `workflow_status` lower-cased; null when absent. */
   workflow: string | null;
+  /** See the classification table above. */
+  kind: SkydropxShipmentKind;
   failed: boolean;
   errorMessage: string | null;
+  /** Set only when `kind` is `ready` (tracking + label_url). */
   label: PurchasedLabel | null;
   labelUrl: string | null;
 }
@@ -331,29 +389,48 @@ export function readSkydropxShipment(body: unknown): ShipmentState | null {
   const tracking =
     text(attributes.master_tracking_number) ?? text(pkg?.tracking_number);
   const workflow = text(attributes.workflow_status)?.toLowerCase() ?? null;
+  const payment = text(attributes.payment_status)?.toLowerCase() ?? null;
   const errorDetail = obj(attributes.error_detail);
   const errorMessage =
     text(errorDetail?.error_message) ?? text(errorDetail?.error_message_detail);
-  const failed =
-    !tracking &&
-    ((workflow !== null && FAILED_WORKFLOWS.has(workflow)) ||
-      (errorDetail !== null && text(errorDetail.error_code) !== null));
+  const hasError =
+    errorMessage !== null || text(errorDetail?.error_code) !== null;
+  const failureSignal =
+    hasError ||
+    (workflow !== null && FAILED_WORKFLOWS.has(workflow)) ||
+    (payment !== null && FAILED_PAYMENTS.has(payment));
+  const labelUrl = text(pkg?.label_url);
+  const kind: SkydropxShipmentKind = failureSignal
+    ? tracking
+      ? 'unknown'
+      : 'failed'
+    : tracking && labelUrl
+      ? 'ready'
+      : tracking
+        ? 'label_pending'
+        : workflow !== null &&
+            PENDING_WORKFLOWS.has(workflow) &&
+            payment === 'paid'
+          ? 'label_pending'
+          : 'unknown';
   return {
     id,
     workflow,
-    failed,
+    kind,
+    failed: kind === 'failed',
     errorMessage,
-    labelUrl: text(pkg?.label_url),
-    label: tracking
-      ? {
-          providerShipmentId: id,
-          trackingNumber: tracking,
-          trackingUrl: text(pkg?.tracking_url_provider),
-          costCents: parseMxnToCents(attributes.total),
-          insuranceCostCents: null,
-          policyNumber: null,
-        }
-      : null,
+    labelUrl,
+    label:
+      kind === 'ready' && tracking
+        ? {
+            providerShipmentId: id,
+            trackingNumber: tracking,
+            trackingUrl: text(pkg?.tracking_url_provider),
+            costCents: parseMxnToCents(attributes.total),
+            insuranceCostCents: null,
+            policyNumber: null,
+          }
+        : null,
   };
 }
 
@@ -703,12 +780,18 @@ export class SkydropxLabelProvider
       );
     }
     let state: ShipmentState = first;
-    // K1 — poll until the tracking number exists, within the bound.
-    while (!state.label && !state.failed) {
+    // K1 — poll until the label is ready (tracking + label_url) or the
+    // shipment definitely failed, within the bound.
+    while (state.kind !== 'ready' && state.kind !== 'failed') {
       if (
         this.clock.now() + this.purchaseOptions.pollIntervalMs >=
         deadlineAt
       ) {
+        // L45 — bought (charged) but not ready: an UNKNOWN subtype the POS
+        // stores as «label pending»; anything else stays plain UNKNOWN.
+        if (state.kind === 'label_pending') {
+          throw new ProviderLabelPendingError(state.id, state.workflow);
+        }
         throw new ProviderPurchaseUnknownError(
           'Skydropx label still pending at the purchase bound',
           state.id,
@@ -855,9 +938,24 @@ export class SkydropxLabelProvider
       this.clock.now() + this.purchaseOptions.deadlineMs,
     ).catch(() => null);
     if (!state) return { kind: 'unknown' };
-    if (state.label) return { kind: 'purchased', label: state.label };
-    if (state.failed) return { kind: 'not_purchased' };
-    return { kind: 'unknown' };
+    switch (state.kind) {
+      case 'ready':
+        return state.label
+          ? { kind: 'purchased', label: state.label }
+          : { kind: 'unknown' };
+      case 'failed':
+        return state.errorMessage
+          ? { kind: 'not_purchased', message: state.errorMessage }
+          : { kind: 'not_purchased' };
+      case 'label_pending':
+        return {
+          kind: 'label_pending',
+          providerShipmentId: state.id,
+          workflowStatus: state.workflow,
+        };
+      default:
+        return { kind: 'unknown' };
+    }
   }
 
   async downloadLabel(

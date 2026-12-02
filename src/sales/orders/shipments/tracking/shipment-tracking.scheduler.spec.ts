@@ -1,10 +1,15 @@
 import { ProductionReadBlockedError } from '../../../../shipping/pos-quotes/domain/read-guard';
 import type { ShippingTrackingProvider } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
 import {
+  LABEL_RESOLVE_EVERY_MS,
+  LABEL_RESOLVE_MAX_AGE_MS,
   ShipmentTrackingScheduler,
   TRACKING_POLL_EVERY_MS,
+  TRACKING_POLL_TICK_MS,
   type TrackingPollOptions,
 } from './shipment-tracking.scheduler';
+import { PURCHASING_LEASE_MS } from '../shipment-view';
+import type { PendingLabelOutcome } from '../pos-shipment.service';
 import type {
   DueShipment,
   ShipmentTrackingStore,
@@ -31,15 +36,30 @@ function setup(options: {
   poll?: (id: string) => Promise<'tracked' | 'skipped'>;
   batchSize?: number;
   maxBatches?: number;
+  pendingLabels?: DueShipment[][];
+  claimLabel?: (c: DueShipment) => boolean;
+  resolve?: (id: string) => Promise<PendingLabelOutcome>;
 }) {
   const batches = [...(options.due ?? [])];
+  const labelBatches = [...(options.pendingLabels ?? [])];
+  const findPendingLabels = jest.fn<Promise<DueShipment[]>, unknown[]>(() =>
+    Promise.resolve(labelBatches.shift() ?? []),
+  );
+  const claimPendingLabel = jest.fn((c: DueShipment) =>
+    Promise.resolve(options.claimLabel ? options.claimLabel(c) : true),
+  );
   const findDue = jest.fn<Promise<DueShipment[]>, unknown[]>(() =>
     Promise.resolve(batches.shift() ?? []),
   );
   const claimDue = jest.fn((c: DueShipment) =>
     Promise.resolve(options.claim ? options.claim(c) : true),
   );
-  const mocks = { findDue, claimDue };
+  const mocks = { findDue, claimDue, findPendingLabels, claimPendingLabel };
+  const labels = {
+    resolvePendingLabel: jest.fn(
+      options.resolve ?? (() => Promise.resolve('pending' as const)),
+    ),
+  };
   const store = mocks as unknown as ShipmentTrackingStore;
   const service = {
     pollShipment: jest.fn(
@@ -66,8 +86,9 @@ function setup(options: {
     options.trackers,
     runner as never,
     pollOptions,
+    labels as never,
   );
-  return { scheduler, store: mocks, service, runner, tenants, sleep };
+  return { scheduler, store: mocks, service, runner, tenants, sleep, labels };
 }
 
 const due = (
@@ -197,5 +218,123 @@ describe('ShipmentTrackingScheduler.tick', () => {
     expect(store.findDue).toHaveBeenCalledTimes(1);
     store.findDue.mockRejectedValueOnce(new Error('db down'));
     await expect(scheduler.poll()).resolves.toBeUndefined();
+  });
+});
+
+describe('ShipmentTrackingScheduler.tick — Skydropx pending labels (S5, L45)', () => {
+  it('the shared tick runs every ≤ 5 min (tracking cadence per shipment stays 2 h)', () => {
+    expect(TRACKING_POLL_TICK_MS).toBeLessThanOrEqual(5 * 60 * 1000);
+    expect(LABEL_RESOLVE_EVERY_MS).toBeGreaterThanOrEqual(2 * 60 * 1000);
+    expect(LABEL_RESOLVE_EVERY_MS).toBeLessThan(TRACKING_POLL_TICK_MS);
+  });
+
+  it('asks only for Skydropx uncertain purchases not looked at for ~2 min, claims each and resolves it in ITS tenant', async () => {
+    const outcomes: Record<string, PendingLabelOutcome> = {
+      a: 'purchased',
+      b: 'failed',
+      c: 'pending',
+    };
+    const { scheduler, store, labels, tenants, sleep } = setup({
+      trackers: [tracker('SKYDROPX'), tracker('ENVIOS_PERROS')],
+      pendingLabels: [
+        [due('a', 'SKYDROPX'), due('b', 'SKYDROPX')],
+        [due('c', 'SKYDROPX')],
+      ],
+      resolve: (id) => Promise.resolve(outcomes[id]),
+    });
+    const result = await scheduler.tick(NOW);
+    expect(store.findPendingLabels).toHaveBeenCalledWith(
+      ['SKYDROPX'],
+      new Date(NOW.getTime() - LABEL_RESOLVE_EVERY_MS),
+      new Date(NOW.getTime() - PURCHASING_LEASE_MS),
+      new Date(NOW.getTime() - LABEL_RESOLVE_MAX_AGE_MS),
+      2,
+    );
+    expect(store.claimPendingLabel).toHaveBeenCalledWith(
+      due('a', 'SKYDROPX'),
+      new Date(NOW.getTime() - LABEL_RESOLVE_EVERY_MS),
+      new Date(NOW.getTime() - PURCHASING_LEASE_MS),
+      NOW,
+    );
+    expect(labels.resolvePendingLabel.mock.calls.map(([id]) => id)).toEqual([
+      'a',
+      'b',
+      'c',
+    ]);
+    expect(tenants.slice(0, 3)).toEqual(['t-a', 't-b', 't-c']);
+    expect(sleep.mock.calls.slice(0, 3).map(([ms]) => ms)).toEqual([
+      1000, 1000, 1000,
+    ]);
+    expect(result.labels).toEqual({
+      candidates: 3,
+      claimed: 3,
+      lost: 0,
+      purchased: 1,
+      failed: 1,
+      pending: 1,
+      unknown: 0,
+      skipped: 0,
+      errors: 0,
+    });
+    // The tracking step still runs in the same tick.
+    expect(store.findDue).toHaveBeenCalled();
+  });
+
+  it('Skydropx blocked by the production read guard → no pending-label read at all (Envíos Perros still tracked)', async () => {
+    const { scheduler, store, labels } = setup({
+      trackers: [tracker('SKYDROPX', true), tracker('ENVIOS_PERROS')],
+      pendingLabels: [[due('a', 'SKYDROPX')]],
+    });
+    const result = await scheduler.tick(NOW);
+    expect(store.findPendingLabels).not.toHaveBeenCalled();
+    expect(labels.resolvePendingLabel).not.toHaveBeenCalled();
+    expect(result.labels.candidates).toBe(0);
+    expect(store.findDue).toHaveBeenCalled();
+  });
+
+  it('Envíos Perros only → no pending-label step (no lookup endpoint)', async () => {
+    const { scheduler, store } = setup({
+      trackers: [tracker('ENVIOS_PERROS')],
+    });
+    await scheduler.tick(NOW);
+    expect(store.findPendingLabels).not.toHaveBeenCalled();
+  });
+
+  it('claim race: a candidate claimed by another replica is not resolved here', async () => {
+    const { scheduler, labels } = setup({
+      trackers: [tracker('SKYDROPX')],
+      pendingLabels: [[due('a', 'SKYDROPX'), due('b', 'SKYDROPX')], []],
+      claimLabel: (c) => c.id !== 'a',
+    });
+    const result = await scheduler.tick(NOW);
+    expect(labels.resolvePendingLabel.mock.calls.map(([id]) => id)).toEqual([
+      'b',
+    ]);
+    expect(result.labels).toMatchObject({ lost: 1, claimed: 1 });
+  });
+
+  it('a failing resolution never stops the batch nor the tracking step', async () => {
+    const { scheduler, store } = setup({
+      trackers: [tracker('SKYDROPX')],
+      pendingLabels: [[due('a', 'SKYDROPX'), due('b', 'SKYDROPX')], []],
+      resolve: (id) =>
+        id === 'a'
+          ? Promise.reject(new Error('db'))
+          : Promise.resolve('unknown'),
+    });
+    const result = await scheduler.tick(NOW);
+    expect(result.labels).toMatchObject({ errors: 1, unknown: 1 });
+    expect(store.findDue).toHaveBeenCalled();
+  });
+
+  it('a failing pending-label query never stops the tracking step', async () => {
+    const { scheduler, store } = setup({
+      trackers: [tracker('SKYDROPX')],
+      due: [[due('t', 'SKYDROPX')]],
+    });
+    store.findPendingLabels.mockRejectedValueOnce(new Error('db down'));
+    const result = await scheduler.tick(NOW);
+    expect(result.labels.errors).toBe(1);
+    expect(result.tracked).toBe(1);
   });
 });

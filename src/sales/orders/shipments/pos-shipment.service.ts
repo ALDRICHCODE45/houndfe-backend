@@ -32,6 +32,15 @@
  *      (`labelAvailable: false`, `GET /shipments/:id/label` retries).
  *
  * The sale `deliveryStatus` stays PENDING (tracking is T5).
+ *
+ * S5 async labels (Log L45, sandbox 2026-12-02): Skydropx may charge and
+ * keep generating the label for minutes. A purchase that ends «bought, label
+ * pending» (`ProviderLabelPendingError`) is stored as PURCHASE_UNKNOWN (the
+ * CHECK needs a tracking number once PURCHASED) with `providerRef.labelPending
+ * = true` + `providerWorkflowStatus`, answered 202 with `pendingReason:
+ * "LABEL_PENDING"`, still blocks any new purchase, and is resolved by
+ * `resolvePendingLabel` (tracking tick) or reconcile (`409
+ * SHIPMENT_LABEL_PENDING` while still generating).
  */
 import { createHash } from 'node:crypto';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
@@ -45,6 +54,7 @@ import type { PickupInfo } from '../../../shipping/pos-quotes/domain/pos-quote';
 import {
   LabelFormatNotSupportedError,
   ProviderDocumentNotAvailableError,
+  ProviderLabelPendingError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
   ProviderQuoteUnavailableError,
@@ -173,6 +183,42 @@ function failureName(error: unknown): string {
   const reason = (error as { reason?: unknown } | null)?.reason;
   return typeof reason === 'string' ? `${name}:${reason}` : name;
 }
+
+const PROVIDER_NAMES: Record<ShippingProviderCode, string> = {
+  SKYDROPX: 'Skydropx',
+  ENVIOS_PERROS: 'Envíos Perros',
+};
+
+/** Providers whose uncertain purchases can be looked up automatically. */
+const AUTO_RESOLVABLE: ReadonlySet<ShippingProviderCode> = new Set([
+  'SKYDROPX',
+]);
+
+/** S5 (L45) — merge the label-pending markers into the stored provider ref. */
+function withLabelPending(
+  providerRef: unknown,
+  workflowStatus: string | null,
+): Record<string, string | number | boolean | null> {
+  const base =
+    typeof providerRef === 'object' &&
+    providerRef !== null &&
+    !Array.isArray(providerRef)
+      ? (providerRef as Record<string, string | number | boolean | null>)
+      : {};
+  return {
+    ...base,
+    labelPending: true,
+    providerWorkflowStatus: workflowStatus,
+  };
+}
+
+/** Outcome of one automatic resolution attempt (`resolvePendingLabel`). */
+export type PendingLabelOutcome =
+  | 'purchased'
+  | 'failed'
+  | 'pending'
+  | 'unknown'
+  | 'skipped';
 
 function saleNotFound() {
   return err(HttpStatus.NOT_FOUND, 'SALE_NOT_FOUND', 'Sale not found');
@@ -667,6 +713,20 @@ export class PosShipmentService {
           { provider: shipment.provider },
         );
       }
+      if (found.kind === 'label_pending') {
+        // S5 (L45) — bought and charged, label not ready: nothing to
+        // resolve yet (the tracking tick resolves it automatically).
+        await this.markLabelPending(shipment, found.workflowStatus);
+        throw err(
+          HttpStatus.CONFLICT,
+          'SHIPMENT_LABEL_PENDING',
+          'The provider is still generating the label; it was bought, do not buy it again',
+          {
+            providerShipmentId: found.providerShipmentId,
+            workflowStatus: found.workflowStatus,
+          },
+        );
+      }
       update =
         found.kind === 'purchased'
           ? {
@@ -676,6 +736,7 @@ export class PosShipmentService {
           : {
               status: 'FAILED',
               failureCode: 'RECONCILED_NOT_PURCHASED',
+              failureMessage: found.message ?? null,
               reconcileResolution: 'provider_absent',
             };
       description =
@@ -744,6 +805,94 @@ export class PosShipmentService {
       if (provider) await this.storeDocuments(resolved, provider);
     }
     return this.view(shipmentId, null);
+  }
+
+  // ── S5 (L45) — automatic resolution of uncertain purchases ────────────
+
+  /**
+   * One attempt to settle an uncertain purchase from the provider (the
+   * tracking tick calls it for claimed Skydropx shipments, in the shipment's
+   * tenant). Never buys. Same semantics as an empty-body reconcile, done by
+   * the system:
+   *   - label ready → PURCHASED (`provider_found`, real cost, label stored,
+   *     slot SUCCEEDED, SYSTEM event «Guía generada por Skydropx»);
+   *   - definite failure → FAILED (`provider_absent`, slot FAILED);
+   *   - label pending → left as is (markers refreshed);
+   *   - unknown / lookup error → left as is.
+   * Compare-and-set on the status read here: a shipment reconciled
+   * meanwhile is never overwritten (`skipped`).
+   */
+  async resolvePendingLabel(shipmentId: string): Promise<PendingLabelOutcome> {
+    const shipment = await this.store.findShipment(shipmentId);
+    const now = this.clock();
+    if (
+      !shipment ||
+      !AUTO_RESOLVABLE.has(shipment.provider) ||
+      !shipment.providerShipmentId ||
+      !isReconcilable(shipment, now)
+    ) {
+      return 'skipped';
+    }
+    const provider = this.purchasers.find(
+      (p) => p.provider === shipment.provider,
+    );
+    if (!provider) return 'skipped';
+    // The compare-and-set reference is the status read BEFORE the call.
+    const expected = shipment.status;
+    let found: Awaited<ReturnType<ShippingLabelPurchaser['findPurchase']>>;
+    try {
+      found = await provider.findPurchase(this.lookupOf(shipment));
+    } catch (error) {
+      this.logger.warn(
+        `Pending label ${shipmentId}: provider lookup failed (${failureName(error)})`,
+      );
+      return 'unknown';
+    }
+    if (found.kind === 'unknown') return 'unknown';
+    if (found.kind === 'label_pending') {
+      await this.markLabelPending(shipment, found.workflowStatus);
+      return 'pending';
+    }
+    const name = PROVIDER_NAMES[shipment.provider];
+    const update: ShipmentUpdate =
+      found.kind === 'purchased'
+        ? {
+            ...this.purchasedUpdate(found.label, shipment, now),
+            reconcileResolution: 'provider_found',
+            reconciledByUserId: null,
+            reconciledAt: now,
+          }
+        : {
+            status: 'FAILED',
+            failureCode: 'RECONCILED_NOT_PURCHASED',
+            failureMessage: found.message ?? null,
+            reconcileResolution: 'provider_absent',
+            reconciledByUserId: null,
+            reconciledAt: now,
+          };
+    const resolved = await this.store.resolveShipment(
+      shipmentId,
+      expected,
+      update,
+      {
+        status: update.status!,
+        description:
+          found.kind === 'purchased'
+            ? `Guía generada por ${name}`
+            : `${name} no generó la guía`,
+        occurredAt: now,
+        source: 'SYSTEM',
+      },
+    );
+    if (!resolved) return 'skipped';
+    this.logger.log(
+      `Pending label ${shipmentId} resolved automatically as ${update.status} (${shipment.provider} shipment ${shipment.providerShipmentId}${found.kind === 'purchased' ? `, tracking ${found.label.trackingNumber}` : ''})`,
+    );
+    if (resolved.status === 'PURCHASED') {
+      await this.storeDocuments(resolved, provider);
+      return 'purchased';
+    }
+    return 'failed';
   }
 
   // ── reads ─────────────────────────────────────────────────────────────
@@ -930,16 +1079,36 @@ export class PosShipmentService {
       error instanceof ProviderPurchaseUnknownError
         ? error.providerShipmentId
         : null;
-    this.logger.error(
-      `Label purchase ${shipment.id} outcome UNKNOWN (${(error as Error)?.name ?? 'error'})`,
-    );
+    // S5 (L45) — bought and charged, label still being generated: stored
+    // as PURCHASE_UNKNOWN (blocks any new purchase) with the markers.
+    const labelPending = error instanceof ProviderLabelPendingError;
+    if (labelPending) {
+      this.logger.warn(
+        `Label purchase ${shipment.id} BOUGHT, label pending (${provider} shipment ${providerShipmentId ?? '-'}, workflow ${error.workflowStatus ?? '-'}); resolved by the tracking tick`,
+      );
+    } else {
+      this.logger.error(
+        `Label purchase ${shipment.id} outcome UNKNOWN (${(error as Error)?.name ?? 'error'})`,
+      );
+    }
     const unknown = await this.store.finishPurchase(
       shipment.id,
       token,
-      { status: 'PURCHASE_UNKNOWN', providerShipmentId },
+      labelPending
+        ? {
+            status: 'PURCHASE_UNKNOWN',
+            providerShipmentId,
+            providerRef: withLabelPending(
+              shipment.providerRef,
+              error.workflowStatus,
+            ),
+          }
+        : { status: 'PURCHASE_UNKNOWN', providerShipmentId },
       {
         status: 'PURCHASE_UNKNOWN',
-        description: 'No se pudo confirmar si la guía se generó',
+        description: labelPending
+          ? `Generando guía en ${PROVIDER_NAMES[provider]} (ya pagada)`
+          : 'No se pudo confirmar si la guía se generó',
         occurredAt: this.clock(),
         source: 'SYSTEM',
       },
@@ -1020,6 +1189,22 @@ export class PosShipmentService {
         shipment.declaredValueCents !== null ? label.policyNumber : null,
       purchasedAt: now,
     };
+  }
+
+  /** S5 (L45) — refresh the label-pending markers (status unchanged). */
+  private async markLabelPending(
+    shipment: ShipmentRecord,
+    workflowStatus: string | null,
+  ): Promise<void> {
+    try {
+      await this.store.updateShipment(shipment.id, {
+        providerRef: withLabelPending(shipment.providerRef, workflowStatus),
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Label-pending marker of shipment ${shipment.id} not stored: ${failureName(error)}`,
+      );
+    }
   }
 
   private selectedOption(

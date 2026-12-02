@@ -10,6 +10,7 @@ import { ProductionPurchaseBlockedError } from '../../../shipping/pos-quotes/dom
 import {
   LabelFormatNotSupportedError,
   ProviderDocumentNotAvailableError,
+  ProviderLabelPendingError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
   PurchaseRequestInvalidError,
@@ -193,6 +194,7 @@ class MemoryStore implements ShipmentStore {
       labelStorageKey: null,
       policyStorageKey: null,
       insurance: shipment.insurance,
+      providerRef: shipment.providerRef,
       pickupStatus: null,
       pickupDate: null,
       refundStatus: 'NONE',
@@ -265,8 +267,13 @@ class MemoryStore implements ShipmentStore {
     Object.assign(record, update);
     if (event) record.events.unshift(event);
     // T4 verify D2 — the IN_FLIGHT slot of this shipment is settled.
+    // T6 (L19-2) — FAILED also settles the SUCCEEDED slot of an UNKNOWN.
     for (const slot of this.slots.values()) {
-      if (slot.shipmentId === id && slot.status === 'IN_FLIGHT') {
+      if (
+        slot.shipmentId === id &&
+        (slot.status === 'IN_FLIGHT' ||
+          (slot.status === 'SUCCEEDED' && record.status === 'FAILED'))
+      ) {
         slot.status = record.status === 'PURCHASED' ? 'SUCCEEDED' : 'FAILED';
       }
     }
@@ -1579,5 +1586,340 @@ describe('PosShipmentService reads', () => {
     expect((await failure(service.get('nope'))).body.code).toBe(
       'SHIPMENT_NOT_FOUND',
     );
+  });
+});
+
+// ── S5 async labels (Log L45) — label pending, reconcile, resolver ─────────
+
+describe('PosShipmentService.purchase — label pending (S5, L45)', () => {
+  it('bought but not ready → 202 PURCHASE_UNKNOWN with pendingReason LABEL_PENDING; never FAILED, never bought again', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderLabelPendingError('sky-1', 'in_progress'),
+    );
+    const { service, store } = setup(provider);
+    const result = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(result.status).toBe(HttpStatus.ACCEPTED);
+    expect(result.body).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      pendingReason: 'LABEL_PENDING',
+      failure: null,
+      labelUrl: null,
+    });
+    expect(store.shipments[0]).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      providerShipmentId: 'sky-1',
+      providerRef: {
+        courier: 'Estafeta',
+        labelPending: true,
+        providerWorkflowStatus: 'in_progress',
+      },
+    });
+    expect(store.shipments[0].events[0]).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      source: 'SYSTEM',
+    });
+    expect(store.shipments[0].events[0].description).toContain('Generando');
+    // The key replays the shipment; another key is blocked; one provider call.
+    expect(store.slots.get('k1')?.status).toBe('SUCCEEDED');
+    const replay = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(replay.status).toBe(HttpStatus.ACCEPTED);
+    expect(replay.body.pendingReason).toBe('LABEL_PENDING');
+    const blocked = await failure(service.purchase('sale-1', 'u1', BODY, 'k2'));
+    expect(blocked.body).toMatchObject({
+      code: 'SHIPMENT_ALREADY_ACTIVE',
+      details: { status: 'PURCHASE_UNKNOWN' },
+    });
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+  });
+
+  it('a plain uncertain outcome has no pendingReason', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseUnknownError('timeout', 'sky-1'),
+    );
+    const { service } = setup(provider);
+    const result = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(result.body).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      pendingReason: null,
+    });
+  });
+});
+
+/** A Skydropx PURCHASE_UNKNOWN shipment with its SUCCEEDED slot. */
+function seedSkydropxUnknown(
+  store: MemoryStore,
+  partial: Partial<ShipmentRecord> = {},
+) {
+  const record: ShipmentRecord & { events: NewShipmentEvent[] } = {
+    id: 'shp-sky',
+    saleId: 'sale-1',
+    provider: 'SKYDROPX',
+    providerShipmentId: '01afda5b-sky',
+    carrier: 'Sendex by Coordi',
+    service: 'Sin recolección',
+    trackingNumber: null,
+    trackingUrl: null,
+    status: 'PURCHASE_UNKNOWN',
+    quotedCostCents: 8425,
+    costCents: null,
+    insuranceCostCents: null,
+    declaredValueCents: null,
+    policyNumber: null,
+    labelFormat: 'thermal_4x6',
+    labelStorageKey: null,
+    policyStorageKey: null,
+    insurance: null,
+    providerRef: {
+      rateId: 'rate-1',
+      labelPending: true,
+      providerWorkflowStatus: 'in_progress',
+    },
+    pickupStatus: null,
+    pickupDate: null,
+    refundStatus: 'NONE',
+    refundedCents: null,
+    failureCode: null,
+    failureMessage: null,
+    purchasedAt: null,
+    reconcileResolution: null,
+    reconcileReason: null,
+    reconciledByUserId: null,
+    reconciledAt: null,
+    createdAt: new Date(NOW.getTime() - 5 * 60_000),
+    updatedAt: NOW,
+    events: [],
+    ...partial,
+  };
+  store.shipments.push(record);
+  store.slots.set('k-sky', {
+    hash: 'h',
+    status: 'SUCCEEDED',
+    shipmentId: record.id,
+  });
+  return record;
+}
+
+const SKY_LABEL: PurchasedLabel = {
+  providerShipmentId: '01afda5b-sky',
+  trackingNumber: 'SDX123456',
+  trackingUrl: 'https://track.example.test/SDX123456',
+  costCents: 8300,
+  insuranceCostCents: null,
+  policyNumber: null,
+};
+
+function skydropx(found: PurchaseLookupResult | Error) {
+  return fakeProvider({
+    provider: 'SKYDROPX',
+    baseUrl: 'https://sb-pro.skydropx.com',
+    labelFormats: {
+      purchase: ['thermal_4x6', 'letter'],
+      reprint: 'purchased_only',
+    },
+    findPurchase:
+      found instanceof Error
+        ? jest.fn().mockRejectedValue(found)
+        : jest.fn().mockResolvedValue(found),
+  });
+}
+
+describe('PosShipmentService.reconcile — Skydropx label pending (S5, L45)', () => {
+  it('empty body while the label is still being generated → 409 SHIPMENT_LABEL_PENDING, shipment untouched', async () => {
+    const provider = skydropx({
+      kind: 'label_pending',
+      providerShipmentId: '01afda5b-sky',
+      workflowStatus: 'in_progress',
+    });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store, { providerRef: { rateId: 'rate-1' } });
+    const { service } = setup(provider, store);
+    const result = await failure(service.reconcile('shp-sky', 'u-mgr', {}));
+    expect(result.status).toBe(HttpStatus.CONFLICT);
+    expect(result.body).toMatchObject({
+      code: 'SHIPMENT_LABEL_PENDING',
+      details: {
+        providerShipmentId: '01afda5b-sky',
+        workflowStatus: 'in_progress',
+      },
+    });
+    expect(store.shipments[0]).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      reconcileResolution: null,
+      providerRef: { rateId: 'rate-1', labelPending: true },
+    });
+    expect(store.slots.get('k-sky')?.status).toBe('SUCCEEDED');
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+
+  it('empty body with the label ready → PURCHASED (provider_found), label stored', async () => {
+    const provider = skydropx({ kind: 'purchased', label: SKY_LABEL });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store);
+    const { service, objects } = setup(provider, store);
+    const view = await service.reconcile('shp-sky', 'u-mgr', {});
+    expect(view).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'SDX123456',
+      costCents: 8300,
+      pendingReason: null,
+      reconciliation: { resolution: 'provider_found', userId: 'u-mgr' },
+    });
+    expect([...objects.keys()]).toEqual([
+      'pos-shipments/t1/shp-sky/label-thermal_4x6.pdf',
+    ]);
+  });
+});
+
+describe('PosShipmentService.resolvePendingLabel — automatic resolver (S5, L45)', () => {
+  it('label ready → PURCHASED like a provider_found reconcile: real cost, label stored, slot SUCCEEDED, SYSTEM event', async () => {
+    const provider = skydropx({ kind: 'purchased', label: SKY_LABEL });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store);
+    const { service, objects } = setup(provider, store);
+    await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+      'purchased',
+    );
+    expect(store.shipments[0]).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'SDX123456',
+      trackingUrl: 'https://track.example.test/SDX123456',
+      costCents: 8300,
+      purchasedAt: NOW,
+      reconcileResolution: 'provider_found',
+      reconciledByUserId: null,
+      reconciledAt: NOW,
+    });
+    expect(store.shipments[0].events[0]).toMatchObject({
+      status: 'PURCHASED',
+      description: 'Guía generada por Skydropx',
+      source: 'SYSTEM',
+    });
+    expect(store.slots.get('k-sky')).toMatchObject({
+      status: 'SUCCEEDED',
+      shipmentId: 'shp-sky',
+    });
+    expect([...objects.keys()]).toEqual([
+      'pos-shipments/t1/shp-sky/label-thermal_4x6.pdf',
+    ]);
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+
+  it('definite failure → FAILED + slot FAILED + SYSTEM event; the order may buy again', async () => {
+    const provider = skydropx({
+      kind: 'not_purchased',
+      message: 'La dirección de destino no es válida',
+    });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store);
+    const { service } = setup(provider, store);
+    await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+      'failed',
+    );
+    expect(store.shipments[0]).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'RECONCILED_NOT_PURCHASED',
+      failureMessage: 'La dirección de destino no es válida',
+      reconcileResolution: 'provider_absent',
+    });
+    expect(store.shipments[0].events[0]).toMatchObject({
+      status: 'FAILED',
+      source: 'SYSTEM',
+    });
+    expect(store.shipments[0].events[0].description).toContain('Skydropx');
+    expect(store.slots.get('k-sky')?.status).toBe('FAILED');
+  });
+
+  it('still pending → left as is (marker + workflow refreshed), no event', async () => {
+    const provider = skydropx({
+      kind: 'label_pending',
+      providerShipmentId: '01afda5b-sky',
+      workflowStatus: 'pending',
+    });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store);
+    const { service } = setup(provider, store);
+    await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+      'pending',
+    );
+    expect(store.shipments[0]).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      providerRef: {
+        rateId: 'rate-1',
+        labelPending: true,
+        providerWorkflowStatus: 'pending',
+      },
+    });
+    expect(store.shipments[0].events).toEqual([]);
+    expect(store.slots.get('k-sky')?.status).toBe('SUCCEEDED');
+  });
+
+  it('provider cannot tell / lookup error → unknown, nothing written', async () => {
+    for (const found of [{ kind: 'unknown' } as const, new Error('503')]) {
+      const store = new MemoryStore();
+      seedSkydropxUnknown(store);
+      const { service } = setup(skydropx(found), store);
+      await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+        'unknown',
+      );
+      expect(store.shipments[0].status).toBe('PURCHASE_UNKNOWN');
+    }
+  });
+
+  it('claim race: the shipment moved meanwhile (reconciled) → skipped, nothing overwritten, no documents', async () => {
+    const provider = skydropx({ kind: 'purchased', label: SKY_LABEL });
+    const store = new MemoryStore();
+    const record = seedSkydropxUnknown(store);
+    provider.findPurchase.mockImplementationOnce(async () => {
+      // A manager reconciled it while the provider was being asked.
+      record.status = 'FAILED';
+      record.reconcileResolution = 'not_purchased';
+      return { kind: 'purchased', label: SKY_LABEL };
+    });
+    const { service, objects } = setup(provider, store);
+    await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+      'skipped',
+    );
+    expect(record).toMatchObject({
+      status: 'FAILED',
+      reconcileResolution: 'not_purchased',
+      trackingNumber: null,
+    });
+    expect(objects.size).toBe(0);
+  });
+
+  it.each<[string, Partial<ShipmentRecord>]>([
+    ['Envíos Perros (no lookup endpoint)', { provider: 'ENVIOS_PERROS' }],
+    ['no provider shipment id', { providerShipmentId: null }],
+    ['already PURCHASED', { status: 'PURCHASED', trackingNumber: 'X1' }],
+    [
+      'a fresh PURCHASING (request still running)',
+      { status: 'PURCHASING', createdAt: NOW },
+    ],
+  ])('%s → skipped without any provider call', async (_name, partial) => {
+    const provider = skydropx({ kind: 'purchased', label: SKY_LABEL });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store, partial);
+    const { service } = setup(provider, store);
+    await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+      'skipped',
+    );
+    expect(provider.findPurchase).not.toHaveBeenCalled();
+  });
+
+  it('a stale PURCHASING (request died) with a provider id is resolved too', async () => {
+    const provider = skydropx({ kind: 'purchased', label: SKY_LABEL });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store, {
+      status: 'PURCHASING',
+      createdAt: new Date(NOW.getTime() - 11 * 60_000),
+    });
+    store.slots.get('k-sky')!.status = 'IN_FLIGHT';
+    const { service } = setup(provider, store);
+    await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+      'purchased',
+    );
+    expect(store.slots.get('k-sky')?.status).toBe('SUCCEEDED');
   });
 });

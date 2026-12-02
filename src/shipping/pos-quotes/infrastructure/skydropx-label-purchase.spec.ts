@@ -16,10 +16,12 @@ import {
   LabelFormatNotSupportedError,
   ProviderDocumentNotAvailableError,
   ProviderPurchaseRejectedError,
+  ProviderLabelPendingError,
   ProviderPurchaseUnknownError,
   type PurchaseRequest,
 } from '../domain/shipping-label-provider.port';
 import {
+  readSkydropxShipment,
   SkydropxLabelProvider,
   toSkydropxShipmentRequest,
 } from './skydropx-label-provider';
@@ -591,7 +593,58 @@ describe('SkydropxLabelProvider documents + reconcile', () => {
           ),
         ),
     });
+    // S5 async labels (L45): pending + paid + no error = bought, not ready.
     await expect(pending.provider.findPurchase(lookup)).resolves.toEqual({
+      kind: 'label_pending',
+      providerShipmentId: 'shp-sky-1',
+      workflowStatus: 'pending',
+    });
+    const odd = setup({
+      get: () =>
+        json(
+          200,
+          shipmentBody(
+            {
+              workflow_status: 'pending',
+              payment_status: 'pending',
+              master_tracking_number: null,
+            },
+            { tracking_number: null },
+          ),
+        ),
+    });
+    await expect(odd.provider.findPurchase(lookup)).resolves.toEqual({
+      kind: 'unknown',
+    });
+  });
+
+  it('findPurchase: a failed shipment carries the provider error text', async () => {
+    const failed = setup({
+      get: () =>
+        json(
+          200,
+          shipmentBody(
+            {
+              workflow_status: 'in_progress',
+              master_tracking_number: null,
+              error_detail: {
+                error_code: null,
+                error_message: 'La dirección de destino no es válida',
+              },
+            },
+            { tracking_number: null, label_url: null },
+          ),
+        ),
+    });
+    await expect(failed.provider.findPurchase(lookup)).resolves.toEqual({
+      kind: 'not_purchased',
+      message: 'La dirección de destino no es válida',
+    });
+  });
+
+  it('findPurchase: GET failing → unknown (never a failure)', async () => {
+    const { provider } = setup({ get: () => json(500, {}) });
+    await expect(provider.findPurchase(lookup)).resolves.toEqual({
       kind: 'unknown',
     });
   });
@@ -602,5 +655,220 @@ describe('SkydropxLabelProvider documents + reconcile', () => {
       provider.findPurchase({ ...lookup, providerShipmentId: null }),
     ).resolves.toEqual({ kind: 'unknown' });
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * S5 async labels (Log L45, sandbox 2026-12-02): the shipment classification
+ * table. OpenAPI (sb-pro.skydropx.com/es-MX/api-docs.json, read 2026-12-02)
+ * documents `workflow_status` / `payment_status` as free strings (examples
+ * `pending`, `success`, `completed`; `paid`), `error_detail` as «Detalles del
+ * error cuando el envío falla» and `label_url` / `tracking_number` nullable.
+ */
+describe('readSkydropxShipment — classification (S5, L45)', () => {
+  const LABEL = {
+    tracking_number: '7712345678',
+    label_url: 'https://labels.example.test/l.pdf',
+  };
+  const NONE = { tracking_number: null, label_url: null };
+  const noMaster = { master_tracking_number: null };
+
+  it.each<
+    [string, Record<string, unknown>, Record<string, unknown> | null, string]
+  >([
+    ['tracking + label_url (success)', {}, LABEL, 'ready'],
+    [
+      'tracking + label_url while workflow still in_progress',
+      { workflow_status: 'in_progress' },
+      LABEL,
+      'ready',
+    ],
+    [
+      'live L45: in_progress + paid, no tracking, package in_creation',
+      { workflow_status: 'in_progress', error_detail: null, ...noMaster },
+      { ...NONE, tracking_status: 'in_creation' },
+      'label_pending',
+    ],
+    [
+      'pending + paid, no tracking',
+      { workflow_status: 'pending', ...noMaster },
+      NONE,
+      'label_pending',
+    ],
+    [
+      'tracking known but label_url not yet',
+      { workflow_status: 'in_progress' },
+      { tracking_number: '7712345678', label_url: null },
+      'label_pending',
+    ],
+    [
+      'workflow failed',
+      { workflow_status: 'failed', ...noMaster },
+      NONE,
+      'failed',
+    ],
+    [
+      'workflow cancelled',
+      { workflow_status: 'cancelled', ...noMaster },
+      NONE,
+      'failed',
+    ],
+    [
+      'workflow canceled (US spelling)',
+      { workflow_status: 'canceled', ...noMaster },
+      NONE,
+      'failed',
+    ],
+    [
+      'error_detail with a message (no code)',
+      {
+        workflow_status: 'in_progress',
+        error_detail: { error_code: null, error_message: 'Sin cobertura' },
+        ...noMaster,
+      },
+      NONE,
+      'failed',
+    ],
+    [
+      'payment refunded',
+      {
+        workflow_status: 'in_progress',
+        payment_status: 'refunded',
+        ...noMaster,
+      },
+      NONE,
+      'failed',
+    ],
+    [
+      'error_detail object with only nulls is not an error',
+      {
+        workflow_status: 'in_progress',
+        error_detail: { error_code: null, error_message: null },
+        ...noMaster,
+      },
+      NONE,
+      'label_pending',
+    ],
+    [
+      'pending but payment not paid',
+      { workflow_status: 'pending', payment_status: 'pending', ...noMaster },
+      NONE,
+      'unknown',
+    ],
+    [
+      'success without tracking',
+      { workflow_status: 'success', ...noMaster },
+      NONE,
+      'unknown',
+    ],
+    [
+      'unknown workflow value',
+      { workflow_status: 'mystery', ...noMaster },
+      NONE,
+      'unknown',
+    ],
+    [
+      'failure signal but a tracking number exists (contradictory)',
+      { workflow_status: 'cancelled' },
+      LABEL,
+      'unknown',
+    ],
+  ])('%s → %s', (_name, attributes, pkg, kind) => {
+    expect(readSkydropxShipment(shipmentBody(attributes, pkg))?.kind).toBe(
+      kind,
+    );
+  });
+});
+
+describe('SkydropxLabelProvider.purchase — label pending at the bound (S5, L45)', () => {
+  const inProgress = () =>
+    json(
+      202,
+      shipmentBody(
+        {
+          workflow_status: 'in_progress',
+          payment_status: 'paid',
+          master_tracking_number: null,
+          error_detail: null,
+        },
+        {
+          tracking_number: null,
+          label_url: null,
+          tracking_status: 'in_creation',
+        },
+      ),
+    );
+
+  it('paid + in progress at the bound → ProviderLabelPendingError (an UNKNOWN subtype) with id + workflow', async () => {
+    const { provider } = setup({
+      create: inProgress,
+      get: inProgress,
+      deadlineMs: 20,
+    });
+    const error = (await provider
+      .purchase(REQUEST)
+      .catch((e: unknown) => e)) as ProviderLabelPendingError;
+    expect(error).toBeInstanceOf(ProviderLabelPendingError);
+    // Never-buy-twice: still an uncertain outcome for every caller.
+    expect(error).toBeInstanceOf(ProviderPurchaseUnknownError);
+    expect(error.providerShipmentId).toBe('shp-sky-1');
+    expect(error.workflowStatus).toBe('in_progress');
+  });
+
+  it('tracking without label_url keeps polling; label ready later → purchased', async () => {
+    let gets = 0;
+    const { provider } = setup({
+      create: () =>
+        json(
+          202,
+          shipmentBody({}, { tracking_number: '7712345678', label_url: null }),
+        ),
+      get: () => {
+        gets += 1;
+        return json(200, shipmentBody());
+      },
+    });
+    await expect(provider.purchase(REQUEST)).resolves.toMatchObject({
+      trackingNumber: '7712345678',
+    });
+    expect(gets).toBe(1);
+  });
+
+  it('not paid and not failed at the bound → plain UNKNOWN (not label pending)', async () => {
+    const odd = () =>
+      json(
+        202,
+        shipmentBody(
+          {
+            workflow_status: 'pending',
+            payment_status: 'pending',
+            master_tracking_number: null,
+          },
+          { tracking_number: null },
+        ),
+      );
+    const { provider } = setup({ create: odd, get: odd, deadlineMs: 20 });
+    const error = await provider.purchase(REQUEST).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ProviderPurchaseUnknownError);
+    expect(error).not.toBeInstanceOf(ProviderLabelPendingError);
+  });
+
+  it('payment refunded → definite rejection', async () => {
+    const refunded = () =>
+      json(
+        202,
+        shipmentBody(
+          {
+            workflow_status: 'cancelled',
+            payment_status: 'refunded',
+            master_tracking_number: null,
+          },
+          { tracking_number: null },
+        ),
+      );
+    const { provider } = setup({ create: refunded });
+    await expect(provider.purchase(REQUEST)).rejects.toBeInstanceOf(
+      ProviderPurchaseRejectedError,
+    );
   });
 });
