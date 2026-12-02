@@ -248,7 +248,12 @@ export async function loadOrderDetailFacts(
   const users =
     userIds.length > 0
       ? await prisma.user.findMany({
-          where: { id: { in: userIds } },
+          // T3 verify D3 — `User` is global: only members of this tenant
+          // resolve a name (the users-service pattern).
+          where: {
+            id: { in: userIds },
+            tenantMemberships: { some: { tenantId } },
+          },
           select: { id: true, name: true },
         })
       : [];

@@ -25,6 +25,11 @@
  *     reads show.
  *   - T3: re-sending the same fulfillment (same method, resolved address and
  *     pickupBy) is a no-op that keeps the selection, quote and adjustment.
+ *     «Same address» means the same id AND the same copied fields: a
+ *     corrected CustomerAddress is a real change (T3 verify D1).
+ *   - T3 verify D1: a quote first refreshes the draft address copy from the
+ *     live CustomerAddress (`shippingAddressId`), as the charge does, so the
+ *     L13 colonia correction reaches the quote and the charge binding.
  */
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -85,6 +90,11 @@ import {
 import { shippingHttpError } from '../../shipping/shipping-http-error';
 import type { Sale } from '../domain/sale.entity';
 import { SaleShippingAddressSetEvent } from '../domain/events/sale.events';
+import {
+  copyShippingAddress,
+  type ShippingAddressSnapshot,
+} from '../domain/shipping-address-snapshot';
+import { compareShippingAddressSource } from '../domain/shipping-address-source-status';
 import {
   SALE_REPOSITORY,
   type ISaleRepository,
@@ -216,6 +226,17 @@ function toPosZone(zone: DeliveryZoneRecord | null): PosZone | null {
     : null;
 }
 
+/** The draft copy holds exactly the live address fields (T3 verify D1). */
+function sameAddressCopy(
+  copy: ShippingAddressSnapshot | null,
+  live: ShippingAddressSnapshot,
+): boolean {
+  return (
+    copy !== null &&
+    compareShippingAddressSource(copy, live).sourceStatus === 'UNCHANGED'
+  );
+}
+
 const isoDate = (date: Date | null): string | null =>
   date ? date.toISOString().slice(0, 10) : null;
 
@@ -295,22 +316,25 @@ export class PosOrderShippingService {
         ? new Date(`${input.pickupBy}T00:00:00.000Z`)
         : null;
 
-    const { previousAddressId, unchanged } = await this.store.withLockedDraft(
-      saleId,
-      async (locked, tx) => {
+    const { previousAddressId, unchanged, addressChanged } =
+      await this.store.withLockedDraft(saleId, async (locked, tx) => {
         const row = requireEditableDraft(locked, actor);
+        // T3 verify D1 — the same id with corrected fields is a change too.
+        const sameAddress =
+          address !== null &&
+          row.shippingAddressId === address.id &&
+          sameAddressCopy(row.addressSnapshot, address);
         // pos-orders-shipping / T3 — re-sending the same fulfillment (same
         // method, same resolved address, same pickupBy) is a no-op: the
         // selection, its quote and any adjustment survive (no reset row).
         if (
           row.deliveryMethod === input.method &&
-          (address
-            ? row.shippingAddressId === address.id
-            : isoDate(row.pickupBy) === isoDate(pickupBy))
+          (address ? sameAddress : isoDate(row.pickupBy) === isoDate(pickupBy))
         ) {
           return {
             previousAddressId: row.shippingAddressId,
             unchanged: true,
+            addressChanged: false,
           };
         }
         await this.logResetIfAdjusted(
@@ -331,10 +355,13 @@ export class PosOrderShippingService {
             : {}),
           ...CLEARED_SELECTION,
         });
-        return { previousAddressId: row.shippingAddressId, unchanged: false };
-      },
-    );
-    if (address && address.id !== previousAddressId) {
+        return {
+          previousAddressId: row.shippingAddressId,
+          unchanged: false,
+          addressChanged: address !== null && !sameAddress,
+        };
+      });
+    if (address && addressChanged) {
       this.events.emit(
         'sale.shipping-address.set',
         new SaleShippingAddressSetEvent(
@@ -403,7 +430,8 @@ export class PosOrderShippingService {
         'Add items to the sale before quoting its shipping',
       );
     }
-    const destination = this.requireCompleteDestination(row);
+    const refreshed = await this.refreshAddressCopy(saleId, context);
+    const destination = this.requireCompleteDestination(refreshed);
     const lines = this.creditLines(sale);
     const pkg = input.packageOverride
       ? overridePackage(input.packageOverride)
@@ -732,6 +760,85 @@ export class PosOrderShippingService {
   }
 
   // ── helpers ───────────────────────────────────────────────────────────
+
+  /**
+   * T3 verify D1 — under the draft lock, re-copies the live CustomerAddress
+   * (`shippingAddressId`) into the draft, as the charge does
+   * (`SalesService.refreshShippingAddressSnapshot`), so a corrected address
+   * (L13 colonia fix) is quoted and later matches the charge binding. Emits
+   * `sale.shipping-address.set` only when the copy changed. No usable
+   * address fails before any write.
+   */
+  private async refreshAddressCopy(
+    saleId: string,
+    actor: OrderActor,
+  ): Promise<OrderRow> {
+    const { row, changed } = await this.store.withLockedDraft(
+      saleId,
+      async (locked, tx) => {
+        const draft = requireEditableDraft(locked, actor);
+        this.requireCarrierFulfillment(draft);
+        if (!draft.customerId) {
+          throw err(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'CUSTOMER_REQUIRED_FOR_ORDER',
+            'A customer is required to create an order',
+          );
+        }
+        if (!draft.shippingAddressId) {
+          throw err(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'SHIPPING_ADDRESS_REQUIRED',
+            'The order has no shipping address; set its fulfillment again',
+          );
+        }
+        const live = await this.store.findCustomerAddress(
+          draft.customerId,
+          draft.shippingAddressId,
+        );
+        if (!live) {
+          throw err(
+            HttpStatus.NOT_FOUND,
+            'CUSTOMER_ADDRESS_NOT_FOUND',
+            'Address not found for this customer',
+          );
+        }
+        if (sameAddressCopy(draft.addressSnapshot, live)) {
+          return { row: draft, changed: null };
+        }
+        const snapshot = copyShippingAddress(live);
+        await tx.updateSale(saleId, {
+          shippingAddress: { id: live.id, snapshot },
+        });
+        return {
+          row: {
+            ...draft,
+            destination: {
+              zipCode: snapshot.zipCode,
+              state: snapshot.state,
+              municipality: snapshot.municipality,
+              neighborhood: snapshot.neighborhood,
+            },
+            addressSnapshot: snapshot,
+          },
+          changed: live.id,
+        };
+      },
+    );
+    if (changed !== null) {
+      this.events.emit(
+        'sale.shipping-address.set',
+        new SaleShippingAddressSetEvent(
+          saleId,
+          this.store.tenantId(),
+          actor.userId,
+          changed,
+          changed,
+        ),
+      );
+    }
+    return row;
+  }
 
   private requireCarrierFulfillment(row: OrderRow): void {
     if (

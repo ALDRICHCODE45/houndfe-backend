@@ -41,7 +41,24 @@ import { SalesController } from '../sales.controller';
 import { SalesPaymentsController } from '../sales-payments.controller';
 import { SalesQueryController } from '../sales-query.controller';
 import { SalesService } from '../sales.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { DELIVERY_ZONE_REPOSITORY } from '../../delivery-zones/domain/delivery-zone.repository';
+import { PrismaDeliveryZoneRepository } from '../../delivery-zones/infrastructure/prisma-delivery-zone.repository';
+import {
+  SHIPPING_LABEL_PROVIDERS,
+  type ProviderRate,
+} from '../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import { POS_QUOTE_OPTIONS } from '../../shipping/pos-quotes/shipping-pos-quotes.module';
+import { DEFAULT_SHIPPING_CREDIT_RULE } from '../../shipping/quotes/domain/shipping-credit';
+import { SHIPPING_QUOTES_CONFIG } from '../../shipping/quotes/shipping-quotes.config';
+import { SALE_REPOSITORY } from '../domain/sale.repository';
 import { PrismaOrderChargeGuard } from './pos-order-charge.guard';
+import { PosOrderShippingController } from './pos-order-shipping.controller';
+import {
+  POS_ORDER_CLOCK,
+  PosOrderShippingService,
+} from './pos-order-shipping.service';
+import { POS_ORDER_STORE, PrismaPosOrderStore } from './pos-order.store';
 
 const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
 
@@ -57,6 +74,12 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
   const world = new ZoneWorld();
   let app: INestApplication;
   const server = () => app.getHttpServer() as App;
+  // T3 verify D1 — the real POS quote route with a fake provider (no
+  // provider is ever called).
+  const enviosPerros = jest.fn<
+    Promise<ProviderRate[]>,
+    [{ destination: { neighborhood: string | null } }, AbortSignal]
+  >();
 
   beforeAll(async () => {
     app = await createZoneTestApp({
@@ -64,10 +87,49 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
         SalesController,
         SalesPaymentsController,
         SalesQueryController,
+        PosOrderShippingController,
       ],
       providers: [
         ProductPackagingService,
         ShippingSettingsService,
+        PosOrderShippingService,
+        { provide: POS_ORDER_STORE, useClass: PrismaPosOrderStore },
+        { provide: POS_ORDER_CLOCK, useValue: () => new Date() },
+        { provide: SALE_REPOSITORY, useClass: PrismaSaleRepository },
+        {
+          provide: DELIVERY_ZONE_REPOSITORY,
+          useClass: PrismaDeliveryZoneRepository,
+        },
+        {
+          provide: SHIPPING_QUOTES_CONFIG,
+          useValue: {
+            ttlMinutes: 30,
+            carrierTimeoutMs: 2000,
+            credit: DEFAULT_SHIPPING_CREDIT_RULE,
+            fakeCarrierEnabled: false,
+            isProduction: false,
+          },
+        },
+        {
+          provide: SHIPPING_LABEL_PROVIDERS,
+          useValue: [
+            {
+              provider: 'ENVIOS_PERROS',
+              baseUrl: 'https://staging-app.enviosperros.com/api',
+              quoteAll: (r: never, signal: AbortSignal) =>
+                enviosPerros(r, signal),
+            },
+          ],
+        },
+        {
+          provide: POS_QUOTE_OPTIONS,
+          useValue: {
+            providerTimeoutMs: 2000,
+            nodeEnv: 'test',
+            allowProductionReads: null,
+          },
+        },
+        { provide: EventEmitter2, useValue: { emit: jest.fn() } },
         {
           provide: SalesService,
           inject: [
@@ -1009,6 +1071,49 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
       expect(readOnly.body.order.actions).toEqual([]);
     });
 
+    // T3 verify D3 — audit user names resolve only for members of the tenant.
+    it('an adjustment by a user outside the tenant shows userName null (no cross-tenant name)', async () => {
+      const o = await draft();
+      await selectOrder(o, 'CARRIER');
+      const foreignTenant = await world.tenant('Otra tienda');
+      const outsider = await world.member(foreignTenant, 'Ajeno', [
+        'Sale:read',
+      ]);
+      for (const userId of [o.member.userId, outsider.userId]) {
+        await prisma.saleShippingChargeAdjustment.create({
+          data: {
+            tenantId: o.tenantId,
+            saleId: o.saleId,
+            kind: 'CHARGE',
+            previousCents: 3000,
+            newCents: 3000,
+            computedCents: 3000,
+            reason: 'Auditoría',
+            userId,
+          },
+        });
+      }
+      expect(
+        (await charge(o, { payments: [{ method: 'cash', amountCents: 1000 }] }))
+          .status,
+      ).toBe(201);
+
+      const res = await detail(o);
+
+      expect(res.status).toBe(200);
+      expect(
+        (
+          res.body.order.shipping.adjustments as Array<{
+            userId: string;
+            userName: string | null;
+          }>
+        ).map((a) => [a.userId, a.userName]),
+      ).toEqual([
+        [o.member.userId, 'Cajera T3'],
+        [outsider.userId, null],
+      ]);
+    });
+
     it('a counter sale has order: null', async () => {
       const o = await draft();
       await charge(o, { payments: [{ method: 'cash', amountCents: 1000 }] });
@@ -1195,6 +1300,167 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
       });
       const counter = await pay(counterId);
       expect(counter.status).toBe(404);
+    });
+
+    // T3 verify D2 — the relaxed owner rule must not reveal another
+    // cashier's order draft or a canceled order: same 404 as before T3.
+    it("another cashier gets 404 SALE_NOT_FOUND on someone's order draft or canceled order", async () => {
+      const o = await draft();
+      await pickupOrder(o);
+      const other = await world.member(o.tenantId, 'Cajero turno 2', [
+        'Sale:update',
+      ]);
+      const pay = (saleId: string) =>
+        request(server())
+          .post(`/sales/${saleId}/payments`)
+          .set('Authorization', `Bearer ${other.token}`)
+          .set('idempotency-key', randomUUID())
+          .send({ payments: [{ method: 'card_debit', amountCents: 200 }] });
+
+      const onDraft = await pay(o.saleId);
+      expect(onDraft.status).toBe(404);
+      expect(onDraft.body).toMatchObject({ error: 'SALE_NOT_FOUND' });
+
+      const canceledId = randomUUID();
+      await prisma.sale.create({
+        data: {
+          id: canceledId,
+          tenantId: o.tenantId,
+          userId: o.member.userId,
+          customerId: o.customerId,
+          status: 'CANCELED',
+          confirmedAt: new Date(),
+          totalCents: 1000,
+          paidCents: 0,
+          debtCents: 1000,
+          paymentStatus: 'CREDIT',
+          deliveryMethod: 'STORE_PICKUP',
+          fulfillmentMode: 'PICKUP',
+          deliveryStatus: 'PENDING',
+        },
+      });
+      const onCanceled = await pay(canceledId);
+      expect(onCanceled.status).toBe(404);
+      expect(onCanceled.body).toMatchObject({ error: 'SALE_NOT_FOUND' });
+      expect(
+        await prisma.salePayment.count({
+          where: { saleId: { in: [o.saleId, canceledId] } },
+        }),
+      ).toBe(0);
+    });
+  });
+
+  // T3 verify D1 — the L13 colonia correction: the cashier corrects the
+  // CustomerAddress and re-quotes (without re-sending the fulfillment); the
+  // quote refreshes the draft copy, so the charge binding matches.
+  describe('address correction → re-quote → charge (T3 verify D1)', () => {
+    it('a corrected CustomerAddress neighborhood reaches the new quote and the charge succeeds (201)', async () => {
+      const o = await draft();
+      await prisma.productPackaging.create({
+        data: {
+          productId: o.productId,
+          tenantId: o.tenantId,
+          weightG: 450,
+          lengthCm: 20,
+          widthCm: 12,
+          heightCm: 8,
+        },
+      });
+      await prisma.shippingBox.create({
+        data: {
+          tenantId: o.tenantId,
+          name: 'Caja mediana',
+          innerLengthCm: 40,
+          innerWidthCm: 30,
+          innerHeightCm: 30,
+          weightG: 300,
+          maxContentWeightG: 20000,
+        },
+      });
+      await prisma.shippingOrigin.create({
+        data: {
+          tenantId: o.tenantId,
+          addressLine1: 'Av. Juárez 123',
+          neighborhood: 'Centro',
+          municipality: 'Cuauhtémoc',
+          state: 'Ciudad de México',
+          postalCode: '06000',
+          contactPhone: '5512345678',
+        },
+      });
+      enviosPerros.mockReset().mockResolvedValue([
+        {
+          carrier: 'Estafeta',
+          service: 'Económica',
+          etaDays: 3,
+          costCents: 15000,
+          insuranceCostCents: null,
+          validUntil: null,
+          pickupAvailable: true,
+          pickupRequiredAtPurchase: false,
+          providerRef: { courier: 'Estafeta', service: 'Económica' },
+        },
+      ]);
+      const auth = { Authorization: `Bearer ${o.member.token}` };
+      const quoteAndSelect = async () => {
+        const q = await request(server())
+          .post(`/sales/${o.saleId}/shipping-quotes`)
+          .set(auth)
+          .send({});
+        expect(q.status).toBe(201);
+        const sel = await request(server())
+          .put(`/sales/${o.saleId}/shipping-selection`)
+          .set(auth)
+          .send({ quoteId: q.body.quoteId, optionId: 'opt_1' });
+        expect(sel.status).toBe(200);
+        return q.body as { quoteId: string };
+      };
+
+      const f = await request(server())
+        .put(`/sales/${o.saleId}/fulfillment`)
+        .set(auth)
+        .send({ method: 'CARRIER' });
+      expect(f.status).toBe(200);
+      await quoteAndSelect();
+
+      // The cashier corrects the colonia on the customer address (L13).
+      const corrected = 'Providencia 2a Secc';
+      await prisma.customerAddress.update({
+        where: { id: o.addressId },
+        data: { neighborhood: corrected },
+      });
+
+      await quoteAndSelect();
+      expect(enviosPerros).toHaveBeenCalledTimes(2);
+      expect(enviosPerros.mock.calls[1][0].destination.neighborhood).toBe(
+        corrected,
+      );
+      const sale = await prisma.sale.findUniqueOrThrow({
+        where: { id: o.saleId },
+      });
+      expect(sale.shippingNeighborhood).toBe(corrected);
+      const latest = await prisma.shippingQuote.findUniqueOrThrow({
+        where: { id: sale.shippingQuoteRecordId! },
+      });
+      expect(latest.destination).toMatchObject({
+        neighborhood: corrected,
+        shippingAddressId: o.addressId,
+      });
+
+      const res = await charge(o, {
+        payments: [{ method: 'cash', amountCents: 1000 }],
+      });
+
+      expect(res.status).toBe(201);
+      expect(res.body).toMatchObject({
+        deliveryMethod: 'CARRIER',
+        deliveryStatus: 'PENDING',
+      });
+      expect((await writes(o)).sale).toMatchObject({
+        status: 'CONFIRMED',
+        shippingNeighborhood: corrected,
+        shippingQuoteRecordId: latest.id,
+      });
     });
   });
 

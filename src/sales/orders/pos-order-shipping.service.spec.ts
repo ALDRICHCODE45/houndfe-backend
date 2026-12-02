@@ -17,6 +17,10 @@ import {
 } from '../../shipping/quotes/domain/shipping-credit';
 import type { ShippingQuotesConfig } from '../../shipping/quotes/shipping-quotes.config';
 import type { Sale } from '../domain/sale.entity';
+import {
+  copyShippingAddress,
+  type ShippingAddressSnapshot,
+} from '../domain/shipping-address-snapshot';
 import type {
   AddressRow,
   NewAdjustment,
@@ -69,8 +73,13 @@ function baseRow(overrides: Partial<OrderRow> = {}): OrderRow {
       municipality: 'Guadalajara',
       neighborhood: 'Providencia 1a Secc',
     },
+    addressSnapshot: snapshotOf(ADDRESS),
     ...overrides,
   };
+}
+
+function snapshotOf(address: AddressRow): ShippingAddressSnapshot {
+  return copyShippingAddress(address);
 }
 
 class MemoryStore implements PosOrderStore {
@@ -146,6 +155,9 @@ class MemoryStore implements PosOrderStore {
             municipality: shippingAddress.snapshot.municipality,
             neighborhood: shippingAddress.snapshot.neighborhood,
           };
+          this.row!.addressSnapshot = copyShippingAddress(
+            shippingAddress.snapshot,
+          );
         }
         return Promise.resolve();
       },
@@ -545,6 +557,42 @@ describe('PosOrderShippingService', () => {
       });
     });
 
+    // T3 verify D1 — same address id but the CustomerAddress was corrected:
+    // a real change (snapshot refreshed, selection cleared, event emitted).
+    it('same method + same address id but a corrected address → snapshot refreshed, selection cleared', async () => {
+      const { service, store, events } = setup();
+      Object.assign(store.row!, {
+        shippingQuoteRecordId: 'q',
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeComputedCents: 3000,
+        shippingChargeCents: 3000,
+      });
+      store.addresses = [{ ...ADDRESS, neighborhood: 'Providencia 2a Secc' }];
+
+      const view = await service.setFulfillment(SALE_ID, CASHIER, {
+        method: 'CARRIER',
+      });
+
+      expect(store.row).toMatchObject({
+        shippingAddressId: 'addr-1',
+        destination: { neighborhood: 'Providencia 2a Secc' },
+        addressSnapshot: { neighborhood: 'Providencia 2a Secc' },
+        shippingQuoteRecordId: null,
+        selectedShippingOptionId: null,
+        shippingChargeCents: 0,
+      });
+      expect(view.shipping).toBeNull();
+      expect(events.emit.mock.calls).toEqual([
+        [
+          'sale.shipping-address.set',
+          expect.objectContaining({
+            previousShippingAddressId: 'addr-1',
+            shippingAddressId: 'addr-1',
+          }),
+        ],
+      ]);
+    });
+
     it('DELETE clears method, selection and charge', async () => {
       const { service, store } = setup();
       Object.assign(store.row!, {
@@ -726,12 +774,16 @@ describe('PosOrderShippingService', () => {
 
     it('422 SHIPPING_ADDRESS_INCOMPLETE lists what is missing', async () => {
       const { service, store } = setup();
-      store.row!.destination = {
-        zipCode: '446',
-        state: 'Jalisco',
-        municipality: ' ',
-        neighborhood: null,
-      };
+      // The quote refreshes the draft copy from the live address (D1).
+      store.addresses = [
+        {
+          ...ADDRESS,
+          zipCode: '446',
+          state: 'Jalisco',
+          municipality: ' ',
+          neighborhood: null,
+        },
+      ];
       expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
         status: 422,
         body: {
@@ -1000,6 +1052,65 @@ describe('PosOrderShippingService', () => {
         widthCm: 40,
         heightCm: 30,
       });
+    });
+
+    // T3 verify D1 — the L13 colonia correction: the cashier fixes the
+    // CustomerAddress and re-quotes; the quote must use (and copy) it.
+    it('refreshes the draft address copy from the live CustomerAddress before quoting', async () => {
+      const { service, store, events, epQuote } = setup();
+      store.addresses = [{ ...ADDRESS, neighborhood: 'Providencia 2a Secc' }];
+
+      await service.quote(SALE_ID, {}, ctx);
+
+      expect(store.row).toMatchObject({
+        shippingAddressId: 'addr-1',
+        destination: { neighborhood: 'Providencia 2a Secc' },
+        addressSnapshot: { neighborhood: 'Providencia 2a Secc' },
+      });
+      expect(store.quotes[0].destination).toMatchObject({
+        neighborhood: 'Providencia 2a Secc',
+        shippingAddressId: 'addr-1',
+      });
+      expect(epQuote.mock.calls[0][0]).toMatchObject({
+        destination: { neighborhood: 'Providencia 2a Secc' },
+      });
+      expect(events.emit.mock.calls).toEqual([
+        [
+          'sale.shipping-address.set',
+          {
+            saleId: SALE_ID,
+            tenantId: 'tenant-1',
+            userId: 'u',
+            previousShippingAddressId: 'addr-1',
+            shippingAddressId: 'addr-1',
+          },
+        ],
+      ]);
+
+      // Unchanged address: no write, no event.
+      events.emit.mockClear();
+      await service.quote(SALE_ID, {}, ctx);
+      expect(events.emit).not.toHaveBeenCalled();
+    });
+
+    it('no live address: 422 SHIPPING_ADDRESS_REQUIRED / 404 CUSTOMER_ADDRESS_NOT_FOUND, nothing quoted', async () => {
+      const a = setup();
+      a.store.row!.shippingAddressId = null;
+      expect(await failure(a.service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_ADDRESS_REQUIRED' },
+      });
+      const b = setup();
+      b.store.addresses = [];
+      expect(await failure(b.service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 404,
+        body: { code: 'CUSTOMER_ADDRESS_NOT_FOUND' },
+      });
+      for (const env of [a, b]) {
+        expect(env.epQuote).not.toHaveBeenCalled();
+        expect(env.store.quotes).toEqual([]);
+        expect(env.events.emit).not.toHaveBeenCalled();
+      }
     });
 
     it('a new quote resets a manual adjustment and logs it', async () => {

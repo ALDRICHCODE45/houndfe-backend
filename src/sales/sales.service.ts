@@ -3756,10 +3756,11 @@ export class SalesService {
       }
       const shippingChargeCents = order?.shippingChargeCents ?? 0;
       const totalCents = merchandiseTotalCents + shippingChargeCents;
+      // Signed 32-bit cents columns (T3 verify D4: 422 TOTAL_OUT_OF_RANGE).
       if (!Number.isSafeInteger(totalCents) || totalCents > 2_147_483_647) {
         throw new BusinessRuleViolationError(
-          'INVALID_SHIPPING_CHARGE',
-          'INVALID_SHIPPING_CHARGE',
+          'TOTAL_OUT_OF_RANGE',
+          'TOTAL_OUT_OF_RANGE',
         );
       }
 
@@ -5206,13 +5207,18 @@ export class SalesService {
       //
       // pos-orders-shipping / T3 — a POS order (`deliveryMethod` set) is
       // fulfilled later (route, carrier, counter pickup) and its balance is
-      // collected by whoever is at the register then, like a bot sale.
+      // collected by whoever is at the register then, like a bot sale. Only
+      // a CONFIRMED order is relaxed (T3 verify D2): another cashier's order
+      // draft or a canceled order stays 404, as before, so existence never
+      // leaks.
+      const collectableOrder =
+        sale?.deliveryMethod != null && sale.status === 'CONFIRMED';
       if (
         !sale ||
         (authMode === 'owner' &&
           sale.userId !== actorId &&
           sale.channel !== 'ONLINE' &&
-          sale.deliveryMethod === null)
+          !collectableOrder)
       ) {
         throw new BusinessRuleViolationError(
           'SALE_NOT_FOUND',

@@ -14,8 +14,9 @@ Same route, body, headers (`Idempotency-Key`) and permission as today. When the 
   2. The draft still has a customer → else `422 CUSTOMER_REQUIRED_FOR_ORDER` (e.g. the customer was removed after `PUT /sales/:id/fulfillment`).
   3. `CARRIER` / `OWN_ROUTE`: a selection exists → else `422 SHIPPING_SELECTION_REQUIRED`; its quote is not expired → else `409 SHIPPING_QUOTE_EXPIRED { expiredAt }`.
   4. Existing charge checks (price out of date, promotion capacity, …).
-  5. `CARRIER` / `OWN_ROUTE`: the quote still matches the draft **as charged** (recomputed lines and net prices, the customer's address re-read at charge time, the box) → else `409 SHIPPING_QUOTE_STALE { changed: ["LINES"|"DESTINATION"|"PACKAGE"] }`. Re-quote and select again.
-  6. Existing payment checks (`PAYMENT_AMOUNT_INVALID`, `CHANGE_EXCEEDS_CASH_TENDERED`, …).
+  5. `CARRIER` / `OWN_ROUTE`: the quote still matches the draft **as charged** (recomputed lines and net prices, the customer's address re-read at charge time, the box) → else `409 SHIPPING_QUOTE_STALE { changed: ["LINES"|"DESTINATION"|"PACKAGE"] }`. Re-quote and select again (a re-quote picks up a corrected customer address, §6).
+  6. `merchandiseTotalCents + shippingChargeCents` above the storage limit (2,147,483,647 cents) → `422 TOTAL_OUT_OF_RANGE`.
+  7. Existing payment checks (`PAYMENT_AMOUNT_INVALID`, `CHANGE_EXCEEDS_CASH_TENDERED`, …).
   
   A failed check writes nothing (the draft stays as it was; the idempotency key is not marked succeeded; with `cashSessionId` no slot is kept).
 - **`STORE_PICKUP`** needs no selection and charges no shipping (`shippingChargeCents: 0`).
@@ -69,7 +70,7 @@ The receipt (PDF ticket / A4) and `GET /sales/:id` show the shipping line from t
 
 Errors: `404 SALE_NOT_FOUND` (also another tenant), `422 HANDOVER_NOT_ALLOWED { deliveryMethod, deliveryStatus }` (wrong method, a draft, a canceled or counter sale), `422 ORDER_BALANCE_DUE { openDebtCents }`, plus the payment codes of `POST /sales/:id/payments` (`PAYMENT_EXCEEDS_DEBT`, `PAYMENT_METHOD_NOT_SUPPORTED`, cash-session codes, …).
 
-**Collecting a balance** (`collect_balance`): `POST /sales/:id/payments` as today. For **orders** (any `deliveryMethod`) any staff member with `update:Sale` may collect, not only the order's cashier (orders are delivered/collected later by whoever is at the register). Counter sales keep the owner rule.
+**Collecting a balance** (`collect_balance`): `POST /sales/:id/payments` as today. For **confirmed orders** (any `deliveryMethod`, `status: CONFIRMED`) any staff member with `update:Sale` may collect, not only the order's cashier (orders are delivered/collected later by whoever is at the register). Counter sales keep the owner rule, and so do another cashier's order **drafts** and **canceled** orders: those answer `404 SALE_NOT_FOUND` exactly as before (their existence is not revealed).
 
 ## 3. `GET /sales/:id` — `order` block
 
@@ -102,7 +103,7 @@ Errors: `404 SALE_NOT_FOUND` (also another tenant), `422 HANDOVER_NOT_ALLOWED { 
 }
 ```
 
-- `shipping`: `null` without a selection (always for STORE_PICKUP). `quoteId` is the **quote record id** (the `shq_…` token is never stored, so it cannot be returned). For the own route, `selectedOptionId: "own_route"`, `provider`/`carrier`/`service`/`etaDays`/`insuranceCostCents` are `null` and cost/credit come from the quote's own-route block. `insuranceChargedToCustomer`: `true` / `false` when insurance was selected, else `null`. `adjustments`: every audited row of the order, oldest first (`kind: "PACKAGE_OVERRIDE"` rows have `null` cents).
+- `shipping`: `null` without a selection (always for STORE_PICKUP). `quoteId` is the **quote record id** (the `shq_…` token is never stored, so it cannot be returned). For the own route, `selectedOptionId: "own_route"`, `provider`/`carrier`/`service`/`etaDays`/`insuranceCostCents` are `null` and cost/credit come from the quote's own-route block. `insuranceChargedToCustomer`: `true` / `false` when insurance was selected, else `null`. `adjustments`: every audited row of the order, oldest first (`kind: "PACKAGE_OVERRIDE"` rows have `null` cents); `userName` is `null` when the user is not (or no longer) a member of this store.
 - `shippingAddressId`: the address the order ships to; `null` for STORE_PICKUP.
 - `contact` (owner Q3): `customerEmail` (trimmed, `null` when the customer has none), `usesStoreEmail` (`true` when the customer has no email: the label will carry the store email), `storeEmailConfigured` (`ShippingOrigin.contactEmail` is set; when `usesStoreEmail` and not configured, the label purchase will fail with `CONTACT_EMAIL_REQUIRED` in slice 4 — show a warning).
 - `pickupLocation`: STORE_PICKUP only, else `null`. It is **the bot's `pickupLocation` object, built by the same service** (`name` = sucursal/branch name, `address` from the shipping origin — or the tenant's free-text address as `formatted` only, `null` when neither —, `hours` = formatted opening hours or `null`, `location` = map pin or `null`):
@@ -150,9 +151,11 @@ Each row gains `order` (`null` for counter/bot sales):
   - `order`: the same block as §3 (with `actions: []`), `null` without a delivery method. Use it to restore order mode after a reload: method, `pickupBy`, `shippingAddressId`, the current selection (`quoteId`, `quoteExpiresAt`, `selectedOptionId`, `insuranceChargedToCustomer`, `computedChargeCents`, `chargeCents`), `contact`, `pickupLocation`.
 - **Re-quote rule:** decide whether to re-quote by comparing the **lines (product, variant, quantity, net price), the address, the declared value and the package override** — never by `totalCents`, which now includes the shipping charge and moves when the charge changes.
 
-## 6. `PUT /sales/:id/fulfillment` is idempotent
+## 6. `PUT /sales/:id/fulfillment` is idempotent; re-quoting refreshes the address
 
-Same method + same resolved `shippingAddressId` (sent or defaulted) + same `pickupBy` → no write: the selection, its quote and any manager adjustment are kept (no reset audit row), and the response is the current state with `shipping` filled with the kept selection (same object as §3 `order.shipping`). Any real change (method, address, pickupBy) behaves as before: the selection is cleared, an adjusted charge is logged as reset, and `shipping: null`.
+Same method + same resolved `shippingAddressId` (sent or defaulted) **with the same address fields** + same `pickupBy` → no write: the selection, its quote and any manager adjustment are kept (no reset audit row), and the response is the current state with `shipping` filled with the kept selection (same object as §3 `order.shipping`). Any real change (method, address, pickupBy) behaves as before: the selection is cleared, an adjusted charge is logged as reset, and `shipping: null`. **A corrected customer address counts as a change**: same `shippingAddressId` but its fields (e.g. the colonia) were edited on the customer → the draft's copy is refreshed, the selection is cleared and `sale.shipping-address.set` is emitted.
+
+**Colonia correction (L13 flow).** The draft keeps a copy of the customer address; the charge re-reads the live customer address. `POST /sales/:id/shipping-quotes` now **refreshes that copy from the customer address (`shippingAddressId`) before quoting**, so after correcting the `CustomerAddress` (e.g. the colonia) you only need to **re-quote and select again** — no need to re-send `PUT /sales/:id/fulfillment`. The quote, its `destination` and the charge then use the corrected address (no more `409 SHIPPING_QUOTE_STALE { changed: ["DESTINATION"] }` loop). The response shape is unchanged; re-read the draft (`GET /sales/drafts/:id`) if you show the address from the draft copy. New quote errors when the order has no usable address: `422 SHIPPING_ADDRESS_REQUIRED` (the draft lost its address, e.g. the customer address was deleted → send `PUT /sales/:id/fulfillment` again) and `404 CUSTOMER_ADDRESS_NOT_FOUND` (the address no longer belongs to the draft's customer); nothing is quoted or written in either case.
 
 ## 7. Own routes
 
@@ -169,6 +172,9 @@ The same rule applies when a sale id is sent directly: `POST /delivery-routes` (
 | 〃 | 422 | `SHIPPING_SELECTION_REQUIRED` | — |
 | 〃 | 409 | `SHIPPING_QUOTE_EXPIRED` | `{ expiredAt }` |
 | 〃 | 409 | `SHIPPING_QUOTE_STALE` | `{ changed: ["LINES" \| "DESTINATION" \| "PACKAGE"] }` |
+| 〃 | 422 | `TOTAL_OUT_OF_RANGE` | — (merchandise + shipping above 2,147,483,647 cents) |
+| `POST /sales/:id/shipping-quotes` | 422 | `SHIPPING_ADDRESS_REQUIRED` | — (the order has no shipping address) |
+| 〃 | 404 | `CUSTOMER_ADDRESS_NOT_FOUND` | — (the address is not the draft customer's any more) |
 | `POST /sales/:id/handover` | 400 | `IDEMPOTENCY_KEY_REQUIRED` | — |
 | 〃 | 404 | `SALE_NOT_FOUND` | — |
 | 〃 | 422 | `HANDOVER_NOT_ALLOWED` | `{ deliveryMethod, deliveryStatus }` |

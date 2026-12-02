@@ -15,7 +15,11 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
-import { shippingAddressColumns } from '../infrastructure/shipping-address-snapshot.mapper';
+import {
+  hydrateShippingAddress,
+  shippingAddressColumns,
+  shippingAddressSnapshotSelect,
+} from '../infrastructure/shipping-address-snapshot.mapper';
 import type { ShippingAddressSnapshot } from '../domain/shipping-address-snapshot';
 import { loadOrderDetailFacts, type OrderDetailFacts } from './pos-order-read';
 
@@ -42,6 +46,11 @@ export interface OrderRow {
     municipality: string | null;
     neighborhood: string | null;
   };
+  /**
+   * The draft's full address copy (null when none). T3 D1: compared with the
+   * live CustomerAddress so a corrected address refreshes the copy.
+   */
+  addressSnapshot: ShippingAddressSnapshot | null;
 }
 
 export interface AddressRow extends ShippingAddressSnapshot {
@@ -164,10 +173,8 @@ const ORDER_SELECT = {
   shippingChargeCents: true,
   shippingChargeComputedCents: true,
   shippingInsuranceChargedToCustomer: true,
-  shippingZipCode: true,
-  shippingState: true,
-  shippingMunicipality: true,
-  shippingNeighborhood: true,
+  // Every copied address column (zip/state/municipality/neighborhood too).
+  ...shippingAddressSnapshotSelect,
 } as const satisfies Prisma.SaleSelect;
 
 type SelectedOrder = Prisma.SaleGetPayload<{ select: typeof ORDER_SELECT }>;
@@ -193,6 +200,7 @@ function toOrderRow(row: SelectedOrder): OrderRow {
       municipality: row.shippingMunicipality,
       neighborhood: row.shippingNeighborhood,
     },
+    addressSnapshot: hydrateShippingAddress(row),
   };
 }
 

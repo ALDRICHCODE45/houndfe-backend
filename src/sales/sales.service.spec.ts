@@ -3228,6 +3228,30 @@ describe('SalesService', () => {
         expect(productsService.chargeStock).not.toHaveBeenCalled();
       });
 
+      // T3 verify D4 — merchandise + shipping above the signed 32-bit cents
+      // column is TOTAL_OUT_OF_RANGE (not a shipping-charge validation).
+      it('merchandise + shipping above the storage limit → TOTAL_OUT_OF_RANGE before any write', async () => {
+        const sale = buildOrderDraft('sale-order-overflow', 'CARRIER');
+        setupHappyPathDraft(sale);
+        wireGuard({
+          deliveryMethod: 'CARRIER',
+          fulfillmentMode: 'DELIVERY',
+          shippingChargeCents: 2_147_483_647,
+          shippingQuoteRecordId: 'quote-row-1',
+        });
+
+        await expect(
+          service.chargeDraft(
+            sale.id,
+            'user-1',
+            { method: 'cash', amountCents: 2000 },
+            'idem-order-overflow',
+          ),
+        ).rejects.toMatchObject({ code: 'TOTAL_OUT_OF_RANGE' });
+        expect(saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+        expect(productsService.chargeStock).not.toHaveBeenCalled();
+      });
+
       it('fails closed when the order charge guard is not wired', async () => {
         const sale = buildOrderDraft('sale-order-noguard', 'CARRIER');
         setupHappyPathDraft(sale);
