@@ -91,16 +91,46 @@ describe('orderActions — shipments (T4, §10.3)', () => {
     }
   });
 
-  it('purchased label → reprint_label (read:Shipment), never buy_label', () => {
+  it('purchased label → reprint_label + refresh_tracking (read:Shipment), never buy_label', () => {
     expect(
       orderActions(
         active('PURCHASED'),
         can('create:Shipment', 'read:Shipment'),
       ),
-    ).toEqual(['reprint_label']);
+    ).toEqual(['reprint_label', 'refresh_tracking']);
     expect(orderActions(active('IN_TRANSIT'), can('read:Shipment'))).toEqual([
       'reprint_label',
+      'refresh_tracking',
     ]);
+    expect(orderActions(active('IN_TRANSIT'), can('create:Shipment'))).toEqual(
+      [],
+    );
+  });
+
+  it('T5: refresh_tracking only while the shipment is trackable (non-terminal)', () => {
+    const read = can('read:Shipment');
+    for (const status of [
+      'PURCHASED',
+      'PICKUP_REQUESTED',
+      'IN_TRANSIT',
+      'OUT_FOR_DELIVERY',
+      'EXCEPTION',
+    ]) {
+      expect(orderActions(active(status), read)).toContain('refresh_tracking');
+    }
+    for (const status of [
+      'DELIVERED',
+      'RETURNED',
+      'CANCEL_REQUESTED',
+      'PURCHASE_UNKNOWN',
+      'PURCHASING',
+      'CANCELLED',
+      'FAILED',
+    ]) {
+      expect(orderActions(active(status), read)).not.toContain(
+        'refresh_tracking',
+      );
+    }
   });
 
   it('PURCHASE_UNKNOWN → reconcile (manage:Shipment) only', () => {

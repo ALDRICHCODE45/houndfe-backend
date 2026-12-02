@@ -7,7 +7,9 @@
  * T4 (S5): `shipments` lists the order's carrier labels (newest first,
  * events capped at 50), the list row carries the current `shipment` summary,
  * and `buy_label` / `reprint_label` / `reconcile` join `actions`, each gated
- * by its own permission (`create` / `read` / `manage:Shipment`).
+ * by its own permission (`create` / `read` / `manage:Shipment`). T5 adds
+ * `refresh_tracking` (read:Shipment) while the shipment is bought and not
+ * terminal; `lastEvent` reflects the ingested tracking events.
  *
  * The same detail block rides on the draft reads (`GET /sales/drafts[/:id]`)
  * so the POS restores order mode after a reload; drafts have no actions.
@@ -39,10 +41,12 @@ import {
   type ShipmentSummaryView,
   type ShipmentView,
 } from './shipments/shipment-view';
+import { TRACKABLE_SHIPMENT_STATUSES } from './shipments/tracking/shipment-tracking';
 
 export type OrderAction =
   | 'buy_label'
   | 'reprint_label'
+  | 'refresh_tracking'
   | 'reconcile'
   | 'handover'
   | 'collect_balance';
@@ -91,6 +95,15 @@ export function orderActions(
       caller.can('read', 'Shipment')
     ) {
       actions.push('reprint_label');
+    }
+    // T5 — pull tracking now: bought and not terminal (the CHECK of T4
+    // guarantees a tracking number in these statuses).
+    if (
+      active !== null &&
+      TRACKABLE_SHIPMENT_STATUSES.includes(active.status) &&
+      caller.can('read', 'Shipment')
+    ) {
+      actions.push('refresh_tracking');
     }
     if (
       active !== null &&

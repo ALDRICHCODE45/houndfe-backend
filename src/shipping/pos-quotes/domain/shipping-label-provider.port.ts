@@ -21,6 +21,7 @@ import type {
 
 export type { CarrierParcel };
 import type { ShippingProviderCode } from '../../providers/domain/shipping-provider';
+import type { TrackingStatus } from './tracking-status';
 
 export interface ProviderQuoteRequest {
   tenantId: string;
@@ -326,6 +327,53 @@ export interface ShippingLabelPurchaser extends ShippingLabelProvider {
 
 /** Same instances as SHIPPING_LABEL_PROVIDERS, with the purchase surface. */
 export const SHIPPING_LABEL_PURCHASERS = Symbol('SHIPPING_LABEL_PURCHASERS');
+
+// ── T5 (S6; contract §4.4, §5) — tracking ─────────────────────────────────
+
+/** What a provider needs to track one bought label. */
+export interface TrackingLookup {
+  /** Skydropx shipment id (null after a manual reconcile by tracking number). */
+  providerShipmentId: string | null;
+  trackingNumber: string;
+  /** Carrier as stored on the shipment (e.g. "FedEx", "Estafeta"). */
+  carrier: string;
+}
+
+/** One provider event, normalized (contract §4.4 `shipment_tracking_events`). */
+export interface NormalizedTrackingEvent {
+  /** Null when the provider gave no usable timestamp (filled at ingestion). */
+  occurredAt: Date | null;
+  /** Normalized status; null = raw status not in the provider table. */
+  status: TrackingStatus | null;
+  /** The provider's own status code, verbatim (trimmed). */
+  rawStatus: string;
+  description: string | null;
+  location: string | null;
+}
+
+export interface TrackingResult {
+  /** Oldest first is not guaranteed; ingestion sorts. */
+  events: NormalizedTrackingEvent[];
+  /** Carrier delivery estimate when the provider gives one. */
+  estimatedDeliveryAt: Date | null;
+}
+
+/**
+ * A provider the backend can READ tracking from. `track` checks the
+ * production READ guard (§11.6, `SHIPPING_ALLOW_PRODUCTION_READS`) first and
+ * makes zero HTTP calls when it refuses (`ProductionReadBlockedError`); it
+ * stops as soon as `signal` aborts.
+ */
+export interface ShippingTrackingProvider {
+  readonly provider: ShippingProviderCode;
+  readonly baseUrl: string;
+  /** @throws ProductionReadBlockedError (no HTTP call). */
+  assertReadAllowed(): void;
+  track(lookup: TrackingLookup, signal: AbortSignal): Promise<TrackingResult>;
+}
+
+/** Same adapter instances as SHIPPING_LABEL_PURCHASERS, tracking surface. */
+export const SHIPPING_TRACKERS = Symbol('SHIPPING_TRACKERS');
 
 /** Every provider the POS knows, in display order. */
 export const POS_SHIPPING_PROVIDERS: readonly ShippingProviderCode[] = [

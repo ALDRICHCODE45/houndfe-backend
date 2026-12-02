@@ -1395,7 +1395,7 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
             occurredAt: expect.any(String),
           },
         },
-        actions: ['reprint_label'],
+        actions: ['reprint_label', 'refresh_tracking'],
       });
       expect(byId.get(ids.carrier)?.actions).toEqual(['buy_label']);
       expect(byId.get(s.cancelled)?.actions).toEqual(['buy_label']);
@@ -1422,8 +1422,11 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
           events: [],
         }),
       ]);
-      expect(detail.body.order.actions).toEqual(['reprint_label']);
-      // Tracking is slice 5: the sale stays PENDING.
+      expect(detail.body.order.actions).toEqual([
+        'reprint_label',
+        'refresh_tracking',
+      ]);
+      // Nothing tracked yet (no provider event ingested): still PENDING.
       expect(detail.body.deliveryStatus).toBe('PENDING');
     });
 

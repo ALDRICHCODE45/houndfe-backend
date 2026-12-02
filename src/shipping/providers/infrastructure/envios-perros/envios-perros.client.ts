@@ -12,7 +12,8 @@
  * (`POST /v3/rates`, raw answer mapped by the POS quote adapter) and the
  * insurable goods catalog. T4 adds the label purchase (`POST /v3/labels`,
  * only through the guarded label adapter), label and policy downloads
- * (base64 PDF). Tracking, cancel and pickups come with T5–T6.
+ * (base64 PDF). T5 adds tracking (`GET /v3/labels/{tn}/tracking`). Cancel
+ * and pickups come with T6.
  */
 import {
   ShippingProviderError,
@@ -261,6 +262,22 @@ export class EnviosPerrosClient {
       `/v3/insurance/${encodeURIComponent(trackingNumber)}/policy`,
       undefined,
       [403, 404],
+    );
+  }
+
+  /**
+   * T5 — `GET /v3/labels/{tn}/tracking` (trackLabelV3); 404 (unknown
+   * tracking number / no events yet) comes back raw. Bound to the caller
+   * signal (the poller and the refresh route abort it).
+   */
+  tracking(
+    trackingNumber: string,
+    signal?: AbortSignal,
+  ): Promise<EnviosPerrosRawResponse> {
+    return this.get(
+      `${LABELS_PATH}/${encodeURIComponent(trackingNumber)}/tracking`,
+      signal,
+      [404],
     );
   }
 

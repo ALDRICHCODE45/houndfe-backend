@@ -14,6 +14,7 @@ import { installPurchaseOrderBodyParser } from './procurement/purchase-orders/po
 import { installInventoryBodyParser } from './inventory/http/inventory-body-parser';
 import { installConversationBatchBodyParser } from './conversations/presentation/conversation-body-parser';
 import { appCors } from './catalog-editorial/http/editorial-cors';
+import { installSkydropxWebhookBodyParser } from './sales/orders/shipments/tracking/skydropx-webhook-body-parser';
 import { DomainExceptionFilter } from './shared/filters/domain-exception.filter';
 import { PrismaExceptionFilter } from './shared/filters/prisma-exception.filter';
 import { createAppValidationPipe } from './shared/listing/app-validation.pipe';
@@ -87,6 +88,10 @@ async function bootstrap() {
   // JSON limit; this route-scoped parser allows 3 MiB for them only and answers
   // its parse errors in the bot envelope.
   installConversationBatchBodyParser(app);
+  // pos-orders-shipping / T5 — `POST /webhooks/skydropx` keeps its RAW body
+  // (Buffer, 256 KB) for the HMAC-SHA512 signature check; only that exact
+  // method and path, every other route keeps the default parsers.
+  installSkydropxWebhookBodyParser(app);
 
   const port = process.env.PORT ?? 3000;
   await app.listen(port);

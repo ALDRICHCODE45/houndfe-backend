@@ -32,7 +32,20 @@ import {
   type PurchaseRequest,
   type ShipmentLookup,
   type ShippingLabelPurchaser,
+  type NormalizedTrackingEvent,
+  type ShippingTrackingProvider,
+  type TrackingLookup,
+  type TrackingResult,
 } from '../domain/shipping-label-provider.port';
+import {
+  assertReadAllowed,
+  FAIL_CLOSED_READ_GUARD,
+  type ReadGuardOptions,
+} from '../domain/read-guard';
+import {
+  mapProviderTrackingStatus,
+  parseProviderTimestamp,
+} from '../domain/tracking-status';
 import { PROVIDER_LABEL_FORMATS } from '../../providers/domain/shipping-provider';
 import {
   assertPurchaseAllowed,
@@ -144,6 +157,74 @@ export interface SkydropxPurchaseOptions {
   labelHosts?: readonly string[] | null;
   /** DNS resolution of the label host (tests replace it). */
   lookupHost?: HostLookup;
+  /** T5 — §11.6 read guard for tracking; absent fails closed. */
+  readGuard?: ReadGuardOptions;
+}
+
+// ── T5 — tracking (OpenAPI read 2026-12-02) ─────────────────────────────────────
+//
+// `GET /api/v1/shipments/tracking?tracking_number=&carrier_name=` →
+// `{ data: [{ attributes: { status, date, description, event_description,
+// location } }] }`; 404 = «este número de guía no cuenta con eventos».
+// `carrier_name` is the `carrier_name` of `GET /api/v1/shipments/{id}`
+// (example "FEDEX"), read first when the provider shipment id is known.
+// ASSUMPTIONS (never called live): T1 without a shipment id (manual
+// reconcile) the stored carrier display name is sent as `carrier_name`;
+// T2 `date` without offset is Mexico City time; T3 with no tracking events
+// the package `tracking_status` of the shipment (same codes) is one event
+// timestamped with the shipment `updated_at`; T4 the event description is
+// `event_description` («coincide con la enviada por el webhook»), else
+// `description`.
+
+const TRACKING_PATH = '/api/v1/shipments/tracking';
+const TRACK_TIMEOUT_MS = 15_000;
+
+interface TrackingShipmentFacts {
+  carrierName: string | null;
+  fallback: NormalizedTrackingEvent | null;
+}
+
+function readTrackingShipment(body: unknown): TrackingShipmentFacts {
+  const data = obj(obj(body)?.data);
+  const attributes = obj(data?.attributes) ?? {};
+  const included = Array.isArray(obj(body)?.included)
+    ? (obj(body)!.included as unknown[])
+    : [];
+  const raw = included
+    .map((item) => text(obj(obj(item)?.attributes)?.tracking_status))
+    .find((value) => value !== null);
+  return {
+    carrierName: text(attributes.carrier_name),
+    fallback: raw
+      ? {
+          occurredAt: parseProviderTimestamp(attributes.updated_at),
+          status: mapProviderTrackingStatus('SKYDROPX', raw),
+          rawStatus: raw,
+          description: null,
+          location: null,
+        }
+      : null,
+  };
+}
+
+export function mapSkydropxTracking(body: unknown): NormalizedTrackingEvent[] {
+  const data = obj(body)?.data;
+  if (!Array.isArray(data)) return [];
+  return (data as unknown[]).flatMap((item) => {
+    const attributes = obj(obj(item)?.attributes);
+    const raw = text(attributes?.status);
+    if (!attributes || !raw) return [];
+    return [
+      {
+        occurredAt: parseProviderTimestamp(attributes.date),
+        status: mapProviderTrackingStatus('SKYDROPX', raw),
+        rawStatus: raw,
+        description:
+          text(attributes.event_description) ?? text(attributes.description),
+        location: text(attributes.location),
+      },
+    ];
+  });
 }
 
 /** Without explicit options only the sandbox host may buy (fail closed). */
@@ -308,7 +389,9 @@ function rejection422(body: unknown): ProviderPurchaseRejectedError {
   );
 }
 
-export class SkydropxLabelProvider implements ShippingLabelPurchaser {
+export class SkydropxLabelProvider
+  implements ShippingLabelPurchaser, ShippingTrackingProvider
+{
   readonly provider = 'SKYDROPX' as const;
   readonly labelFormats: LabelFormatSupport = PROVIDER_LABEL_FORMATS.SKYDROPX;
   /** `consignment_note` + `package_type` (OpenAPI 422 «No puede estar en blanco»). */
@@ -337,6 +420,62 @@ export class SkydropxLabelProvider implements ShippingLabelPurchaser {
       this.baseUrl,
       this.purchaseOptions.guard,
     );
+  }
+
+  /** T5 — §11.6 read guard (SHIPPING_ALLOW_PRODUCTION_READS). */
+  assertReadAllowed(): void {
+    assertReadAllowed(
+      this.provider,
+      this.baseUrl,
+      this.purchaseOptions.readGuard ?? FAIL_CLOSED_READ_GUARD,
+    );
+  }
+
+  /**
+   * T5 — tracking events of a bought label. Read guard first: zero HTTP
+   * calls (OAuth token included) when it refuses. Every call goes through
+   * the shared client (token cache + 2 req/s limiter) and the signal.
+   */
+  async track(
+    lookup: TrackingLookup,
+    signal: AbortSignal,
+  ): Promise<TrackingResult> {
+    this.assertReadAllowed();
+    if (signal.aborted) throw new Error('Tracking aborted');
+    let facts: TrackingShipmentFacts = { carrierName: null, fallback: null };
+    if (lookup.providerShipmentId) {
+      try {
+        const response = await this.http.request(
+          'GET',
+          `${SHIPMENTS_PATH}/${encodeURIComponent(lookup.providerShipmentId)}`,
+          undefined,
+          signal,
+          TRACK_TIMEOUT_MS,
+        );
+        facts = readTrackingShipment(response.body);
+      } catch (error) {
+        // A failed shipment read only loses the carrier name / fallback.
+        if (!(error instanceof SkydropxError)) throw error;
+      }
+    }
+    const query = new URLSearchParams({
+      tracking_number: lookup.trackingNumber,
+      carrier_name: facts.carrierName ?? lookup.carrier,
+    }).toString();
+    const response = await this.http.request(
+      'GET',
+      `${TRACKING_PATH}?${query}`,
+      undefined,
+      signal,
+      TRACK_TIMEOUT_MS,
+      [404],
+    );
+    const events =
+      response.status === 404 ? [] : mapSkydropxTracking(response.body);
+    return {
+      events: events.length === 0 && facts.fallback ? [facts.fallback] : events,
+      estimatedDeliveryAt: null,
+    };
   }
 
   async purchase(request: PurchaseRequest): Promise<PurchasedLabel> {

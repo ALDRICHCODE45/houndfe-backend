@@ -604,3 +604,7 @@ The dev `.env` points Skydropx at the production account (`pro.skydropx.com`, re
 ### 11.7 Re-selection on a confirmed order (owner 2026-12-02)
 
 Owner: «Re-cotizar y elegir otra tarifa sin cambiar el cobro». `POST /sales/:id/shipping-quotes` and `PUT /sales/:id/shipping-selection` also accept a CONFIRMED CARRIER order without an active shipment (`update:Sale` + `create:Shipment`): destination fixed to the charge-time snapshot, `shippingChargeCents`/totals never change, `reason` required, audited as `OPTION_CHANGE`; the purchase cost check compares against the original quoted cost. New codes: `DELIVERY_METHOD_LOCKED`, `INSURANCE_CHARGE_LOCKED`, `SHIPPING_SELECTION_CHANGED`. Label downloads from provider URLs go through an https host allowlist (`SKYDROPX_LABEL_HOSTS`), private-address refusal, manual redirects and a 10 MB cap. Details: handoff 37.
+
+### 11.8 Tracking additions (slice 5)
+
+New codes: `409 SHIPMENT_NOT_TRACKABLE`, `503 TRACKING_UNAVAILABLE {reason}` (e.g. `PRODUCTION_BLOCKED_IN_NON_PRODUCTION`). Webhook `POST /webhooks/skydropx`: HMAC-SHA512 of the raw body, header `Authorization: HMAC <hex>` by default (`SKYDROPX_WEBHOOK_HEADER` to rename), 404 without `SKYDROPX_WEBHOOK_SECRET`; to confirm when the webhook is created in the Skydropx panel. One `lastTrackedAt` serves the 2 h poll lease and the 1/min refresh limit. No new sale delivery events are emitted (none existed to reuse). Details: handoff 38.

@@ -11,6 +11,10 @@
  * provider adapters (`SHIPPING_LABEL_PURCHASERS`, each enforcing the
  * purchase guard) and the receipts' private Spaces adapter, reused through
  * DI under `SHIPMENT_FILE_STORAGE` (no S3 code duplicated).
+ *
+ * T5 (S6) — tracking: `POST /shipments/:id/tracking/refresh`, the public
+ * Skydropx webhook `POST /webhooks/skydropx` (HMAC, raw body parser in
+ * main.ts) and the 2 h poller, all feeding ONE ingestion service.
  */
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -19,6 +23,7 @@ import { createSpacesClient } from '../../files/infrastructure/spaces-client.fac
 import { SpacesReceiptStorageAdapter } from '../../receipts/infrastructure/spaces-receipt-storage.adapter';
 import { ShippingPosQuotesModule } from '../../shipping/pos-quotes/shipping-pos-quotes.module';
 import { ShippingQuotesModule } from '../../shipping/quotes/shipping-quotes.module';
+import { TenantModule } from '../../shared/tenant/tenant.module';
 import { SalesModule } from '../sales.module';
 import { PosOrderShippingController } from './pos-order-shipping.controller';
 import {
@@ -39,6 +44,24 @@ import {
   PrismaShipmentStore,
   SHIPMENT_STORE,
 } from './shipments/shipment.store';
+import {
+  ShipmentTrackingController,
+  SkydropxWebhookController,
+} from './shipments/tracking/shipment-tracking.controller';
+import {
+  DEFAULT_TRACKING_POLL_OPTIONS,
+  ShipmentTrackingScheduler,
+  TRACKING_POLL_OPTIONS,
+} from './shipments/tracking/shipment-tracking.scheduler';
+import { ShipmentTrackingService } from './shipments/tracking/shipment-tracking.service';
+import {
+  PrismaShipmentTrackingStore,
+  SHIPMENT_TRACKING_STORE,
+} from './shipments/tracking/shipment-tracking.store';
+import {
+  readSkydropxWebhookOptions,
+  SKYDROPX_WEBHOOK_OPTIONS,
+} from './shipments/tracking/skydropx-webhook';
 
 @Module({
   imports: [
@@ -46,11 +69,14 @@ import {
     SalesModule,
     ShippingQuotesModule,
     ShippingPosQuotesModule,
+    TenantModule,
   ],
   controllers: [
     PosOrderShippingController,
     SaleShipmentsController,
     ShipmentsController,
+    ShipmentTrackingController,
+    SkydropxWebhookController,
   ],
   providers: [
     PosOrderShippingService,
@@ -70,6 +96,20 @@ import {
           config.get<string>('RECEIPTS_SPACES_BUCKET') ||
             config.getOrThrow<string>('SPACES_BUCKET'),
         ),
+    },
+    // T5 (S6) — tracking: one ingestion service for poll / refresh /
+    // webhook, the 2 h poller and the Skydropx webhook settings.
+    ShipmentTrackingService,
+    { provide: SHIPMENT_TRACKING_STORE, useClass: PrismaShipmentTrackingStore },
+    ShipmentTrackingScheduler,
+    { provide: TRACKING_POLL_OPTIONS, useValue: DEFAULT_TRACKING_POLL_OPTIONS },
+    {
+      provide: SKYDROPX_WEBHOOK_OPTIONS,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) =>
+        readSkydropxWebhookOptions({
+          get: (key) => config.get<string>(key),
+        }),
     },
   ],
 })

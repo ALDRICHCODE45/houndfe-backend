@@ -64,7 +64,20 @@ import {
   type PurchaseRequest,
   type ShipmentLookup,
   type ShippingLabelPurchaser,
+  type NormalizedTrackingEvent,
+  type ShippingTrackingProvider,
+  type TrackingLookup,
+  type TrackingResult,
 } from '../domain/shipping-label-provider.port';
+import {
+  assertReadAllowed,
+  FAIL_CLOSED_READ_GUARD,
+  type ReadGuardOptions,
+} from '../domain/read-guard';
+import {
+  mapProviderTrackingStatus,
+  parseProviderTimestamp,
+} from '../domain/tracking-status';
 
 /** What this adapter needs from `EnviosPerrosClient`; tests fake it. */
 export interface EnviosPerrosQuoteClient {
@@ -83,6 +96,14 @@ export interface EnviosPerrosLabelClient extends EnviosPerrosQuoteClient {
     documentSize: EnviosPerrosDocumentSize,
   ): Promise<EnviosPerrosRawResponse>;
   downloadPolicy(trackingNumber: string): Promise<EnviosPerrosRawResponse>;
+}
+
+/** T5 — the tracking surface of `EnviosPerrosClient`. */
+export interface EnviosPerrosTrackingClient {
+  tracking(
+    trackingNumber: string,
+    signal?: AbortSignal,
+  ): Promise<EnviosPerrosRawResponse>;
 }
 
 /** Without explicit options the guard allows only the staging host. */
@@ -443,6 +464,68 @@ export function decodeBase64Pdf(body: unknown, label: string): Buffer {
   return bytes;
 }
 
+// ── T5 — tracking (trackLabelV3, read 2026-12-02) ───────────────────────────────
+//
+// `{ status: {code,label,description}, estimated_delivery_date,
+// current_location: {city}, events: [{ occurred_at, status, location }] }`;
+// 404 = unknown tracking number or no events yet. ASSUMPTIONS (never called
+// live): the event description is `status.description`, else its `label`;
+// an answer without `events` but with a main `status` is one event without
+// timestamp (the main status «summarizes the last movement»).
+
+type JsonObject = Record<string, unknown>;
+const asObject = (value: unknown): JsonObject | null =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as JsonObject)
+    : null;
+
+function trackingEvent(
+  status: unknown,
+  location: unknown,
+  occurredAt: unknown,
+): NormalizedTrackingEvent | null {
+  const s = asObject(status);
+  const raw = label(s?.code);
+  if (!s || !raw) return null;
+  return {
+    occurredAt: parseProviderTimestamp(occurredAt),
+    status: mapProviderTrackingStatus('ENVIOS_PERROS', raw),
+    rawStatus: raw,
+    description: label(s.description) ?? label(s.label),
+    location: label(asObject(location)?.city),
+  };
+}
+
+export function mapEnviosPerrosTracking(body: unknown): TrackingResult {
+  const root = asObject(body);
+  if (!root) return { events: [], estimatedDeliveryAt: null };
+  const list = Array.isArray(root.events) ? (root.events as unknown[]) : [];
+  let events = list.flatMap((item) => {
+    const row = asObject(item);
+    const event = row
+      ? trackingEvent(row.status, row.location, row.occurred_at)
+      : null;
+    return event ? [event] : [];
+  });
+  if (list.length === 0) {
+    const main = trackingEvent(root.status, root.current_location, null);
+    events = main ? [main] : [];
+  }
+  return {
+    events,
+    estimatedDeliveryAt: parseProviderTimestamp(root.estimated_delivery_date),
+  };
+}
+
+function isTrackingClient(
+  client: unknown,
+): client is EnviosPerrosTrackingClient {
+  return (
+    typeof (client as Partial<EnviosPerrosTrackingClient>).tracking ===
+    'function'
+  );
+}
+
 function isLabelClient(
   client: EnviosPerrosQuoteClient,
 ): client is EnviosPerrosLabelClient {
@@ -454,7 +537,9 @@ function isLabelClient(
   );
 }
 
-export class EnviosPerrosLabelProvider implements ShippingLabelPurchaser {
+export class EnviosPerrosLabelProvider
+  implements ShippingLabelPurchaser, ShippingTrackingProvider
+{
   readonly provider = 'ENVIOS_PERROS' as const;
   readonly labelFormats: LabelFormatSupport =
     PROVIDER_LABEL_FORMATS.ENVIOS_PERROS;
@@ -469,11 +554,39 @@ export class EnviosPerrosLabelProvider implements ShippingLabelPurchaser {
   readonly downloadPolicy: (lookup: ShipmentLookup) => Promise<Buffer>;
 
   constructor(
-    private readonly client: EnviosPerrosQuoteClient | EnviosPerrosLabelClient,
+    private readonly client:
+      | EnviosPerrosQuoteClient
+      | EnviosPerrosLabelClient
+      | (EnviosPerrosQuoteClient & EnviosPerrosTrackingClient),
     readonly baseUrl: string,
     private readonly guard: PurchaseGuardOptions = FAIL_CLOSED_GUARD,
+    private readonly readGuard: ReadGuardOptions = FAIL_CLOSED_READ_GUARD,
   ) {
     this.downloadPolicy = (lookup) => this.policy(lookup);
+  }
+
+  /** T5 — §11.6 read guard (SHIPPING_ALLOW_PRODUCTION_READS). */
+  assertReadAllowed(): void {
+    assertReadAllowed(this.provider, this.baseUrl, this.readGuard);
+  }
+
+  /**
+   * T5 — `GET /v3/labels/{tn}/tracking`. Read guard first (zero calls when
+   * it refuses); 404 → no events; other failures throw the client error.
+   */
+  async track(
+    lookup: TrackingLookup,
+    signal: AbortSignal,
+  ): Promise<TrackingResult> {
+    this.assertReadAllowed();
+    if (!isTrackingClient(this.client)) {
+      throw new Error('This Envíos Perros client cannot track');
+    }
+    const response = await this.client.tracking(lookup.trackingNumber, signal);
+    if (response.status === 404) {
+      return { events: [], estimatedDeliveryAt: null };
+    }
+    return mapEnviosPerrosTracking(response.body);
   }
 
   assertPurchaseAllowed(): void {

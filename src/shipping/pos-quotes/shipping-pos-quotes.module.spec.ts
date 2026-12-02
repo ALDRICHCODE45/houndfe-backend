@@ -105,6 +105,40 @@ describe('buildShippingLabelProviders', () => {
     ).toBeNull();
   });
 
+  it('T5 (S6, S10): every adapter carries the READ guard for tracking (SHIPPING_ALLOW_PRODUCTION_READS)', () => {
+    const prod = {
+      ...SKY,
+      SKYDROPX_BASE_URL: 'https://api-pro.skydropx.com',
+      ENVIOS_PERROS_API_TOKEN: 'ep-token',
+      ENVIOS_PERROS_BASE_URL: 'https://app.enviosperros.com/api',
+    };
+    const asTrackers = (vars: Record<string, string | undefined>) =>
+      buildShippingLabelProviders(env(vars), epClient()) as unknown as Array<{
+        assertReadAllowed(): void;
+      }>;
+    for (const provider of asTrackers({ ...prod, NODE_ENV: 'development' })) {
+      expect(() => provider.assertReadAllowed()).toThrow('read blocked');
+    }
+    for (const provider of asTrackers({
+      ...prod,
+      NODE_ENV: 'development',
+      SHIPPING_ALLOW_PRODUCTION_READS: 'true',
+    })) {
+      expect(() => provider.assertReadAllowed()).not.toThrow();
+    }
+    // The purchase flag never authorizes reads.
+    for (const provider of asTrackers({
+      ...prod,
+      NODE_ENV: 'development',
+      SHIPPING_ALLOW_PRODUCTION_PURCHASES: 'true',
+    })) {
+      expect(() => provider.assertReadAllowed()).toThrow();
+    }
+    for (const provider of asTrackers({ ...EP, ...SKY })) {
+      expect(() => provider.assertReadAllowed()).not.toThrow();
+    }
+  });
+
   it('skips Envíos Perros when its client is absent', () => {
     expect(
       buildShippingLabelProviders(env({ ...SKY }), null).map((p) => p.provider),

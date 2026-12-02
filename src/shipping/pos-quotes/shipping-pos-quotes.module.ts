@@ -40,8 +40,11 @@ import type { PurchaseGuardOptions } from './domain/purchase-guard';
 import {
   SHIPPING_LABEL_PROVIDERS,
   SHIPPING_LABEL_PURCHASERS,
+  SHIPPING_TRACKERS,
   type ShippingLabelPurchaser,
+  type ShippingTrackingProvider,
 } from './domain/shipping-label-provider.port';
+import type { ReadGuardOptions } from './domain/read-guard';
 import { EnviosPerrosLabelProvider } from './infrastructure/envios-perros-label-provider';
 import {
   LABEL_DOWNLOAD_TIMEOUT_MS,
@@ -71,6 +74,21 @@ export function readPurchaseGuardOptions(
   };
 }
 
+/** One configured provider: quote, purchase (T4) and tracking (T5). */
+export type PosShippingProvider = ShippingLabelPurchaser &
+  ShippingTrackingProvider;
+
+/** T5 (S6, S10, contract §11.6) — the read guard tracking enforces. */
+export function readTrackingReadGuardOptions(
+  env: ConfigService,
+): ReadGuardOptions {
+  return {
+    nodeEnv: env.get<string>('NODE_ENV') ?? null,
+    allowProductionReads:
+      env.get<string>('SHIPPING_ALLOW_PRODUCTION_READS') ?? null,
+  };
+}
+
 /**
  * Every configured provider adapter, built ONCE: the same instances serve
  * the quote (`SHIPPING_LABEL_PROVIDERS`) and the purchase
@@ -80,9 +98,10 @@ export function readPurchaseGuardOptions(
 export function buildShippingLabelProviders(
   env: ConfigService,
   enviosPerros: EnviosPerrosClient | null,
-): ShippingLabelPurchaser[] {
-  const providers: ShippingLabelPurchaser[] = [];
+): PosShippingProvider[] {
+  const providers: PosShippingProvider[] = [];
   const guard = readPurchaseGuardOptions(env);
+  const readGuard = readTrackingReadGuardOptions(env);
   const quotes = readShippingQuotesConfig(env);
   const skydropx = readSkydropxConfig(env, quotes.carrierTimeoutMs);
   if (skydropx) {
@@ -111,6 +130,7 @@ export function buildShippingLabelProviders(
           labelHosts: parseHostAllowlist(
             env.get<string>('SKYDROPX_LABEL_HOSTS'),
           ),
+          readGuard,
         },
       ),
     );
@@ -118,7 +138,7 @@ export function buildShippingLabelProviders(
   const ep = readEnviosPerrosConfig(env);
   if (ep && enviosPerros) {
     providers.push(
-      new EnviosPerrosLabelProvider(enviosPerros, ep.baseUrl, guard),
+      new EnviosPerrosLabelProvider(enviosPerros, ep.baseUrl, guard, readGuard),
     );
   }
   return providers;
@@ -149,6 +169,12 @@ export function buildShippingLabelProviders(
       useFactory: (purchasers: ShippingLabelPurchaser[]) => purchasers,
     },
     {
+      // T5 — the same adapter instances, tracking surface.
+      provide: SHIPPING_TRACKERS,
+      inject: [SHIPPING_LABEL_PURCHASERS],
+      useFactory: (providers: PosShippingProvider[]) => providers,
+    },
+    {
       provide: INSURANCE_COMMODITIES_SOURCE,
       inject: [ENVIOS_PERROS_CLIENT],
       useFactory: (client: EnviosPerrosClient | null) => client,
@@ -168,6 +194,7 @@ export function buildShippingLabelProviders(
   exports: [
     SHIPPING_LABEL_PROVIDERS,
     SHIPPING_LABEL_PURCHASERS,
+    SHIPPING_TRACKERS,
     POS_QUOTE_OPTIONS,
   ],
 })

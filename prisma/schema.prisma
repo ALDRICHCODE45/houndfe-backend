@@ -5030,6 +5030,10 @@ model Shipment {
   createdByUserId     String
   cancelledByUserId   String?
   cancelReason        String?
+  /// T5 (contract §5.2) — last provider tracking pull (poll or refresh),
+  /// claimed compare-and-set before the call: spaces polls across restarts
+  /// and replicas and rate-limits the manual refresh (1/min).
+  lastTrackedAt       DateTime?
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
 
@@ -5040,6 +5044,9 @@ model Shipment {
   @@unique([tenantId, id])
   @@index([tenantId, saleId, createdAt])
   @@index([tenantId, status])
+  /// T5 — webhook resolution (the payload never names the tenant).
+  @@index([provider, providerShipmentId])
+  @@index([provider, trackingNumber])
   @@map("shipments")
 }
 
