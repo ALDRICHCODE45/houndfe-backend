@@ -586,6 +586,67 @@ describeDb('POS shipment tracking (PostgreSQL)', () => {
       expect(now.sale.deliveryStatus).toBe('DELIVERED');
     });
 
+    it('T6 verify D3: CANCEL_REQUESTED → CANCELLED by tracking stamps cancelledAt and refund PENDING (never overwriting a known refund)', async () => {
+      const s = await seedShipment({ deliveryStatus: 'PENDING' });
+      await db.shipment.update({
+        where: { id: s.shipment.id },
+        data: {
+          status: 'CANCEL_REQUESTED',
+          cancelFromStatus: 'PURCHASED',
+          cancelRequestedAt: at('2026-12-02T17:00:00Z'),
+        },
+      });
+      const runner = app.get(TenantRunnerService);
+      const outcome = await runner.runWithTenant(s.tenant.tenantId, () =>
+        service.ingest(
+          s.shipment.id,
+          {
+            events: [ev('CANCELLED', 'canceled', '2026-12-02T18:00:00Z')],
+            estimatedDeliveryAt: null,
+          },
+          'POLL',
+        ),
+      );
+      expect(outcome).toMatchObject({ status: 'CANCELLED' });
+      const row = await db.shipment.findUniqueOrThrow({
+        where: { id: s.shipment.id },
+      });
+      expect(row.status).toBe('CANCELLED');
+      expect(row.cancelledAt).not.toBeNull();
+      expect(row.refundStatus).toBe('PENDING');
+
+      // A refund already known (provider «pending» review answered
+      // REFUNDED elsewhere) and a cancelledAt already stamped are kept.
+      const k = await seedShipment();
+      const stamped = at('2026-12-02T17:30:00Z');
+      await db.shipment.update({
+        where: { id: k.shipment.id },
+        data: {
+          status: 'CANCEL_REQUESTED',
+          cancelFromStatus: 'PURCHASED',
+          refundStatus: 'REFUNDED',
+          cancelledAt: stamped,
+        },
+      });
+      await runner.runWithTenant(k.tenant.tenantId, () =>
+        service.ingest(
+          k.shipment.id,
+          {
+            events: [ev('CANCELLED', 'canceled', '2026-12-02T18:00:00Z')],
+            estimatedDeliveryAt: null,
+          },
+          'POLL',
+        ),
+      );
+      expect(
+        await db.shipment.findUniqueOrThrow({ where: { id: k.shipment.id } }),
+      ).toMatchObject({
+        status: 'CANCELLED',
+        refundStatus: 'REFUNDED',
+        cancelledAt: stamped,
+      });
+    });
+
     it('a RETURNED shipment receiving more events leaves a sale that was moved on unchanged', async () => {
       const s = await seedShipment({
         provider: 'ENVIOS_PERROS',

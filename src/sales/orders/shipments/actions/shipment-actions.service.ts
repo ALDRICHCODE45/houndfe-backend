@@ -8,21 +8,26 @@
  *      (`shipment_cancel`: replay / conflict / in flight, no provider call).
  *   2. Only PURCHASED, PICKUP_REQUESTED, EXCEPTION (the provider decides) and
  *      CANCEL_REQUESTED (a later call reconciles an unconfirmed cancel);
- *      else 409 SHIPMENT_NOT_CANCELLABLE {status, reason}.
+ *      else 409 SHIPMENT_NOT_CANCELLABLE {status, reason}. A new key while
+ *      another key's cancel is still in flight → 409
+ *      SHIPMENT_CANCEL_IN_PROGRESS {shipmentId} (checked under the row
+ *      locks: two concurrent cancels never reach the provider twice).
  *   3. Purchase guard (money moves): 403 PRODUCTION_PURCHASE_BLOCKED before
  *      any write or call (the adapter re-checks).
  *   4. CANCEL_REQUESTED committed BEFORE the provider call; the call runs
  *      outside any transaction. Confirmed → CANCELLED (+ refund PENDING /
  *      REFUNDED), 200; pending / uncertain → stays CANCEL_REQUESTED, 202,
  *      never retried automatically (tracking or a later cancel reconciles);
- *      definite refusal → the previous status comes back, 409 / 502 / 503.
+ *      definite refusal → the previous status comes back (PICKUP_REQUESTED
+ *      when a pickup is on record), 409 / 502 / 503 — unless the shipment
+ *      already left CANCEL_REQUESTED (tracking): then its current state.
  *   The order stays CONFIRMED + PENDING: the cashier may buy again.
  *
  * Pickup (`POST /shipments/:id/pickup {date, windowFrom?, windowTo?}`,
  * create:Shipment):
  *   1. Idempotency (`shipment_pickup`).
  *   2. A PURCHASED label without a pickup (409 PICKUP_ALREADY_REQUESTED /
- *      SHIPMENT_NOT_ACTIVE).
+ *      SHIPMENT_NOT_ACTIVE; CANCEL_REQUESTED is always SHIPMENT_NOT_ACTIVE).
  *   3. The option's pickup rules (§10.6): unavailable → 422
  *      PICKUP_NOT_AVAILABLE; Envíos Perros from the day after the label up
  *      to 4 days after it, Mon–Fri, 11:00–19:00 → 422
@@ -123,6 +128,15 @@ const pickupDateOf = (shipment: ShipmentRecord): string | null =>
   shipment.pickupDate ? shipment.pickupDate.toISOString().slice(0, 10) : null;
 
 function assertPickupable(shipment: ShipmentRecord): void {
+  // T6 verify D4 — never schedule a pickup for a label being cancelled.
+  if (shipment.status === 'CANCEL_REQUESTED') {
+    throw err(
+      HttpStatus.CONFLICT,
+      'SHIPMENT_NOT_ACTIVE',
+      'A pickup can only be requested for a bought label not yet moving',
+      { status: shipment.status },
+    );
+  }
   if (shipment.pickupStatus || shipment.status === 'PICKUP_REQUESTED') {
     throw err(
       HttpStatus.CONFLICT,
@@ -244,6 +258,14 @@ export class ShipmentActionsService {
       assertCancellable,
       { reason, userId, at: this.clock() },
     );
+    if (begun.kind === 'cancel_in_progress') {
+      throw err(
+        HttpStatus.CONFLICT,
+        'SHIPMENT_CANCEL_IN_PROGRESS',
+        'Another cancel of this label is still in progress',
+        { shipmentId: begun.shipmentId },
+      );
+    }
     if (begun.kind !== 'started') return this.priorOutcome(begun, 'cancel');
     const { shipment: requested, token } = begun;
     const restoreStatus: ShipmentStatus =
@@ -334,6 +356,10 @@ export class ShipmentActionsService {
       assertPickupable,
       { date, windowFrom, windowTo },
     );
+    if (begun.kind === 'cancel_in_progress') {
+      // Only a cancel reports it; kept total for the type.
+      throw new Error('Unexpected cancel_in_progress from beginPickup');
+    }
     if (begun.kind !== 'started') return this.priorOutcome(begun, 'pickup');
     const { shipment: locked, token } = begun;
 
@@ -387,7 +413,7 @@ export class ShipmentActionsService {
         error instanceof ProviderCancelRefusedError
           ? `Cancelación rechazada por el proveedor${error.providerMessage ? `: ${error.providerMessage}` : ''}`
           : 'Cancelación rechazada: el proveedor no la procesó';
-      await this.store.finishCancel(shipment.id, token, {
+      const restored = await this.store.finishCancel(shipment.id, token, {
         kind: 'reverted',
         restoreStatus,
         event: this.event(restoreStatus, description),
@@ -395,13 +421,17 @@ export class ShipmentActionsService {
       this.logger.warn(
         `Cancel of shipment ${shipment.id} refused by ${provider}: ${error.name}`,
       );
+      // T6 verify D1 — the shipment left CANCEL_REQUESTED meanwhile
+      // (tracking confirmed it / another request settled it): nothing was
+      // restored, so answer what it is now.
+      if (!restored) return this.respond(shipment.id, 'cancel');
       if (error instanceof ProviderCancelRefusedError) {
         throw err(
           HttpStatus.CONFLICT,
           'SHIPMENT_NOT_CANCELLABLE',
           'The provider refused to cancel this label',
           {
-            status: restoreStatus,
+            status: restored.status,
             reason: error.reason,
             message: error.providerMessage,
           },

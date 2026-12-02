@@ -255,6 +255,28 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
           where: { id: shipmentId, tenantId, status: locked.status },
           data: { status: next },
         });
+        if (locked.status === 'CANCEL_REQUESTED' && next === 'CANCELLED') {
+          // T6 verify D3 — the provider confirmed our cancel: stamp it and
+          // mark the refund pending, never overwriting what is known.
+          await tx.shipment.updateMany({
+            where: {
+              id: shipmentId,
+              tenantId,
+              status: 'CANCELLED',
+              cancelledAt: null,
+            },
+            data: { cancelledAt: input.receivedAt },
+          });
+          await tx.shipment.updateMany({
+            where: {
+              id: shipmentId,
+              tenantId,
+              status: 'CANCELLED',
+              refundStatus: 'NONE',
+            },
+            data: { refundStatus: 'PENDING' },
+          });
+        }
       }
       const target = await this.saleTarget(
         tenantId,

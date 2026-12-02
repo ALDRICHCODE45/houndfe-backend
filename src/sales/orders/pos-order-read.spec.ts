@@ -137,15 +137,12 @@ describe('orderActions — shipments (T4, §10.3)', () => {
 
   it('T6: cancel_label (delete:Shipment) while cancellable; request_pickup (create:Shipment) on a purchased label without pickup', () => {
     const del = can('delete:Shipment');
-    for (const status of [
-      'PURCHASED',
-      'PICKUP_REQUESTED',
-      'EXCEPTION',
-      'CANCEL_REQUESTED',
-    ]) {
+    for (const status of ['PURCHASED', 'PICKUP_REQUESTED', 'EXCEPTION']) {
       expect(orderActions(active(status), del)).toEqual(['cancel_label']);
     }
     for (const status of [
+      // T6 verify D1: a cancel already out is not offered again.
+      'CANCEL_REQUESTED',
       'PURCHASING',
       'PURCHASE_UNKNOWN',
       'IN_TRANSIT',

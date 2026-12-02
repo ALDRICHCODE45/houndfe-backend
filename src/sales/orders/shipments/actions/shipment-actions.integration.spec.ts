@@ -790,6 +790,213 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
     expect(requestPickup).toHaveBeenCalledTimes(1);
   });
 
+  const slot = (
+    tenantId: string,
+    operation: 'shipment_cancel' | 'shipment_pickup',
+    key: string,
+  ) =>
+    db.saleIdempotency.findUniqueOrThrow({
+      where: { tenantId_operation_key: { tenantId, operation, key } },
+    });
+
+  it('T6 verify D1: two cancels racing with different keys → exactly one provider call; the other 409 SHIPMENT_CANCEL_IN_PROGRESS (nothing taken)', async () => {
+    const { tenantId, shipmentId, manager } = await seedShipment();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Never hang a broken build: the gate opens by itself after 5 s.
+    const safety = setTimeout(() => release(), 5000);
+    cancel.mockImplementation(async () => {
+      await gate;
+      return {
+        kind: 'cancelled',
+        refund: { status: 'PENDING', refundedCents: null },
+      };
+    });
+    const send = (key: string) =>
+      post(`/shipments/${shipmentId}/cancel`, manager.auth, key, REASON).then(
+        (res) => res,
+      );
+    const a = send('race-a');
+    const b = send('race-b');
+    const first = await Promise.race([a, b]);
+    release();
+    clearTimeout(safety);
+    const [ra, rb] = await Promise.all([a, b]);
+    expect(first.status).toBe(409);
+    expect(first.body).toMatchObject({
+      code: 'SHIPMENT_CANCEL_IN_PROGRESS',
+      details: { shipmentId },
+    });
+    expect([ra.status, rb.status].sort()).toEqual([200, 409]);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    // The refused request took no slot: its key stays free.
+    expect(
+      await db.saleIdempotency.count({
+        where: { tenantId, operation: 'shipment_cancel' },
+      }),
+    ).toBe(1);
+    expect(
+      (await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }))
+        .status,
+    ).toBe('CANCELLED');
+  });
+
+  it('T6 verify D1: a stale IN_FLIGHT cancel slot (crashed request, past the lease) does not block a new key', async () => {
+    const { tenantId, saleId, shipmentId, manager } = await seedShipment();
+    await db.shipment.update({
+      where: { id: shipmentId },
+      data: { status: 'CANCEL_REQUESTED', cancelFromStatus: 'PURCHASED' },
+    });
+    const stale = await db.saleIdempotency.create({
+      data: {
+        tenantId,
+        operation: 'shipment_cancel',
+        key: 'crashed',
+        requestHash: 'h',
+        status: 'IN_FLIGHT',
+        saleId,
+        responseJson: { shipmentId },
+      },
+    });
+    await db.$executeRaw`
+      UPDATE "sale_idempotency" SET "updatedAt" = NOW() - INTERVAL '11 minutes'
+      WHERE "id" = ${stale.id}`;
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'after-crash',
+      REASON,
+    );
+    expect(res.status).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('T6 verify D1/D2: a refusal arriving after tracking already cancelled the label answers the current shipment (200), slot SUCCEEDED', async () => {
+    const { tenantId, shipmentId, manager } = await seedShipment();
+    cancel.mockImplementation(async () => {
+      // Tracking confirms the cancel while the provider call is out.
+      await db.shipment.update({
+        where: { id: shipmentId },
+        data: { status: 'CANCELLED' },
+      });
+      throw new ProviderCancelRefusedError('PROVIDER_REFUSED', 'Ya cancelada');
+    });
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'lost-1',
+      REASON,
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('CANCELLED');
+    expect(await slot(tenantId, 'shipment_cancel', 'lost-1')).toMatchObject({
+      status: 'SUCCEEDED',
+      responseJson: { shipmentId },
+    });
+    // Replay answers without a call.
+    const replay = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'lost-1',
+      REASON,
+    );
+    expect(replay.status).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('T6 verify D2: a confirmed cancel / pickup losing its compare-and-set still settles the slot SUCCEEDED', async () => {
+    const c = await seedShipment();
+    cancel.mockImplementation(async () => {
+      await db.shipment.update({
+        where: { id: c.shipmentId },
+        data: { status: 'CANCELLED' },
+      });
+      return {
+        kind: 'cancelled',
+        refund: { status: 'PENDING', refundedCents: null },
+      };
+    });
+    expect(
+      (
+        await post(
+          `/shipments/${c.shipmentId}/cancel`,
+          c.manager.auth,
+          'cas-c',
+          REASON,
+        )
+      ).status,
+    ).toBe(200);
+    expect(await slot(c.tenantId, 'shipment_cancel', 'cas-c')).toMatchObject({
+      status: 'SUCCEEDED',
+      responseJson: { shipmentId: c.shipmentId },
+    });
+
+    const p = await seedShipment();
+    requestPickup.mockImplementation(async (r) => {
+      await db.shipment.update({
+        where: { id: p.shipmentId },
+        data: { pickupStatus: 'UNKNOWN' },
+      });
+      return {
+        ref: 'PICKUP-IT-2',
+        date: r.date,
+        windowFrom: null,
+        windowTo: null,
+      };
+    });
+    await post(`/shipments/${p.shipmentId}/pickup`, p.manager.auth, 'cas-p', {
+      date: '2026-12-03',
+    });
+    expect(await slot(p.tenantId, 'shipment_pickup', 'cas-p')).toMatchObject({
+      status: 'SUCCEEDED',
+      responseJson: { shipmentId: p.shipmentId },
+    });
+  });
+
+  it('T6 verify D4: no pickup while CANCEL_REQUESTED (409 SHIPMENT_NOT_ACTIVE); a refused cancel restores PICKUP_REQUESTED when a pickup is on record', async () => {
+    const { shipmentId, manager } = await seedShipment();
+    await db.shipment.update({
+      where: { id: shipmentId },
+      data: { pickupStatus: 'REQUESTING', pickupDate: new Date('2026-12-03') },
+    });
+    cancel.mockImplementation(async () => {
+      // While the cancel is out, the pickup started before it is confirmed.
+      await db.shipment.update({
+        where: { id: shipmentId },
+        data: { pickupStatus: 'REQUESTED', pickupRef: 'PICKUP-RACE' },
+      });
+      const pickup = await post(
+        `/shipments/${shipmentId}/pickup`,
+        manager.auth,
+        'during-cancel',
+        { date: '2026-12-04' },
+      );
+      expect(pickup.status).toBe(409);
+      expect(pickup.body).toMatchObject({
+        code: 'SHIPMENT_NOT_ACTIVE',
+        details: { status: 'CANCEL_REQUESTED' },
+      });
+      throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+    });
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'refuse-pk',
+      REASON,
+    );
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({
+      code: 'SHIPMENT_NOT_CANCELLABLE',
+      details: { status: 'PICKUP_REQUESTED', reason: 'PROVIDER_REFUSED' },
+    });
+    expect(
+      await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }),
+    ).toMatchObject({ status: 'PICKUP_REQUESTED', pickupStatus: 'REQUESTED' });
+    expect(requestPickup).not.toHaveBeenCalled();
+  });
+
   it('another tenant shipment → 404 on both routes', async () => {
     const mine = await seedShipment();
     const other = await seedShipment();

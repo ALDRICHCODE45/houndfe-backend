@@ -129,10 +129,13 @@ export function orderActions(
     ) {
       actions.push('request_pickup');
     }
-    // T6 (§4.5) — cancel with refund while the provider may accept it (a
-    // CANCEL_REQUESTED one may be retried: the later call reconciles).
+    // T6 (§4.5) — cancel with refund while the provider may accept it. Not
+    // offered while CANCEL_REQUESTED (T6 verify D1): a cancel is already out
+    // and tracking / `refresh_tracking` reconciles it (the route still
+    // accepts a new key once no other cancel is in flight).
     if (
       active !== null &&
+      active.status !== 'CANCEL_REQUESTED' &&
       CANCELLABLE_SHIPMENT_STATUSES.includes(active.status) &&
       caller.can('delete', 'Shipment')
     ) {

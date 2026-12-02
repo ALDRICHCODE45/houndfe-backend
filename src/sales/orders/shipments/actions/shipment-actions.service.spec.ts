@@ -101,6 +101,10 @@ class MemoryActionStore implements ShipmentActionStore {
     weightGrams: 2500,
   };
   saleBackToPending = 0;
+  /** T6 verify D1 — another key's cancel is in flight. */
+  cancelInFlight = false;
+  /** T6 verify D4 — the status the store restores instead of the asked one. */
+  restoreOverride: ShipmentRecord['status'] | null = null;
 
   tenantId() {
     return 't1';
@@ -154,6 +158,10 @@ class MemoryActionStore implements ShipmentActionStore {
   ): Promise<BeginActionOutcome> {
     const prior = await this.acquire('shipment_cancel', key, hash);
     if (prior) return prior;
+    if (this.cancelInFlight && this.shipment.status === 'CANCEL_REQUESTED') {
+      this.slots.delete(`shipment_cancel:${key}`);
+      return { kind: 'cancel_in_progress', shipmentId: id };
+    }
     try {
       check({ ...this.shipment });
     } catch (error) {
@@ -197,7 +205,7 @@ class MemoryActionStore implements ShipmentActionStore {
       this.shipment.refundStatus = 'PENDING';
     } else if (finish.kind === 'reverted') {
       Object.assign(this.shipment, {
-        status: finish.restoreStatus,
+        status: this.restoreOverride ?? finish.restoreStatus,
         cancelFromStatus: null,
         cancelReason: null,
         cancelledByUserId: null,
@@ -498,6 +506,53 @@ describe('ShipmentActionsService.cancel (§4.5)', () => {
     expect((await service.cancel('shp-1', 'u', REASON, 'k1')).status).toBe(200);
   });
 
+  it('T6 verify D1: the store reports another cancel in flight → 409 SHIPMENT_CANCEL_IN_PROGRESS {shipmentId}, no provider call', async () => {
+    const store = new MemoryActionStore();
+    Object.assign(store.shipment, {
+      status: 'CANCEL_REQUESTED',
+      cancelFromStatus: 'PURCHASED',
+    });
+    store.cancelInFlight = true;
+    const { service, manager } = setup(fakeManager(), store);
+    expect(
+      await failure(service.cancel('shp-1', 'u', REASON, 'other-key')),
+    ).toMatchObject({
+      status: 409,
+      body: {
+        code: 'SHIPMENT_CANCEL_IN_PROGRESS',
+        details: { shipmentId: 'shp-1' },
+      },
+    });
+    expect(manager.cancel).not.toHaveBeenCalled();
+    expect(store.slots.has('shipment_cancel:other-key')).toBe(false);
+  });
+
+  it('T6 verify D1: a refusal after the shipment already left CANCEL_REQUESTED answers the current shipment, not a 409', async () => {
+    const { service, store, manager } = setup();
+    manager.cancel.mockImplementation(async () => {
+      store.shipment.status = 'CANCELLED';
+      throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+    });
+    const result = await service.cancel('shp-1', 'u', REASON, 'k1');
+    expect(result.status).toBe(200);
+    expect(result.body.status).toBe('CANCELLED');
+  });
+
+  it('T6 verify D4: the 409 of a refused cancel carries the status actually restored', async () => {
+    const { service, store, manager } = setup();
+    manager.cancel.mockImplementation(async () => {
+      // The store restores PICKUP_REQUESTED (a pickup is on record).
+      store.restoreOverride = 'PICKUP_REQUESTED';
+      throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+    });
+    expect(
+      await failure(service.cancel('shp-1', 'u', REASON, 'k1')),
+    ).toMatchObject({
+      status: 409,
+      body: { details: { status: 'PICKUP_REQUESTED' } },
+    });
+  });
+
   it('CANCELLATIONS_DISABLED / IN_TRANSIT refusals keep their reason', async () => {
     for (const reason of ['CANCELLATIONS_DISABLED', 'IN_TRANSIT'] as const) {
       const { service, manager } = setup();
@@ -690,6 +745,29 @@ describe('ShipmentActionsService.pickup (§4.6, §10.6)', () => {
       body: {
         code: 'PICKUP_ALREADY_REQUESTED',
         details: { pickupDate: '2026-12-03', pickupStatus: 'REQUESTED' },
+      },
+    });
+    // T6 verify D4: CANCEL_REQUESTED wins over a pickup on record.
+    const cancelling = new MemoryActionStore();
+    Object.assign(cancelling.shipment, {
+      status: 'CANCEL_REQUESTED',
+      pickupStatus: 'REQUESTED',
+      pickupDate: new Date('2026-12-03T00:00:00.000Z'),
+    });
+    expect(
+      await failure(
+        setup(fakeManager(), cancelling).service.pickup(
+          'shp-1',
+          'u',
+          { date: '2026-12-04' },
+          'p',
+        ),
+      ),
+    ).toMatchObject({
+      status: 409,
+      body: {
+        code: 'SHIPMENT_NOT_ACTIVE',
+        details: { status: 'CANCEL_REQUESTED' },
       },
     });
     for (const status of [

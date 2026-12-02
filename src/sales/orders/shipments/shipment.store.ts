@@ -490,21 +490,17 @@ export class PrismaShipmentStore implements ShipmentStore {
     return row !== null;
   }
 
-  async lookupIdempotency(
+  lookupIdempotency(
     key: string,
     requestHash: string,
   ): Promise<IdempotencyLookup> {
-    const tenantId = this.tenantId();
-    const existing = await this.client().saleIdempotency.findUnique({
-      where: {
-        tenantId_operation_key: {
-          tenantId,
-          operation: SHIPMENT_PURCHASE_OPERATION,
-          key,
-        },
-      },
-    });
-    return slotOutcome(existing, requestHash) ?? { kind: 'none' };
+    return lookupShipmentSlot(
+      this.client(),
+      this.tenantId(),
+      SHIPMENT_PURCHASE_OPERATION,
+      key,
+      requestHash,
+    );
   }
 
   beginPurchase(

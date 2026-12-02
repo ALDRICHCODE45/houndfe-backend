@@ -15,23 +15,26 @@ Contract: `docs/proposals/pos-orders-shipping-contract.md` v1 (§4.5, §4.6, §1
   - `IN_TRANSIT`, `OUT_FOR_DELIVERY`, `DELIVERED`, `RETURNED` → `reason: "IN_TRANSIT"`;
   - `PURCHASING`, `PURCHASE_UNKNOWN`, `FAILED` → `reason: "NOT_PURCHASED"` (**new value**, not in the contract table);
   - `CANCELLED` → `reason: "ALREADY_CANCELLED"` (**new value**).
+- **One cancel at a time.** While a cancel of this label is still running (another `Idempotency-Key`, the provider call not answered yet) a new key → `409 SHIPMENT_CANCEL_IN_PROGRESS { shipmentId }` without calling the provider and without using the new key (it may be sent again later). Show «Ya hay una cancelación en curso» and re-read the shipment. The same key still answers `409 IDEMPOTENCY_KEY_IN_FLIGHT` / its replay (§1.2). A request that crashed mid-call stops blocking after 10 minutes.
 - Purchase guard (§11.6): a dev/staging backend with a production provider account → `403 PRODUCTION_PURCHASE_BLOCKED { provider, environment }` before anything is written or sent.
 - Providers: Envíos Perros `DELETE /v3/labels { trackingNumbers: [tn] }` (only within **3 calendar days** of the label; the refund reaches the Envíos Perros balance «después de un periodo de gracia»); Skydropx `POST /api/v1/shipments/{id}/cancellations { reason, shipment_id }` (the account must have cancellations enabled).
 
 ### 1.1 Responses (body = the shipment, handoff 37 §5 + §6 below)
 
-| HTTP          | `status`           | When                                                                                                                                                                                                                                                               |
-| ------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `200`         | `CANCELLED`        | the provider confirmed. `refund`: Envíos Perros `{ status: "PENDING", refundedCents: null }` (grace period, no endpoint reports it); Skydropx `approved` → `{ status: "REFUNDED", refundedCents: <label cost> }` (**assumption**, §9)                              |
-| `202`         | `CANCEL_REQUESTED` | the provider took it but did not confirm (Skydropx «pending» review → `refund.status: "PENDING"`), **or** the outcome is uncertain (timeout / 5xx / network). Show «Cancelación en proceso con la paquetería».                                                     |
-| `409`         | —                  | `SHIPMENT_NOT_CANCELLABLE { status, reason, message }`: the provider refused (`reason`: `PROVIDER_REFUSED`, `IN_TRANSIT`, `CANCELLATIONS_DISABLED`; `message` = provider text, Spanish, may be `null`). The label is **unchanged** (`status` = the status it had). |
-| `502` / `503` | —                  | `PROVIDER_ERROR { provider }` (definite, nothing cancelled) / `PROVIDER_AUTH_FAILED { provider }`, `PROVIDER_NOT_CONNECTED { provider }`. Label unchanged.                                                                                                         |
+| HTTP          | `status`           | When                                                                                                                                                                                                                                                                                                                               |
+| ------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`         | `CANCELLED`        | the provider confirmed. `refund`: Envíos Perros `{ status: "PENDING", refundedCents: null }` (grace period, no endpoint reports it); Skydropx `approved` → `{ status: "REFUNDED", refundedCents: <label cost> }` (**assumption**, §9)                                                                                              |
+| `202`         | `CANCEL_REQUESTED` | the provider took it but did not confirm (Skydropx «pending» review → `refund.status: "PENDING"`), **or** the outcome is uncertain (timeout / 5xx / network). Show «Cancelación en proceso con la paquetería».                                                                                                                     |
+| `409`         | —                  | `SHIPMENT_NOT_CANCELLABLE { status, reason, message }`: the provider refused (`reason`: `PROVIDER_REFUSED`, `IN_TRANSIT`, `CANCELLATIONS_DISABLED`; `message` = provider text, Spanish, may be `null`). The label is **unchanged** (`status` = the status it has again; `PICKUP_REQUESTED` when a pickup was confirmed meanwhile). |
+| `502` / `503` | —                  | `PROVIDER_ERROR { provider }` (definite, nothing cancelled) / `PROVIDER_AUTH_FAILED { provider }`, `PROVIDER_NOT_CONNECTED { provider }`. Label unchanged.                                                                                                                                                                         |
+
+When the provider refuses but the label already left `CANCEL_REQUESTED` meanwhile (tracking confirmed the cancel), the answer is the shipment as it is now (`200`, e.g. `CANCELLED`) instead of the `409` / `502` / `503`; the key replays it.
 
 ### 1.2 Never twice (same discipline as the purchase, handoff 37 §2.4)
 
 - The shipment is saved as `CANCEL_REQUESTED` **before** the provider is called. An uncertain outcome stays `CANCEL_REQUESTED`: **never retried automatically**.
 - Same key + same reason → the shipment as it is now (no provider call; `202` while `CANCEL_REQUESTED`, else `200`). Same key + other reason → `409 IDEMPOTENCY_KEY_CONFLICT`; still running → `409 IDEMPOTENCY_KEY_IN_FLIGHT`. After a definite refusal the same key may try again.
-- `CANCEL_REQUESTED` is reconciled by **tracking** (poll every ~2 h and `POST /shipments/:id/tracking/refresh` now accept it; a provider «cancelled» event moves it to `CANCELLED`) or by **asking to cancel again with a new key** (Envíos Perros answers the current state of an already cancelled label; a Skydropx «ya cancelado» is read as cancelled). Any other provider movement leaves it `CANCEL_REQUESTED` for a person.
+- `CANCEL_REQUESTED` is reconciled by **tracking** (poll every ~2 h and `POST /shipments/:id/tracking/refresh` now accept it; a provider «cancelled» event moves it to `CANCELLED`, stamps `cancellation.cancelledAt` and sets `refund: { status: "PENDING" }` unless a refund status is already known) or by **asking to cancel again with a new key** (Envíos Perros answers the current state of an already cancelled label; a Skydropx «ya cancelado» is read as cancelled). Any other provider movement leaves it `CANCEL_REQUESTED` for a person.
 
 ### 1.3 After a cancel
 
@@ -45,6 +48,7 @@ The order stays `CONFIRMED` and its `deliveryStatus` `PENDING` (an `EXCEPTION` l
 
 - `date` `YYYY-MM-DD` (Mexico City calendar), `windowFrom` / `windowTo` `HH:MM` 24 h, both optional (bad shapes → `400`).
 - Only a `PURCHASED` label without a pickup:
+  - `CANCEL_REQUESTED` (a cancel is running) → `409 SHIPMENT_NOT_ACTIVE { status: "CANCEL_REQUESTED" }`, even when a pickup is on record;
   - a pickup already asked (`pickup.status` `REQUESTING`, `REQUESTED`, `UNKNOWN`) or `PICKUP_REQUESTED` → `409 PICKUP_ALREADY_REQUESTED { pickupDate, pickupStatus }`;
   - any other status → `409 SHIPMENT_NOT_ACTIVE { status }`.
 - Rules from the selected option (`option.pickup`, §10.6), recomputed from the **real label date**:
@@ -79,7 +83,7 @@ While the sale has an **active** shipment (anything but `CANCELLED` / `FAILED`, 
 Order in the array: `buy_label`, `reprint_label`, `refresh_tracking`, `request_pickup`, `cancel_label`, `reconcile`, `handover`, `collect_balance`.
 
 - `request_pickup` — active shipment `PURCHASED` with no pickup asked, caller has `create:Shipment`.
-- `cancel_label` — active shipment `PURCHASED`, `PICKUP_REQUESTED`, `EXCEPTION` or `CANCEL_REQUESTED`, caller has `delete:Shipment`.
+- `cancel_label` — active shipment `PURCHASED`, `PICKUP_REQUESTED` or `EXCEPTION`, caller has `delete:Shipment`. **Not** offered while `CANCEL_REQUESTED` (a cancel is already out; use `refresh_tracking`). The route still accepts a new key for a `CANCEL_REQUESTED` label once no other cancel is running (reconcile, §1.2).
 - `refresh_tracking` now also for `CANCEL_REQUESTED` (handoff 38 §2 said `409`; it is now allowed: it reconciles the cancel).
 
 The rules still apply on the routes (e.g. `request_pickup` does not know the option rules; `cancel_label` may still get `409 SHIPMENT_NOT_CANCELLABLE` from the provider).
@@ -132,6 +136,7 @@ Envelope `{ statusCode, error, code, message, details? }`. Permission guard: `40
 | both                                | 400       | `IDEMPOTENCY_KEY_REQUIRED`                                          | —                                                                                                                                        |
 | both                                | 404       | `SHIPMENT_NOT_FOUND`                                                | — (also another tenant, non-UUID)                                                                                                        |
 | both                                | 409       | `IDEMPOTENCY_KEY_CONFLICT` / `IDEMPOTENCY_KEY_IN_FLIGHT`            | —                                                                                                                                        |
+| `POST /shipments/:id/cancel`        | 409       | `SHIPMENT_CANCEL_IN_PROGRESS`                                       | `{ shipmentId }` (another key's cancel still running, §1)                                                                                |
 | both                                | 403       | `PRODUCTION_PURCHASE_BLOCKED`                                       | `{ provider, environment }`                                                                                                              |
 | both                                | 502 / 503 | `PROVIDER_ERROR` / `PROVIDER_AUTH_FAILED`, `PROVIDER_NOT_CONNECTED` | `{ provider }`                                                                                                                           |
 | `POST /shipments/:id/cancel`        | 422       | `CANCEL_REASON_REQUIRED`                                            | `{ minLength: 3, maxLength: 200 }`                                                                                                       |
@@ -141,7 +146,7 @@ Envelope `{ statusCode, error, code, message, details? }`. Permission guard: `40
 | 〃                                  | 422       | `PICKUP_DATE_OUT_OF_RANGE`                                          | `{ earliestDate, latestDate, windows, message? }`                                                                                        |
 | 〃                                  | 422       | `PROVIDER_VALIDATION`                                               | `{ provider, message }`                                                                                                                  |
 | 〃                                  | 409       | `PICKUP_ALREADY_REQUESTED`                                          | `{ pickupDate, pickupStatus, message? }`                                                                                                 |
-| 〃                                  | 409       | `SHIPMENT_NOT_ACTIVE`                                               | `{ status }`                                                                                                                             |
+| 〃                                  | 409       | `SHIPMENT_NOT_ACTIVE`                                               | `{ status }` (also `CANCEL_REQUESTED`)                                                                                                   |
 | 〃                                  | 202       | (not an error) `pickup.status: "UNKNOWN"`                           | body = shipment                                                                                                                          |
 | `POST /sales/:id/cancel` (existing) | 409       | `SHIPMENT_ACTIVE`                                                   | `{ shipmentId }`                                                                                                                         |
 | `POST /sales/:id/shipments`         | 409       | `SHIPPING_COST_CHANGED`                                             | `{ quotedCostCents, currentCostCents, shipping, insurance }` (§7)                                                                        |

@@ -9,7 +9,13 @@
  *     re-checks the locked shipment and COMMITS the intermediate state
  *     (CANCEL_REQUESTED / pickup REQUESTING) BEFORE the provider is called;
  *   - the outcome is written compare-and-set on that intermediate state, so
- *     a concurrent tracking update or a second request never overwrites it.
+ *     a concurrent tracking update or a second request never overwrites it;
+ *     a lost compare-and-set still settles the slot SUCCEEDED (the key
+ *     replays the shipment as it is, never stays IN_FLIGHT);
+ *   - a cancel with a NEW key is refused (`cancel_in_progress`) while the
+ *     shipment is CANCEL_REQUESTED with another key's `shipment_cancel` slot
+ *     IN_FLIGHT (and recent: a crashed request must not block forever), so
+ *     concurrent cancels never call the provider twice.
  *
  * Every query repeats the tenant id (raw SQL included).
  */
@@ -41,7 +47,19 @@ export type ShipmentActionOperation =
 
 export type BeginActionOutcome =
   | { kind: 'started'; shipment: ShipmentRecord; token: string }
+  /** T6 verify D1 — another key's cancel of this shipment is in flight. */
+  | { kind: 'cancel_in_progress'; shipmentId: string }
   | Exclude<IdempotencyLookup, { kind: 'none' }>;
+
+/**
+ * How long an IN_FLIGHT `shipment_cancel` slot blocks a cancel with another
+ * key. The provider call is bounded by seconds; past this a crashed request
+ * no longer blocks the reconcile-by-new-key path.
+ */
+export const CANCEL_IN_FLIGHT_LEASE_MS = 10 * 60_000;
+
+/** Rolls the begin transaction back (slot included) when busy. */
+class CancelInProgressSignal extends Error {}
 
 /** What the pickup rules need besides the shipment (§10.6). */
 export interface PickupContext {
@@ -97,7 +115,9 @@ export interface ShipmentActionStore {
    * Locks sale + shipment, takes the `shipment_cancel` slot, runs `check` on
    * the locked shipment (throws to abort: the slot rolls back) and commits
    * CANCEL_REQUESTED (+ who / why / when, the status to restore) with a
-   * SYSTEM event.
+   * SYSTEM event. `cancel_in_progress` (nothing written, slot rolled back)
+   * when the locked shipment is CANCEL_REQUESTED and another key's cancel
+   * slot is still IN_FLIGHT.
    */
   beginCancel(
     shipmentId: string,
@@ -109,8 +129,10 @@ export interface ShipmentActionStore {
   /**
    * Compare-and-set on CANCEL_REQUESTED; settles the slot (`reverted` →
    * FAILED: the same key may try again; else SUCCEEDED). `cancelled` also
-   * moves a SHIPPED order sale back to PENDING (§5.1). Null when the
-   * shipment left CANCEL_REQUESTED meanwhile (nothing written).
+   * moves a SHIPPED order sale back to PENDING (§5.1); `reverted` restores
+   * PICKUP_REQUESTED instead of PURCHASED when a pickup is on record. Null
+   * when the shipment left CANCEL_REQUESTED meanwhile (nothing written but
+   * the slot, settled SUCCEEDED).
    */
   finishCancel(
     shipmentId: string,
@@ -131,7 +153,8 @@ export interface ShipmentActionStore {
   /**
    * Compare-and-set on pickup REQUESTING; `requested` also moves a
    * PURCHASED shipment to PICKUP_REQUESTED. Slot: `refused` → FAILED, else
-   * SUCCEEDED. Null when the pickup left REQUESTING meanwhile.
+   * SUCCEEDED. Null when the pickup left REQUESTING meanwhile (nothing
+   * written but the slot, settled SUCCEEDED).
    */
   finishPickup(
     shipmentId: string,
@@ -315,6 +338,23 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
           source: 'SYSTEM',
         });
       },
+      async (locked, tenantId, saleId, token) => {
+        if (locked.status !== 'CANCEL_REQUESTED') return false;
+        const others = await this.client().saleIdempotency.count({
+          where: {
+            tenantId,
+            operation: SHIPMENT_CANCEL_OPERATION,
+            saleId,
+            status: 'IN_FLIGHT',
+            id: { not: token },
+            updatedAt: {
+              gte: new Date(Date.now() - CANCEL_IN_FLIGHT_LEASE_MS),
+            },
+            responseJson: { path: ['shipmentId'], equals: shipmentId },
+          },
+        });
+        return others > 0;
+      },
     );
   }
 
@@ -362,6 +402,15 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
       const tenantId = this.tenantId();
       const head = await this.lockSaleThenShipment(tenantId, shipmentId);
       if (!head) return null;
+      const locked = await this.findShipment(shipmentId);
+      // T6 verify D4 — a pickup confirmed meanwhile is not forgotten.
+      const restoreStatus: ShipmentStatus | null =
+        finish.kind !== 'reverted'
+          ? null
+          : finish.restoreStatus === 'PURCHASED' &&
+              locked?.pickupStatus === 'REQUESTED'
+            ? 'PICKUP_REQUESTED'
+            : finish.restoreStatus;
       const data: Prisma.ShipmentUpdateManyMutationInput =
         finish.kind === 'cancelled'
           ? {
@@ -370,9 +419,9 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
               refundedCents: finish.refundedCents,
               cancelledAt: finish.at,
             }
-          : finish.kind === 'reverted'
+          : restoreStatus !== null
             ? {
-                status: finish.restoreStatus,
+                status: restoreStatus,
                 cancelFromStatus: null,
                 cancelReason: null,
                 cancelledByUserId: null,
@@ -387,8 +436,19 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
         where: { id: shipmentId, tenantId, status: 'CANCEL_REQUESTED' },
         data,
       });
-      if (moved.count !== 1) return null;
-      await this.insertEvent(tenantId, shipmentId, finish.event);
+      if (moved.count !== 1) {
+        // T6 verify D2 — never leave the key IN_FLIGHT: it replays the
+        // shipment as tracking / the other request left it.
+        await this.settle(tenantId, token, shipmentId, 'SUCCEEDED');
+        return null;
+      }
+      await this.insertEvent(
+        tenantId,
+        shipmentId,
+        restoreStatus !== null
+          ? { ...finish.event, status: restoreStatus }
+          : finish.event,
+      );
       if (finish.kind === 'cancelled') {
         // §5.1 — CANCELLED → PENDING (only a SHIPPED order sale moves; the
         // order may buy a new label).
@@ -445,7 +505,11 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
         where: { id: shipmentId, tenantId, pickupStatus: 'REQUESTING' },
         data,
       });
-      if (moved.count !== 1) return null;
+      if (moved.count !== 1) {
+        // T6 verify D2 — settle the key even when nothing is written.
+        await this.settle(tenantId, token, shipmentId, 'SUCCEEDED');
+        return null;
+      }
       if (finish.kind === 'requested') {
         // Only a still-PURCHASED label moves (tracking may be ahead).
         await prisma.shipment.updateMany({
@@ -475,32 +539,49 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
     requestHash: string,
     check: (locked: ShipmentRecord) => void,
     apply: (locked: ShipmentRecord, tenantId: string) => Promise<void>,
+    busy?: (
+      locked: ShipmentRecord,
+      tenantId: string,
+      saleId: string,
+      token: string,
+    ) => Promise<boolean>,
   ): Promise<BeginActionOutcome> {
-    return this.tenantPrisma.runInTransaction(async () => {
-      const tenantId = this.tenantId();
-      const head = await this.lockSaleThenShipment(tenantId, shipmentId);
-      const locked = head ? await this.findShipment(shipmentId) : null;
-      if (!head || !locked) throw new Error('Shipment not found');
-      const token = await acquireShipmentSlot(
-        this.client(),
-        tenantId,
-        operation,
-        head.saleId,
-        key,
-        requestHash,
-      );
-      if (typeof token !== 'string') return token;
-      // Throws on a broken precondition: the whole transaction (slot
-      // included) rolls back and nothing is stored.
-      check(locked);
-      await apply(locked, tenantId);
-      await this.client().saleIdempotency.updateMany({
-        where: { id: token, tenantId },
-        data: { responseJson: json({ shipmentId }) },
+    return this.tenantPrisma
+      .runInTransaction(async (): Promise<BeginActionOutcome> => {
+        const tenantId = this.tenantId();
+        const head = await this.lockSaleThenShipment(tenantId, shipmentId);
+        const locked = head ? await this.findShipment(shipmentId) : null;
+        if (!head || !locked) throw new Error('Shipment not found');
+        const token = await acquireShipmentSlot(
+          this.client(),
+          tenantId,
+          operation,
+          head.saleId,
+          key,
+          requestHash,
+        );
+        if (typeof token !== 'string') return token;
+        // Throws to roll the slot back: another key's request is in flight.
+        if (busy && (await busy(locked, tenantId, head.saleId, token))) {
+          throw new CancelInProgressSignal();
+        }
+        // Throws on a broken precondition: the whole transaction (slot
+        // included) rolls back and nothing is stored.
+        check(locked);
+        await apply(locked, tenantId);
+        await this.client().saleIdempotency.updateMany({
+          where: { id: token, tenantId },
+          data: { responseJson: json({ shipmentId }) },
+        });
+        const shipment = await this.findShipment(shipmentId);
+        return { kind: 'started' as const, shipment: shipment!, token };
+      })
+      .catch((error: unknown) => {
+        if (error instanceof CancelInProgressSignal) {
+          return { kind: 'cancel_in_progress' as const, shipmentId };
+        }
+        throw error;
       });
-      const shipment = await this.findShipment(shipmentId);
-      return { kind: 'started' as const, shipment: shipment!, token };
-    });
   }
 
   /** Lock order: sale, then shipment (purchase / tracking use the same). */
