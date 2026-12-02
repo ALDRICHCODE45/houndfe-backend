@@ -81,6 +81,19 @@ export interface PurchaseFacts {
    * null when the option never changed (the current selection is it).
    */
   originalQuotedCostCents: number | null;
+  /**
+   * T6 (L19-1) — the same original selection split in parts, so the
+   * purchase compares shipping with shipping and insurance with insurance
+   * (dropping store-paid insurance cannot hide a shipping increase). Null /
+   * absent when the option never changed.
+   */
+  originalSelection?: OriginalSelection | null;
+}
+
+export interface OriginalSelection {
+  costCents: number | null;
+  insuranceCostCents: number | null;
+  insured: boolean;
 }
 
 export interface NewShipment {
@@ -195,6 +208,8 @@ export interface ShipmentStore {
    * settles the shipment's idempotency slot left IN_FLIGHT (a request that
    * died mid-purchase): PURCHASED → SUCCEEDED (replays the shipment),
    * FAILED → FAILED (the key may buy again), so the key is never stuck.
+   * T6 (L19-2): FAILED also settles the SUCCEEDED slot of a
+   * PURCHASE_UNKNOWN, so the same key may buy again.
    */
   resolveShipment(
     shipmentId: string,
@@ -252,6 +267,91 @@ export function eventDedupeHash(event: NewShipmentEvent): string {
       ]),
     )
     .digest('hex');
+}
+
+/**
+ * SUCCEEDED → replay; IN_FLIGHT → in flight; FAILED → null (a definite
+ * rejection did nothing: the same key may try again). Shared by every
+ * shipment operation (purchase, T6 cancel / pickup).
+ */
+export function slotOutcome(
+  existing: {
+    requestHash: string;
+    status: string;
+    responseJson: Prisma.JsonValue;
+  } | null,
+  requestHash: string,
+): Exclude<IdempotencyLookup, { kind: 'none' }> | null {
+  if (!existing) return null;
+  if (existing.requestHash !== requestHash) return { kind: 'conflict' };
+  if (existing.status === 'SUCCEEDED') {
+    const payload = existing.responseJson as { shipmentId?: unknown } | null;
+    return typeof payload?.shipmentId === 'string'
+      ? { kind: 'replay', shipmentId: payload.shipmentId }
+      : { kind: 'in_flight' };
+  }
+  if (existing.status === 'FAILED') return null;
+  return { kind: 'in_flight' };
+}
+
+type SlotClient = ReturnType<TenantPrismaService['getClient']>;
+
+/** Read-only lookup of one shipment operation slot. */
+export async function lookupShipmentSlot(
+  prisma: SlotClient,
+  tenantId: string,
+  operation: string,
+  key: string,
+  requestHash: string,
+): Promise<IdempotencyLookup> {
+  const existing = await prisma.saleIdempotency.findUnique({
+    where: { tenantId_operation_key: { tenantId, operation, key } },
+  });
+  return slotOutcome(existing, requestHash) ?? { kind: 'none' };
+}
+
+/**
+ * Conflict-safe acquire inside the ambient transaction (the protocol of
+ * the sale charge / quotation conversion): `INSERT … ON CONFLICT DO
+ * NOTHING`, then one resolve read. A FAILED slot of the same request is
+ * re-armed (compare-and-set) so a definite rejection can be retried.
+ * Returns the slot id (token) or the prior outcome.
+ */
+export async function acquireShipmentSlot(
+  prisma: SlotClient,
+  tenantId: string,
+  operation: string,
+  saleId: string,
+  key: string,
+  requestHash: string,
+): Promise<string | Exclude<IdempotencyLookup, { kind: 'none' }>> {
+  const token = randomUUID();
+  const inserted = await prisma.saleIdempotency.createMany({
+    data: [
+      {
+        id: token,
+        tenantId,
+        operation,
+        key,
+        requestHash,
+        status: 'IN_FLIGHT',
+        saleId,
+      },
+    ],
+    skipDuplicates: true,
+  });
+  if (inserted.count === 1) return token;
+  const existing = await prisma.saleIdempotency.findUnique({
+    where: { tenantId_operation_key: { tenantId, operation, key } },
+  });
+  const outcome = slotOutcome(existing, requestHash);
+  if (outcome) return outcome;
+  if (!existing) return { kind: 'in_flight' };
+  const rearmed = await prisma.saleIdempotency.updateMany({
+    where: { id: existing.id, tenantId, status: 'FAILED' },
+    data: { status: 'IN_FLIGHT', responseJson: Prisma.DbNull },
+  });
+  return rearmed.count === 1 ? existing.id : { kind: 'in_flight' };
 }
 
 @Injectable()
@@ -337,11 +437,19 @@ export class PrismaShipmentStore implements ShipmentStore {
     const { items, ...saleRow } = sale;
     // SAFETY: OPTION_CHANGE details are written only by
     // `PosOrderShippingService.reselectConfirmed` as `{ previous, new }`.
-    const original = (
+    const previous = (
       firstChange?.details as {
-        previous?: { quotedCostCents?: unknown } | null;
+        previous?: {
+          quotedCostCents?: unknown;
+          costCents?: unknown;
+          insuranceCostCents?: unknown;
+          insured?: unknown;
+        } | null;
       } | null
-    )?.previous?.quotedCostCents;
+    )?.previous;
+    const original = previous?.quotedCostCents;
+    const safeInt = (value: unknown): number | null =>
+      typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
     return {
       sale: toSaleRow(saleRow),
       quote,
@@ -353,6 +461,13 @@ export class PrismaShipmentStore implements ShipmentStore {
         typeof original === 'number' && Number.isSafeInteger(original)
           ? original
           : null,
+      originalSelection: previous
+        ? {
+            costCents: safeInt(previous.costCents),
+            insuranceCostCents: safeInt(previous.insuranceCostCents),
+            insured: previous.insured === true,
+          }
+        : null,
     };
   }
 
@@ -389,31 +504,7 @@ export class PrismaShipmentStore implements ShipmentStore {
         },
       },
     });
-    return this.outcomeOf(existing, requestHash) ?? { kind: 'none' };
-  }
-
-  /**
-   * SUCCEEDED → replay; IN_FLIGHT → in flight; FAILED → null (a definite
-   * rejection bought nothing: the same key may try again).
-   */
-  private outcomeOf(
-    existing: {
-      requestHash: string;
-      status: string;
-      responseJson: Prisma.JsonValue;
-    } | null,
-    requestHash: string,
-  ): Exclude<IdempotencyLookup, { kind: 'none' }> | null {
-    if (!existing) return null;
-    if (existing.requestHash !== requestHash) return { kind: 'conflict' };
-    if (existing.status === 'SUCCEEDED') {
-      const payload = existing.responseJson as { shipmentId?: unknown } | null;
-      return typeof payload?.shipmentId === 'string'
-        ? { kind: 'replay', shipmentId: payload.shipmentId }
-        : { kind: 'in_flight' };
-    }
-    if (existing.status === 'FAILED') return null;
-    return { kind: 'in_flight' };
+    return slotOutcome(existing, requestHash) ?? { kind: 'none' };
   }
 
   beginPurchase(
@@ -474,52 +565,20 @@ export class PrismaShipmentStore implements ShipmentStore {
     });
   }
 
-  /**
-   * Conflict-safe acquire inside the ambient transaction (the protocol of
-   * the sale charge / quotation conversion): `INSERT … ON CONFLICT DO
-   * NOTHING`, then one resolve read. A FAILED slot of the same request is
-   * re-armed (compare-and-set) so a definite rejection can be retried.
-   */
-  private async acquireSlot(
+  private acquireSlot(
     tenantId: string,
     saleId: string,
     key: string,
     requestHash: string,
   ): Promise<string | Exclude<IdempotencyLookup, { kind: 'none' }>> {
-    const prisma = this.client();
-    const token = randomUUID();
-    const inserted = await prisma.saleIdempotency.createMany({
-      data: [
-        {
-          id: token,
-          tenantId,
-          operation: SHIPMENT_PURCHASE_OPERATION,
-          key,
-          requestHash,
-          status: 'IN_FLIGHT',
-          saleId,
-        },
-      ],
-      skipDuplicates: true,
-    });
-    if (inserted.count === 1) return token;
-    const existing = await prisma.saleIdempotency.findUnique({
-      where: {
-        tenantId_operation_key: {
-          tenantId,
-          operation: SHIPMENT_PURCHASE_OPERATION,
-          key,
-        },
-      },
-    });
-    const outcome = this.outcomeOf(existing, requestHash);
-    if (outcome) return outcome;
-    if (!existing) return { kind: 'in_flight' };
-    const rearmed = await prisma.saleIdempotency.updateMany({
-      where: { id: existing.id, tenantId, status: 'FAILED' },
-      data: { status: 'IN_FLIGHT', responseJson: Prisma.DbNull },
-    });
-    return rearmed.count === 1 ? existing.id : { kind: 'in_flight' };
+    return acquireShipmentSlot(
+      this.client(),
+      tenantId,
+      SHIPMENT_PURCHASE_OPERATION,
+      saleId,
+      key,
+      requestHash,
+    );
   }
 
   finishPurchase(
@@ -650,7 +709,14 @@ export class PrismaShipmentStore implements ShipmentStore {
           where: {
             tenantId,
             operation: SHIPMENT_PURCHASE_OPERATION,
-            status: 'IN_FLIGHT',
+            // T6 (L19 follow-up 2) — a PURCHASE_UNKNOWN left its slot
+            // SUCCEEDED (replays the uncertain shipment). Resolved as not
+            // bought, that slot is settled FAILED too, so the same key may
+            // buy again; a PURCHASED resolution keeps replaying it.
+            status:
+              update.status === 'FAILED'
+                ? { in: ['IN_FLIGHT', 'SUCCEEDED'] }
+                : 'IN_FLIGHT',
             responseJson: { path: ['shipmentId'], equals: shipmentId },
           },
           data: settled,

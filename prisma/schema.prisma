@@ -5013,9 +5013,14 @@ model Shipment {
   package             Json
   insurance           Json?
   providerRef         Json
+  /// T6 (contract §4.6) — REQUESTING (committed before the provider call),
+  /// REQUESTED (confirmed), UNKNOWN (uncertain outcome, never retried).
   pickupStatus        String?
   pickupDate          DateTime?            @db.Date
   pickupRef           String?
+  /// T6 — pickup window (HH:MM, Mexico City) as asked / confirmed.
+  pickupWindowFrom    String?
+  pickupWindowTo      String?
   refundStatus        ShipmentRefundStatus @default(NONE)
   refundedCents       Int?
   /// Definite provider rejection (FAILED): stable code + provider message.
@@ -5030,6 +5035,11 @@ model Shipment {
   createdByUserId     String
   cancelledByUserId   String?
   cancelReason        String?
+  /// T6 (contract §4.5) — status before CANCEL_REQUESTED (a definite
+  /// provider refusal restores it) and the cancel timestamps.
+  cancelFromStatus    ShipmentStatus?
+  cancelRequestedAt   DateTime?
+  cancelledAt         DateTime?
   /// T5 (contract §5.2) — last provider tracking pull (poll or refresh),
   /// claimed compare-and-set before the call: spaces polls across restarts
   /// and replicas and rate-limits the manual refresh (1/min).

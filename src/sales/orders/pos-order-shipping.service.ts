@@ -539,7 +539,16 @@ export class PosOrderShippingService {
     const ownRoute = confirmed
       ? null
       : ownRouteCharge(zone, earnedCredit, this.config.credit);
-    const declaredValueCents = input.declaredValueCents ?? null;
+    // T6 (L21) — on a confirmed order an absent declared value reuses the
+    // order quote's (the charge-time quote, or the one a later option
+    // change selected, itself defaulted the same way); an explicit value or
+    // null still wins. Drafts never default.
+    const declaredValueCents =
+      input.declaredValueCents !== undefined
+        ? input.declaredValueCents
+        : confirmed
+          ? await this.orderDeclaredValue(row)
+          : null;
 
     let fanOut: Awaited<ReturnType<typeof quoteAllProviders>>;
     try {
@@ -982,6 +991,16 @@ export class PosOrderShippingService {
         new: next,
       },
     });
+  }
+
+  /** T6 (L21) — declared value of the order's selected POS quote. */
+  private async orderDeclaredValue(row: OrderRow): Promise<number | null> {
+    if (!row.shippingQuoteRecordId) return null;
+    const quote = await this.store.findQuoteById(
+      row.id,
+      row.shippingQuoteRecordId,
+    );
+    return quote?.declaredValueCents ?? null;
   }
 
   /** L18 — the selection being replaced (null when none). */

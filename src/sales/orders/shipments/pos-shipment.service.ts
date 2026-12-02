@@ -196,6 +196,50 @@ export function purchaseRequestHash(
     .digest('hex');
 }
 
+/**
+ * Q4 / L18 / T6 (L19-1) — what the purchase price check compares with.
+ * Without an option change: the selected option (shipping, plus its
+ * insurance when insured). After an option change on the confirmed order:
+ * the ORIGINAL selection's shipping, and its insurance when it was insured
+ * (else the new option's quoted insurance when the store now insures).
+ * Audit rows written before the split carry only a total: `legacyTotal`
+ * keeps the old single comparison for them.
+ */
+export function priceReference(
+  facts: Pick<PurchaseFacts, 'originalQuotedCostCents' | 'originalSelection'>,
+  option: { costCents: number; insuranceCostCents: number | null },
+  insured: boolean,
+): {
+  shippingCents: number;
+  insuranceCents: number | null;
+  legacyTotal: boolean;
+} {
+  const original = facts.originalSelection ?? null;
+  if (original && original.costCents !== null) {
+    return {
+      shippingCents: original.costCents,
+      insuranceCents: insured
+        ? original.insured && original.insuranceCostCents !== null
+          ? original.insuranceCostCents
+          : (option.insuranceCostCents ?? 0)
+        : null,
+      legacyTotal: false,
+    };
+  }
+  if (facts.originalQuotedCostCents !== null) {
+    return {
+      shippingCents: facts.originalQuotedCostCents,
+      insuranceCents: null,
+      legacyTotal: true,
+    };
+  }
+  return {
+    shippingCents: option.costCents,
+    insuranceCents: insured ? (option.insuranceCostCents ?? 0) : null,
+    legacyTotal: false,
+  };
+}
+
 /** §10.5 preconditions, shared by the read pass and the locked re-check. */
 function assertPurchasable(
   sale: PurchaseSaleRow | null,
@@ -410,12 +454,6 @@ export class PosShipmentService {
       parcel,
       declaredValueCents: facts.quote!.declaredValueCents,
     });
-    // L18 — after an option change on the confirmed order, the reference is
-    // the ORIGINAL quoted cost (the selection at charge time), so any
-    // increase over what was quoted to the customer still needs consent.
-    const quotedCostCents =
-      facts.originalQuotedCostCents ??
-      option.costCents + (insured ? (option.insuranceCostCents ?? 0) : 0);
     if (insured && current.insuranceCostCents === null) {
       throw err(
         HttpStatus.UNPROCESSABLE_ENTITY,
@@ -424,17 +462,38 @@ export class PosShipmentService {
         { provider: provider.provider },
       );
     }
-    const currentCostCents =
-      current.costCents + (insured ? (current.insuranceCostCents ?? 0) : 0);
-    if (
-      currentCostCents > quotedCostCents &&
-      input.acceptCostCents !== currentCostCents
-    ) {
+    const reference = priceReference(facts, option, insured);
+    const quotedCostCents =
+      reference.shippingCents + (reference.insuranceCents ?? 0);
+    const currentInsurance = insured ? (current.insuranceCostCents ?? 0) : null;
+    const currentCostCents = current.costCents + (currentInsurance ?? 0);
+    // T6 (L19-1) — each part against its own reference: a shipping increase
+    // hidden by dropped store-paid insurance (or the reverse) still asks.
+    const increased = reference.legacyTotal
+      ? currentCostCents > quotedCostCents
+      : current.costCents > reference.shippingCents ||
+        (currentInsurance !== null &&
+          currentInsurance > (reference.insuranceCents ?? 0));
+    if (increased && input.acceptCostCents !== currentCostCents) {
       throw err(
         HttpStatus.CONFLICT,
         'SHIPPING_COST_CHANGED',
         'The label costs more than quoted; confirm the new cost to buy it',
-        { quotedCostCents, currentCostCents },
+        {
+          quotedCostCents,
+          currentCostCents,
+          shipping: {
+            quotedCents: reference.shippingCents,
+            currentCents: current.costCents,
+          },
+          insurance:
+            currentInsurance === null
+              ? null
+              : {
+                  quotedCents: reference.insuranceCents ?? 0,
+                  currentCents: currentInsurance,
+                },
+        },
       );
     }
 

@@ -32,6 +32,11 @@ import {
   type OrderChargeGuard,
   type PreparedOrderCharge,
 } from './orders/pos-order-charge.guard';
+import {
+  isShipmentActiveError,
+  SALE_CANCEL_SHIPMENT_GUARD,
+  type SaleCancelShipmentGuard,
+} from './orders/sale-cancel-shipment.guard';
 import type { SaleItem, SaleItemProps } from './domain/sale-item.entity';
 import { CustomerPetError } from '../customer-pets/domain/customer-pet-error';
 import { businessToday } from '../inventory/domain/fefo-allocator';
@@ -746,6 +751,12 @@ export class SalesService {
     @Optional()
     @Inject(POS_ORDER_CHARGE_GUARD)
     private readonly orderChargeGuard?: OrderChargeGuard,
+    // pos-orders-shipping / T6 (§4.5) — the sale cancel refuses `409
+    // SHIPMENT_ACTIVE` while a carrier label is active. Optional like the
+    // charge guard: legacy constructors (no shipments) are unchanged.
+    @Optional()
+    @Inject(SALE_CANCEL_SHIPMENT_GUARD)
+    private readonly saleCancelShipmentGuard?: SaleCancelShipmentGuard,
   ) {}
 
   private now(): Date {
@@ -4032,6 +4043,10 @@ export class SalesService {
       .update(JSON.stringify({ saleId, actorId, reason: dto.reason }))
       .digest('hex');
 
+    // pos-orders-shipping / T6 (§4.5) — before the idempotency slot, so a
+    // refusal never leaves the sale's fixed cancel key behind.
+    await this.saleCancelShipmentGuard?.assertNoActiveShipment(saleId);
+
     const idempotency = await this.saleRepo.acquireCancellationIdempotency(
       saleId,
       idempotencyKey,
@@ -4053,6 +4068,40 @@ export class SalesService {
       );
     }
 
+    try {
+      return await this.cancelLocked(
+        saleId,
+        actorId,
+        dto,
+        options,
+        idempotency.token,
+      );
+    } catch (error) {
+      // T6 — a label bought between the pre-check and the lock: the
+      // transaction rolled back; release the slot (the sale's cancel key is
+      // fixed) so it can be cancelled once the label is cancelled.
+      if (isShipmentActiveError(error)) {
+        await this.tenantPrisma.getClient().saleIdempotency.deleteMany({
+          where: {
+            id: idempotency.token,
+            tenantId: this.tenantPrisma.getTenantId(),
+            operation: 'sale_cancel',
+            status: 'IN_FLIGHT',
+          },
+        });
+      }
+      throw error;
+    }
+  }
+
+  private cancelLocked(
+    saleId: string,
+    actorId: string,
+    dto: CancelSaleDto,
+    options: { origin?: 'bot' },
+    token: string,
+  ): Promise<CancelSaleResult> {
+    const idempotency = { token };
     return this.saleRepo.runInTransaction(async () => {
       const sale = await this.saleRepo.findByIdForUpdate(saleId);
 
@@ -4085,6 +4134,9 @@ export class SalesService {
 
         return replayPayload;
       }
+
+      // T6 (§4.5) — re-checked under the sale lock (the purchase locks it).
+      await this.saleCancelShipmentGuard?.assertNoActiveShipment(saleId);
 
       const payload = await this.applyCancellation(sale, {
         actorId,

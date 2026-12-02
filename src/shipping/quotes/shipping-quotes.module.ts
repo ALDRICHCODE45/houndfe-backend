@@ -16,12 +16,37 @@ import { SHIPPING_CARRIERS } from './domain/shipping-carrier.port';
 import { SHIPPING_QUOTE_REPOSITORY } from './domain/shipping-quote.repository';
 import { PrismaShippingQuoteRepository } from './infrastructure/prisma-shipping-quote.repository';
 import { buildShippingCarriers } from './infrastructure/shipping-carrier.registry';
+import { EnviosPerrosShippingCarrier } from './infrastructure/envios-perros-shipping-carrier';
+import { EnviosPerrosClient } from '../providers/infrastructure/envios-perros/envios-perros.client';
+import { readEnviosPerrosConfig } from '../providers/infrastructure/envios-perros/envios-perros.config';
 import { readSkydropxConfig } from './infrastructure/skydropx/skydropx.config';
 import {
   readShippingQuotesConfig,
   SHIPPING_QUOTES_CONFIG,
   type ShippingQuotesConfig,
 } from './shipping-quotes.config';
+
+/**
+ * pos-orders-shipping / T6 (owner Q7) — Envíos Perros in the bot's cheapest
+ * when ENVIOS_PERROS_API_TOKEN exists (https base URL), with its own client
+ * (separate from the POS one) and the production READ guard (NODE_ENV +
+ * SHIPPING_ALLOW_PRODUCTION_READS, contract §11.6).
+ */
+export function buildEnviosPerrosCarrier(
+  env: ConfigService,
+): EnviosPerrosShippingCarrier | null {
+  const config = readEnviosPerrosConfig(env);
+  if (!config) return null;
+  return new EnviosPerrosShippingCarrier(
+    new EnviosPerrosClient(config),
+    config.baseUrl,
+    {
+      nodeEnv: env.get<string>('NODE_ENV') ?? null,
+      allowProductionReads:
+        env.get<string>('SHIPPING_ALLOW_PRODUCTION_READS') ?? null,
+    },
+  );
+}
 
 @Module({
   imports: [DatabaseModule, ShippingPackagingModule, DeliveryZonesModule],
@@ -38,6 +63,7 @@ import {
         buildShippingCarriers(
           config,
           readSkydropxConfig(env, config.carrierTimeoutMs),
+          buildEnviosPerrosCarrier(env),
         ),
     },
     {

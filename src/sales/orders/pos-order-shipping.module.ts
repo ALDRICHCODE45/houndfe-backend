@@ -15,6 +15,10 @@
  * T5 (S6) — tracking: `POST /shipments/:id/tracking/refresh`, the public
  * Skydropx webhook `POST /webhooks/skydropx` (HMAC, raw body parser in
  * main.ts) and the 2 h poller, all feeding ONE ingestion service.
+ *
+ * T6 (S7) — `POST /shipments/:id/cancel` (refund to the provider balance)
+ * and `POST /shipments/:id/pickup`, through the same adapters
+ * (`SHIPPING_LABEL_MANAGERS`, purchase guard first).
  */
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -40,6 +44,15 @@ import {
   SHIPMENT_CLOCK,
   SHIPMENT_FILE_STORAGE,
 } from './shipments/pos-shipment.service';
+import { ShipmentActionsController } from './shipments/actions/shipment-actions.controller';
+import {
+  SHIPMENT_ACTIONS_CLOCK,
+  ShipmentActionsService,
+} from './shipments/actions/shipment-actions.service';
+import {
+  PrismaShipmentActionStore,
+  SHIPMENT_ACTION_STORE,
+} from './shipments/actions/shipment-actions.store';
 import {
   PrismaShipmentStore,
   SHIPMENT_STORE,
@@ -77,6 +90,7 @@ import {
     ShipmentsController,
     ShipmentTrackingController,
     SkydropxWebhookController,
+    ShipmentActionsController,
   ],
   providers: [
     PosOrderShippingService,
@@ -97,6 +111,10 @@ import {
             config.getOrThrow<string>('SPACES_BUCKET'),
         ),
     },
+    // T6 (S7) — label cancel with refund + carrier pickup request.
+    ShipmentActionsService,
+    { provide: SHIPMENT_ACTION_STORE, useClass: PrismaShipmentActionStore },
+    { provide: SHIPMENT_ACTIONS_CLOCK, useValue: () => new Date() },
     // T5 (S6) — tracking: one ingestion service for poll / refresh /
     // webhook, the 2 h poller and the Skydropx webhook settings.
     ShipmentTrackingService,

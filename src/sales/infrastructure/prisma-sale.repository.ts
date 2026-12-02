@@ -2196,6 +2196,9 @@ export class PrismaSaleRepository implements ISaleRepository {
             carrier: true,
             trackingNumber: true,
             createdAt: true,
+            // T6 — `request_pickup` row action; `lastTrackedAt` (FE).
+            pickupStatus: true,
+            lastTrackedAt: true,
             events: {
               orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
               take: 1,

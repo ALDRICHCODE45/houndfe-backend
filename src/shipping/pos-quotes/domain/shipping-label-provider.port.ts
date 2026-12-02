@@ -375,6 +375,144 @@ export interface ShippingTrackingProvider {
 /** Same adapter instances as SHIPPING_LABEL_PURCHASERS, tracking surface. */
 export const SHIPPING_TRACKERS = Symbol('SHIPPING_TRACKERS');
 
+// ── T6 (S7, S10; contract §4.5, §4.6, §10.5, §10.6, §11.6) — cancel + pickup ──
+
+/** What a provider needs to cancel one bought label (refund to our balance). */
+export interface CancelLabelRequest {
+  /** Skydropx shipment id; Envíos Perros uses the tracking number. */
+  providerShipmentId: string | null;
+  trackingNumber: string | null;
+  /** The cashier's reason (sent where the provider takes one). */
+  reason: string;
+}
+
+/**
+ * `cancelled`: the provider confirmed the label is void; the refund to our
+ * provider balance may still be pending (Envíos Perros: after a grace
+ * period). `pending`: the provider took the request but did not confirm it
+ * yet (stays CANCEL_REQUESTED; tracking or a later cancel reconciles).
+ */
+export type CancelLabelResult =
+  | {
+      kind: 'cancelled';
+      refund: { status: 'PENDING' | 'REFUNDED'; refundedCents: number | null };
+    }
+  | { kind: 'pending' };
+
+export type CancelRefusalReason =
+  | 'IN_TRANSIT'
+  | 'PROVIDER_REFUSED'
+  | 'CANCELLATIONS_DISABLED';
+
+/** The provider definitely refused to cancel (the label stays valid). */
+export class ProviderCancelRefusedError extends Error {
+  override name = 'ProviderCancelRefusedError';
+
+  constructor(
+    readonly reason: CancelRefusalReason,
+    /** Provider text verbatim (Spanish from both providers); may be null. */
+    readonly providerMessage: string | null,
+  ) {
+    super(`Cancel refused: ${reason}`);
+  }
+}
+
+export interface PickupLabelRequest {
+  providerShipmentId: string | null;
+  trackingNumber: string | null;
+  /** YYYY-MM-DD, Mexico City calendar day. */
+  date: string;
+  /** HH:MM (24 h) or null for the provider default window. */
+  windowFrom: string | null;
+  windowTo: string | null;
+  packages: number;
+  totalWeightGrams: number;
+}
+
+export interface RequestedPickup {
+  /** Provider folio / request number; null when it gave none. */
+  ref: string | null;
+  date: string;
+  windowFrom: string | null;
+  windowTo: string | null;
+}
+
+export type PickupRefusalCode =
+  | 'PICKUP_NOT_AVAILABLE'
+  | 'PICKUP_DATE_OUT_OF_RANGE'
+  | 'PICKUP_ALREADY_REQUESTED';
+
+/** The provider definitely refused the pickup for a business rule. */
+export class ProviderPickupRefusedError extends Error {
+  override name = 'ProviderPickupRefusedError';
+
+  constructor(
+    readonly code: PickupRefusalCode,
+    readonly providerMessage: string | null,
+    readonly rules: {
+      earliestDate: string | null;
+      latestDate: string | null;
+      windows: Array<{ from: string; to: string }> | null;
+    } | null = null,
+  ) {
+    super(`Pickup refused: ${code}`);
+  }
+}
+
+export type ProviderActionRejectionCode =
+  | 'PROVIDER_VALIDATION'
+  | 'PROVIDER_AUTH_FAILED'
+  | 'PROVIDER_ERROR';
+
+/**
+ * A cancel / pickup call the provider definitely did NOT perform for a
+ * technical reason (credentials, a documented 4xx, validation).
+ */
+export class ProviderActionRejectedError extends Error {
+  override name = 'ProviderActionRejectedError';
+
+  constructor(
+    readonly code: ProviderActionRejectionCode,
+    message: string,
+    readonly providerMessage: string | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * The outcome is uncertain (timeout, network, 5xx, 408/409, an unreadable
+ * success): the provider MAY have acted. Never retried automatically.
+ */
+export class ProviderActionUnknownError extends Error {
+  override name = 'ProviderActionUnknownError';
+}
+
+/**
+ * Cancel and pickup of a bought label. Both move money (refund to our
+ * provider balance; a pickup may be charged), so both check the purchase
+ * guard first and make zero HTTP calls when it refuses (§11.6).
+ */
+export interface ShippingLabelManager {
+  readonly provider: ShippingProviderCode;
+  readonly baseUrl: string;
+  /** @throws ProductionPurchaseBlockedError (no HTTP call). */
+  assertPurchaseAllowed(): void;
+  /**
+   * @throws ProductionPurchaseBlockedError, ProviderCancelRefusedError,
+   * ProviderActionRejectedError (definite), ProviderActionUnknownError.
+   */
+  cancel(request: CancelLabelRequest): Promise<CancelLabelResult>;
+  /**
+   * @throws ProductionPurchaseBlockedError, ProviderPickupRefusedError,
+   * ProviderActionRejectedError (definite), ProviderActionUnknownError.
+   */
+  requestPickup(request: PickupLabelRequest): Promise<RequestedPickup>;
+}
+
+/** Same adapter instances as SHIPPING_LABEL_PURCHASERS, cancel / pickup. */
+export const SHIPPING_LABEL_MANAGERS = Symbol('SHIPPING_LABEL_MANAGERS');
+
 /** Every provider the POS knows, in display order. */
 export const POS_SHIPPING_PROVIDERS: readonly ShippingProviderCode[] = [
   'SKYDROPX',

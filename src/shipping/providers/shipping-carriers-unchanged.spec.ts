@@ -1,8 +1,9 @@
 /**
- * pos-orders-shipping / T1 — the Envíos Perros client of slice 1 must NOT
- * reach the bot quote engine: `SHIPPING_CARRIERS` keeps Skydropx (when its
- * credentials exist) and the dev fake only. Envíos Perros joins the list in
- * T6 (owner Q7), together with its `ShippingCarrier` adapter.
+ * pos-orders-shipping / T1 → T6 (owner Q7: «se usa la que sea más barata,
+ * punto») — `SHIPPING_CARRIERS` (the bot's cheapest-quote engine) holds
+ * Skydropx when its credentials exist, Envíos Perros when its token exists
+ * (T6), and the dev fake only by its explicit rule. The bot response shape
+ * does not change; only `option.carrier` / `service` values may.
  */
 import type { ConfigService } from '@nestjs/config';
 import { MODULE_METADATA } from '@nestjs/common/constants';
@@ -39,17 +40,19 @@ function carrierNames(values: Record<string, string | undefined>): string[] {
   return carriers.map((carrier) => carrier.name);
 }
 
-describe('SHIPPING_CARRIERS wiring (bot quotes) is unchanged by slice 1', () => {
+describe('SHIPPING_CARRIERS wiring (bot quotes)', () => {
   const EP = {
     ENVIOS_PERROS_API_TOKEN: 'ep-token',
     ENVIOS_PERROS_BASE_URL: 'https://staging-app.enviosperros.com/api',
   };
 
-  it('registers no carrier from the Envíos Perros token alone', () => {
-    expect(carrierNames({ NODE_ENV: 'production', ...EP })).toEqual([]);
+  it('T6 (Q7): Envíos Perros joins the bot engine when its token exists', () => {
+    expect(carrierNames({ NODE_ENV: 'production', ...EP })).toEqual([
+      'envios_perros',
+    ]);
   });
 
-  it('keeps Skydropx as the only real carrier next to an Envíos Perros token', () => {
+  it('T6 (Q7): Skydropx first, then Envíos Perros (ties never depend on order: the engine tie-breaks by name)', () => {
     expect(
       carrierNames({
         NODE_ENV: 'production',
@@ -58,15 +61,40 @@ describe('SHIPPING_CARRIERS wiring (bot quotes) is unchanged by slice 1', () => 
         SKYDROPX_WEBHOOK_SECRET: 'whsec',
         ...EP,
       }),
+    ).toEqual(['skydropx', 'envios_perros']);
+  });
+
+  it('without the Envíos Perros token (or with a non-https base URL) only Skydropx', () => {
+    expect(
+      carrierNames({
+        NODE_ENV: 'production',
+        SKYDROPX_CLIENT_ID: 'id',
+        SKYDROPX_CLIENT_SECRET: 'secret',
+      }),
+    ).toEqual(['skydropx']);
+    expect(
+      carrierNames({
+        NODE_ENV: 'production',
+        SKYDROPX_CLIENT_ID: 'id',
+        SKYDROPX_CLIENT_SECRET: 'secret',
+        ENVIOS_PERROS_API_TOKEN: 'ep-token',
+        ENVIOS_PERROS_BASE_URL: 'http://staging-app.enviosperros.com/api',
+      }),
     ).toEqual(['skydropx']);
   });
 
-  it('keeps the dev fake carrier rule as before', () => {
+  it('keeps the dev fake carrier rule as before (after the real carriers)', () => {
     expect(
       carrierNames({
         NODE_ENV: 'development',
         SHIPPING_FAKE_CARRIER_ENABLED: 'true',
         ...EP,
+      }),
+    ).toEqual(['envios_perros', 'fake']);
+    expect(
+      carrierNames({
+        NODE_ENV: 'development',
+        SHIPPING_FAKE_CARRIER_ENABLED: 'true',
       }),
     ).toEqual(['fake']);
   });

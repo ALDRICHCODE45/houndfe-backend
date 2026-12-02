@@ -199,6 +199,15 @@ function v6Blocked(address: string): boolean {
   // 64:ff9b::/96 NAT64 → the IPv4 rules
   if (h[0] === 0x64 && h[1] === 0xff9b && h.slice(2, 6).every((x) => x === 0))
     return v4Blocked(embeddedV4(h, 6));
+  // T6 (L19 follow-up 3) — prefixes that tunnel / translate to an IPv4
+  // network the server may reach: refused whole (no label host lives there).
+  // 64:ff9b:1::/48 local-use NAT64 (RFC 8215): any embedding position.
+  if (h[0] === 0x64 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+  // 2002::/16 6to4: the embedded IPv4 (hextets 1–2) may be private; a public
+  // one is still a relay hop, so the prefix is refused either way.
+  if (h[0] === 0x2002) return true;
+  // 2001::/32 Teredo (embedded, obfuscated IPv4 server / client).
+  if (h[0] === 0x2001 && h[1] === 0x0000) return true;
   if ((h[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
   if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((h[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local

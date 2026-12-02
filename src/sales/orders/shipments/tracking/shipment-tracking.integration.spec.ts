@@ -729,6 +729,13 @@ describeDb('POS shipment tracking (PostgreSQL)', () => {
           }),
         ],
       });
+      // T6 (FE) — the last provider pull, exposed in the view.
+      const pulled = await db.shipment.findUniqueOrThrow({
+        where: { id: s.shipment.id },
+      });
+      expect((first.body as { lastTrackedAt: unknown }).lastTrackedAt).toBe(
+        pulled.lastTrackedAt!.toISOString(),
+      );
       const second = await request(server())
         .post(`/shipments/${s.shipment.id}/tracking/refresh`)
         .set(s.tenant.auth);

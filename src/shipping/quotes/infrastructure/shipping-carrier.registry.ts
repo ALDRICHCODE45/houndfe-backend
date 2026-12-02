@@ -1,7 +1,8 @@
 /**
  * shipping-zones / T3 (S6) — the configured carriers.
  *
- * Real adapters (Skydropx since T6, Envíos Perros when there is a token)
+ * Real adapters (Skydropx since T6, Envíos Perros when there is a token —
+ * pos-orders-shipping T6, owner Q7)
  * join this list when their credentials are present; the engine quotes
  * whatever the list holds, so adding one changes no contract.
  */
@@ -17,6 +18,7 @@ import {
 export function buildShippingCarriers(
   config: ShippingQuotesConfig,
   skydropx: SkydropxConfig | null = null,
+  enviosPerros: ShippingCarrier | null = null,
 ): ShippingCarrier[] {
   const logger = new Logger('ShippingCarriers');
   const carriers: ShippingCarrier[] = [];
@@ -24,6 +26,11 @@ export function buildShippingCarriers(
     carriers.push(createSkydropxCarrier(skydropx));
     // The base URL only (validated in readSkydropxConfig): never credentials.
     logger.log(`Skydropx carrier registered (${skydropx.baseUrl})`);
+  }
+  if (enviosPerros) {
+    // pos-orders-shipping / T6 (owner Q7): the bot's cheapest includes it.
+    carriers.push(enviosPerros);
+    logger.log('Envíos Perros carrier registered');
   }
   if (config.fakeCarrierEnabled) {
     if (config.isProduction) {

@@ -822,6 +822,94 @@ describe('PosShipmentService.purchase — price check (Q4)', () => {
     ).toBe(201);
   });
 
+  it('T6 (L19-1): dropping store-paid insurance cannot hide a shipping increase (shipping compared with shipping)', async () => {
+    const store = new MemoryStore();
+    // Charged with 10000 shipping + 5000 insurance absorbed by the store;
+    // re-selected to a 14000 option without insurance.
+    store.facts = facts({
+      originalQuotedCostCents: 15000,
+      originalSelection: {
+        costCents: 10000,
+        insuranceCostCents: 5000,
+        insured: true,
+      },
+    });
+    const provider = fakeProvider();
+    provider.quoteAll.mockResolvedValue([rate({ costCents: 14000 })]);
+    const { service } = setup(provider, store);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 409,
+      body: {
+        code: 'SHIPPING_COST_CHANGED',
+        details: {
+          quotedCostCents: 10000,
+          currentCostCents: 14000,
+          shipping: { quotedCents: 10000, currentCents: 14000 },
+          insurance: null,
+        },
+      },
+    });
+    expect(provider.purchase).not.toHaveBeenCalled();
+    const ok = await service.purchase(
+      'sale-1',
+      'u1',
+      { ...BODY, acceptCostCents: 14000 },
+      'k2',
+    );
+    expect(ok.status).toBe(201);
+    expect(ok.body.quotedCostCents).toBe(10000);
+  });
+
+  it('T6 (L19-1): insurance is compared separately (an insurance increase asks even when shipping went down)', async () => {
+    const store = new MemoryStore();
+    store.facts = facts({
+      sale: { ...facts().sale, shippingInsuranceChargedToCustomer: false },
+      customer: { ...facts().customer!, rfc: null },
+      originalQuotedCostCents: 17500,
+      originalSelection: {
+        costCents: 15000,
+        insuranceCostCents: 2500,
+        insured: true,
+      },
+    });
+    const provider = fakeProvider();
+    provider.quoteAll.mockResolvedValue([
+      rate({ costCents: 14000, insuranceCostCents: 3000 }),
+    ]);
+    const { service } = setup(provider, store);
+    const insured = {
+      ...BODY,
+      insurance: {
+        commodityId: 1669,
+        commodityDescription: 'Alimento para perro',
+        beneficiary: 'sender' as const,
+      },
+    };
+    const result = await failure(
+      service.purchase('sale-1', 'u1', insured, 'k1'),
+    );
+    expect(result).toMatchObject({
+      status: 409,
+      body: {
+        code: 'SHIPPING_COST_CHANGED',
+        details: {
+          quotedCostCents: 17500,
+          currentCostCents: 17000,
+          shipping: { quotedCents: 15000, currentCents: 14000 },
+          insurance: { quotedCents: 2500, currentCents: 3000 },
+        },
+      },
+    });
+    expect(provider.purchase).not.toHaveBeenCalled();
+    // Both parts equal or lower → buys without asking.
+    provider.quoteAll.mockResolvedValue([
+      rate({ costCents: 14000, insuranceCostCents: 2500 }),
+    ]);
+    const ok = await service.purchase('sale-1', 'u1', insured, 'k2');
+    expect(ok.status).toBe(201);
+  });
+
   it('L18: a selection changed between the price check and the lock → 409 SHIPPING_SELECTION_CHANGED, nothing bought', async () => {
     const store = new MemoryStore();
     const { service, provider } = setup(fakeProvider(), store);

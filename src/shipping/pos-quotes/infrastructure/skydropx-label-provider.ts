@@ -18,6 +18,10 @@
  */
 import {
   LabelFormatNotSupportedError,
+  ProviderActionRejectedError,
+  ProviderActionUnknownError,
+  ProviderCancelRefusedError,
+  ProviderPickupRefusedError,
   ProviderDocumentNotAvailableError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
@@ -36,6 +40,11 @@ import {
   type ShippingTrackingProvider,
   type TrackingLookup,
   type TrackingResult,
+  type CancelLabelRequest,
+  type CancelLabelResult,
+  type PickupLabelRequest,
+  type RequestedPickup,
+  type ShippingLabelManager,
 } from '../domain/shipping-label-provider.port';
 import {
   assertReadAllowed,
@@ -389,8 +398,193 @@ function rejection422(body: unknown): ProviderPurchaseRejectedError {
   );
 }
 
+// ── T6 — cancel + pickup (OpenAPI read 2026-12-02) ──────────────────────────
+//
+// Cancel: `POST /api/v1/shipments/{shipment_id}/cancellations {reason,
+// shipment_id}` → 201 `{id, reason, status: "approved", success}`; 422
+// `{error}` «El envío no se puede cancelar»; 404 `{message}`. Cancellations
+// must be enabled for the account (help center).
+// Pickup: `GET /api/v1/pickups/coverage?shipment_id=` → `{pickupDates:
+// [{date, startHour, endHour}]}`; `POST /api/v1/pickups/ {pickup:
+// {reference_shipment_id, packages, total_weight, scheduled_from,
+// scheduled_to}}` → 201 JSON:API `data.attributes` {status, request_number,
+// scheduled_from/to, error_reason}; 422 `{errors}`.
+// ASSUMPTIONS (never called live; to confirm in sandbox):
+//   X1 `status: approved` means the credits are back on the account
+//      (refund REFUNDED, amount not given → the shipment cost);
+//      `pending` / `requested` / `in_review` / anything else with success
+//      true = not confirmed yet; `rejected` / `denied` / `declined` or
+//      `success: false` = refused.
+//   X2 422 texts: «habilit… / permit… / disabled» → CANCELLATIONS_DISABLED;
+//      «tránsito / recolect… / picked» → IN_TRANSIT; «ya … cancelad…» on a
+//      repeated cancel → already cancelled (refund pending); other → refused.
+//   X3 Without our provider shipment id (manual reconcile) the tracking
+//      number is sent (the body documents «Id o número de rastreo»).
+//   X4 The pickup is scheduled inside one coverage window of the date (the
+//      requested one when it fits, else the whole offered window); the
+//      date / window are validated against the coverage BEFORE the paid
+//      call; `total_weight` in kg.
+
+const CANCELLATIONS = (id: string) =>
+  `${SHIPMENTS_PATH}/${encodeURIComponent(id)}/cancellations`;
+const PICKUP_COVERAGE_PATH = '/api/v1/pickups/coverage';
+const PICKUPS_PATH = '/api/v1/pickups/';
+const ACTION_TIMEOUT_MS = 20_000;
+
+/** Status codes / transport failures of a cancel or pickup call. */
+function actionFailure(error: unknown, label: string): Error {
+  if (error instanceof SkydropxError && error.status !== null) {
+    const status = error.status;
+    if (status === 401 || status === 403) {
+      return new ProviderActionRejectedError(
+        'PROVIDER_AUTH_FAILED',
+        'Skydropx refused the credentials',
+      );
+    }
+    if (status >= 400 && status < 500 && status !== 408 && status !== 409) {
+      return new ProviderActionRejectedError(
+        'PROVIDER_ERROR',
+        `${label} refused (${status})`,
+      );
+    }
+  }
+  return new ProviderActionUnknownError(`${label} failed`);
+}
+
+export function mapSkydropxCancel(
+  status: number,
+  body: unknown,
+): CancelLabelResult {
+  const root = obj(body);
+  if (status === 404) {
+    throw new ProviderCancelRefusedError(
+      'PROVIDER_REFUSED',
+      text(root?.message) ?? text(root?.error),
+    );
+  }
+  if (status === 422) {
+    const message = text(root?.error) ?? text(root?.message);
+    if (message && /\bya\b.*cancelad|already.*cancel/i.test(message)) {
+      return {
+        kind: 'cancelled',
+        refund: { status: 'PENDING', refundedCents: null },
+      };
+    }
+    const reason = !message
+      ? 'PROVIDER_REFUSED'
+      : /habilit|permit|disabled|activad/i.test(message)
+        ? 'CANCELLATIONS_DISABLED'
+        : /tr[aá]nsito|recolect|picked|transit/i.test(message)
+          ? 'IN_TRANSIT'
+          : 'PROVIDER_REFUSED';
+    throw new ProviderCancelRefusedError(reason, message);
+  }
+  const state = text(root?.status)?.toLowerCase() ?? null;
+  if (
+    root?.success === false ||
+    (state && /reject|denied|declin/.test(state))
+  ) {
+    throw new ProviderCancelRefusedError(
+      'PROVIDER_REFUSED',
+      text(root?.reason) ?? text(root?.error),
+    );
+  }
+  if (!state) {
+    throw new ProviderActionUnknownError(
+      'Skydropx cancel answer has no status',
+    );
+  }
+  if (state === 'approved' || state === 'cancelled' || state === 'canceled') {
+    return {
+      kind: 'cancelled',
+      refund: { status: 'REFUNDED', refundedCents: null },
+    };
+  }
+  return { kind: 'pending' };
+}
+
+interface CoverageWindow {
+  date: string;
+  from: string;
+  to: string;
+}
+
+const hhmm = (value: unknown): string | null => {
+  const raw = text(value);
+  const match = raw ? /^(\d{1,2}):(\d{2})/.exec(raw) : null;
+  return match ? `${match[1].padStart(2, '0')}:${match[2]}` : null;
+};
+
+export function readSkydropxCoverage(body: unknown): CoverageWindow[] {
+  const dates = obj(body)?.pickupDates;
+  if (!Array.isArray(dates)) return [];
+  return (dates as unknown[]).flatMap((item) => {
+    const row = obj(item);
+    const date = text(row?.date);
+    const from = hhmm(row?.startHour);
+    const to = hhmm(row?.endHour);
+    return date && /^\d{4}-\d{2}-\d{2}$/.test(date) && from && to
+      ? [{ date, from, to }]
+      : [];
+  });
+}
+
+export function mapSkydropxPickup(
+  status: number,
+  body: unknown,
+  date: string,
+  window: { from: string; to: string },
+): RequestedPickup {
+  if (status === 400 || status === 422) {
+    const errors = obj(body)?.errors;
+    const first =
+      typeof errors === 'string'
+        ? errors
+        : (Object.values(fieldsOf(errors)).flat()[0] ?? null);
+    throw new ProviderActionRejectedError(
+      'PROVIDER_VALIDATION',
+      'Skydropx refused the pickup data',
+      first,
+    );
+  }
+  const data = obj(obj(body)?.data);
+  const attributes = obj(data?.attributes);
+  const id = text(data?.id) ?? text(attributes?.id);
+  if (!data || !attributes || !id) {
+    throw new ProviderActionUnknownError(
+      'Skydropx pickup answer has no pickup id',
+    );
+  }
+  const state = text(attributes.status)?.toLowerCase() ?? null;
+  const errorReason = text(attributes.error_reason);
+  if (
+    (state && /error|fail|cancel|reject/.test(state)) ||
+    (errorReason && state !== 'scheduled')
+  ) {
+    throw new ProviderActionRejectedError(
+      'PROVIDER_VALIDATION',
+      'Skydropx could not schedule the pickup',
+      errorReason,
+    );
+  }
+  const localTime = (value: unknown): string | null => {
+    const raw = text(value);
+    const match = raw ? /T(\d{2}):(\d{2})/.exec(raw) : null;
+    return match ? `${match[1]}:${match[2]}` : null;
+  };
+  return {
+    ref: text(attributes.request_number) ?? id,
+    date,
+    windowFrom: localTime(attributes.scheduled_from) ?? window.from,
+    windowTo: localTime(attributes.scheduled_to) ?? window.to,
+  };
+}
+
 export class SkydropxLabelProvider
-  implements ShippingLabelPurchaser, ShippingTrackingProvider
+  implements
+    ShippingLabelPurchaser,
+    ShippingTrackingProvider,
+    ShippingLabelManager
 {
   readonly provider = 'SKYDROPX' as const;
   readonly labelFormats: LabelFormatSupport = PROVIDER_LABEL_FORMATS.SKYDROPX;
@@ -534,6 +728,124 @@ export class SkydropxLabelProvider
       );
     }
     return state.label;
+  }
+
+  /**
+   * T6 — cancel the label (credits back to our Skydropx account). Money
+   * moves: the purchase guard runs first, ZERO calls (token included) when
+   * it refuses.
+   */
+  async cancel(request: CancelLabelRequest): Promise<CancelLabelResult> {
+    this.assertPurchaseAllowed();
+    const id = request.providerShipmentId ?? request.trackingNumber;
+    if (!id) throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+    let response: SkydropxResponse;
+    try {
+      response = await this.http.request(
+        'POST',
+        CANCELLATIONS(id),
+        { reason: request.reason, shipment_id: id },
+        undefined,
+        ACTION_TIMEOUT_MS,
+        [404, 422],
+      );
+    } catch (error) {
+      throw actionFailure(error, 'Skydropx cancel');
+    }
+    return mapSkydropxCancel(response.status, response.body);
+  }
+
+  /**
+   * T6 — schedule a pickup. Treated as money-moving: guard first. The
+   * coverage (read) is checked before the paid call: a date / window it
+   * does not offer is refused with the offered range and nothing is
+   * scheduled.
+   */
+  async requestPickup(request: PickupLabelRequest): Promise<RequestedPickup> {
+    this.assertPurchaseAllowed();
+    const id = request.providerShipmentId;
+    if (!id) {
+      throw new ProviderPickupRefusedError('PICKUP_NOT_AVAILABLE', null);
+    }
+    let coverage: CoverageWindow[];
+    try {
+      const response = await this.http.request(
+        'GET',
+        `${PICKUP_COVERAGE_PATH}?${new URLSearchParams({ shipment_id: id }).toString()}`,
+        undefined,
+        undefined,
+        ACTION_TIMEOUT_MS,
+      );
+      coverage = readSkydropxCoverage(response.body);
+    } catch (error) {
+      // Nothing was scheduled: a failed coverage read is always definite.
+      const failure = actionFailure(error, 'Skydropx pickup coverage');
+      throw failure instanceof ProviderActionRejectedError
+        ? failure
+        : new ProviderActionRejectedError(
+            'PROVIDER_ERROR',
+            'Skydropx pickup coverage failed',
+          );
+    }
+    if (coverage.length === 0) {
+      throw new ProviderPickupRefusedError('PICKUP_NOT_AVAILABLE', null);
+    }
+    const dates = coverage.map((c) => c.date).sort();
+    const windows = [
+      ...new Map(
+        coverage.map((c) => [`${c.from}-${c.to}`, { from: c.from, to: c.to }]),
+      ).values(),
+    ];
+    const rules = {
+      earliestDate: dates[0],
+      latestDate: dates[dates.length - 1],
+      windows,
+    };
+    const from = request.windowFrom;
+    const to = request.windowTo;
+    const slot = coverage.find(
+      (c) =>
+        c.date === request.date &&
+        (from === null || (from >= c.from && from < c.to)) &&
+        (to === null || (to > c.from && to <= c.to)),
+    );
+    if (!slot) {
+      throw new ProviderPickupRefusedError(
+        'PICKUP_DATE_OUT_OF_RANGE',
+        null,
+        rules,
+      );
+    }
+    const window = { from: from ?? slot.from, to: to ?? slot.to };
+    let response: SkydropxResponse;
+    try {
+      response = await this.http.request(
+        'POST',
+        PICKUPS_PATH,
+        {
+          pickup: {
+            reference_shipment_id: id,
+            packages: request.packages,
+            total_weight: String(
+              Math.max(1, Math.ceil(request.totalWeightGrams)) / 1000,
+            ),
+            scheduled_from: `${request.date} ${window.from}:00`,
+            scheduled_to: `${request.date} ${window.to}:00`,
+          },
+        },
+        undefined,
+        ACTION_TIMEOUT_MS,
+        [400, 422],
+      );
+    } catch (error) {
+      throw actionFailure(error, 'Skydropx pickup');
+    }
+    return mapSkydropxPickup(
+      response.status,
+      response.body,
+      request.date,
+      window,
+    );
   }
 
   async findPurchase(lookup: ShipmentLookup): Promise<PurchaseLookupResult> {

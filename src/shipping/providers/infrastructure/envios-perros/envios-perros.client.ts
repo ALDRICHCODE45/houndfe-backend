@@ -12,8 +12,9 @@
  * (`POST /v3/rates`, raw answer mapped by the POS quote adapter) and the
  * insurable goods catalog. T4 adds the label purchase (`POST /v3/labels`,
  * only through the guarded label adapter), label and policy downloads
- * (base64 PDF). T5 adds tracking (`GET /v3/labels/{tn}/tracking`). Cancel
- * and pickups come with T6.
+ * (base64 PDF). T5 adds tracking (`GET /v3/labels/{tn}/tracking`). T6 adds
+ * label cancel (`DELETE /v3/labels`) and pickup request
+ * (`POST /v3/labels/{tn}/pickup`), both only through the guarded adapter.
  */
 import {
   ShippingProviderError,
@@ -281,6 +282,35 @@ export class EnviosPerrosClient {
     );
   }
 
+  /**
+   * T6 — `DELETE /v3/labels {trackingNumbers}` (cancelLabelsV3: voids the
+   * labels and refunds the balance after a grace period). 422 comes back
+   * raw; only through the guarded label adapter.
+   */
+  cancelLabels(trackingNumbers: string[]): Promise<EnviosPerrosRawResponse> {
+    return this.send('DELETE', LABELS_PATH, undefined, [422], {
+      trackingNumbers,
+    });
+  }
+
+  /**
+   * T6 — `POST /v3/labels/{tn}/pickup {pickupAt}` (requestPickupV3). 403
+   * (business refusal: not available, limit, date / window), 404 and 422
+   * come back raw; only through the guarded label adapter.
+   */
+  requestPickup(
+    trackingNumber: string,
+    body: { pickupAt: string },
+  ): Promise<EnviosPerrosRawResponse> {
+    return this.send(
+      'POST',
+      `${LABELS_PATH}/${encodeURIComponent(trackingNumber)}/pickup`,
+      undefined,
+      [403, 404, 422],
+      body,
+    );
+  }
+
   private get(
     path: string,
     signal: AbortSignal | undefined,
@@ -290,7 +320,7 @@ export class EnviosPerrosClient {
   }
 
   private async send(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     path: string,
     signal: AbortSignal | undefined,
     tolerated: number[] = [],

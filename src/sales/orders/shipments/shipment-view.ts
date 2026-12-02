@@ -103,6 +103,10 @@ export interface ShipmentRecord {
   insurance: unknown;
   pickupStatus: string | null;
   pickupDate: Date | null;
+  /** T6 — optional so earlier fixtures / selects stay valid. */
+  pickupRef?: string | null;
+  pickupWindowFrom?: string | null;
+  pickupWindowTo?: string | null;
   refundStatus: ShipmentRefundStatus;
   refundedCents: number | null;
   failureCode: string | null;
@@ -112,6 +116,14 @@ export interface ShipmentRecord {
   reconcileReason: string | null;
   reconciledByUserId: string | null;
   reconciledAt: Date | null;
+  /** T6 (§4.5) — cancel audit; optional like the pickup fields. */
+  cancelReason?: string | null;
+  cancelledByUserId?: string | null;
+  cancelFromStatus?: ShipmentStatus | null;
+  cancelRequestedAt?: Date | null;
+  cancelledAt?: Date | null;
+  /** T6 (FE) — last provider tracking pull (poll or refresh). */
+  lastTrackedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -149,8 +161,23 @@ export interface ShipmentView {
     policyNumber: string | null;
     policyAvailable: boolean;
   } | null;
-  pickup: { status: string; date: string | null } | null;
+  pickup: {
+    status: string;
+    date: string | null;
+    /** T6 — HH:MM (Mexico City) asked / confirmed; null when unknown. */
+    windowFrom: string | null;
+    windowTo: string | null;
+    /** T6 — provider folio / request number. */
+    ref: string | null;
+  } | null;
   refund: { status: ShipmentRefundStatus; refundedCents: number | null } | null;
+  /** T6 (§4.5) — set once a cancel was requested. */
+  cancellation: {
+    reason: string | null;
+    userId: string | null;
+    requestedAt: string | null;
+    cancelledAt: string | null;
+  } | null;
   failure: { code: string; message: string | null } | null;
   reconciliation: {
     resolution: string;
@@ -169,6 +196,11 @@ export interface ShipmentView {
     source: ShipmentEventSource;
   }>;
   purchasedAt: string | null;
+  /**
+   * T6 (FE) — the last time the provider was asked (poll or refresh), even
+   * when it returned no new event; null before the first pull.
+   */
+  lastTrackedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -180,6 +212,8 @@ export interface ShipmentSummaryView {
   carrier: string;
   trackingNumber: string | null;
   lastEvent: ShipmentLastEventView | null;
+  /** T6 (FE) — as `ShipmentView.lastTrackedAt`. */
+  lastTrackedAt: string | null;
 }
 
 const iso = (date: Date | null): string | null =>
@@ -232,12 +266,23 @@ export function toShipmentView(
           date: record.pickupDate
             ? record.pickupDate.toISOString().slice(0, 10)
             : null,
+          windowFrom: record.pickupWindowFrom ?? null,
+          windowTo: record.pickupWindowTo ?? null,
+          ref: record.pickupRef ?? null,
         }
       : null,
     refund:
       record.refundStatus === 'NONE'
         ? null
         : { status: record.refundStatus, refundedCents: record.refundedCents },
+    cancellation: record.cancelRequestedAt
+      ? {
+          reason: record.cancelReason ?? null,
+          userId: record.cancelledByUserId ?? null,
+          requestedAt: iso(record.cancelRequestedAt),
+          cancelledAt: iso(record.cancelledAt ?? null),
+        }
+      : null,
     failure: record.failureCode
       ? { code: record.failureCode, message: record.failureMessage }
       : null,
@@ -263,6 +308,7 @@ export function toShipmentView(
       source: event.source,
     })),
     purchasedAt: iso(record.purchasedAt),
+    lastTrackedAt: iso(record.lastTrackedAt ?? null),
     createdAt: record.createdAt.toISOString(),
     updatedAt: record.updatedAt.toISOString(),
   };
@@ -271,7 +317,12 @@ export function toShipmentView(
 export function toShipmentSummary(
   record: Pick<
     ShipmentRecord,
-    'id' | 'status' | 'provider' | 'carrier' | 'trackingNumber'
+    | 'id'
+    | 'status'
+    | 'provider'
+    | 'carrier'
+    | 'trackingNumber'
+    | 'lastTrackedAt'
   >,
   lastEvent: ShipmentEventRecord | null | undefined,
 ): ShipmentSummaryView {
@@ -282,5 +333,6 @@ export function toShipmentSummary(
     carrier: record.carrier,
     trackingNumber: record.trackingNumber,
     lastEvent: lastEventView(lastEvent),
+    lastTrackedAt: iso(record.lastTrackedAt ?? null),
   };
 }

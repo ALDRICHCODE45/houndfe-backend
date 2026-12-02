@@ -4,8 +4,11 @@
  *
  * Shipment status is MONOTONIC:
  *   - only a bought, non-terminal shipment moves (PURCHASED, PICKUP_REQUESTED,
- *     IN_TRANSIT, OUT_FOR_DELIVERY, EXCEPTION); PURCHASING, PURCHASE_UNKNOWN,
- *     FAILED and CANCEL_REQUESTED keep their status (events are still stored);
+ *     IN_TRANSIT, OUT_FOR_DELIVERY, EXCEPTION); PURCHASING, PURCHASE_UNKNOWN
+ *     and FAILED keep their status (events are still stored);
+ *   - T6: CANCEL_REQUESTED (cancel not confirmed by the provider) is polled
+ *     too and moves ONLY to CANCELLED, when the provider reports it; any
+ *     other movement leaves it for a person (a later cancel call reconciles);
  *   - DELIVERED / RETURNED / CANCELLED are terminal: nothing moves them back,
  *     and a terminal event always applies (even if reported late);
  *   - forward progress by rank (PURCHASED < PICKUP_REQUESTED < IN_TRANSIT <
@@ -28,6 +31,8 @@ export const TRACKABLE_SHIPMENT_STATUSES: readonly ShipmentStatus[] = [
   'IN_TRANSIT',
   'OUT_FOR_DELIVERY',
   'EXCEPTION',
+  // T6 — must match the partial index `shipments_tracking_due_idx`.
+  'CANCEL_REQUESTED',
 ];
 
 export const TERMINAL_SHIPMENT_STATUSES: readonly ShipmentStatus[] = [
@@ -95,6 +100,11 @@ export function planShipmentStatus(
   events: readonly PlannedEvent[],
 ): ShipmentStatus {
   if (!TRACKABLE_SHIPMENT_STATUSES.includes(current)) return current;
+  if (current === 'CANCEL_REQUESTED') {
+    return events.some((event) => event.status === 'CANCELLED')
+      ? 'CANCELLED'
+      : current;
+  }
   let status: ShipmentStatus = current;
   let newest = lastKnownAt?.getTime() ?? Number.NEGATIVE_INFINITY;
   const ordered = [...events].sort(

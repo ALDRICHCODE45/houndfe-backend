@@ -647,6 +647,31 @@ describeDb(
       });
     });
 
+    it('T6 (L21): a re-quote without declaredValueCents reuses the order quote declared value; explicit null wins', async () => {
+      const o = await confirmedOrder();
+      // The order quote was priced for a declared value.
+      await db.shippingQuote.update({
+        where: { id: o.charged.shippingQuoteRecordId! },
+        data: { declaredValueCents: 120000 },
+      });
+      quoteAll.mockResolvedValue([DHL]);
+      await quote(o.saleId, o.shipper.auth).expect(201);
+      expect(quoteAll.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: 120000,
+      });
+      const stored = await db.shippingQuote.findFirstOrThrow({
+        where: { saleId: o.saleId, source: 'POS' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(stored.declaredValueCents).toBe(120000);
+      await quote(o.saleId, o.shipper.auth, {
+        declaredValueCents: null,
+      }).expect(201);
+      expect(quoteAll.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: null,
+      });
+    });
+
     it('draft paths unchanged: a draft quote still needs only update:Sale and refreshes the address; fulfillment on a confirmed order stays 409 SALE_NOT_DRAFT', async () => {
       const o = await confirmedOrder();
       const res = await fulfillment(o.saleId, o.shipper.auth, {

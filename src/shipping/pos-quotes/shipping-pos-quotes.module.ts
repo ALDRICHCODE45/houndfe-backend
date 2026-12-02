@@ -2,11 +2,14 @@
  * ShippingPosQuotesModule — pos-orders-shipping / T2 (S3, S3b, S10), T4
  * (S5: the same adapters buy labels, each enforcing the purchase guard).
  *
+ * T6 (S7) — the same adapters cancel labels and request pickups
+ * (`SHIPPING_LABEL_MANAGERS`, purchase guard first).
+ *
  * Provider-level adapters the POS quotes with (`SHIPPING_LABEL_PROVIDERS`:
  * Skydropx when its credentials exist, Envíos Perros when its token exists)
  * and the insurable goods catalog route. Nothing here touches
- * `SHIPPING_CARRIERS`: the bot keeps its cheapest-only engine unchanged
- * (Envíos Perros joins the bot in T6, owner Q7).
+ * `SHIPPING_CARRIERS`: the bot keeps its cheapest-only engine (Envíos
+ * Perros joined it in T6, owner Q7, from `ShippingQuotesModule`).
  *
  * The Skydropx provider has its own HTTP client (token cache + 2 req/s
  * limiter), like the slice-1 balance client; the account limit is shared
@@ -38,9 +41,11 @@ import {
 } from './application/insurance-commodities.service';
 import type { PurchaseGuardOptions } from './domain/purchase-guard';
 import {
+  SHIPPING_LABEL_MANAGERS,
   SHIPPING_LABEL_PROVIDERS,
   SHIPPING_LABEL_PURCHASERS,
   SHIPPING_TRACKERS,
+  type ShippingLabelManager,
   type ShippingLabelPurchaser,
   type ShippingTrackingProvider,
 } from './domain/shipping-label-provider.port';
@@ -74,9 +79,13 @@ export function readPurchaseGuardOptions(
   };
 }
 
-/** One configured provider: quote, purchase (T4) and tracking (T5). */
+/**
+ * One configured provider: quote, purchase (T4), tracking (T5), cancel +
+ * pickup (T6).
+ */
 export type PosShippingProvider = ShippingLabelPurchaser &
-  ShippingTrackingProvider;
+  ShippingTrackingProvider &
+  ShippingLabelManager;
 
 /** T5 (S6, S10, contract §11.6) — the read guard tracking enforces. */
 export function readTrackingReadGuardOptions(
@@ -175,6 +184,13 @@ export function buildShippingLabelProviders(
       useFactory: (providers: PosShippingProvider[]) => providers,
     },
     {
+      // T6 — the same adapter instances, cancel / pickup surface (both
+      // enforce the purchase guard).
+      provide: SHIPPING_LABEL_MANAGERS,
+      inject: [SHIPPING_LABEL_PURCHASERS],
+      useFactory: (providers: PosShippingProvider[]) => providers,
+    },
+    {
       provide: INSURANCE_COMMODITIES_SOURCE,
       inject: [ENVIOS_PERROS_CLIENT],
       useFactory: (client: EnviosPerrosClient | null) => client,
@@ -195,6 +211,7 @@ export function buildShippingLabelProviders(
     SHIPPING_LABEL_PROVIDERS,
     SHIPPING_LABEL_PURCHASERS,
     SHIPPING_TRACKERS,
+    SHIPPING_LABEL_MANAGERS,
     POS_QUOTE_OPTIONS,
   ],
 })

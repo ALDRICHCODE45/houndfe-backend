@@ -75,6 +75,10 @@ import {
   POS_ORDER_CHARGE_GUARD,
   PrismaOrderChargeGuard,
 } from './orders/pos-order-charge.guard';
+import {
+  PrismaSaleCancelShipmentGuard,
+  SALE_CANCEL_SHIPMENT_GUARD,
+} from './orders/sale-cancel-shipment.guard';
 
 @Module({
   imports: [
@@ -162,6 +166,11 @@ import {
     SaleEventListener,
     // pos-orders-shipping / T3 — order checks of POST /sales/drafts/:id/charge.
     { provide: POS_ORDER_CHARGE_GUARD, useClass: PrismaOrderChargeGuard },
+    // pos-orders-shipping / T6 — sale cancel refuses 409 SHIPMENT_ACTIVE.
+    {
+      provide: SALE_CANCEL_SHIPMENT_GUARD,
+      useClass: PrismaSaleCancelShipmentGuard,
+    },
   ],
   exports: [
     SalesService,

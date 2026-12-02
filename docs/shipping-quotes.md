@@ -119,6 +119,8 @@ A rate is ignored when:
 
 A carrier that fails, times out or returns nothing is skipped. If no carrier is configured or none returns a usable rate, the quote fails with `SHIPPING_QUOTE_UNAVAILABLE`.
 
+**Configured carriers** (`SHIPPING_CARRIERS`, `buildShippingCarriers`): Skydropx when `SKYDROPX_CLIENT_ID` + `SKYDROPX_CLIENT_SECRET` exist (§6.1), **Envíos Perros when `ENVIOS_PERROS_API_TOKEN` exists** (§6.5, pos-orders-shipping T6, owner Q7: «se usa la que sea más barata, punto»), and the dev fake by its explicit rule. The bot keeps the single cheapest of all of them; its response shape is unchanged, only the `option.carrier` / `service` values may now come from Envíos Perros (`EnviosPerros/<paquetería>`).
+
 The carrier port (`src/shipping/quotes/domain/shipping-carrier.port.ts`) is shaped for Skydropx:
 
 - `quote(request, signal)` may take several round trips (create a quotation, poll until it is complete) and must stop when `signal` aborts.
@@ -306,7 +308,7 @@ Provider status and Sepomex locations for POS orders (contract `docs/proposals/p
 - **Purchase guard (contract §11.6, T4).** Same rule with `SHIPPING_ALLOW_PRODUCTION_PURCHASES`. It lives inside each provider adapter's money-spending method (`src/shipping/pos-quotes/domain/purchase-guard.ts`, called first in `purchase()`; a blocked call makes zero HTTP requests, the Skydropx OAuth token call included), so services, jobs and reconcile cannot bypass it; the purchase service also asks the adapter before writing anything. The refusal is logged with provider and environment only. Read by `buildShippingLabelProviders` (`src/shipping/pos-quotes/shipping-pos-quotes.module.ts`).
 - These keys are read by `src/shipping/providers/`, `src/shipping/pos-quotes/` and `skydropx.config.ts`; they are **not yet** in the boot schema (`src/shared/config/env.validation.ts`), so a malformed value does not fail boot: a non-https base URL leaves the provider not configured.
 - Every Envíos Perros call is bounded by 10 s, sends `Authorization: Bearer`, `Accept` and `Content-Type: application/json`, and its errors never carry the token or a response body.
-- **Envíos Perros is not a bot carrier yet.** It is not in `SHIPPING_CARRIERS`, so `POST /chatbot-api/shipping/quotes` is unchanged; it joins the bot's cheapest in a later slice (owner Q7).
+- **Envíos Perros is a bot carrier since T6 (owner Q7).** See §6.5.
 - Since T2 the production read guard also covers the POS quote (§6.4) and the insurable goods catalog.
 
 **`GET /shipping/providers[?withBalance=true]`** (`read:Shipment`, `Cache-Control: no-store`) reads configuration only. `status` is `connected` when the credentials are present (they are not probed); `environment` is `production` / `staging` for the documented hosts (`app.` / `staging-app.enviosperros.com`; `api-pro.` or `pro.` / `sb-pro.skydropx.com`), `custom` for any other host, `null` when not configured. With `withBalance=true` each connected provider is asked for its balance, 5 s at most: Envíos Perros `GET /v3/balance` (pesos → cents, MXN; the CLABE is never returned) and Skydropx `GET /api/v1/finance/credits`. A failure gives `balance: null` and `balanceError` `PROVIDER_TIMEOUT`, `PROVIDER_AUTH_FAILED` or `PROVIDER_ERROR`. `warnings` holds `ORIGIN_CONTACT_EMAIL_MISSING` while the tenant shipping origin has no `contactEmail`, and `PRODUCTION_PROVIDER_IN_NON_PRODUCTION` when the production read guard blocks a connected provider (see above; its balance then is `balanceError: "PRODUCTION_BLOCKED_IN_NON_PRODUCTION"`).
@@ -345,6 +347,27 @@ The POS quotes a draft sale with `POST /sales/:id/shipping-quotes` (contract §2
 | Use | checkout verifies and fixes the charge | `PUT /sales/:id/shipping-selection` re-verifies (`404 SHIPPING_QUOTE_NOT_FOUND`, `409 SHIPPING_QUOTE_EXPIRED`, `409 SHIPPING_QUOTE_STALE {changed}`) and writes `sales.shippingQuoteRecordId` + the chosen option; the sale CHECKs of `20261106060100` hold unchanged |
 
 Envíos Perros rates come from `POST /v3/rates` (`package.contentValue` in pesos within 20–300000 asks for `insuranceTotal`); the destination colonia is matched against `GET /v3/locations` accent- and case-insensitively. Skydropx reuses the quotation + polling flow of §6.1 with its own HTTP client (own token cache and 2 req/s limiter) and returns `insuranceCostCents: null`. Code: `src/shipping/pos-quotes/`, `src/sales/orders/`.
+
+### 6.5 Envíos Perros in the bot cheapest (pos-orders-shipping / T6, owner Q7)
+
+With `ENVIOS_PERROS_API_TOKEN` (and an `https` `ENVIOS_PERROS_BASE_URL`, §6.3) Envíos Perros joins `SHIPPING_CARRIERS` after Skydropx (registry name `envios_perros`; code `src/shipping/quotes/infrastructure/envios-perros-shipping-carrier.ts`). Nothing else changes for the bot (`POST /chatbot-api/shipping/quotes`, checkouts, `BotSaleResponse`); chatbot note: `docs/chatbot-handoff/pos-orders-carrier-values.md`.
+
+- One `POST /v3/rates` per quote, with the package of §3.2 (whole cm rounded up, kg with gram precision, `type: "Box"`), no `contentValue` (no insurance in the bot charge), bound to the engine timeout / abort. No `GET /v3/locations` call: the bot only prices, so a Sepomex colonia spelling never hides a rate.
+- Only `available: true` rates with a courier, a service and an MXN price are options (the same mapping as the POS adapter, §6.4); refused rates (`available: false`, e.g. unverified account, shipment limit, weight) are skipped. None left → the carrier contributes nothing and the others still answer.
+- Each usable rate becomes:
+
+  | Option field | Value |
+  | --- | --- |
+  | `carrier` | `EnviosPerros/<courier>` (e.g. `EnviosPerros/Estafeta`) |
+  | `service` | the Envíos Perros service (e.g. `Económica`, `Express`) |
+  | `totalCents` | `details.shippingTotal` (else `total − insuranceTotal`), taxes included |
+  | `etaDays` | the largest number in `deliveryCommitment` («2 a 5 días hábiles» → 5), `null` without digits |
+  | `rateId` | `null` (Envíos Perros rates have no id) |
+  | `validUntil` | `null` (rates are not reserved; the quote TTL bounds it) |
+
+- **Production read guard (§11.6).** Unlike the historical Skydropx bot carrier, the Envíos Perros bot carrier applies the read guard: a non-production process with a production base URL makes **zero** calls and is skipped (unless `SHIPPING_ALLOW_PRODUCTION_READS=true`). In production nothing is blocked.
+- A failing / slow Envíos Perros is skipped like any carrier (§3.2): the bot quote still answers with Skydropx alone, and `SHIPPING_QUOTE_UNAVAILABLE` only when no carrier has a usable rate.
+- Ties (same total) go to the shorter ETA, then the carrier text (`EnviosPerros/…` sorts before `Skydropx/…`), then the service, then the registry name — never the answer order.
 
 ## 7. Verification at checkout
 
@@ -392,4 +415,5 @@ The old `{ chargeCents, approvalId, quoteId? }` shape is deprecated but still ac
 | `src/chatbot-api/presentation/shipping-quotes.controller.ts` | Route and error mapping. |
 | `src/chatbot-api/application/bot-shipping.ts` | T7: `shipping` shapes and quote error mapping for checkouts and sales. |
 | `src/shipping/pos-quotes/` | pos-orders-shipping T2: `ShippingLabelProvider` port, POS quote rules, provider fan-out, Skydropx / Envíos Perros quote adapters, insurable goods catalog. |
+| `src/shipping/quotes/infrastructure/envios-perros-shipping-carrier.ts` | pos-orders-shipping T6 (Q7): Envíos Perros behind the bot `ShippingCarrier` port. |
 | `src/sales/orders/` | pos-orders-shipping T2: fulfillment, POS quote, selection and charge adjustment routes on a draft sale. |

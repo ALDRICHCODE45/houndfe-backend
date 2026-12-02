@@ -995,6 +995,8 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
           creditCents: 12000,
           insuranceCostCents: 2500,
           insuranceChargedToCustomer: true,
+          // T6 (L21) — the declared value of the selected quote.
+          declaredValueCents: null,
           computedChargeCents: 3000,
           chargeCents: 2000,
           adjustments: [
@@ -1394,8 +1396,16 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
             description: 'Guía generada',
             occurredAt: expect.any(String),
           },
+          // T6 (FE) — never pulled yet.
+          lastTrackedAt: null,
         },
-        actions: ['reprint_label', 'refresh_tracking'],
+        // T6 — manage:Shipment implies create / delete: pickup + cancel.
+        actions: [
+          'reprint_label',
+          'refresh_tracking',
+          'request_pickup',
+          'cancel_label',
+        ],
       });
       expect(byId.get(ids.carrier)?.actions).toEqual(['buy_label']);
       expect(byId.get(s.cancelled)?.actions).toEqual(['buy_label']);
@@ -1425,7 +1435,11 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
       expect(detail.body.order.actions).toEqual([
         'reprint_label',
         'refresh_tracking',
+        'request_pickup',
+        'cancel_label',
       ]);
+      // T6 (FE) — lastTrackedAt on every embedded shipment.
+      expect(detail.body.order.shipments[0].lastTrackedAt).toBeNull();
       // Nothing tracked yet (no provider event ingested): still PENDING.
       expect(detail.body.deliveryStatus).toBe('PENDING');
     });

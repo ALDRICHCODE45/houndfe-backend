@@ -1,0 +1,817 @@
+/* eslint-disable @typescript-eslint/no-unsafe-member-access */
+/**
+ * pos-orders-shipping / T6 (S7, S10) — `POST /shipments/:id/cancel` and
+ * `POST /shipments/:id/pickup` against REAL PostgreSQL through the real JWT
+ * → TenantContext → Permissions chain, the real action store (sale +
+ * shipment row locks, `shipment_cancel` / `shipment_pickup` slots) and the
+ * label purchase route (buy again after a cancel). The provider is a FAKE:
+ * nothing is ever cancelled, scheduled or bought.
+ */
+import { randomUUID } from 'node:crypto';
+import type { Server } from 'node:http';
+import type { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { PassportModule } from '@nestjs/passport';
+import { Test } from '@nestjs/testing';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { ClsModule } from 'nestjs-cls';
+import request from 'supertest';
+import { normalizeTestDatabaseUrl } from '../../../../../test/integration/setup/test-database-url';
+import { CaslAbilityFactory } from '../../../../auth/authorization/casl-ability.factory';
+import { PermissionsGuard } from '../../../../auth/authorization/guards/permissions.guard';
+import { JwtAuthGuard } from '../../../../auth/guards/jwt-auth.guard';
+import { JwtStrategy } from '../../../../auth/infrastructure/strategies/jwt.strategy';
+import { DomainExceptionFilter } from '../../../../shared/filters/domain-exception.filter';
+import { PrismaExceptionFilter } from '../../../../shared/filters/prisma-exception.filter';
+import { createAppValidationPipe } from '../../../../shared/listing/app-validation.pipe';
+import { DatabaseModule } from '../../../../shared/prisma/prisma.module';
+import { TenantContextGuard } from '../../../../shared/tenant/tenant-context.guard';
+import { ProductionPurchaseBlockedError } from '../../../../shipping/pos-quotes/domain/purchase-guard';
+import {
+  ProviderActionUnknownError,
+  ProviderCancelRefusedError,
+  SHIPPING_LABEL_MANAGERS,
+  SHIPPING_LABEL_PURCHASERS,
+  type CancelLabelRequest,
+  type CancelLabelResult,
+  type PickupLabelRequest,
+  type ProviderRate,
+  type RequestedPickup,
+  type ShippingLabelManager,
+  type ShippingLabelPurchaser,
+} from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import { POS_QUOTE_OPTIONS } from '../../../../shipping/pos-quotes/shipping-pos-quotes.module';
+import { SaleShipmentsController } from '../pos-shipment.controller';
+import {
+  PosShipmentService,
+  SHIPMENT_CLOCK,
+  SHIPMENT_FILE_STORAGE,
+} from '../pos-shipment.service';
+import { PrismaShipmentStore, SHIPMENT_STORE } from '../shipment.store';
+import { ShipmentActionsController } from './shipment-actions.controller';
+import {
+  SHIPMENT_ACTIONS_CLOCK,
+  ShipmentActionsService,
+} from './shipment-actions.service';
+import {
+  PrismaShipmentActionStore,
+  SHIPMENT_ACTION_STORE,
+} from './shipment-actions.store';
+
+const describeDb =
+  process.env.SKIP_DB_INTEGRATION === '1' ? describe.skip : describe;
+const SECRET = 'shipment-actions-it-secret';
+const jwt = new JwtService({
+  secret: SECRET,
+  signOptions: { expiresIn: '1h' },
+});
+const PDF = Buffer.from('%PDF-1.4 integration label');
+// Wed 2026-12-02 12:00 CDMX: an Envíos Perros label bought now may be
+// picked up on Thu 3 or Fri 4 (Sat/Sun excluded, ≤ 4 days after).
+const NOW = new Date('2026-12-02T18:00:00.000Z');
+
+const MANAGER: [string, string][] = [
+  ['Shipment', 'read'],
+  ['Shipment', 'create'],
+  ['Shipment', 'delete'],
+];
+
+const OPTION = {
+  optionId: 'opt_1',
+  provider: 'ENVIOS_PERROS',
+  carrier: 'DHL',
+  service: 'Económica',
+  etaDays: 3,
+  costCents: 15000,
+  insuranceCostCents: null,
+  creditCents: 12000,
+  customerChargeCents: 3000,
+  pickup: {
+    available: true,
+    requiredAtPurchase: false,
+    earliestDate: '2026-12-03',
+    latestDate: '2026-12-06',
+    weekdaysOnly: true,
+    windows: [{ from: '11:00', to: '19:00' }],
+  },
+  recommended: true,
+  providerRef: {
+    courier: 'DHL',
+    service: 'Económica',
+    neighborhood: 'Providencia 1a Secc',
+  },
+  validUntil: null,
+};
+
+describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
+  let db: PrismaClient;
+  let app: INestApplication;
+  const tenants: string[] = [];
+  const users: string[] = [];
+
+  const cancel = jest.fn<Promise<CancelLabelResult>, [CancelLabelRequest]>();
+  const requestPickup = jest.fn<
+    Promise<RequestedPickup>,
+    [PickupLabelRequest]
+  >();
+  const assertPurchaseAllowed = jest.fn<void, []>();
+  const manager: ShippingLabelManager = {
+    provider: 'ENVIOS_PERROS',
+    baseUrl: 'https://staging-app.enviosperros.com/api',
+    assertPurchaseAllowed: () => assertPurchaseAllowed(),
+    cancel: (r) => cancel(r),
+    requestPickup: (r) => requestPickup(r),
+  };
+  const purchase = jest.fn<
+    ReturnType<ShippingLabelPurchaser['purchase']>,
+    Parameters<ShippingLabelPurchaser['purchase']>
+  >();
+  const purchaser: ShippingLabelPurchaser = {
+    provider: 'ENVIOS_PERROS',
+    baseUrl: 'https://staging-app.enviosperros.com/api',
+    labelFormats: { purchase: ['thermal_4x6', 'letter'], reprint: 'any' },
+    requiredCartaPorte: [],
+    supportsInsurance: true,
+    supportsPickupAtPurchase: false,
+    assertPurchaseAllowed: () => undefined,
+    quoteAll: (): Promise<ProviderRate[]> =>
+      Promise.resolve([
+        {
+          carrier: 'DHL',
+          service: 'Económica',
+          etaDays: 3,
+          costCents: 15000,
+          insuranceCostCents: null,
+          validUntil: null,
+          pickupAvailable: true,
+          pickupRequiredAtPurchase: false,
+          providerRef: OPTION.providerRef,
+        },
+      ]),
+    purchase: (r) => purchase(r),
+    findPurchase: () => Promise.resolve({ kind: 'unknown' }),
+    downloadLabel: () => Promise.resolve(PDF),
+    downloadPolicy: null,
+  };
+
+  beforeAll(async () => {
+    normalizeTestDatabaseUrl(process.env.DATABASE_URL, '[shipment-actions]');
+    db = new PrismaClient();
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        PassportModule.register({ defaultStrategy: 'jwt' }),
+        ClsModule.forRoot({ global: true, middleware: { mount: true } }),
+        DatabaseModule,
+      ],
+      controllers: [ShipmentActionsController, SaleShipmentsController],
+      providers: [
+        ShipmentActionsService,
+        { provide: SHIPMENT_ACTION_STORE, useClass: PrismaShipmentActionStore },
+        { provide: SHIPMENT_ACTIONS_CLOCK, useValue: () => NOW },
+        { provide: SHIPPING_LABEL_MANAGERS, useValue: [manager] },
+        PosShipmentService,
+        { provide: SHIPMENT_STORE, useClass: PrismaShipmentStore },
+        { provide: SHIPMENT_CLOCK, useValue: () => new Date() },
+        { provide: SHIPPING_LABEL_PURCHASERS, useValue: [purchaser] },
+        {
+          provide: SHIPMENT_FILE_STORAGE,
+          useValue: {
+            putPrivate: () => Promise.resolve(),
+            getPrivate: () => Promise.resolve(null),
+            delete: () => Promise.resolve(),
+            remove: () => Promise.resolve(),
+          },
+        },
+        {
+          provide: POS_QUOTE_OPTIONS,
+          useValue: {
+            providerTimeoutMs: 2000,
+            nodeEnv: 'test',
+            allowProductionReads: null,
+          },
+        },
+        JwtStrategy,
+        JwtAuthGuard,
+        TenantContextGuard,
+        PermissionsGuard,
+        CaslAbilityFactory,
+        {
+          provide: ConfigService,
+          useValue: { getOrThrow: () => SECRET, get: () => SECRET },
+        },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    app.useGlobalPipes(createAppValidationPipe());
+    app.useGlobalFilters(
+      new DomainExceptionFilter(),
+      new PrismaExceptionFilter(),
+    );
+    await app.init();
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    if (db) {
+      await db.tenant.deleteMany({ where: { id: { in: tenants } } });
+      await db.user.deleteMany({ where: { id: { in: users } } });
+      await db.$disconnect();
+    }
+  });
+
+  beforeEach(() => {
+    assertPurchaseAllowed.mockReset();
+    cancel.mockReset().mockResolvedValue({
+      kind: 'cancelled',
+      refund: { status: 'PENDING', refundedCents: null },
+    });
+    requestPickup.mockReset().mockImplementation((r) =>
+      Promise.resolve({
+        ref: 'PICKUP-IT-1',
+        date: r.date,
+        windowFrom: '11:00',
+        windowTo: '16:00',
+      }),
+    );
+    purchase.mockReset().mockResolvedValue({
+      providerShipmentId: `TN-NEW-${randomUUID().slice(0, 6)}`,
+      trackingNumber: `TN-NEW-${randomUUID().slice(0, 6)}`,
+      trackingUrl: null,
+      costCents: 14800,
+      insuranceCostCents: null,
+      policyNumber: null,
+    });
+  });
+
+  const server = () => app.getHttpServer() as Server;
+
+  async function seedUser(tenantId: string, grants: [string, string][]) {
+    const userId = randomUUID();
+    users.push(userId);
+    await db.user.create({
+      data: {
+        id: userId,
+        email: `${userId}@actions.invalid`,
+        name: 'Gerente',
+        hashedPassword: 'not-a-login-hash',
+      },
+    });
+    const role = await db.role.create({
+      data: { tenantId, name: `Actions ${userId}` },
+    });
+    for (const [subject, action] of grants) {
+      const permission = await db.permission.upsert({
+        where: { subject_action: { subject, action } },
+        create: { subject, action },
+        update: {},
+      });
+      await db.rolePermission.create({
+        data: { roleId: role.id, permissionId: permission.id },
+      });
+    }
+    await db.tenantMembership.create({
+      data: { tenantId, userId, roleId: role.id },
+    });
+    const token = jwt.sign({
+      sub: userId,
+      email: `${userId}@actions.invalid`,
+      tenantId,
+      tenantSlug: `act-${tenantId}`,
+      isSuperAdmin: false,
+    });
+    return { userId, auth: { Authorization: `Bearer ${token}` } };
+  }
+
+  /** A paid CONFIRMED CARRIER order with a PURCHASED label. */
+  async function seedShipment(
+    status: 'PURCHASED' | 'IN_TRANSIT' | 'EXCEPTION' = 'PURCHASED',
+  ) {
+    const tenantId = randomUUID();
+    tenants.push(tenantId);
+    await db.tenant.create({
+      data: { id: tenantId, name: 'Croquetas IT', slug: `act-${tenantId}` },
+    });
+    const manager = await seedUser(tenantId, MANAGER);
+    await db.shippingOrigin.create({
+      data: {
+        tenantId,
+        addressLine1: 'Av. Juárez 123',
+        neighborhood: 'Centro',
+        municipality: 'Cuauhtémoc',
+        state: 'Ciudad de México',
+        postalCode: '06000',
+        contactPhone: '5512345678',
+        contactEmail: 'tienda@example.com',
+      },
+    });
+    const customer = await db.customer.create({
+      data: { tenantId, firstName: 'Juan', lastName: 'Cliente' },
+    });
+    const sale = await db.sale.create({
+      data: {
+        tenantId,
+        userId: manager.userId,
+        status: 'CONFIRMED',
+        confirmedAt: new Date(),
+        customerId: customer.id,
+        shippingStreet: 'Calle 12',
+        shippingExteriorNumber: '456',
+        shippingZipCode: '44630',
+        shippingNeighborhood: 'Providencia 1a Secc',
+        shippingMunicipality: 'Guadalajara',
+        shippingState: 'Jalisco',
+        deliveryMethod: 'CARRIER',
+        fulfillmentMode: 'DELIVERY',
+        deliveryStatus: status === 'PURCHASED' ? 'PENDING' : 'SHIPPED',
+        totalCents: 13000,
+        paidCents: 13000,
+        debtCents: 0,
+      },
+    });
+    const quote = await db.shippingQuote.create({
+      data: {
+        tenantId,
+        source: 'POS',
+        saleId: sale.id,
+        tokenHash: randomUUID().replace(/-/g, '').padEnd(64, '0'),
+        lines: [],
+        destination: {},
+        zone: { status: 'CARRIER_ONLY' },
+        options: [OPTION] as unknown as Prisma.InputJsonValue,
+        package: {
+          source: 'BOX',
+          boxId: null,
+          boxName: null,
+          lengthCm: 30,
+          widthCm: 20,
+          heightCm: 15,
+          weightGrams: 2500,
+        },
+        costCents: 15000,
+        creditCents: 12000,
+        customerChargeCents: 3000,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      },
+    });
+    await db.sale.update({
+      where: { id: sale.id },
+      data: {
+        shippingQuoteRecordId: quote.id,
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeCents: 3000,
+        shippingChargeComputedCents: 3000,
+      },
+    });
+    const tn = `TN-IT-${randomUUID().slice(0, 8)}`;
+    const shipment = await db.shipment.create({
+      data: {
+        tenantId,
+        saleId: sale.id,
+        status,
+        provider: 'ENVIOS_PERROS',
+        providerShipmentId: tn,
+        trackingNumber: tn,
+        carrier: 'DHL',
+        service: 'Económica',
+        quotedCostCents: 15000,
+        costCents: 14800,
+        labelFormat: 'thermal_4x6',
+        cartaPorte: {},
+        package: { weightGrams: 2500, lengthCm: 30, widthCm: 20, heightCm: 15 },
+        providerRef: OPTION.providerRef,
+        purchasedAt: new Date('2026-12-02T17:00:00.000Z'),
+        createdByUserId: manager.userId,
+      },
+    });
+    return { tenantId, saleId: sale.id, shipmentId: shipment.id, manager, tn };
+  }
+
+  const post = (
+    path: string,
+    auth: object,
+    key: string | null,
+    body: object,
+  ) => {
+    const req = request(server())
+      .post(path)
+      .set(auth as Record<string, string>);
+    if (key !== null) req.set('Idempotency-Key', key);
+    return req.send(body);
+  };
+  const REASON = { reason: 'El cliente canceló el pedido' };
+
+  it('cancel: 200 CANCELLED with refund pending, audit + events, slot SUCCEEDED; order stays CONFIRMED + PENDING and buys again', async () => {
+    const { tenantId, saleId, shipmentId, manager, tn } = await seedShipment();
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'c-1',
+      REASON,
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      id: shipmentId,
+      status: 'CANCELLED',
+      refund: { status: 'PENDING', refundedCents: null },
+      cancellation: {
+        reason: 'El cliente canceló el pedido',
+        userId: manager.userId,
+      },
+      labelUrl: null,
+    });
+    expect(cancel).toHaveBeenCalledWith({
+      providerShipmentId: tn,
+      trackingNumber: tn,
+      reason: 'El cliente canceló el pedido',
+    });
+    const row = await db.shipment.findUniqueOrThrow({
+      where: { id: shipmentId },
+    });
+    expect(row).toMatchObject({
+      status: 'CANCELLED',
+      refundStatus: 'PENDING',
+      cancelFromStatus: 'PURCHASED',
+      cancelledByUserId: manager.userId,
+    });
+    expect(row.cancelRequestedAt).not.toBeNull();
+    expect(row.cancelledAt).not.toBeNull();
+    const events = await db.shipmentTrackingEvent.findMany({
+      where: { shipmentId },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(events.map((e) => e.status)).toEqual([
+      'CANCEL_REQUESTED',
+      'CANCELLED',
+    ]);
+    expect(
+      await db.saleIdempotency.findUniqueOrThrow({
+        where: {
+          tenantId_operation_key: {
+            tenantId,
+            operation: 'shipment_cancel',
+            key: 'c-1',
+          },
+        },
+      }),
+    ).toMatchObject({ status: 'SUCCEEDED', responseJson: { shipmentId } });
+    expect(
+      await db.sale.findUniqueOrThrow({ where: { id: saleId } }),
+    ).toMatchObject({ status: 'CONFIRMED', deliveryStatus: 'PENDING' });
+
+    // Replay: same answer, no provider call.
+    const replay = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'c-1',
+      REASON,
+    );
+    expect(replay.status).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    // The cashier may buy a new label for the order.
+    const bought = await post(
+      `/sales/${saleId}/shipments`,
+      manager.auth,
+      'buy-2',
+      {
+        labelFormat: 'thermal_4x6',
+      },
+    );
+    expect(bought.status).toBe(201);
+    expect(await db.shipment.count({ where: { saleId } })).toBe(2);
+  });
+
+  it('cancel of an EXCEPTION label (sale SHIPPED) → CANCELLED and the sale back to PENDING', async () => {
+    const { saleId, shipmentId, manager } = await seedShipment('EXCEPTION');
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'c-exc',
+      REASON,
+    );
+    expect(res.status).toBe(200);
+    expect(
+      (await db.sale.findUniqueOrThrow({ where: { id: saleId } }))
+        .deliveryStatus,
+    ).toBe('PENDING');
+  });
+
+  it('uncertain cancel → 202 CANCEL_REQUESTED (committed), replay without a call, a later cancel reconciles', async () => {
+    const { shipmentId, manager } = await seedShipment();
+    cancel.mockRejectedValueOnce(new ProviderActionUnknownError('timeout'));
+    const first = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'u-1',
+      REASON,
+    );
+    expect(first.status).toBe(202);
+    expect(first.body.status).toBe('CANCEL_REQUESTED');
+    expect(
+      (await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }))
+        .status,
+    ).toBe('CANCEL_REQUESTED');
+    expect(
+      (
+        await post(
+          `/shipments/${shipmentId}/cancel`,
+          manager.auth,
+          'u-1',
+          REASON,
+        )
+      ).status,
+    ).toBe(202);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    const later = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'u-2',
+      REASON,
+    );
+    expect(later.status).toBe(200);
+    expect(later.body.status).toBe('CANCELLED');
+    expect(
+      (await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }))
+        .cancelFromStatus,
+    ).toBe('PURCHASED');
+  });
+
+  it('refused cancel → 409 SHIPMENT_NOT_CANCELLABLE, status restored, slot FAILED (same key retries)', async () => {
+    const { tenantId, shipmentId, manager } = await seedShipment();
+    cancel.mockRejectedValueOnce(
+      new ProviderCancelRefusedError('PROVIDER_REFUSED', 'Pasados 3 días'),
+    );
+    const res = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'r-1',
+      REASON,
+    );
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({
+      code: 'SHIPMENT_NOT_CANCELLABLE',
+      details: {
+        status: 'PURCHASED',
+        reason: 'PROVIDER_REFUSED',
+        message: 'Pasados 3 días',
+      },
+    });
+    const row = await db.shipment.findUniqueOrThrow({
+      where: { id: shipmentId },
+    });
+    expect(row).toMatchObject({
+      status: 'PURCHASED',
+      cancelRequestedAt: null,
+      cancelReason: null,
+    });
+    expect(
+      (
+        await db.saleIdempotency.findUniqueOrThrow({
+          where: {
+            tenantId_operation_key: {
+              tenantId,
+              operation: 'shipment_cancel',
+              key: 'r-1',
+            },
+          },
+        })
+      ).status,
+    ).toBe('FAILED');
+    expect(
+      (
+        await post(
+          `/shipments/${shipmentId}/cancel`,
+          manager.auth,
+          'r-1',
+          REASON,
+        )
+      ).status,
+    ).toBe(200);
+  });
+
+  it('cancel: guard 403 (no write, no call); in transit 409; reason 422; no key 400; non-UUID 404; no delete:Shipment 403', async () => {
+    const { tenantId, shipmentId, manager } = await seedShipment();
+    assertPurchaseAllowed.mockImplementation(() => {
+      throw new ProductionPurchaseBlockedError('ENVIOS_PERROS', 'production');
+    });
+    const blocked = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'g',
+      REASON,
+    );
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.code).toBe('PRODUCTION_PURCHASE_BLOCKED');
+    expect(
+      (await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }))
+        .status,
+    ).toBe('PURCHASED');
+    expect(
+      await db.saleIdempotency.count({
+        where: { tenantId, operation: 'shipment_cancel' },
+      }),
+    ).toBe(0);
+    expect(cancel).not.toHaveBeenCalled();
+    assertPurchaseAllowed.mockReset();
+
+    const reason = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      'x',
+      { reason: 'no' },
+    );
+    expect(reason.status).toBe(422);
+    expect(reason.body.code).toBe('CANCEL_REASON_REQUIRED');
+    const noKey = await post(
+      `/shipments/${shipmentId}/cancel`,
+      manager.auth,
+      null,
+      REASON,
+    );
+    expect(noKey.status).toBe(400);
+    expect(noKey.body.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+    expect(
+      (await post('/shipments/not-a-uuid/cancel', manager.auth, 'x', REASON))
+        .status,
+    ).toBe(404);
+
+    const moving = await seedShipment('IN_TRANSIT');
+    const transit = await post(
+      `/shipments/${moving.shipmentId}/cancel`,
+      moving.manager.auth,
+      't',
+      REASON,
+    );
+    expect(transit.status).toBe(409);
+    expect(transit.body).toMatchObject({
+      code: 'SHIPMENT_NOT_CANCELLABLE',
+      details: { status: 'IN_TRANSIT', reason: 'IN_TRANSIT' },
+    });
+
+    const cashier = await seedUser(tenantId, [
+      ['Shipment', 'read'],
+      ['Shipment', 'create'],
+    ]);
+    expect(
+      (await post(`/shipments/${shipmentId}/cancel`, cashier.auth, 'p', REASON))
+        .status,
+    ).toBe(403);
+  });
+
+  it('pickup: 200 PICKUP_REQUESTED with the provider folio + window; a second request → 409 PICKUP_ALREADY_REQUESTED', async () => {
+    const { tenantId, shipmentId, manager, tn } = await seedShipment();
+    const res = await post(
+      `/shipments/${shipmentId}/pickup`,
+      manager.auth,
+      'p-1',
+      {
+        date: '2026-12-03',
+        windowFrom: '12:00',
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      status: 'PICKUP_REQUESTED',
+      pickup: {
+        status: 'REQUESTED',
+        date: '2026-12-03',
+        windowFrom: '11:00',
+        windowTo: '16:00',
+        ref: 'PICKUP-IT-1',
+      },
+    });
+    expect(requestPickup).toHaveBeenCalledWith({
+      providerShipmentId: tn,
+      trackingNumber: tn,
+      date: '2026-12-03',
+      windowFrom: '12:00',
+      windowTo: null,
+      packages: 1,
+      totalWeightGrams: 2500,
+    });
+    const row = await db.shipment.findUniqueOrThrow({
+      where: { id: shipmentId },
+    });
+    expect(row).toMatchObject({
+      status: 'PICKUP_REQUESTED',
+      pickupStatus: 'REQUESTED',
+      pickupRef: 'PICKUP-IT-1',
+      pickupWindowFrom: '11:00',
+      pickupWindowTo: '16:00',
+    });
+    expect(row.pickupDate?.toISOString().slice(0, 10)).toBe('2026-12-03');
+    expect(
+      await db.saleIdempotency.count({
+        where: { tenantId, operation: 'shipment_pickup', status: 'SUCCEEDED' },
+      }),
+    ).toBe(1);
+    const again = await post(
+      `/shipments/${shipmentId}/pickup`,
+      manager.auth,
+      'p-2',
+      {
+        date: '2026-12-04',
+      },
+    );
+    expect(again.status).toBe(409);
+    expect(again.body).toMatchObject({
+      code: 'PICKUP_ALREADY_REQUESTED',
+      details: { pickupDate: '2026-12-03' },
+    });
+    expect(requestPickup).toHaveBeenCalledTimes(1);
+  });
+
+  it('pickup: out of the Envíos Perros rules → 422 PICKUP_DATE_OUT_OF_RANGE, nothing written; bad date → 400', async () => {
+    const { tenantId, shipmentId, manager } = await seedShipment();
+    const res = await post(
+      `/shipments/${shipmentId}/pickup`,
+      manager.auth,
+      'o-1',
+      {
+        date: '2026-12-05',
+      },
+    );
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({
+      code: 'PICKUP_DATE_OUT_OF_RANGE',
+      details: {
+        earliestDate: '2026-12-03',
+        latestDate: '2026-12-06',
+        windows: [{ from: '11:00', to: '19:00' }],
+      },
+    });
+    expect(
+      (await db.shipment.findUniqueOrThrow({ where: { id: shipmentId } }))
+        .pickupStatus,
+    ).toBeNull();
+    expect(
+      await db.saleIdempotency.count({
+        where: { tenantId, operation: 'shipment_pickup' },
+      }),
+    ).toBe(0);
+    expect(requestPickup).not.toHaveBeenCalled();
+    const bad = await post(
+      `/shipments/${shipmentId}/pickup`,
+      manager.auth,
+      'o-2',
+      {
+        date: '03/12/2026',
+      },
+    );
+    expect(bad.status).toBe(400);
+  });
+
+  it('pickup: uncertain → 202 UNKNOWN (committed); later requests → 409', async () => {
+    const { shipmentId, manager } = await seedShipment();
+    requestPickup.mockRejectedValueOnce(
+      new ProviderActionUnknownError('timeout'),
+    );
+    const res = await post(
+      `/shipments/${shipmentId}/pickup`,
+      manager.auth,
+      'k-1',
+      {
+        date: '2026-12-04',
+      },
+    );
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({
+      status: 'PURCHASED',
+      pickup: { status: 'UNKNOWN', date: '2026-12-04' },
+    });
+    expect(
+      (
+        await post(`/shipments/${shipmentId}/pickup`, manager.auth, 'k-2', {
+          date: '2026-12-03',
+        })
+      ).status,
+    ).toBe(409);
+    expect(requestPickup).toHaveBeenCalledTimes(1);
+  });
+
+  it('another tenant shipment → 404 on both routes', async () => {
+    const mine = await seedShipment();
+    const other = await seedShipment();
+    expect(
+      (
+        await post(
+          `/shipments/${other.shipmentId}/cancel`,
+          mine.manager.auth,
+          'z',
+          REASON,
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await post(
+          `/shipments/${other.shipmentId}/pickup`,
+          mine.manager.auth,
+          'z',
+          { date: '2026-12-03' },
+        )
+      ).status,
+    ).toBe(404);
+  });
+});

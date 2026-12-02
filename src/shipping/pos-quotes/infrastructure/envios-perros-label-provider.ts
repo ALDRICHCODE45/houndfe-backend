@@ -48,6 +48,10 @@ import {
 } from '../domain/purchase-guard';
 import {
   boundRejections,
+  ProviderActionRejectedError,
+  ProviderActionUnknownError,
+  ProviderCancelRefusedError,
+  ProviderPickupRefusedError,
   ProviderDocumentNotAvailableError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
@@ -68,6 +72,11 @@ import {
   type ShippingTrackingProvider,
   type TrackingLookup,
   type TrackingResult,
+  type CancelLabelRequest,
+  type CancelLabelResult,
+  type PickupLabelRequest,
+  type RequestedPickup,
+  type ShippingLabelManager,
 } from '../domain/shipping-label-provider.port';
 import {
   assertReadAllowed,
@@ -96,6 +105,15 @@ export interface EnviosPerrosLabelClient extends EnviosPerrosQuoteClient {
     documentSize: EnviosPerrosDocumentSize,
   ): Promise<EnviosPerrosRawResponse>;
   downloadPolicy(trackingNumber: string): Promise<EnviosPerrosRawResponse>;
+}
+
+/** T6 — the cancel / pickup surface of `EnviosPerrosClient`. */
+export interface EnviosPerrosActionsClient {
+  cancelLabels(trackingNumbers: string[]): Promise<EnviosPerrosRawResponse>;
+  requestPickup(
+    trackingNumber: string,
+    body: { pickupAt: string },
+  ): Promise<EnviosPerrosRawResponse>;
 }
 
 /** T5 — the tracking surface of `EnviosPerrosClient`. */
@@ -517,6 +535,171 @@ export function mapEnviosPerrosTracking(body: unknown): TrackingResult {
   };
 }
 
+// ── T6 — cancel (cancelLabelsV3) and pickup (requestPickupV3), read 2026-12-02 ──
+//
+// Cancel: `DELETE /v3/labels {trackingNumbers}` → 200 `{ cancelations:
+// [{reference, status: "ACCEPTED", cancelationStarted, daysRemaining}],
+// errors: { <tn>: "<texto>" } }`; 422 `{message, errors}` (unknown label).
+// The label is void at once; the refund reaches the balance «después de un
+// periodo de gracia» (no endpoint reports it) → refund PENDING. Only within
+// 3 calendar days of the label. «Si una guía ya está cancelada, se devolverá
+// la información actual» → a repeated cancel is safe.
+// Pickup: `POST /v3/labels/{tn}/pickup {pickupAt: "YYYY-MM-DDTHH:MM"}` →
+// 200 `{folio, pickups: [{reference, windowStartAt, windowEndAt}]}`; 403
+// business refusals (texts mapped below); 404 unknown label; 422 format.
+// ASSUMPTIONS (never called live): C1 `reference` of a cancelation is the
+// tracking number (the docs example uses the same value in both); a single
+// cancelation without a matching reference is ours (one label per call).
+// C2 a status other than ACCEPTED / CANCELED is «not confirmed yet». P1 the
+// pickup window of the answer is the LAST `pickups` row (the docs: «devuelve
+// todas las solicitudes … incluyendo la solicitada»).
+
+const IN_TRANSIT_TEXT = /recolect|tr[aá]nsito|en camino|entregad/i;
+
+function isActionsClient(client: unknown): client is EnviosPerrosActionsClient {
+  const c = client as Partial<EnviosPerrosActionsClient>;
+  return (
+    typeof c.cancelLabels === 'function' &&
+    typeof c.requestPickup === 'function'
+  );
+}
+
+/** Client failures of a cancel / pickup call: definite vs uncertain. */
+function actionFailure(error: unknown, label: string): Error {
+  if (error instanceof EnviosPerrosAuthError) {
+    return new ProviderActionRejectedError(
+      'PROVIDER_AUTH_FAILED',
+      'Envíos Perros refused the API token',
+    );
+  }
+  if (error instanceof EnviosPerrosError) {
+    const status = error.status;
+    if (
+      status === null ||
+      status === 408 ||
+      status === 409 ||
+      status >= 500 ||
+      (status >= 200 && status < 300)
+    ) {
+      return new ProviderActionUnknownError(`${label}: ${error.message}`);
+    }
+    return new ProviderActionRejectedError(
+      'PROVIDER_ERROR',
+      `${label} refused (${status})`,
+    );
+  }
+  return new ProviderActionUnknownError(`${label} failed`);
+}
+
+export function mapEnviosPerrosCancel(
+  status: number,
+  body: unknown,
+  trackingNumber: string,
+): CancelLabelResult {
+  if (status === 422) {
+    throw new ProviderCancelRefusedError('PROVIDER_REFUSED', messageOf(body));
+  }
+  const root = asObject(body);
+  const errors = asObject(root?.errors);
+  const errorText = errors ? verbatim(errors[trackingNumber]) : null;
+  if (errorText !== null) {
+    throw new ProviderCancelRefusedError(
+      IN_TRANSIT_TEXT.test(errorText) ? 'IN_TRANSIT' : 'PROVIDER_REFUSED',
+      errorText,
+    );
+  }
+  const list = Array.isArray(root?.cancelations)
+    ? (root.cancelations as unknown[]).flatMap((row) => {
+        const item = asObject(row);
+        return item ? [item] : [];
+      })
+    : [];
+  const mine =
+    list.find((item) => label(item.reference) === trackingNumber) ??
+    (list.length === 1 ? list[0] : undefined);
+  if (!mine) {
+    throw new ProviderActionUnknownError(
+      'Envíos Perros cancel answer does not name the label',
+    );
+  }
+  const state = (label(mine.status) ?? '').toUpperCase();
+  if (state === 'ACCEPTED' || state === 'CANCELED' || state === 'CANCELLED') {
+    return {
+      kind: 'cancelled',
+      refund: { status: 'PENDING', refundedCents: null },
+    };
+  }
+  return { kind: 'pending' };
+}
+
+const PICKUP_TEXTS: Array<
+  [
+    RegExp,
+    (
+      | 'PICKUP_ALREADY_REQUESTED'
+      | 'PICKUP_DATE_OUT_OF_RANGE'
+      | 'PICKUP_NOT_AVAILABLE'
+    ),
+  ]
+> = [
+  [/l[ií]mite/i, 'PICKUP_ALREADY_REQUESTED'],
+  [
+    /expir|lunes a viernes|ya ha pasado|debe estar entre|anticipaci[oó]n|fecha/i,
+    'PICKUP_DATE_OUT_OF_RANGE',
+  ],
+  [/no disponible/i, 'PICKUP_NOT_AVAILABLE'],
+];
+
+const hhmm = (value: unknown): string | null => {
+  const text = label(value);
+  const match = text ? /(\d{2}):(\d{2})(?::\d{2})?$/.exec(text) : null;
+  return match ? `${match[1]}:${match[2]}` : null;
+};
+
+export function mapEnviosPerrosPickup(
+  status: number,
+  body: unknown,
+  date: string,
+): RequestedPickup {
+  if (status === 403 || status === 404) {
+    const message = messageOf(body);
+    const code =
+      status === 404
+        ? 'PICKUP_NOT_AVAILABLE'
+        : (PICKUP_TEXTS.find(
+            ([pattern]) => message && pattern.test(message),
+          )?.[1] ?? 'PICKUP_NOT_AVAILABLE');
+    throw new ProviderPickupRefusedError(code, message);
+  }
+  if (status === 422) {
+    throw new ProviderActionRejectedError(
+      'PROVIDER_VALIDATION',
+      'Envíos Perros refused the pickup data',
+      messageOf(body),
+    );
+  }
+  const root = asObject(body);
+  const pickups = Array.isArray(root?.pickups)
+    ? (root.pickups as unknown[]).flatMap((row) => {
+        const item = asObject(row);
+        return item ? [item] : [];
+      })
+    : [];
+  const last = pickups.at(-1);
+  const ref = label(root?.folio) ?? label(last?.reference);
+  if (!ref) {
+    throw new ProviderActionUnknownError(
+      'Envíos Perros pickup answer has no folio',
+    );
+  }
+  return {
+    ref,
+    date,
+    windowFrom: hhmm(last?.windowStartAt),
+    windowTo: hhmm(last?.windowEndAt),
+  };
+}
+
 function isTrackingClient(
   client: unknown,
 ): client is EnviosPerrosTrackingClient {
@@ -538,7 +721,10 @@ function isLabelClient(
 }
 
 export class EnviosPerrosLabelProvider
-  implements ShippingLabelPurchaser, ShippingTrackingProvider
+  implements
+    ShippingLabelPurchaser,
+    ShippingTrackingProvider,
+    ShippingLabelManager
 {
   readonly provider = 'ENVIOS_PERROS' as const;
   readonly labelFormats: LabelFormatSupport =
@@ -557,7 +743,8 @@ export class EnviosPerrosLabelProvider
     private readonly client:
       | EnviosPerrosQuoteClient
       | EnviosPerrosLabelClient
-      | (EnviosPerrosQuoteClient & EnviosPerrosTrackingClient),
+      | (EnviosPerrosQuoteClient & EnviosPerrosTrackingClient)
+      | (EnviosPerrosQuoteClient & EnviosPerrosActionsClient),
     readonly baseUrl: string,
     private readonly guard: PurchaseGuardOptions = FAIL_CLOSED_GUARD,
     private readonly readGuard: ReadGuardOptions = FAIL_CLOSED_READ_GUARD,
@@ -618,6 +805,57 @@ export class EnviosPerrosLabelProvider
       );
     }
     return label;
+  }
+
+  /**
+   * T6 — `DELETE /v3/labels`. Moves money (refund to our balance): the
+   * purchase guard runs first and refuses with ZERO calls.
+   */
+  async cancel(request: CancelLabelRequest): Promise<CancelLabelResult> {
+    this.assertPurchaseAllowed();
+    const tracking = request.trackingNumber ?? request.providerShipmentId;
+    if (!tracking) {
+      throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+    }
+    const client = this.actionsClient();
+    let response: EnviosPerrosRawResponse;
+    try {
+      response = await client.cancelLabels([tracking]);
+    } catch (error) {
+      throw actionFailure(error, 'Envíos Perros cancel');
+    }
+    return mapEnviosPerrosCancel(response.status, response.body, tracking);
+  }
+
+  /**
+   * T6 — `POST /v3/labels/{tn}/pickup`. Treated as money-moving (a pickup
+   * may be charged): guard first, ZERO calls when it refuses. The window
+   * start is the requested `windowFrom`, else 11:00 (documented windows
+   * Mon–Fri 11:00–19:00).
+   */
+  async requestPickup(request: PickupLabelRequest): Promise<RequestedPickup> {
+    this.assertPurchaseAllowed();
+    const tracking = request.trackingNumber ?? request.providerShipmentId;
+    if (!tracking) {
+      throw new ProviderPickupRefusedError('PICKUP_NOT_AVAILABLE', null);
+    }
+    const client = this.actionsClient();
+    let response: EnviosPerrosRawResponse;
+    try {
+      response = await client.requestPickup(tracking, {
+        pickupAt: `${request.date}T${request.windowFrom ?? '11:00'}`,
+      });
+    } catch (error) {
+      throw actionFailure(error, 'Envíos Perros pickup');
+    }
+    return mapEnviosPerrosPickup(response.status, response.body, request.date);
+  }
+
+  private actionsClient(): EnviosPerrosActionsClient {
+    if (!isActionsClient(this.client)) {
+      throw new Error('This Envíos Perros client cannot cancel or pick up');
+    }
+    return this.client;
   }
 
   /** v3 has no label listing: only a person can tell (P6). */

@@ -408,4 +408,29 @@ describe('isBlockedAddress', () => {
   ])('%s is blocked', (address) => {
     expect(isBlockedAddress(address)).toBe(true);
   });
+
+  // T6 (L19 follow-up 3) — translation / tunnel prefixes that can reach an
+  // internal IPv4 network: blocked whatever the embedded address.
+  it.each([
+    // 64:ff9b:1::/48 local-use NAT64 (RFC 8215), public or private tail
+    '64:ff9b:1::808:808',
+    '64:ff9b:1:ffff::a00:1',
+    // 2002::/16 6to4: embedded private IPv4 (10.0.0.1, 127.0.0.1)…
+    '2002:a00:1::1',
+    '2002:7f00:1::',
+    // …and an embedded public one (8.8.8.8): the whole prefix is refused
+    '2002:808:808::1',
+    // 2001::/32 Teredo
+    '2001::1',
+    '2001:0:4136:e378:8000:63bf:3fff:fdd2',
+  ])('%s (NAT64 local-use / 6to4 / Teredo) is blocked', (address) => {
+    expect(isBlockedAddress(address)).toBe(true);
+  });
+
+  it.each(['2001:4860:4860::8888', '2a00:1450:4001::1', '64:ff9b::808:808'])(
+    '%s stays public (outside the new prefixes)',
+    (address) => {
+      expect(isBlockedAddress(address)).toBe(false);
+    },
+  );
 });

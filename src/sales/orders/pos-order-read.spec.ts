@@ -97,7 +97,8 @@ describe('orderActions — shipments (T4, §10.3)', () => {
         active('PURCHASED'),
         can('create:Shipment', 'read:Shipment'),
       ),
-    ).toEqual(['reprint_label', 'refresh_tracking']);
+      // T6 — plus request_pickup (create:Shipment, no pickup yet).
+    ).toEqual(['reprint_label', 'refresh_tracking', 'request_pickup']);
     expect(orderActions(active('IN_TRANSIT'), can('read:Shipment'))).toEqual([
       'reprint_label',
       'refresh_tracking',
@@ -115,13 +116,14 @@ describe('orderActions — shipments (T4, §10.3)', () => {
       'IN_TRANSIT',
       'OUT_FOR_DELIVERY',
       'EXCEPTION',
+      // T6 — an unconfirmed cancel can be refreshed (reconciles it).
+      'CANCEL_REQUESTED',
     ]) {
       expect(orderActions(active(status), read)).toContain('refresh_tracking');
     }
     for (const status of [
       'DELIVERED',
       'RETURNED',
-      'CANCEL_REQUESTED',
       'PURCHASE_UNKNOWN',
       'PURCHASING',
       'CANCELLED',
@@ -131,6 +133,59 @@ describe('orderActions — shipments (T4, §10.3)', () => {
         'refresh_tracking',
       );
     }
+  });
+
+  it('T6: cancel_label (delete:Shipment) while cancellable; request_pickup (create:Shipment) on a purchased label without pickup', () => {
+    const del = can('delete:Shipment');
+    for (const status of [
+      'PURCHASED',
+      'PICKUP_REQUESTED',
+      'EXCEPTION',
+      'CANCEL_REQUESTED',
+    ]) {
+      expect(orderActions(active(status), del)).toEqual(['cancel_label']);
+    }
+    for (const status of [
+      'PURCHASING',
+      'PURCHASE_UNKNOWN',
+      'IN_TRANSIT',
+      'OUT_FOR_DELIVERY',
+      'DELIVERED',
+      'RETURNED',
+    ]) {
+      expect(orderActions(active(status), del)).not.toContain('cancel_label');
+    }
+    expect(orderActions(active('PURCHASED'), can('create:Shipment'))).toEqual([
+      'request_pickup',
+    ]);
+    expect(
+      orderActions(
+        {
+          ...carrier,
+          shipment: {
+            status: 'PURCHASED' as never,
+            createdAt: NOW,
+            pickupStatus: 'UNKNOWN',
+          },
+        },
+        can('create:Shipment'),
+      ),
+    ).toEqual([]);
+    expect(
+      orderActions(active('PICKUP_REQUESTED'), can('create:Shipment')),
+    ).toEqual([]);
+    // Order in the array.
+    expect(
+      orderActions(
+        active('PURCHASED'),
+        can('create:Shipment', 'read:Shipment', 'delete:Shipment'),
+      ),
+    ).toEqual([
+      'reprint_label',
+      'refresh_tracking',
+      'request_pickup',
+      'cancel_label',
+    ]);
   });
 
   it('PURCHASE_UNKNOWN → reconcile (manage:Shipment) only', () => {
@@ -184,6 +239,37 @@ describe('toOrderListFacts', () => {
       deliveryMethod: 'STORE_PICKUP',
       pickupBy: '2026-12-10',
       openDebtCents: 5,
+    });
+  });
+
+  it('T6: the row shipment carries lastTrackedAt; its state carries pickupStatus for the actions', () => {
+    const at = new Date('2026-12-02T18:00:00.000Z');
+    const facts = toOrderListFacts({
+      deliveryMethod: 'CARRIER',
+      pickupBy: null,
+      openDebtCents: 0,
+      shipments: [
+        {
+          id: 'shp-1',
+          status: 'PURCHASED',
+          provider: 'ENVIOS_PERROS',
+          carrier: 'DHL',
+          trackingNumber: 'TN1',
+          createdAt: at,
+          pickupStatus: 'REQUESTED',
+          lastTrackedAt: at,
+          events: [],
+        },
+      ],
+    });
+    expect(facts?.shipment).toMatchObject({
+      id: 'shp-1',
+      lastTrackedAt: at.toISOString(),
+    });
+    expect(facts?.shipmentState).toEqual({
+      status: 'PURCHASED',
+      createdAt: at,
+      pickupStatus: 'REQUESTED',
     });
   });
 });
@@ -249,6 +335,7 @@ describe('toOrderDetailView (contract §10.4)', () => {
         creditCents: 24000,
         insuranceCostCents: null,
         insuranceChargedToCustomer: false,
+        declaredValueCents: null,
         computedChargeCents: 1500,
         chargeCents: 1000,
         adjustments: [],
@@ -256,6 +343,16 @@ describe('toOrderDetailView (contract §10.4)', () => {
       shipments: [],
       actions: [],
     });
+  });
+
+  it('T6 (L21): exposes the declared value of the selected quote', () => {
+    expect(
+      toOrderDetailView(
+        { ...base, quote: { ...base.quote!, declaredValueCents: 120000 } },
+        state,
+        null,
+      ).shipping,
+    ).toMatchObject({ declaredValueCents: 120000 });
   });
 
   it('no selection (no quote) → shipping null', () => {

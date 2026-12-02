@@ -124,12 +124,32 @@ describe('planShipmentStatus (monotonic, §4.4)', () => {
     ).toBe('IN_TRANSIT');
   });
 
-  it('only trackable statuses move (PURCHASING, PURCHASE_UNKNOWN, FAILED, CANCEL_REQUESTED stay)', () => {
+  it('T6: CANCEL_REQUESTED moves only to CANCELLED (the provider confirms the cancel)', () => {
+    expect(
+      planShipmentStatus('CANCEL_REQUESTED', LAST, [
+        ev('IN_TRANSIT', '2026-12-02T12:00:00Z'),
+        ev('CANCELLED', '2026-12-02T13:00:00Z'),
+      ]),
+    ).toBe('CANCELLED');
+    for (const next of [
+      'IN_TRANSIT',
+      'DELIVERED',
+      'EXCEPTION',
+      null,
+    ] as const) {
+      expect(
+        planShipmentStatus('CANCEL_REQUESTED', LAST, [
+          ev(next, '2026-12-02T12:00:00Z'),
+        ]),
+      ).toBe('CANCEL_REQUESTED');
+    }
+  });
+
+  it('only trackable statuses move (PURCHASING, PURCHASE_UNKNOWN, FAILED stay)', () => {
     for (const status of [
       'PURCHASING',
       'PURCHASE_UNKNOWN',
       'FAILED',
-      'CANCEL_REQUESTED',
     ] as const) {
       expect(
         planShipmentStatus(status, null, [
@@ -179,9 +199,12 @@ describe('isTrackableShipment', () => {
       'FAILED',
       'PURCHASE_UNKNOWN',
       'PURCHASING',
-      'CANCEL_REQUESTED',
     ] as const) {
       expect(isTrackableShipment({ status, trackingNumber: 'T' })).toBe(false);
     }
+    // T6 — an unconfirmed cancel is polled / refreshable (reconciles it).
+    expect(
+      isTrackableShipment({ status: 'CANCEL_REQUESTED', trackingNumber: 'T' }),
+    ).toBe(true);
   });
 });

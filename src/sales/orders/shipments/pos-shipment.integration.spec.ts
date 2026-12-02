@@ -518,6 +518,71 @@ describeDb('POS shipment routes (PostgreSQL)', () => {
     expect(purchase).toHaveBeenCalledTimes(2);
   });
 
+  it('T6 (L19-2): PURCHASE_UNKNOWN reconciled as not purchased settles its SUCCEEDED slot, so the SAME key buys again', async () => {
+    const { saleId, manager, tenantId } = await seedOrder();
+    purchase.mockRejectedValueOnce(
+      new (
+        await import('../../../shipping/pos-quotes/domain/shipping-label-provider.port')
+      ).ProviderPurchaseUnknownError('timeout'),
+    );
+    const first = await buy(saleId, manager.auth, 'unk-same');
+    expect(first.status).toBe(202);
+    const slotWhere = {
+      tenantId_operation_key: {
+        tenantId,
+        operation: 'shipment_purchase',
+        key: 'unk-same',
+      },
+    };
+    expect(
+      (await db.saleIdempotency.findUniqueOrThrow({ where: slotWhere })).status,
+    ).toBe('SUCCEEDED');
+    // Replay before reconcile: the uncertain shipment, no provider call.
+    const replay = await buy(saleId, manager.auth, 'unk-same');
+    expect(replay.status).toBe(202);
+    expect(purchase).toHaveBeenCalledTimes(1);
+
+    const manual = await request(server())
+      .post(`/shipments/${first.body.id}/reconcile`)
+      .set(manager.auth)
+      .send({ resolution: 'not_purchased', reason: 'No aparece en el panel' });
+    expect(manual.status).toBe(200);
+    expect(
+      (await db.saleIdempotency.findUniqueOrThrow({ where: slotWhere })).status,
+    ).toBe('FAILED');
+    const again = await buy(saleId, manager.auth, 'unk-same');
+    expect(again.status).toBe(201);
+    expect(again.body.id).not.toBe(first.body.id);
+    expect(purchase).toHaveBeenCalledTimes(2);
+  });
+
+  it('T6 (L19-2): PURCHASE_UNKNOWN reconciled as purchased keeps the slot replaying that shipment', async () => {
+    const { saleId, manager } = await seedOrder();
+    purchase.mockRejectedValueOnce(
+      new (
+        await import('../../../shipping/pos-quotes/domain/shipping-label-provider.port')
+      ).ProviderPurchaseUnknownError('timeout'),
+    );
+    const first = await buy(saleId, manager.auth, 'unk-bought');
+    expect(first.status).toBe(202);
+    const manual = await request(server())
+      .post(`/shipments/${first.body.id}/reconcile`)
+      .set(manager.auth)
+      .send({
+        resolution: 'purchased',
+        trackingNumber: 'TN-RECON-1',
+        reason: 'Visto en el panel',
+      });
+    expect(manual.status).toBe(200);
+    const replay = await buy(saleId, manager.auth, 'unk-bought');
+    expect(replay.status).toBe(201);
+    expect(replay.body).toMatchObject({
+      id: first.body.id,
+      status: 'PURCHASED',
+    });
+    expect(purchase).toHaveBeenCalledTimes(1);
+  });
+
   it('T4 verify D2: a request dying mid-purchase is reconciled (slot settled), and the late provider answer never overwrites it', async () => {
     const { saleId, manager, tenantId } = await seedOrder();
     let answer!: (label: PurchasedLabel) => void;

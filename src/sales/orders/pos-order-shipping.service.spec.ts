@@ -1592,6 +1592,57 @@ describe('PosOrderShippingService', () => {
       ]);
     });
 
+    it('T6 (L21): a re-quote without declaredValueCents reuses the declared value of the order quote', async () => {
+      const { service, store, epQuote } = await confirmedOrder({
+        enabled: true,
+        chargeToCustomer: true,
+      });
+      await service.quote(SALE_ID, {}, SHIPPER);
+      expect(epQuote.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: 120000,
+      });
+      expect(store.quotes.at(-1)!.declaredValueCents).toBe(120000);
+      // The re-selection keeps the paid insurance without re-typing it.
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      const view = await service.select(SALE_ID, SHIPPER, {
+        quoteId: q.quoteId,
+        optionId: 'opt_1',
+        insurance: { enabled: true, chargeToCustomer: true },
+        reason: 'Estafeta ya no ofrece el servicio',
+      });
+      expect(view).toMatchObject({ selectedOptionId: 'opt_1' });
+    });
+
+    it('T6 (L21): an explicit declaredValueCents (or null) still wins on a confirmed order', async () => {
+      const { service, store, epQuote } = await confirmedOrder({
+        enabled: true,
+        chargeToCustomer: false,
+      });
+      await service.quote(SALE_ID, { declaredValueCents: 50000 }, SHIPPER);
+      expect(epQuote.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: 50000,
+      });
+      await service.quote(SALE_ID, { declaredValueCents: null }, SHIPPER);
+      expect(epQuote.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: null,
+      });
+      expect(store.quotes.at(-1)!.declaredValueCents).toBeNull();
+    });
+
+    it('T6 (L21): a confirmed order quoted without declared value stays without it; drafts never default', async () => {
+      const { service, epQuote } = await confirmedOrder();
+      await service.quote(SALE_ID, {}, SHIPPER);
+      expect(epQuote.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: null,
+      });
+      const draft = setup();
+      await draft.service.quote(SALE_ID, { declaredValueCents: 90000 }, ctx);
+      await draft.service.quote(SALE_ID, {}, ctx);
+      expect(draft.epQuote.mock.calls.at(-1)![0]).toMatchObject({
+        declaredValueCents: null,
+      });
+    });
+
     it('reason required (3–200) → 422 ADJUSTMENT_REASON_REQUIRED, nothing written', async () => {
       const { service, store } = await confirmedOrder();
       const q = await service.quote(SALE_ID, {}, SHIPPER);

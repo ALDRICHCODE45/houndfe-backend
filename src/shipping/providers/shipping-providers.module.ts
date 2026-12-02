@@ -4,8 +4,9 @@
  * Provider status (`GET /shipping/providers`) and Sepomex locations
  * (`GET /shipping/locations`). Wires the Envíos Perros client (when
  * ENVIOS_PERROS_API_TOKEN is present) and a Skydropx client used only for
- * the credits balance. Nothing here touches `SHIPPING_CARRIERS`: the bot
- * quote engine is unchanged until Envíos Perros joins it in T6 (owner Q7).
+ * the credits balance. Nothing here touches `SHIPPING_CARRIERS`: since T6
+ * (owner Q7) Envíos Perros joins the bot engine from `ShippingQuotesModule`
+ * with its own client.
  * NODE_ENV and SHIPPING_ALLOW_PRODUCTION_READS feed the production read guard
  * (contract §11.6).
  */

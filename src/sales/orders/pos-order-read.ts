@@ -43,10 +43,20 @@ import {
 } from './shipments/shipment-view';
 import { TRACKABLE_SHIPMENT_STATUSES } from './shipments/tracking/shipment-tracking';
 
+/** T6 (§4.5) — statuses a label cancel may be asked in. */
+export const CANCELLABLE_SHIPMENT_STATUSES: readonly ShipmentStatus[] = [
+  'PURCHASED',
+  'PICKUP_REQUESTED',
+  'EXCEPTION',
+  'CANCEL_REQUESTED',
+];
+
 export type OrderAction =
   | 'buy_label'
   | 'reprint_label'
   | 'refresh_tracking'
+  | 'request_pickup'
+  | 'cancel_label'
   | 'reconcile'
   | 'handover'
   | 'collect_balance';
@@ -62,7 +72,12 @@ export interface OrderActionState {
   deliveryStatus: string;
   openDebtCents: number;
   /** T4 — the order's current (newest) shipment, null when none. */
-  shipment?: { status: ShipmentStatus; createdAt: Date } | null;
+  shipment?: {
+    status: ShipmentStatus;
+    createdAt: Date;
+    /** T6 — absent in list rows that do not select it (= none). */
+    pickupStatus?: string | null;
+  } | null;
   /** T4 — reference time for the PURCHASING lease (defaults to now). */
   now?: Date;
 }
@@ -105,6 +120,24 @@ export function orderActions(
     ) {
       actions.push('refresh_tracking');
     }
+    // T6 (§4.6) — carrier pickup: a purchased label without a pickup.
+    if (
+      active !== null &&
+      active.status === 'PURCHASED' &&
+      !active.pickupStatus &&
+      caller.can('create', 'Shipment')
+    ) {
+      actions.push('request_pickup');
+    }
+    // T6 (§4.5) — cancel with refund while the provider may accept it (a
+    // CANCEL_REQUESTED one may be retried: the later call reconciles).
+    if (
+      active !== null &&
+      CANCELLABLE_SHIPMENT_STATUSES.includes(active.status) &&
+      caller.can('delete', 'Shipment')
+    ) {
+      actions.push('cancel_label');
+    }
     if (
       active !== null &&
       isReconcilable(active, state.now ?? new Date()) &&
@@ -136,7 +169,11 @@ export interface OrderListFacts {
   /** T4 — absent when the order has no shipment. */
   shipment?: ShipmentSummaryView;
   /** T4 — for `actions` only; stripped from the wire by the service. */
-  shipmentState?: { status: ShipmentStatus; createdAt: Date };
+  shipmentState?: {
+    status: ShipmentStatus;
+    createdAt: Date;
+    pickupStatus?: string | null;
+  };
 }
 
 export interface OrderListView extends Omit<
@@ -152,6 +189,10 @@ export interface ListShipmentRow extends Pick<
   ShipmentRecord,
   'id' | 'status' | 'provider' | 'carrier' | 'trackingNumber' | 'createdAt'
 > {
+  /** T6 — for `request_pickup`. */
+  pickupStatus?: string | null;
+  /** T6 (FE) — last provider pull, shown in the row summary. */
+  lastTrackedAt?: Date | null;
   events?: ShipmentEventRecord[];
 }
 
@@ -173,6 +214,7 @@ export function toOrderListFacts(row: {
           shipmentState: {
             status: current.status,
             createdAt: current.createdAt,
+            pickupStatus: current.pickupStatus ?? null,
           },
         }
       : {}),
@@ -198,6 +240,8 @@ export interface OrderDetailFacts {
     expiresAt: Date;
     options: unknown;
     ownRoute: unknown;
+    /** T6 (L21) — declared value the quote priced insurance for. */
+    declaredValueCents?: number | null;
   } | null;
   adjustments: Array<{
     kind: 'CHARGE' | 'PACKAGE_OVERRIDE' | 'OPTION_CHANGE';
@@ -227,6 +271,8 @@ export interface OrderShippingView {
   creditCents: number | null;
   insuranceCostCents: number | null;
   insuranceChargedToCustomer: boolean | null;
+  /** T6 (L21) — declared value of the selected quote (null when none). */
+  declaredValueCents: number | null;
   computedChargeCents: number | null;
   chargeCents: number;
   adjustments: Array<{
@@ -315,6 +361,7 @@ export async function loadOrderDetailFacts(
               expiresAt: true,
               options: true,
               ownRoute: true,
+              declaredValueCents: true,
             },
           })
         : Promise.resolve(null),
@@ -461,6 +508,7 @@ export function orderShippingView(
       option?.creditCents ?? (isOwnRoute ? ownRoute.creditCents : null),
     insuranceCostCents: option?.insuranceCostCents ?? null,
     insuranceChargedToCustomer: facts.shippingInsuranceChargedToCustomer,
+    declaredValueCents: facts.quote.declaredValueCents ?? null,
     computedChargeCents: facts.shippingChargeComputedCents,
     chargeCents: facts.shippingChargeCents,
     adjustments: facts.adjustments.map((a) => ({

@@ -83,6 +83,7 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
       },
       pickup: null,
       refund: null,
+      cancellation: null,
       failure: null,
       reconciliation: null,
       lastEvent: {
@@ -102,9 +103,16 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
         },
       ],
       purchasedAt: '2026-12-02T17:00:00.000Z',
+      lastTrackedAt: null,
       createdAt: '2026-12-02T16:59:00.000Z',
       updatedAt: '2026-12-02T17:00:00.000Z',
     });
+  });
+
+  it('T6 (FE): lastTrackedAt = the last provider pull (poll / refresh), even without new events', () => {
+    expect(
+      toShipmentView(shipmentRecord({ lastTrackedAt: NOW }), []).lastTrackedAt,
+    ).toBe(NOW.toISOString());
   });
 
   it('no label / policy URLs before the purchase; failure and reconciliation shown', () => {
@@ -141,6 +149,44 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
     });
   });
 
+  it('T6: pickup (window + folio), cancellation and refund blocks', () => {
+    const view = toShipmentView(
+      shipmentRecord({
+        status: 'CANCELLED',
+        pickupStatus: 'REQUESTED',
+        pickupDate: new Date('2026-12-03T00:00:00.000Z'),
+        pickupRef: 'PICKUP-1',
+        pickupWindowFrom: '11:00',
+        pickupWindowTo: '16:00',
+        refundStatus: 'PENDING',
+        refundedCents: null,
+        cancelReason: 'El cliente canceló',
+        cancelledByUserId: 'u-mgr',
+        cancelRequestedAt: NOW,
+        cancelledAt: NOW,
+      }),
+      [],
+    );
+    expect(view).toMatchObject({
+      pickup: {
+        status: 'REQUESTED',
+        date: '2026-12-03',
+        windowFrom: '11:00',
+        windowTo: '16:00',
+        ref: 'PICKUP-1',
+      },
+      refund: { status: 'PENDING', refundedCents: null },
+      cancellation: {
+        reason: 'El cliente canceló',
+        userId: 'u-mgr',
+        requestedAt: NOW.toISOString(),
+        cancelledAt: NOW.toISOString(),
+      },
+      // A cancelled label cannot be reprinted.
+      labelUrl: null,
+    });
+  });
+
   it('lastEvent is the newest of the given events (newest first)', () => {
     const later = {
       ...EVENT,
@@ -169,7 +215,12 @@ describe('toShipmentSummary (§10.3 list row)', () => {
         description: 'Guía generada',
         occurredAt: '2026-12-02T17:00:00.000Z',
       },
+      lastTrackedAt: null,
     });
+    expect(
+      toShipmentSummary(shipmentRecord({ lastTrackedAt: NOW }), EVENT)
+        .lastTrackedAt,
+    ).toBe(NOW.toISOString());
   });
 });
 

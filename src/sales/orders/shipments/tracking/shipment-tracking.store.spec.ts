@@ -12,7 +12,7 @@ import { PrismaShipmentTrackingStore } from './shipment-tracking.store';
 
 const INDEX_PREDICATE =
   `"status" IN ('PURCHASED', 'PICKUP_REQUESTED', 'IN_TRANSIT', ` +
-  `'OUT_FOR_DELIVERY', 'EXCEPTION')`;
+  `'OUT_FOR_DELIVERY', 'EXCEPTION', 'CANCEL_REQUESTED')`;
 
 const oneLine = (sql: Prisma.Sql) => sql.sql.replace(/\s+/g, ' ');
 
