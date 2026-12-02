@@ -97,6 +97,7 @@ import { NotificationRetentionScheduler } from '../notifications/infrastructure/
 import { ConversationRetentionScheduler } from '../conversations/infrastructure/conversation-retention.scheduler';
 import { SaleHoldSweepScheduler } from '../sales/sale-hold-sweep.scheduler';
 import { BackorderSweepScheduler } from '../backorders/infrastructure/backorder-sweep.scheduler';
+import { ShipmentTrackingScheduler } from '../sales/orders/shipments/tracking/shipment-tracking.scheduler';
 import { NOTICE_EMAIL_FUNCTION_ID } from '../notifications/inngest/chatbot-request-email.functions';
 import { InngestService } from './inngest.service';
 import { MAILER, type IMailer } from '../notifications/email/mailer.port';
@@ -129,6 +130,8 @@ const HUMAN_INTERVENTION_INTERVAL_CLASSES = [
   // pay-in-store T2: the hold sweep.
   SaleHoldSweepScheduler,
   BackorderSweepScheduler,
+  // pos-orders-shipping T5: the shipment tracking poller.
+  ShipmentTrackingScheduler,
 ] as const;
 
 /**
