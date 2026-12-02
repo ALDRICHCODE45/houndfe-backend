@@ -52,6 +52,89 @@ describe('orderActions (contract §10.3)', () => {
   });
 });
 
+describe('orderActions — shipments (T4, §10.3)', () => {
+  const NOW = new Date('2026-12-02T18:00:00.000Z');
+  const carrier = {
+    status: 'CONFIRMED',
+    deliveryMethod: 'CARRIER' as const,
+    deliveryStatus: 'PENDING',
+    openDebtCents: 0,
+    shipment: null,
+    now: NOW,
+  };
+  const active = (status: string, createdAt = NOW) => ({
+    ...carrier,
+    shipment: { status: status as never, createdAt },
+  });
+
+  it('paid carrier order without an active shipment → buy_label (create:Shipment)', () => {
+    expect(orderActions(carrier, can('create:Shipment'))).toEqual([
+      'buy_label',
+    ]);
+    expect(orderActions(carrier, can('update:Sale'))).toEqual([]);
+  });
+
+  it('balance due → no buy_label (D2), collect_balance with update:Sale', () => {
+    expect(
+      orderActions(
+        { ...carrier, openDebtCents: 100 },
+        can('create:Shipment', 'update:Sale'),
+      ),
+    ).toEqual(['collect_balance']);
+  });
+
+  it('a cancelled / failed last shipment does not block buy_label', () => {
+    for (const status of ['CANCELLED', 'FAILED']) {
+      expect(orderActions(active(status), can('create:Shipment'))).toEqual([
+        'buy_label',
+      ]);
+    }
+  });
+
+  it('purchased label → reprint_label (read:Shipment), never buy_label', () => {
+    expect(
+      orderActions(
+        active('PURCHASED'),
+        can('create:Shipment', 'read:Shipment'),
+      ),
+    ).toEqual(['reprint_label']);
+    expect(orderActions(active('IN_TRANSIT'), can('read:Shipment'))).toEqual([
+      'reprint_label',
+    ]);
+  });
+
+  it('PURCHASE_UNKNOWN → reconcile (manage:Shipment) only', () => {
+    expect(
+      orderActions(
+        active('PURCHASE_UNKNOWN'),
+        can('create:Shipment', 'read:Shipment', 'manage:Shipment'),
+      ),
+    ).toEqual(['reconcile']);
+    expect(
+      orderActions(active('PURCHASE_UNKNOWN'), can('create:Shipment')),
+    ).toEqual([]);
+  });
+
+  it('PURCHASING: nothing while in flight; reconcile after the lease', () => {
+    const all = can('create:Shipment', 'read:Shipment', 'manage:Shipment');
+    expect(orderActions(active('PURCHASING'), all)).toEqual([]);
+    expect(
+      orderActions(
+        active('PURCHASING', new Date(NOW.getTime() - 11 * 60 * 1000)),
+        all,
+      ),
+    ).toEqual(['reconcile']);
+  });
+
+  it('no shipment actions on a non-carrier or canceled order', () => {
+    const all = can('create:Shipment', 'read:Shipment', 'manage:Shipment');
+    expect(
+      orderActions({ ...carrier, deliveryMethod: 'OWN_ROUTE' }, all),
+    ).toEqual([]);
+    expect(orderActions({ ...carrier, status: 'CANCELED' }, all)).toEqual([]);
+  });
+});
+
 describe('toOrderListFacts', () => {
   it('null for a counter sale; ISO date for pickupBy', () => {
     expect(

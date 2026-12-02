@@ -1,5 +1,6 @@
 /**
- * ShippingPosQuotesModule — pos-orders-shipping / T2 (S3, S3b, S10).
+ * ShippingPosQuotesModule — pos-orders-shipping / T2 (S3, S3b, S10), T4
+ * (S5: the same adapters buy labels, each enforcing the purchase guard).
  *
  * Provider-level adapters the POS quotes with (`SHIPPING_LABEL_PROVIDERS`:
  * Skydropx when its credentials exist, Envíos Perros when its token exists)
@@ -35,9 +36,11 @@ import {
   InsuranceCommoditiesService,
   type InsuranceCommoditiesOptions,
 } from './application/insurance-commodities.service';
+import type { PurchaseGuardOptions } from './domain/purchase-guard';
 import {
   SHIPPING_LABEL_PROVIDERS,
-  type ShippingLabelProvider,
+  SHIPPING_LABEL_PURCHASERS,
+  type ShippingLabelPurchaser,
 } from './domain/shipping-label-provider.port';
 import { EnviosPerrosLabelProvider } from './infrastructure/envios-perros-label-provider';
 import { SkydropxLabelProvider } from './infrastructure/skydropx-label-provider';
@@ -53,11 +56,29 @@ export interface PosQuoteOptions {
   allowProductionReads: string | null;
 }
 
+/** T4 (S10, contract §11.6) — the money guard every adapter enforces. */
+export function readPurchaseGuardOptions(
+  env: ConfigService,
+): PurchaseGuardOptions {
+  return {
+    nodeEnv: env.get<string>('NODE_ENV') ?? null,
+    allowProductionPurchases:
+      env.get<string>('SHIPPING_ALLOW_PRODUCTION_PURCHASES') ?? null,
+  };
+}
+
+/**
+ * Every configured provider adapter, built ONCE: the same instances serve
+ * the quote (`SHIPPING_LABEL_PROVIDERS`) and the purchase
+ * (`SHIPPING_LABEL_PURCHASERS`), so they share one HTTP client / token cache
+ * / rate limiter per provider. Each adapter carries the purchase guard.
+ */
 export function buildShippingLabelProviders(
   env: ConfigService,
   enviosPerros: EnviosPerrosClient | null,
-): ShippingLabelProvider[] {
-  const providers: ShippingLabelProvider[] = [];
+): ShippingLabelPurchaser[] {
+  const providers: ShippingLabelPurchaser[] = [];
+  const guard = readPurchaseGuardOptions(env);
   const quotes = readShippingQuotesConfig(env);
   const skydropx = readSkydropxConfig(env, quotes.carrierTimeoutMs);
   if (skydropx) {
@@ -76,12 +97,21 @@ export function buildShippingLabelProviders(
           deadlineMs: skydropx.deadlineMs,
         },
         skydropx.baseUrl,
+        undefined,
+        {
+          guard,
+          pollIntervalMs: skydropx.pollIntervalMs,
+          deadlineMs: skydropx.deadlineMs,
+          fileTimeoutMs: skydropx.requestTimeoutMs,
+        },
       ),
     );
   }
   const ep = readEnviosPerrosConfig(env);
   if (ep && enviosPerros) {
-    providers.push(new EnviosPerrosLabelProvider(enviosPerros, ep.baseUrl));
+    providers.push(
+      new EnviosPerrosLabelProvider(enviosPerros, ep.baseUrl, guard),
+    );
   }
   return providers;
 }
@@ -101,9 +131,14 @@ export function buildShippingLabelProviders(
       }),
     },
     {
-      provide: SHIPPING_LABEL_PROVIDERS,
+      provide: SHIPPING_LABEL_PURCHASERS,
       inject: [ConfigService, ENVIOS_PERROS_CLIENT],
       useFactory: buildShippingLabelProviders,
+    },
+    {
+      provide: SHIPPING_LABEL_PROVIDERS,
+      inject: [SHIPPING_LABEL_PURCHASERS],
+      useFactory: (purchasers: ShippingLabelPurchaser[]) => purchasers,
     },
     {
       provide: INSURANCE_COMMODITIES_SOURCE,
@@ -122,6 +157,10 @@ export function buildShippingLabelProviders(
     },
     InsuranceCommoditiesService,
   ],
-  exports: [SHIPPING_LABEL_PROVIDERS, POS_QUOTE_OPTIONS],
+  exports: [
+    SHIPPING_LABEL_PROVIDERS,
+    SHIPPING_LABEL_PURCHASERS,
+    POS_QUOTE_OPTIONS,
+  ],
 })
 export class ShippingPosQuotesModule {}

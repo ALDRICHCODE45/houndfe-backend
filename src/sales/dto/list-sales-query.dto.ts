@@ -60,13 +60,19 @@ export enum ListSalesDeliveryMethod {
 }
 
 /**
- * pos-orders-shipping / T3 (§10.3) — slice 3 accepts only `NONE` (a CARRIER
- * order without an active shipment; no shipment exists before slice 4). The
- * other contract values (`PURCHASING`, `PURCHASE_UNKNOWN`, `ACTIVE`,
- * `DELIVERED`, `CANCELLED`) arrive with T4.
+ * pos-orders-shipping / T3–T4 (§10.3) — CARRIER orders by shipment state:
+ * `NONE` no active shipment (none, or only cancelled / failed ones);
+ * `PURCHASING`, `PURCHASE_UNKNOWN`; `ACTIVE` (PURCHASED … OUT_FOR_DELIVERY,
+ * EXCEPTION, RETURNED, CANCEL_REQUESTED); `DELIVERED`; `CANCELLED` (a
+ * cancelled shipment and none active). Several values are OR-ed.
  */
 export enum ListSalesShipmentStatus {
   NONE = 'NONE',
+  PURCHASING = 'PURCHASING',
+  PURCHASE_UNKNOWN = 'PURCHASE_UNKNOWN',
+  ACTIVE = 'ACTIVE',
+  DELIVERED = 'DELIVERED',
+  CANCELLED = 'CANCELLED',
 }
 
 /**
@@ -147,7 +153,7 @@ export class ListSalesQueryDto {
   @CsvEnum(ListSalesDeliveryMethod, { max: 10, field: 'deliveryMethod' })
   deliveryMethod?: MultiValue<ListSalesDeliveryMethod>;
 
-  /** pos-orders-shipping / T3 (§10.3) — only `NONE` until slice 4. */
+  /** pos-orders-shipping / T3–T4 (§10.3) — repeatable / CSV, OR-ed. */
   @IsOptional()
   @CsvEnum(ListSalesShipmentStatus, { max: 10, field: 'shipmentStatus' })
   shipmentStatus?: MultiValue<ListSalesShipmentStatus>;

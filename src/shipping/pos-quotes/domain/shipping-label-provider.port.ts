@@ -4,8 +4,10 @@
  *
  * Slice 2 implements only `quoteAll`: EVERY priced rate of the provider for
  * one package (owner D1: the POS shows them all; the bot keeps its own
- * cheapest-only `ShippingCarrier` port, untouched). Purchase, tracking,
- * cancel and pickup join this port in T4–T6.
+ * cheapest-only `ShippingCarrier` port, untouched). T4 adds the purchase
+ * surface as `ShippingLabelPurchaser` (purchase, findPurchase, downloadLabel,
+ * downloadPolicy, guarded by the production-money guard); tracking, cancel
+ * and pickup join in T5–T6.
  *
  * `quoteAll` must stop every HTTP call and poll as soon as `signal` aborts
  * (S3b: a cancelled POS request must not keep consuming the Skydropx rate
@@ -16,6 +18,8 @@ import type {
   CarrierOriginAddress,
   CarrierParcel,
 } from '../../quotes/domain/shipping-carrier.port';
+
+export type { CarrierParcel };
 import type { ShippingProviderCode } from '../../providers/domain/shipping-provider';
 
 export interface ProviderQuoteRequest {
@@ -136,6 +140,192 @@ export interface ShippingLabelProvider {
 
 /** Every CONFIGURED provider; a missing one is PROVIDER_NOT_CONNECTED. */
 export const SHIPPING_LABEL_PROVIDERS = Symbol('SHIPPING_LABEL_PROVIDERS');
+
+// ── T4 (S5, S10; contract §4.2–§4.4, §6, §11.6) — label purchase ─────────
+
+/** Label paper (owner D8 / Q9): thermal 4x6 in or letter («carta»). */
+export type LabelFormat = 'thermal_4x6' | 'letter';
+
+export const LABEL_FORMATS: readonly LabelFormat[] = ['thermal_4x6', 'letter'];
+
+/**
+ * Which formats a provider can produce: `purchase` lists the formats the
+ * label can be bought in; `reprint` says whether a bought label can be
+ * downloaded again in ANOTHER format (`any`) or only in the format it was
+ * bought in (`purchased_only`).
+ */
+export interface LabelFormatSupport {
+  purchase: readonly LabelFormat[];
+  reprint: 'any' | 'purchased_only';
+}
+
+/** One party of the label (sender = the sucursal, recipient = customer). */
+export interface PurchaseParty {
+  company: string;
+  name: string;
+  phone: string;
+  email: string;
+  street: string;
+  exteriorNumber: string;
+  interiorNumber: string | null;
+  /** Colonia (Envíos Perros: the Sepomex text matched at quote time). */
+  neighborhood: string;
+  municipality: string;
+  state: string;
+  postalCode: string;
+  references: string | null;
+  rfc: string | null;
+}
+
+export type CartaPorteField = 'satProductCode' | 'satUnitCode' | 'packageType';
+
+export interface CartaPorte {
+  satProductCode: string | null;
+  satUnitCode: string | null;
+  /** Skydropx packaging catalog code (e.g. "4G"). */
+  packageType: string | null;
+}
+
+export interface PurchaseInsurance {
+  declaredValueCents: number;
+  commodityId: number;
+  commodityDescription: string;
+  beneficiary: 'sender' | 'recipient';
+  condition: 'new' | 'used';
+  nationality: string | null;
+}
+
+export interface PurchaseRequest {
+  tenantId: string;
+  /** Our shipment id (never sent where the provider has no reference). */
+  reference: string;
+  /** The rate to buy, from the re-quote made just before (§4.2). */
+  rateRef: ProviderRateRef;
+  carrier: string;
+  service: string;
+  origin: PurchaseParty;
+  destination: PurchaseParty;
+  parcel: CarrierParcel;
+  /** Short content description printed on the label. */
+  contentDescription: string;
+  labelFormat: LabelFormat;
+  cartaPorte: CartaPorte;
+  insurance: PurchaseInsurance | null;
+}
+
+/** A label the provider confirmed as bought. */
+export interface PurchasedLabel {
+  /** Skydropx shipment id; Envíos Perros uses the tracking number. */
+  providerShipmentId: string;
+  trackingNumber: string;
+  trackingUrl: string | null;
+  /** Real shipping cost the provider charged, insurance excluded. */
+  costCents: number | null;
+  insuranceCostCents: number | null;
+  policyNumber: string | null;
+}
+
+export type PurchaseRejectionCode =
+  | 'PROVIDER_INSUFFICIENT_BALANCE'
+  | 'PROVIDER_VALIDATION'
+  | 'INSURANCE_RFC_REQUIRED'
+  | 'PROVIDER_AUTH_FAILED'
+  | 'PROVIDER_ERROR';
+
+/**
+ * The provider definitely did NOT buy the label (documented 4xx). The
+ * shipment becomes FAILED and the order may buy again. `fields` / `message`
+ * are the provider's own validation texts (Spanish from Envíos Perros).
+ */
+export class ProviderPurchaseRejectedError extends Error {
+  override name = 'ProviderPurchaseRejectedError';
+
+  constructor(
+    readonly code: PurchaseRejectionCode,
+    message: string,
+    readonly details: {
+      fields?: Record<string, string[]>;
+      message?: string | null;
+      beneficiary?: 'sender' | 'recipient';
+    } = {},
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * The outcome is uncertain (timeout, network error, 5xx, an unreadable 2xx
+ * answer, or a label still not confirmed when the poll bound ran out): the
+ * label MAY have been bought. Never retried automatically (§4.3).
+ * `providerShipmentId` is set when the provider already gave an id.
+ */
+export class ProviderPurchaseUnknownError extends Error {
+  override name = 'ProviderPurchaseUnknownError';
+
+  constructor(
+    message: string,
+    readonly providerShipmentId: string | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/** The provider cannot produce this format for this label. */
+export class LabelFormatNotSupportedError extends Error {
+  override name = 'LabelFormatNotSupportedError';
+
+  constructor(readonly supported: readonly LabelFormat[]) {
+    super('Label format not supported');
+  }
+}
+
+/** The provider has no document (yet) for this label / policy. */
+export class ProviderDocumentNotAvailableError extends Error {
+  override name = 'ProviderDocumentNotAvailableError';
+}
+
+export interface ShipmentLookup {
+  providerShipmentId: string | null;
+  trackingNumber: string | null;
+  /** Format the label was bought in (reprint rules). */
+  labelFormat: LabelFormat;
+}
+
+/** `findPurchase` answer for reconcile (§4.3 step 5). */
+export type PurchaseLookupResult =
+  | { kind: 'purchased'; label: PurchasedLabel }
+  | { kind: 'not_purchased' }
+  /** The provider cannot tell (no listing / no id): manual reconcile. */
+  | { kind: 'unknown' };
+
+/**
+ * A provider the POS can BUY labels from. Every money-spending method checks
+ * the purchase guard first and makes zero HTTP calls when it refuses.
+ */
+export interface ShippingLabelPurchaser extends ShippingLabelProvider {
+  readonly labelFormats: LabelFormatSupport;
+  /** Carta Porte fields the provider refuses to buy without. */
+  readonly requiredCartaPorte: readonly CartaPorteField[];
+  readonly supportsInsurance: boolean;
+  /** Can pickup data ride on the label call itself? */
+  readonly supportsPickupAtPurchase: boolean;
+  /** @throws ProductionPurchaseBlockedError (no HTTP call). */
+  assertPurchaseAllowed(): void;
+  /**
+   * Buys the label. @throws ProductionPurchaseBlockedError before any call,
+   * ProviderPurchaseRejectedError (definite), ProviderPurchaseUnknownError.
+   */
+  purchase(request: PurchaseRequest): Promise<PurchasedLabel>;
+  /** Reconcile lookup; never buys. */
+  findPurchase(lookup: ShipmentLookup): Promise<PurchaseLookupResult>;
+  /** PDF bytes. @throws LabelFormatNotSupportedError, ProviderDocumentNotAvailableError. */
+  downloadLabel(lookup: ShipmentLookup, format: LabelFormat): Promise<Buffer>;
+  /** Insurance policy PDF; null when the provider has no policy download. */
+  downloadPolicy: ((lookup: ShipmentLookup) => Promise<Buffer>) | null;
+}
+
+/** Same instances as SHIPPING_LABEL_PROVIDERS, with the purchase surface. */
+export const SHIPPING_LABEL_PURCHASERS = Symbol('SHIPPING_LABEL_PURCHASERS');
 
 /** Every provider the POS knows, in display order. */
 export const POS_SHIPPING_PROVIDERS: readonly ShippingProviderCode[] = [

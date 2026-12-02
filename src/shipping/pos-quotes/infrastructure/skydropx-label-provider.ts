@@ -1,6 +1,7 @@
 /**
  * pos-orders-shipping / T2 (S3, S3b, contract §2.2, §6) — Skydropx behind
- * the POS `ShippingLabelProvider` port (quote only for now).
+ * the POS `ShippingLabelProvider` port; T4 adds the label purchase surface
+ * (`ShippingLabelPurchaser`, see below).
  *
  * Reuses the bot adapter's quotation flow as is (`POST /api/v1/quotations`,
  * poll `GET /api/v1/quotations/:id` until complete, the same rate mapping and
@@ -15,17 +16,37 @@
  * rate (Skydropx `POST /api/v1/pickups`), with no documented windows; a rate
  * without id cannot be bought later and is dropped.
  */
-import type {
-  ProviderQuoteRequest,
-  ProviderRate,
-  ShippingLabelProvider,
-} from '../domain/shipping-label-provider.port';
 import {
+  LabelFormatNotSupportedError,
+  ProviderDocumentNotAvailableError,
+  ProviderPurchaseRejectedError,
+  ProviderPurchaseUnknownError,
+  type CartaPorteField,
+  type LabelFormat,
+  type LabelFormatSupport,
+  type ProviderQuoteRequest,
+  type ProviderRate,
+  type PurchasedLabel,
+  type PurchaseLookupResult,
+  type PurchaseParty,
+  type PurchaseRequest,
+  type ShipmentLookup,
+  type ShippingLabelPurchaser,
+} from '../domain/shipping-label-provider.port';
+import { PROVIDER_LABEL_FORMATS } from '../../providers/domain/shipping-provider';
+import {
+  assertPurchaseAllowed,
+  type PurchaseGuardOptions,
+} from '../domain/purchase-guard';
+import {
+  SkydropxError,
+  type FetchLike,
   type SkydropxClock,
   type SkydropxRequester,
   type SkydropxResponse,
   systemClock,
 } from '../../quotes/infrastructure/skydropx/skydropx-http.client';
+import { parseMxnToCents } from '../../quotes/infrastructure/skydropx/skydropx-rates';
 import {
   SkydropxShippingCarrier,
   type SkydropxQuoteSettings,
@@ -62,15 +83,397 @@ class QuotationIdRecorder implements SkydropxRequester {
   }
 }
 
-export class SkydropxLabelProvider implements ShippingLabelProvider {
+// ── T4 — label purchase (OpenAPI sb-pro.skydropx.com/es-MX/api-docs.json,
+// read 2026-12-02) ──────────────────────────────────────────────────────────
+//
+// Documented: `POST /api/v1/shipments` {shipment: {rate_id, unique_shipment,
+// printing_format: standard|thermal, address_from, address_to, packages:
+// [{package_number, package_protected, consignment_note, package_type}]}} →
+// 202 JSON:API `data` (id, workflow_status, total, master_tracking_number)
+// + `included` packages (tracking_number, label_url, tracking_url_provider);
+// 422 `{errors: "No tienes los créditos suficientes…"}` or `{errors: {field:
+// [..]}}`. `unique_shipment: true` replays the original answer for the same
+// rate_id (96 h) and answers 409 while a previous request is in process.
+// `printing_format` is chosen PER SHIPMENT at creation (the account setting
+// `PATCH /api/v1/settings/printing_formats` is only the default); the label is
+// one `label_url`, so a bought label cannot be re-downloaded in the other
+// format (`reprint: 'purchased_only'`). `GET /api/v1/shipments` lists only
+// by `ids` (no reference filter): reconcile works only with a known
+// provider shipment id.
+//
+// ASSUMPTIONS (never called live; to confirm in sandbox):
+//   K1 The label may be produced asynchronously: while the answer has no
+//      tracking number the adapter polls `GET /api/v1/shipments/{id}` within
+//      the purchase bound; a still-pending shipment at the bound is UNKNOWN
+//      (the id is kept for reconcile).
+//   K2 `workflow_status` in {failed, error, cancelled} or an `error_detail`
+//      without a tracking number = nothing bought (definite).
+//   K3 `label_url` is downloadable without the API token (the token is never
+//      sent to that host).
+//   K4 POST path without trailing slash (as `/api/v1/quotations`).
+//   K5 street1 = street + exterior number (+ "Int. x"), ≤ 45 chars; the
+//      origin `reference` (required) falls back to «Sin referencias».
+//   K6 Postal code / state / municipality / colonia are inherited from the
+//      quotation (docs: «solo se heredarán de la cotización country_code,
+//      postal_code y area_level1/2/3»), so they are not resent.
+
+const SHIPMENTS_PATH = '/api/v1/shipments';
+const NO_REFERENCES = 'Sin referencias';
+const FAILED_WORKFLOWS = new Set(['failed', 'error', 'cancelled', 'canceled']);
+
+export interface SkydropxPurchaseOptions {
+  guard: PurchaseGuardOptions;
+  /** Wait between shipment polls while the label is pending. */
+  pollIntervalMs: number;
+  /** Bound of the whole purchase (create + polls). */
+  deadlineMs: number;
+  /** Fetch for `label_url` (no credentials). */
+  fetchFile?: FetchLike;
+  fileTimeoutMs: number;
+}
+
+/** Without explicit options only the sandbox host may buy (fail closed). */
+const FAIL_CLOSED: SkydropxPurchaseOptions = {
+  guard: { nodeEnv: null, allowProductionPurchases: null },
+  pollIntervalMs: 2000,
+  deadlineMs: 30_000,
+  fileTimeoutMs: 15_000,
+};
+
+const PRINTING_FORMAT: Record<LabelFormat, 'thermal' | 'standard'> = {
+  thermal_4x6: 'thermal',
+  letter: 'standard',
+};
+
+const cut = (value: string, max: number): string => value.slice(0, max);
+
+function street1(party: PurchaseParty): string {
+  const parts = [party.street.trim(), party.exteriorNumber.trim()];
+  if (party.interiorNumber?.trim())
+    parts.push(`Int. ${party.interiorNumber.trim()}`);
+  return cut(parts.filter(Boolean).join(' '), 45);
+}
+
+function toAddress(party: PurchaseParty, referenceMax: number) {
+  return {
+    street1: street1(party),
+    name: cut(party.name, 30),
+    company: cut(party.company, 60),
+    phone: party.phone,
+    email: party.email,
+    reference: cut(party.references?.trim() || NO_REFERENCES, referenceMax),
+    ...(party.rfc ? { tax_id_number: party.rfc } : {}),
+  };
+}
+
+export function toSkydropxShipmentRequest(request: PurchaseRequest) {
+  return {
+    shipment: {
+      rate_id: String(request.rateRef.rateId ?? ''),
+      // Provider-side replay protection for the same rate_id (96 h).
+      unique_shipment: true,
+      printing_format: PRINTING_FORMAT[request.labelFormat],
+      address_from: toAddress(request.origin, 30),
+      address_to: toAddress(request.destination, 40),
+      packages: [
+        {
+          package_number: '1',
+          // v1: Skydropx protection is a post-purchase call (L13).
+          package_protected: false,
+          consignment_note: request.cartaPorte.satProductCode,
+          package_type: request.cartaPorte.packageType,
+        },
+      ],
+    },
+  };
+}
+
+type Json = Record<string, unknown>;
+const obj = (value: unknown): Json | null =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Json)
+    : null;
+const text = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== ''
+    ? value.trim()
+    : typeof value === 'number' && Number.isFinite(value)
+      ? String(value)
+      : null;
+
+interface ShipmentState {
+  id: string;
+  workflow: string | null;
+  failed: boolean;
+  errorMessage: string | null;
+  label: PurchasedLabel | null;
+  labelUrl: string | null;
+}
+
+/** JSON:API shipment answer → what the adapter needs; null when unreadable. */
+export function readSkydropxShipment(body: unknown): ShipmentState | null {
+  const data = obj(obj(body)?.data);
+  const id = text(data?.id);
+  if (!data || !id) return null;
+  const attributes = obj(data.attributes) ?? {};
+  const included = Array.isArray(obj(body)?.included)
+    ? (obj(body)!.included as unknown[])
+    : [];
+  const pkg = included
+    .map((item) => obj(obj(item)?.attributes))
+    .find(
+      (attrs) =>
+        attrs !== null && ('tracking_number' in attrs || 'label_url' in attrs),
+    );
+  const tracking =
+    text(attributes.master_tracking_number) ?? text(pkg?.tracking_number);
+  const workflow = text(attributes.workflow_status)?.toLowerCase() ?? null;
+  const errorDetail = obj(attributes.error_detail);
+  const errorMessage =
+    text(errorDetail?.error_message) ?? text(errorDetail?.error_message_detail);
+  const failed =
+    !tracking &&
+    ((workflow !== null && FAILED_WORKFLOWS.has(workflow)) ||
+      (errorDetail !== null && text(errorDetail.error_code) !== null));
+  return {
+    id,
+    workflow,
+    failed,
+    errorMessage,
+    labelUrl: text(pkg?.label_url),
+    label: tracking
+      ? {
+          providerShipmentId: id,
+          trackingNumber: tracking,
+          trackingUrl: text(pkg?.tracking_url_provider),
+          costCents: parseMxnToCents(attributes.total),
+          insuranceCostCents: null,
+          policyNumber: null,
+        }
+      : null,
+  };
+}
+
+function fieldsOf(errors: unknown): Record<string, string[]> {
+  const map = obj(errors);
+  if (!map) return {};
+  const fields: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(map)) {
+    if (Array.isArray(value)) {
+      fields[key] = value.filter((v): v is string => typeof v === 'string');
+    }
+  }
+  return fields;
+}
+
+function rejection422(body: unknown): ProviderPurchaseRejectedError {
+  const errors = obj(body)?.errors;
+  if (typeof errors === 'string') {
+    if (
+      /cr[eé]ditos suficientes|fondos insuficientes|saldo insuficiente/i.test(
+        errors,
+      )
+    ) {
+      return new ProviderPurchaseRejectedError(
+        'PROVIDER_INSUFFICIENT_BALANCE',
+        'Skydropx credits are insufficient',
+        { message: errors },
+      );
+    }
+    return new ProviderPurchaseRejectedError(
+      'PROVIDER_VALIDATION',
+      'Skydropx refused the shipment',
+      { fields: {}, message: errors },
+    );
+  }
+  const fields = fieldsOf(errors);
+  const first = Object.values(fields).flat()[0] ?? null;
+  return new ProviderPurchaseRejectedError(
+    'PROVIDER_VALIDATION',
+    'Skydropx refused the shipment data',
+    { fields, message: first },
+  );
+}
+
+export class SkydropxLabelProvider implements ShippingLabelPurchaser {
   readonly provider = 'SKYDROPX' as const;
+  readonly labelFormats: LabelFormatSupport = PROVIDER_LABEL_FORMATS.SKYDROPX;
+  /** `consignment_note` + `package_type` (OpenAPI 422 «No puede estar en blanco»). */
+  readonly requiredCartaPorte: readonly CartaPorteField[] = [
+    'satProductCode',
+    'packageType',
+  ];
+  readonly supportsInsurance = false;
+  readonly supportsPickupAtPurchase = false;
+  readonly downloadPolicy = null;
+  private readonly purchaseOptions: SkydropxPurchaseOptions;
 
   constructor(
     private readonly http: SkydropxRequester,
     private readonly settings: SkydropxQuoteSettings,
     readonly baseUrl: string,
     private readonly clock: SkydropxClock = systemClock,
-  ) {}
+    purchaseOptions?: SkydropxPurchaseOptions,
+  ) {
+    this.purchaseOptions = purchaseOptions ?? FAIL_CLOSED;
+  }
+
+  assertPurchaseAllowed(): void {
+    assertPurchaseAllowed(
+      this.provider,
+      this.baseUrl,
+      this.purchaseOptions.guard,
+    );
+  }
+
+  async purchase(request: PurchaseRequest): Promise<PurchasedLabel> {
+    // S10: before ANY HTTP call, the OAuth token call included.
+    this.assertPurchaseAllowed();
+    const startedAt = this.clock.now();
+    const deadlineAt = startedAt + this.purchaseOptions.deadlineMs;
+    let response: SkydropxResponse;
+    try {
+      response = await this.http.request(
+        'POST',
+        SHIPMENTS_PATH,
+        toSkydropxShipmentRequest(request),
+        undefined,
+        this.purchaseOptions.deadlineMs,
+        [409, 422],
+      );
+    } catch (error) {
+      throw this.failure(error);
+    }
+    if (response.status === 422) throw rejection422(response.body);
+    if (response.status === 409) {
+      throw new ProviderPurchaseUnknownError(
+        'Skydropx: a previous request for this rate is still in process',
+      );
+    }
+    const first = readSkydropxShipment(response.body);
+    if (!first) {
+      throw new ProviderPurchaseUnknownError(
+        'Skydropx answered success without a shipment id',
+      );
+    }
+    let state: ShipmentState = first;
+    // K1 — poll until the tracking number exists, within the bound.
+    while (!state.label && !state.failed) {
+      if (
+        this.clock.now() + this.purchaseOptions.pollIntervalMs >=
+        deadlineAt
+      ) {
+        throw new ProviderPurchaseUnknownError(
+          'Skydropx label still pending at the purchase bound',
+          state.id,
+        );
+      }
+      await this.clock.sleep(this.purchaseOptions.pollIntervalMs);
+      const next = await this.readShipment(state.id, deadlineAt).catch(
+        () => null,
+      );
+      if (next) state = next;
+    }
+    if (state.failed || !state.label) {
+      throw new ProviderPurchaseRejectedError(
+        'PROVIDER_VALIDATION',
+        'Skydropx could not create the shipment',
+        { fields: {}, message: state.errorMessage },
+      );
+    }
+    return state.label;
+  }
+
+  async findPurchase(lookup: ShipmentLookup): Promise<PurchaseLookupResult> {
+    if (!lookup.providerShipmentId) return { kind: 'unknown' };
+    const state = await this.readShipment(
+      lookup.providerShipmentId,
+      this.clock.now() + this.purchaseOptions.deadlineMs,
+    ).catch(() => null);
+    if (!state) return { kind: 'unknown' };
+    if (state.label) return { kind: 'purchased', label: state.label };
+    if (state.failed) return { kind: 'not_purchased' };
+    return { kind: 'unknown' };
+  }
+
+  async downloadLabel(
+    lookup: ShipmentLookup,
+    format: LabelFormat,
+  ): Promise<Buffer> {
+    if (format !== lookup.labelFormat) {
+      throw new LabelFormatNotSupportedError([lookup.labelFormat]);
+    }
+    if (!lookup.providerShipmentId) {
+      throw new ProviderDocumentNotAvailableError('No Skydropx shipment id');
+    }
+    const state = await this.readShipment(
+      lookup.providerShipmentId,
+      this.clock.now() + this.purchaseOptions.fileTimeoutMs,
+    );
+    if (!state?.labelUrl) {
+      throw new ProviderDocumentNotAvailableError('Label not ready');
+    }
+    const fetchFile =
+      this.purchaseOptions.fetchFile ??
+      ((url, init) => globalThis.fetch(url, init));
+    // K3 — plain GET, never the API token.
+    const response = await fetchFile(state.labelUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/pdf' },
+      signal: AbortSignal.timeout(this.purchaseOptions.fileTimeoutMs),
+    });
+    if (response.status === 404) {
+      throw new ProviderDocumentNotAvailableError('Label file not found');
+    }
+    if (!response.ok) {
+      throw new SkydropxError(
+        `Skydropx label file answered ${response.status}`,
+        response.status,
+      );
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.subarray(0, 4).toString('latin1') !== '%PDF') {
+      throw new SkydropxError(
+        'Skydropx label file is not a PDF',
+        response.status,
+      );
+    }
+    return bytes;
+  }
+
+  private async readShipment(
+    id: string,
+    deadlineAt: number,
+  ): Promise<ShipmentState | null> {
+    const remaining = Math.max(1, deadlineAt - this.clock.now());
+    const response = await this.http.request(
+      'GET',
+      `${SHIPMENTS_PATH}/${encodeURIComponent(id)}`,
+      undefined,
+      undefined,
+      remaining,
+    );
+    return readSkydropxShipment(response.body);
+  }
+
+  private failure(error: unknown): Error {
+    if (error instanceof SkydropxError && error.status !== null) {
+      const status = error.status;
+      if (status === 401 || status === 403) {
+        return new ProviderPurchaseRejectedError(
+          'PROVIDER_AUTH_FAILED',
+          'Skydropx refused the credentials',
+        );
+      }
+      if (status >= 400 && status < 500) {
+        return new ProviderPurchaseRejectedError(
+          'PROVIDER_ERROR',
+          `Skydropx refused the shipment (${status})`,
+        );
+      }
+    }
+    // 5xx, deadline, network, unreadable success: may have been bought.
+    return new ProviderPurchaseUnknownError('Skydropx shipment call failed');
+  }
 
   async quoteAll(
     request: ProviderQuoteRequest,

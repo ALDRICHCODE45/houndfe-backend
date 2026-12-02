@@ -1,0 +1,525 @@
+/**
+ * pos-orders-shipping / T4 (S5, S10) — Skydropx label purchase against the
+ * real HTTP client (token cache, limiter) with a MOCKED fetch: never the
+ * real API. Shapes from the official OpenAPI (sb-pro.skydropx.com/es-MX/
+ * api-docs.json, read 2026-12-02): `POST /api/v1/shipments` (202, JSON:API
+ * `data` + `included` packages with tracking_number / label_url),
+ * `GET /api/v1/shipments/{id}`, `shipment.printing_format` per shipment,
+ * `unique_shipment` replay protection.
+ */
+import {
+  SkydropxHttpClient,
+  SkydropxRateLimiter,
+} from '../../quotes/infrastructure/skydropx/skydropx-http.client';
+import { ProductionPurchaseBlockedError } from '../domain/purchase-guard';
+import {
+  LabelFormatNotSupportedError,
+  ProviderDocumentNotAvailableError,
+  ProviderPurchaseRejectedError,
+  ProviderPurchaseUnknownError,
+  type PurchaseRequest,
+} from '../domain/shipping-label-provider.port';
+import {
+  SkydropxLabelProvider,
+  toSkydropxShipmentRequest,
+} from './skydropx-label-provider';
+
+const SANDBOX = 'https://sb-pro.skydropx.com';
+const PRODUCTION = 'https://api-pro.skydropx.com';
+const DEV_GUARD = { nodeEnv: 'development', allowProductionPurchases: null };
+const PDF = Buffer.from('%PDF-1.7 skydropx label');
+
+const REQUEST: PurchaseRequest = {
+  tenantId: 't1',
+  reference: 'shp-1',
+  rateRef: { rateId: 'rate-new', quotationId: 'q2' },
+  carrier: 'FedEx',
+  service: 'Express',
+  origin: {
+    company: 'Croquetas del Centro',
+    name: 'Ana Tienda',
+    phone: '5512345678',
+    email: 'tienda@example.com',
+    street: 'Av. Juárez',
+    exteriorNumber: '123',
+    interiorNumber: null,
+    neighborhood: 'Centro',
+    municipality: 'Cuauhtémoc',
+    state: 'Ciudad de México',
+    postalCode: '06000',
+    references: null,
+    rfc: 'GODE561231GR8',
+  },
+  destination: {
+    company: 'Particular',
+    name: 'Juan Cliente',
+    phone: '3312345678',
+    email: 'juan@example.com',
+    street: 'Calle 12',
+    exteriorNumber: '456',
+    interiorNumber: 'C',
+    neighborhood: 'Providencia 1a Secc',
+    municipality: 'Guadalajara',
+    state: 'Jalisco',
+    postalCode: '44630',
+    references: 'Portón negro',
+    rfc: null,
+  },
+  parcel: { weightG: 2500, lengthCm: 30, widthCm: 20, heightCm: 15 },
+  contentDescription: 'Alimento para mascotas',
+  labelFormat: 'thermal_4x6',
+  cartaPorte: {
+    satProductCode: '10121800',
+    satUnitCode: 'H87',
+    packageType: '4G',
+  },
+  insurance: null,
+};
+
+function shipmentBody(
+  attributes: Record<string, unknown> = {},
+  pkg: Record<string, unknown> | null = {
+    tracking_number: '7712345678',
+    label_url: 'https://labels.example.test/l.pdf',
+    tracking_url_provider: 'https://fedex.example.test/track/7712345678',
+  },
+) {
+  return {
+    data: {
+      id: 'shp-sky-1',
+      type: 'shipment',
+      attributes: {
+        id: 'shp-sky-1',
+        carrier_name: 'fedex',
+        workflow_status: 'success',
+        payment_status: 'paid',
+        total: '158.40',
+        master_tracking_number: '7712345678',
+        ...attributes,
+      },
+    },
+    included: pkg
+      ? [{ id: 'pkg-1', type: 'package', attributes: { id: 'pkg-1', ...pkg } }]
+      : [],
+  };
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+type Route = (url: string, init: RequestInit) => Response | Promise<Response>;
+
+function setup(
+  options: {
+    baseUrl?: string;
+    guard?:
+      | typeof DEV_GUARD
+      | { nodeEnv: string; allowProductionPurchases: string | null };
+    create?: Route;
+    get?: Route;
+    file?: Route;
+    deadlineMs?: number;
+  } = {},
+) {
+  const baseUrl = options.baseUrl ?? SANDBOX;
+  const fetch = jest.fn((url: string, init: RequestInit) => {
+    if (url.endsWith('/api/v1/oauth/token')) {
+      return Promise.resolve(
+        json(200, { access_token: 'tok', expires_in: 7200 }),
+      );
+    }
+    if (url.endsWith('/api/v1/shipments') && init.method === 'POST') {
+      return Promise.resolve(
+        (options.create ?? (() => json(202, shipmentBody())))(url, init),
+      );
+    }
+    if (url.includes('/api/v1/shipments/') && init.method === 'GET') {
+      return Promise.resolve(
+        (options.get ?? (() => json(200, shipmentBody())))(url, init),
+      );
+    }
+    throw new Error(`unexpected ${init.method} ${url}`);
+  });
+  const fileFetch = jest.fn((url: string, init: RequestInit) =>
+    Promise.resolve(
+      (options.file ?? (() => new Response(PDF, { status: 200 })))(url, init),
+    ),
+  );
+  const http = new SkydropxHttpClient({
+    baseUrl,
+    clientId: 'id',
+    clientSecret: 'secret',
+    requestTimeoutMs: 1000,
+    fetch,
+    limiter: new SkydropxRateLimiter(0),
+  });
+  const provider = new SkydropxLabelProvider(
+    http,
+    { pollIntervalMs: 500, deadlineMs: 5000 },
+    baseUrl,
+    undefined,
+    {
+      guard: options.guard ?? DEV_GUARD,
+      pollIntervalMs: 1,
+      deadlineMs: options.deadlineMs ?? 200,
+      fetchFile: fileFetch,
+      fileTimeoutMs: 1000,
+    },
+  );
+  return { fetch, fileFetch, provider };
+}
+
+describe('SkydropxLabelProvider — purchase guard (S10)', () => {
+  it('refuses a production base URL from dev with ZERO HTTP calls (token included)', async () => {
+    const { fetch, provider } = setup({ baseUrl: PRODUCTION });
+    expect(() => provider.assertPurchaseAllowed()).toThrow(
+      ProductionPurchaseBlockedError,
+    );
+    await expect(provider.purchase(REQUEST)).rejects.toBeInstanceOf(
+      ProductionPurchaseBlockedError,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('fails closed without purchase options', async () => {
+    const fetch = jest.fn();
+    const http = new SkydropxHttpClient({
+      baseUrl: PRODUCTION,
+      clientId: 'id',
+      clientSecret: 's',
+      requestTimeoutMs: 1000,
+      fetch,
+    });
+    const provider = new SkydropxLabelProvider(
+      http,
+      { pollIntervalMs: 500, deadlineMs: 5000 },
+      PRODUCTION,
+    );
+    await expect(provider.purchase(REQUEST)).rejects.toBeInstanceOf(
+      ProductionPurchaseBlockedError,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('allows production when NODE_ENV=production', async () => {
+    const { provider } = setup({
+      baseUrl: PRODUCTION,
+      guard: { nodeEnv: 'production', allowProductionPurchases: null },
+    });
+    await expect(provider.purchase(REQUEST)).resolves.toMatchObject({
+      trackingNumber: '7712345678',
+    });
+  });
+});
+
+describe('toSkydropxShipmentRequest', () => {
+  it('sends rate_id, unique_shipment, printing_format, addresses and Carta Porte', () => {
+    expect(toSkydropxShipmentRequest(REQUEST)).toEqual({
+      shipment: {
+        rate_id: 'rate-new',
+        unique_shipment: true,
+        printing_format: 'thermal',
+        address_from: {
+          street1: 'Av. Juárez 123',
+          name: 'Ana Tienda',
+          company: 'Croquetas del Centro',
+          phone: '5512345678',
+          email: 'tienda@example.com',
+          reference: 'Sin referencias',
+          tax_id_number: 'GODE561231GR8',
+        },
+        address_to: {
+          street1: 'Calle 12 456 Int. C',
+          name: 'Juan Cliente',
+          company: 'Particular',
+          phone: '3312345678',
+          email: 'juan@example.com',
+          reference: 'Portón negro',
+        },
+        packages: [
+          {
+            package_number: '1',
+            package_protected: false,
+            consignment_note: '10121800',
+            package_type: '4G',
+          },
+        ],
+      },
+    });
+  });
+
+  it('letter → printing_format standard', () => {
+    expect(
+      toSkydropxShipmentRequest({ ...REQUEST, labelFormat: 'letter' }).shipment
+        .printing_format,
+    ).toBe('standard');
+  });
+});
+
+describe('SkydropxLabelProvider.purchase', () => {
+  it('maps a 202 that already carries the tracking number', async () => {
+    const { fetch, provider } = setup();
+    await expect(provider.purchase(REQUEST)).resolves.toEqual({
+      providerShipmentId: 'shp-sky-1',
+      trackingNumber: '7712345678',
+      trackingUrl: 'https://fedex.example.test/track/7712345678',
+      costCents: 15840,
+      insuranceCostCents: null,
+      policyNumber: null,
+    });
+    const create = fetch.mock.calls.find(
+      ([url, init]) =>
+        url.endsWith('/api/v1/shipments') && init.method === 'POST',
+    )!;
+    expect(JSON.parse(create[1].body as string)).toEqual(
+      toSkydropxShipmentRequest(REQUEST),
+    );
+  });
+
+  it('polls GET /api/v1/shipments/{id} until the tracking number appears (async label)', async () => {
+    let gets = 0;
+    const { fetch, provider } = setup({
+      create: () =>
+        json(
+          202,
+          shipmentBody(
+            { workflow_status: 'pending', master_tracking_number: null },
+            { tracking_number: null, label_url: null },
+          ),
+        ),
+      get: () => {
+        gets += 1;
+        return gets < 3
+          ? json(
+              200,
+              shipmentBody(
+                {
+                  workflow_status: 'in_progress',
+                  master_tracking_number: null,
+                },
+                { tracking_number: null, label_url: null },
+              ),
+            )
+          : json(200, shipmentBody());
+      },
+    });
+    await expect(provider.purchase(REQUEST)).resolves.toMatchObject({
+      providerShipmentId: 'shp-sky-1',
+      trackingNumber: '7712345678',
+    });
+    expect(gets).toBe(3);
+    expect(
+      fetch.mock.calls.some(([url]) =>
+        url.endsWith('/api/v1/shipments/shp-sky-1'),
+      ),
+    ).toBe(true);
+  });
+
+  it('poll bound reached without tracking → UNKNOWN carrying the shipment id', async () => {
+    const pending = () =>
+      json(
+        202,
+        shipmentBody(
+          { workflow_status: 'pending', master_tracking_number: null },
+          { tracking_number: null },
+        ),
+      );
+    const { provider } = setup({
+      create: pending,
+      get: pending,
+      deadlineMs: 20,
+    });
+    const error = (await provider
+      .purchase(REQUEST)
+      .catch((e: unknown) => e)) as ProviderPurchaseUnknownError;
+    expect(error).toBeInstanceOf(ProviderPurchaseUnknownError);
+    expect(error.providerShipmentId).toBe('shp-sky-1');
+  });
+
+  it('a shipment that fails with error_detail → definite PROVIDER_VALIDATION', async () => {
+    const { provider } = setup({
+      create: () =>
+        json(
+          202,
+          shipmentBody(
+            {
+              workflow_status: 'failed',
+              master_tracking_number: null,
+              error_detail: {
+                error_code: 'ERR_INVALID_ADDRESS',
+                error_message: 'La dirección de destino no es válida',
+              },
+            },
+            { tracking_number: null },
+          ),
+        ),
+    });
+    await expect(provider.purchase(REQUEST)).rejects.toMatchObject({
+      name: 'ProviderPurchaseRejectedError',
+      code: 'PROVIDER_VALIDATION',
+      details: { message: 'La dirección de destino no es válida' },
+    });
+  });
+
+  it.each([
+    [
+      'insufficient credits',
+      {
+        errors:
+          'No tienes los créditos suficientes para este envío. Agrega créditos y continúa.',
+      },
+      'PROVIDER_INSUFFICIENT_BALANCE',
+    ],
+    [
+      'invalid structure',
+      { errors: { consignment_note: ['No puede estar en blanco'] } },
+      'PROVIDER_VALIDATION',
+    ],
+    [
+      'rate not found',
+      { errors: { rate_id: ['no existe un rate con ese id'] } },
+      'PROVIDER_VALIDATION',
+    ],
+  ])('422 %s → %s (definite)', async (_name, body, code) => {
+    const { provider } = setup({ create: () => json(422, body) });
+    const error = (await provider
+      .purchase(REQUEST)
+      .catch((e: unknown) => e)) as ProviderPurchaseRejectedError;
+    expect(error).toBeInstanceOf(ProviderPurchaseRejectedError);
+    expect(error.code).toBe(code);
+    if (code === 'PROVIDER_VALIDATION') {
+      expect(error.details.fields).toEqual(body.errors);
+    }
+  });
+
+  it.each([
+    ['500', () => json(500, {})],
+    ['409 (unique_shipment: previous request in process)', () => json(409, {})],
+    ['network error', () => Promise.reject(new TypeError('fetch failed'))],
+    ['202 without data.id', () => json(202, { data: null })],
+  ])('%s → UNKNOWN', async (_name, create) => {
+    const { provider } = setup({ create: create as Route });
+    await expect(provider.purchase(REQUEST)).rejects.toBeInstanceOf(
+      ProviderPurchaseUnknownError,
+    );
+  });
+
+  it('401 twice → PROVIDER_AUTH_FAILED (definite)', async () => {
+    const { provider } = setup({ create: () => json(401, {}) });
+    await expect(provider.purchase(REQUEST)).rejects.toMatchObject({
+      code: 'PROVIDER_AUTH_FAILED',
+    });
+  });
+
+  it('declares Carta Porte requirements, no insurance, per-shipment format only', () => {
+    const { provider } = setup();
+    expect(provider.requiredCartaPorte).toEqual([
+      'satProductCode',
+      'packageType',
+    ]);
+    expect(provider.supportsInsurance).toBe(false);
+    expect(provider.supportsPickupAtPurchase).toBe(false);
+    expect(provider.labelFormats).toEqual({
+      purchase: ['thermal_4x6', 'letter'],
+      reprint: 'purchased_only',
+    });
+    expect(provider.downloadPolicy).toBeNull();
+  });
+});
+
+describe('SkydropxLabelProvider documents + reconcile', () => {
+  const lookup = {
+    providerShipmentId: 'shp-sky-1',
+    trackingNumber: '7712345678',
+    labelFormat: 'thermal_4x6' as const,
+  };
+
+  it('downloads label_url without sending the API token', async () => {
+    const { fileFetch, provider } = setup();
+    const bytes = await provider.downloadLabel(lookup, 'thermal_4x6');
+    expect(bytes.equals(PDF)).toBe(true);
+    const [url, init] = fileFetch.mock.calls[0];
+    expect(url).toBe('https://labels.example.test/l.pdf');
+    expect(JSON.stringify(init.headers ?? {})).not.toContain('tok');
+  });
+
+  it('another format than the purchased one → LabelFormatNotSupported (no HTTP)', async () => {
+    const { fetch, provider } = setup();
+    const error = (await provider
+      .downloadLabel(lookup, 'letter')
+      .catch((e: unknown) => e)) as LabelFormatNotSupportedError;
+    expect(error).toBeInstanceOf(LabelFormatNotSupportedError);
+    expect(error.supported).toEqual(['thermal_4x6']);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('no label_url yet → not available', async () => {
+    const { provider } = setup({
+      get: () =>
+        json(
+          200,
+          shipmentBody({}, { tracking_number: '7712345678', label_url: null }),
+        ),
+    });
+    await expect(
+      provider.downloadLabel(lookup, 'thermal_4x6'),
+    ).rejects.toBeInstanceOf(ProviderDocumentNotAvailableError);
+  });
+
+  it('findPurchase by shipment id: tracking present → purchased', async () => {
+    const { provider } = setup();
+    await expect(provider.findPurchase(lookup)).resolves.toEqual({
+      kind: 'purchased',
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+      label: expect.objectContaining({
+        providerShipmentId: 'shp-sky-1',
+        trackingNumber: '7712345678',
+      }),
+    });
+  });
+
+  it('findPurchase: failed shipment → not_purchased; pending → unknown', async () => {
+    const failed = setup({
+      get: () =>
+        json(
+          200,
+          shipmentBody(
+            {
+              workflow_status: 'failed',
+              master_tracking_number: null,
+              error_detail: { error_code: 'X' },
+            },
+            { tracking_number: null },
+          ),
+        ),
+    });
+    await expect(failed.provider.findPurchase(lookup)).resolves.toEqual({
+      kind: 'not_purchased',
+    });
+    const pending = setup({
+      get: () =>
+        json(
+          200,
+          shipmentBody(
+            { workflow_status: 'pending', master_tracking_number: null },
+            { tracking_number: null },
+          ),
+        ),
+    });
+    await expect(pending.provider.findPurchase(lookup)).resolves.toEqual({
+      kind: 'unknown',
+    });
+  });
+
+  it('findPurchase without a provider id → unknown (no reference filter in the API)', async () => {
+    const { fetch, provider } = setup();
+    await expect(
+      provider.findPurchase({ ...lookup, providerShipmentId: null }),
+    ).resolves.toEqual({ kind: 'unknown' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

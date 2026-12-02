@@ -10,8 +10,9 @@
  *
  * Slice 1 implements locations (Sepomex colonias) and balance; T2 adds rates
  * (`POST /v3/rates`, raw answer mapped by the POS quote adapter) and the
- * insurable goods catalog. Labels, tracking, cancel and pickups come with
- * T4–T6.
+ * insurable goods catalog. T4 adds the label purchase (`POST /v3/labels`,
+ * only through the guarded label adapter), label and policy downloads
+ * (base64 PDF). Tracking, cancel and pickups come with T5–T6.
  */
 import {
   ShippingProviderError,
@@ -64,6 +65,16 @@ const LOCATIONS_PATH = '/v3/locations';
 const BALANCE_PATH = '/v3/balance';
 const RATES_PATH = '/v3/rates';
 const COMMODITIES_PATH = '/v3/insurance/commodities';
+const LABELS_PATH = '/v3/labels';
+
+/** `documentSize` of `GET /v3/labels/{trackingNumber}/download`. */
+export type EnviosPerrosDocumentSize = 'thermal' | 'letter';
+
+/** Raw answer of a call whose non-2xx bodies the caller maps itself. */
+export interface EnviosPerrosRawResponse {
+  status: number;
+  body: unknown;
+}
 
 /** One insurable good (`GET /v3/insurance/commodities`). */
 export interface EnviosPerrosCommodity {
@@ -221,6 +232,38 @@ export class EnviosPerrosClient {
     return mapEnviosPerrosCommodities(response.body);
   }
 
+  /**
+   * T4 — `POST /v3/labels` (SPENDS balance). 403 (account limitation) and
+   * 422 (validation / business errors) come back raw for the label adapter
+   * to map; 401, other non-2xx, timeouts and network errors throw. Never
+   * called directly by services: only through the guarded label adapter.
+   */
+  createLabel(body: unknown): Promise<EnviosPerrosRawResponse> {
+    return this.send('POST', LABELS_PATH, undefined, [403, 422], body);
+  }
+
+  /** T4 — `GET /v3/labels/{tn}/download?documentSize=`; 404 comes back raw. */
+  downloadLabel(
+    trackingNumber: string,
+    documentSize: EnviosPerrosDocumentSize,
+  ): Promise<EnviosPerrosRawResponse> {
+    const query = new URLSearchParams({ documentSize }).toString();
+    return this.get(
+      `${LABELS_PATH}/${encodeURIComponent(trackingNumber)}/download?${query}`,
+      undefined,
+      [404],
+    );
+  }
+
+  /** T4 — `GET /v3/insurance/{tn}/policy`; 403/404 come back raw. */
+  downloadPolicy(trackingNumber: string): Promise<EnviosPerrosRawResponse> {
+    return this.get(
+      `/v3/insurance/${encodeURIComponent(trackingNumber)}/policy`,
+      undefined,
+      [403, 404],
+    );
+  }
+
   private get(
     path: string,
     signal: AbortSignal | undefined,
@@ -263,7 +306,10 @@ export class EnviosPerrosClient {
       throw new EnviosPerrosError(`${label} failed`, null);
     }
 
-    if (response.status === 401 || response.status === 403) {
+    if (
+      response.status === 401 ||
+      (response.status === 403 && !tolerated.includes(403))
+    ) {
       throw new EnviosPerrosAuthError(
         `${label} answered ${response.status}`,
         response.status,

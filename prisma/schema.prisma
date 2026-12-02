@@ -210,6 +210,45 @@ enum SaleShippingAdjustmentKind {
   PACKAGE_OVERRIDE
 }
 
+/// pos-orders-shipping / T4 (contract §4.4) — POS label providers.
+enum ShippingProviderCode {
+  SKYDROPX
+  ENVIOS_PERROS
+}
+
+/// pos-orders-shipping / T4 (contract §4.3, §4.4) — shipment lifecycle.
+/// PURCHASING is committed BEFORE the provider call; PURCHASE_UNKNOWN is
+/// never retried automatically (reconcile). CANCELLED and FAILED free the
+/// sale for a new purchase (partial unique index of the migration).
+enum ShipmentStatus {
+  PURCHASING
+  PURCHASED
+  PURCHASE_UNKNOWN
+  FAILED
+  PICKUP_REQUESTED
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  DELIVERED
+  EXCEPTION
+  RETURNED
+  CANCEL_REQUESTED
+  CANCELLED
+}
+
+enum ShipmentRefundStatus {
+  NONE
+  PENDING
+  REFUNDED
+  REJECTED
+}
+
+/// `SYSTEM` = written by this backend (purchase, reconcile).
+enum ShipmentEventSource {
+  WEBHOOK
+  POLL
+  SYSTEM
+}
+
 enum ReceiptEvidenceStatus {
   PENDING
   CONFIRMED
@@ -523,6 +562,9 @@ model Tenant {
   shippingQuotes            ShippingQuote[]
   // pos-orders-shipping / T2 — audited shipping charge / package changes.
   saleShippingChargeAdjustments SaleShippingChargeAdjustment[]
+  // pos-orders-shipping / T4 — carrier labels and their tracking events.
+  shipments                     Shipment[]
+  shipmentTrackingEvents        ShipmentTrackingEvent[]
   // shipping-zones / T7 — weekly opening hours for store pickup.
   openingHours              TenantOpeningHours?
       // delivery-routes / WU1 — tenant-scoped delivery routes + per-route stops.
@@ -1605,6 +1647,8 @@ model Sale {
   // package adjustments.
   posShippingQuotes         ShippingQuote[]                 @relation("PosShippingQuoteSale")
   shippingChargeAdjustments SaleShippingChargeAdjustment[]
+  // pos-orders-shipping / T4 — carrier labels bought for this order.
+  shipments                 Shipment[]
   items              SaleItem[]
   payments           SalePayment[]
   refunds            SaleRefund[]
@@ -4927,4 +4971,92 @@ model BackorderFolioCounter {
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
   @@map("backorder_folio_counters")
+}
+
+/// pos-orders-shipping / T4 (S5; contract §4.3, §4.4, §11.3) — one carrier
+/// label bought for a POS order (a CARRIER sale). Tenant-consistent FK to
+/// the sale. At most one ACTIVE shipment per sale (status not CANCELLED /
+/// FAILED): migration-only partial unique index
+/// `shipments_one_active_per_sale` (Prisma cannot express it).
+model Shipment {
+  id                  String               @id @default(uuid())
+  tenantId            String
+  saleId              String
+  provider            ShippingProviderCode
+  /// Skydropx shipment id; Envíos Perros uses the tracking number.
+  providerShipmentId  String?
+  carrier             String
+  service             String
+  trackingNumber      String?
+  trackingUrl         String?
+  status              ShipmentStatus
+  /// Option cost when quoted (insurance included when insured) and the real
+  /// shipping cost the provider charged (insurance apart).
+  quotedCostCents     Int
+  costCents           Int?
+  insuranceCostCents  Int?
+  declaredValueCents  Int?
+  policyNumber        String?
+  labelFormat         String
+  /// Private Spaces objects (streamed by the backend, never public).
+  labelStorageKey     String?
+  policyStorageKey    String?
+  /// As sent to the provider: Carta Porte codes, package, insurance provider
+  /// data and the bought rate reference (no secrets, no addresses).
+  cartaPorte          Json
+  package             Json
+  insurance           Json?
+  providerRef         Json
+  pickupStatus        String?
+  pickupDate          DateTime?            @db.Date
+  pickupRef           String?
+  refundStatus        ShipmentRefundStatus @default(NONE)
+  refundedCents       Int?
+  /// Definite provider rejection (FAILED): stable code + provider message.
+  failureCode         String?
+  failureMessage      String?
+  purchasedAt         DateTime?
+  /// Manual reconcile of a PURCHASE_UNKNOWN (who / when / why), §4.3.
+  reconcileResolution String?
+  reconcileReason     String?
+  reconciledByUserId  String?
+  reconciledAt        DateTime?
+  createdByUserId     String
+  cancelledByUserId   String?
+  cancelReason        String?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+
+  tenant Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale   Sale                    @relation(fields: [tenantId, saleId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  events ShipmentTrackingEvent[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, saleId, createdAt])
+  @@index([tenantId, status])
+  @@map("shipments")
+}
+
+/// pos-orders-shipping / T4 (contract §4.4, §5) — normalized tracking events
+/// of a shipment, deduplicated per shipment by `dedupeHash`.
+model ShipmentTrackingEvent {
+  id          String              @id @default(uuid())
+  tenantId    String
+  shipmentId  String
+  occurredAt  DateTime
+  /// Normalized shipment status (ShipmentStatus values).
+  status      String
+  rawStatus   String?
+  description String?
+  location    String?
+  source      ShipmentEventSource
+  dedupeHash  String
+  createdAt   DateTime            @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shipment Shipment @relation(fields: [tenantId, shipmentId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([shipmentId, dedupeHash])
+  @@index([tenantId, shipmentId, occurredAt])
+  @@map("shipment_tracking_events")
 }

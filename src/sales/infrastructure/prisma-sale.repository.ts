@@ -37,7 +37,7 @@ import {
   liveShippingAddressSourceSelect,
   toSaleShippingAddressView,
 } from './shipping-address-snapshot.mapper';
-import { Prisma } from '@prisma/client';
+import { Prisma, type ShipmentStatus } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import {
   BusinessRuleViolationError,
@@ -47,6 +47,7 @@ import type {
   SalesListBaseFilter,
   SalesListExtendedFilter,
 } from '../dto/sales-list-filter.types';
+import { ListSalesShipmentStatus } from '../dto/list-sales-query.dto';
 import { toStaffSaleHoldView } from '../domain/sale-hold';
 import {
   loadOrderDetailFacts,
@@ -54,6 +55,8 @@ import {
   toOrderListFacts,
   type OrderDetailView,
 } from '../orders/pos-order-read';
+import { SHIPMENT_EVENT_SELECT } from '../orders/shipments/shipment-select';
+import { SHIPMENT_STATUS_FILTER } from '../orders/shipments/shipment-view';
 
 type SaleDeliveryMethodColumn = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
 
@@ -255,7 +258,10 @@ type IdempotencyOperation =
   | 'bot_sale_register'
   | 'sale_refund_settlement'
   | 'customer_collection'
-  | 'sale_handover';
+  | 'sale_handover'
+  // pos-orders-shipping / T4 — label purchase; its slots are owned by the
+  // shipment store (`PrismaShipmentStore`, same conflict-safe protocol).
+  | 'shipment_purchase';
 
 /** Externally consumed acquire outcome shared by every public acquire method. */
 type IdempotencyAcquireOutcome =
@@ -2092,9 +2098,34 @@ export class PrismaSaleRepository implements ISaleRepository {
     }
 
     if (input.shipmentStatus?.length) {
-      // Slice 3: no shipment exists yet, so `NONE` (the only accepted value)
-      // is every CARRIER order. Slice 4 (T4) adds the shipment states.
-      andClauses.push({ deliveryMethod: 'CARRIER' });
+      // pos-orders-shipping / T4 (§10.3) — CARRIER orders by shipment state;
+      // several values are OR-ed. «Active» = not CANCELLED / FAILED (one
+      // per sale, partial unique index).
+      const inactive: ShipmentStatus[] = ['CANCELLED', 'FAILED'];
+      const byStatus = input.shipmentStatus.map(
+        (value): Prisma.SaleWhereInput => {
+          if (value === ListSalesShipmentStatus.NONE) {
+            return { shipments: { none: { status: { notIn: inactive } } } };
+          }
+          if (value === ListSalesShipmentStatus.CANCELLED) {
+            return {
+              AND: [
+                { shipments: { some: { status: 'CANCELLED' } } },
+                { shipments: { none: { status: { notIn: inactive } } } },
+              ],
+            };
+          }
+          return {
+            shipments: {
+              some: { status: { in: SHIPMENT_STATUS_FILTER[value] } },
+            },
+          };
+        },
+      );
+      andClauses.push({
+        deliveryMethod: 'CARRIER',
+        ...(byStatus.length === 1 ? byStatus[0] : { OR: byStatus }),
+      });
     }
 
     if (input.petId) {
@@ -2153,6 +2184,25 @@ export class PrismaSaleRepository implements ISaleRepository {
         payments: { select: { method: true }, orderBy: { createdAt: 'asc' } },
         // Live source address, same query, only for `sourceStatus`.
         ...liveShippingAddressSourceSelect,
+        // pos-orders-shipping / T4 (§10.3) — the current (newest) shipment
+        // and its newest event for the row `order.shipment`.
+        shipments: {
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: {
+            id: true,
+            status: true,
+            provider: true,
+            carrier: true,
+            trackingNumber: true,
+            createdAt: true,
+            events: {
+              orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+              take: 1,
+              select: SHIPMENT_EVENT_SELECT,
+            },
+          },
+        },
       },
       orderBy,
       skip: (input.page - 1) * input.limit,

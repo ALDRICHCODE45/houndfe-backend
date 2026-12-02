@@ -106,6 +106,8 @@ describe('ShippingProvidersService.listProviders', () => {
             insurance: true,
             webhooks: false,
           },
+          // T4 — any format, reprint in the other one too.
+          labelFormats: { purchase: ['thermal_4x6', 'letter'], reprint: 'any' },
           webhookConfigured: false,
           balance: null,
           balanceError: null,
@@ -122,6 +124,11 @@ describe('ShippingProvidersService.listProviders', () => {
             pickup: true,
             insurance: true,
             webhooks: true,
+          },
+          // T4 — chosen per shipment at purchase; one label_url per label.
+          labelFormats: {
+            purchase: ['thermal_4x6', 'letter'],
+            reprint: 'purchased_only',
           },
           webhookConfigured: false,
           balance: null,

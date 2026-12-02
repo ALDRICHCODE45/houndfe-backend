@@ -6,6 +6,13 @@ describe('TENANT_SCOPED_MODELS — shipping quotes registration (shipping T3)', 
   });
 });
 
+describe('TENANT_SCOPED_MODELS — POS order shipments (pos-orders-shipping T4)', () => {
+  it('scopes Shipment and ShipmentTrackingEvent by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('Shipment')).toBe(true);
+    expect(TENANT_SCOPED_MODELS.has('ShipmentTrackingEvent')).toBe(true);
+  });
+});
+
 describe('TENANT_SCOPED_MODELS — opening hours registration (shipping T7)', () => {
   it('scopes TenantOpeningHours by tenant', () => {
     expect(TENANT_SCOPED_MODELS.has('TenantOpeningHours')).toBe(true);

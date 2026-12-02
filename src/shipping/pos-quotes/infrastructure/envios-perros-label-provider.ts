@@ -1,6 +1,7 @@
 /**
  * pos-orders-shipping / T2 (S3, contract §2.2, §2.3, §10.2) — Envíos Perros
- * behind the POS `ShippingLabelProvider` port (quote only for now).
+ * behind the POS `ShippingLabelProvider` port; T4 adds the label purchase
+ * surface (`ShippingLabelPurchaser`, see below).
  *
  * One quote = `GET /v3/locations?zipCode=` (to match the destination colonia
  * as Sepomex spells it; the label needs that exact text) and
@@ -34,16 +35,35 @@
  */
 import { parseMxnToCents } from '../../quotes/infrastructure/skydropx/skydropx-rates';
 import {
+  EnviosPerrosAuthError,
   EnviosPerrosError,
+  type EnviosPerrosDocumentSize,
   type EnviosPerrosLocation,
+  type EnviosPerrosRawResponse,
 } from '../../providers/infrastructure/envios-perros/envios-perros.client';
+import { PROVIDER_LABEL_FORMATS } from '../../providers/domain/shipping-provider';
+import {
+  assertPurchaseAllowed,
+  type PurchaseGuardOptions,
+} from '../domain/purchase-guard';
 import {
   boundRejections,
+  ProviderDocumentNotAvailableError,
+  ProviderPurchaseRejectedError,
+  ProviderPurchaseUnknownError,
   ProviderQuoteUnavailableError,
+  type CartaPorteField,
+  type LabelFormat,
+  type LabelFormatSupport,
   type ProviderQuoteRequest,
   type ProviderRate,
   type ProviderRateRejection,
-  type ShippingLabelProvider,
+  type PurchasedLabel,
+  type PurchaseLookupResult,
+  type PurchaseParty,
+  type PurchaseRequest,
+  type ShipmentLookup,
+  type ShippingLabelPurchaser,
 } from '../domain/shipping-label-provider.port';
 
 /** What this adapter needs from `EnviosPerrosClient`; tests fake it. */
@@ -54,6 +74,22 @@ export interface EnviosPerrosQuoteClient {
   ): Promise<EnviosPerrosLocation[]>;
   rates(body: unknown, signal?: AbortSignal): Promise<unknown>;
 }
+
+/** T4 — the label surface of `EnviosPerrosClient`. */
+export interface EnviosPerrosLabelClient extends EnviosPerrosQuoteClient {
+  createLabel(body: unknown): Promise<EnviosPerrosRawResponse>;
+  downloadLabel(
+    trackingNumber: string,
+    documentSize: EnviosPerrosDocumentSize,
+  ): Promise<EnviosPerrosRawResponse>;
+  downloadPolicy(trackingNumber: string): Promise<EnviosPerrosRawResponse>;
+}
+
+/** Without explicit options the guard allows only the staging host. */
+const FAIL_CLOSED_GUARD: PurchaseGuardOptions = {
+  nodeEnv: null,
+  allowProductionPurchases: null,
+};
 
 const CONTENT_VALUE_MIN_CENTS = 20 * 100;
 const CONTENT_VALUE_MAX_CENTS = 300_000 * 100;
@@ -210,13 +246,332 @@ export function mapEnviosPerrosRates(
   });
 }
 
-export class EnviosPerrosLabelProvider implements ShippingLabelProvider {
+// ── T4 — label purchase (createlabelv3, read 2026-12-02) ─────────────────────
+//
+// ASSUMPTIONS (docs only, never called live; to confirm in staging):
+//   P1 Text limits are applied by truncation (company/name 30, phone 10
+//      digits — the last 10 of any formatted number —, exteriorNumber 16,
+//      neighborhood 35, references 25, description 25), so a long store
+//      name or reference never fails the purchase.
+//   P2 `references` is required for the destination; when the address has
+//      none, «Sin referencias» is sent (also for the origin).
+//   P3 `shippingTotal` is the real shipping cost (insurance excluded);
+//      `insuranceTotal` the insurance; the tracking number is the only
+//      provider id (no shipment id).
+//   P4 Any 2xx whose body has no tracking number may still have spent the
+//      balance → UNKNOWN, never FAILED. 5xx / timeout / network → UNKNOWN.
+//   P5 422 texts: «Saldo insuficiente …» → insufficient balance; an `rfc`
+//      field or an «RFC … seguro» message → insurance RFC; anything else →
+//      validation with the provider's own fields/message. 403 («Tu cuenta
+//      tiene una limitación de seguridad») is a definite refusal reported as
+//      validation. Other 4xx → definite PROVIDER_ERROR.
+//   P6 No label listing exists in v3: reconcile is manual only.
+
+const NO_REFERENCES = 'Sin referencias';
+
+const cut = (value: string, max: number): string => value.slice(0, max);
+
+const digits10 = (phone: string): string => phone.replace(/\D/g, '').slice(-10);
+
+function toParty(party: PurchaseParty, neighborhood: string) {
+  return {
+    company: cut(party.company, 30),
+    name: cut(party.name, 30),
+    phone: digits10(party.phone),
+    email: party.email,
+    street: party.street,
+    exteriorNumber: cut(party.exteriorNumber, 16),
+    interiorNumber: party.interiorNumber ? cut(party.interiorNumber, 16) : null,
+    neighborhood: cut(neighborhood, 35),
+    zipCode: party.postalCode,
+    references: cut(party.references?.trim() || NO_REFERENCES, 25),
+    ...(party.rfc ? { rfc: party.rfc } : {}),
+    save: false,
+  };
+}
+
+const refText = (value: unknown, fallback: string): string =>
+  typeof value === 'string' && value.trim() !== '' ? value : fallback;
+
+export function toEnviosPerrosLabelRequest(request: PurchaseRequest) {
+  const cm = (value: number) => Math.max(1, Math.ceil(value));
+  const { cartaPorte, insurance } = request;
+  return {
+    courier: refText(request.rateRef.courier, request.carrier),
+    service: refText(request.rateRef.service, request.service),
+    origin: toParty(request.origin, request.origin.neighborhood),
+    // The Sepomex colonia matched at quote time (§2.3), verbatim.
+    destination: toParty(
+      request.destination,
+      refText(request.rateRef.neighborhood, request.destination.neighborhood),
+    ),
+    package: {
+      type: 'Box',
+      description: cut(request.contentDescription, 25),
+      depth: cm(request.parcel.lengthCm),
+      width: cm(request.parcel.widthCm),
+      height: cm(request.parcel.heightCm),
+      weight: Math.max(1, Math.ceil(request.parcel.weightG)) / 1000,
+      ...(insurance
+        ? { contentValue: insurance.declaredValueCents / 100 }
+        : {}),
+      ...(cartaPorte.satProductCode
+        ? { satProductCode: cartaPorte.satProductCode }
+        : {}),
+      ...(cartaPorte.satUnitCode
+        ? { satUnitCode: cartaPorte.satUnitCode }
+        : {}),
+    } as {
+      type: 'Box';
+      description: string;
+      depth: number;
+      width: number;
+      height: number;
+      weight: number;
+      contentValue?: number;
+      satProductCode?: string;
+      satUnitCode?: string;
+    },
+    ...(insurance
+      ? {
+          insurance: {
+            beneficiary: insurance.beneficiary,
+            commodityId: insurance.commodityId,
+            commodityDescription: insurance.commodityDescription,
+            condition: insurance.condition,
+            ...(insurance.nationality
+              ? { nationality: insurance.nationality }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+const DOCUMENT_SIZE: Record<LabelFormat, EnviosPerrosDocumentSize> = {
+  thermal_4x6: 'thermal',
+  letter: 'letter',
+};
+
+function messageOf(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const message = (body as Record<string, unknown>).message;
+  return typeof message === 'string' ? message : null;
+}
+
+function fieldsOf(body: unknown): Record<string, string[]> {
+  if (typeof body !== 'object' || body === null) return {};
+  const errors = (body as Record<string, unknown>).errors;
+  if (typeof errors !== 'object' || errors === null || Array.isArray(errors)) {
+    return {};
+  }
+  const fields: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(errors)) {
+    if (!Array.isArray(value)) continue;
+    fields[key] = value.filter((v): v is string => typeof v === 'string');
+  }
+  return fields;
+}
+
+function rejection422(
+  body: unknown,
+  request: PurchaseRequest,
+): ProviderPurchaseRejectedError {
+  const message = messageOf(body);
+  const fields = fieldsOf(body);
+  if (message && /saldo insuficiente/i.test(message)) {
+    return new ProviderPurchaseRejectedError(
+      'PROVIDER_INSUFFICIENT_BALANCE',
+      'Envíos Perros balance is insufficient',
+      { message },
+    );
+  }
+  const rfcField = Object.keys(fields).some((key) => /(^|\.)rfc$/i.test(key));
+  if (
+    rfcField ||
+    (message && /\bRFC\b/.test(message) && /seguro/i.test(message))
+  ) {
+    return new ProviderPurchaseRejectedError(
+      'INSURANCE_RFC_REQUIRED',
+      'Envíos Perros needs a real RFC for the insurance beneficiary',
+      { beneficiary: request.insurance?.beneficiary ?? 'sender', message },
+    );
+  }
+  return new ProviderPurchaseRejectedError(
+    'PROVIDER_VALIDATION',
+    'Envíos Perros refused the label data',
+    { fields, message },
+  );
+}
+
+function toPurchasedLabel(body: unknown): PurchasedLabel | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const b = body as Record<string, unknown>;
+  const tracking =
+    typeof b.trackingNumber === 'string' ? b.trackingNumber.trim() : '';
+  if (tracking === '') return null;
+  const insurance = cents(b.insuranceTotal);
+  let cost = cents(b.shippingTotal);
+  if (cost === null) {
+    const total = cents(b.total);
+    cost = total === null ? null : total - (insurance ?? 0);
+  }
+  return {
+    providerShipmentId: tracking,
+    trackingNumber: tracking,
+    trackingUrl: null,
+    costCents: cost !== null && cost >= 0 ? cost : null,
+    insuranceCostCents: insurance,
+    policyNumber:
+      typeof b.insurancePolicy === 'string' && b.insurancePolicy.trim() !== ''
+        ? b.insurancePolicy.trim()
+        : null,
+  };
+}
+
+/** `{ document: <base64 PDF> }` → bytes; anything else is malformed. */
+export function decodeBase64Pdf(body: unknown, label: string): Buffer {
+  const document =
+    typeof body === 'object' && body !== null
+      ? (body as Record<string, unknown>).document
+      : undefined;
+  const bytes =
+    typeof document === 'string' ? Buffer.from(document, 'base64') : null;
+  if (!bytes || bytes.subarray(0, 4).toString('latin1') !== '%PDF') {
+    throw new EnviosPerrosError(`${label} answered no PDF document`, 200);
+  }
+  return bytes;
+}
+
+function isLabelClient(
+  client: EnviosPerrosQuoteClient,
+): client is EnviosPerrosLabelClient {
+  const c = client as Partial<EnviosPerrosLabelClient>;
+  return (
+    typeof c.createLabel === 'function' &&
+    typeof c.downloadLabel === 'function' &&
+    typeof c.downloadPolicy === 'function'
+  );
+}
+
+export class EnviosPerrosLabelProvider implements ShippingLabelPurchaser {
   readonly provider = 'ENVIOS_PERROS' as const;
+  readonly labelFormats: LabelFormatSupport =
+    PROVIDER_LABEL_FORMATS.ENVIOS_PERROS;
+  /** Carta Porte is optional at Envíos Perros (docs «Carta Porte»). */
+  readonly requiredCartaPorte: readonly CartaPorteField[] = [];
+  readonly supportsInsurance = true;
+  /**
+   * `POST /v3/labels` has no pickup field: «Económica con Recolección»
+   * cannot carry a pickup date in the label call.
+   */
+  readonly supportsPickupAtPurchase = false;
+  readonly downloadPolicy: (lookup: ShipmentLookup) => Promise<Buffer>;
 
   constructor(
-    private readonly client: EnviosPerrosQuoteClient,
+    private readonly client: EnviosPerrosQuoteClient | EnviosPerrosLabelClient,
     readonly baseUrl: string,
-  ) {}
+    private readonly guard: PurchaseGuardOptions = FAIL_CLOSED_GUARD,
+  ) {
+    this.downloadPolicy = (lookup) => this.policy(lookup);
+  }
+
+  assertPurchaseAllowed(): void {
+    assertPurchaseAllowed(this.provider, this.baseUrl, this.guard);
+  }
+
+  async purchase(request: PurchaseRequest): Promise<PurchasedLabel> {
+    // S10: before ANY HTTP call (single choke point for money).
+    this.assertPurchaseAllowed();
+    const client = this.labelClient();
+    let response: EnviosPerrosRawResponse;
+    try {
+      response = await client.createLabel(toEnviosPerrosLabelRequest(request));
+    } catch (error) {
+      throw this.purchaseFailure(error);
+    }
+    if (response.status === 422) throw rejection422(response.body, request);
+    if (response.status === 403) {
+      throw new ProviderPurchaseRejectedError(
+        'PROVIDER_VALIDATION',
+        'Envíos Perros refused to create the label for this account',
+        { fields: {}, message: messageOf(response.body) },
+      );
+    }
+    const label = toPurchasedLabel(response.body);
+    if (!label) {
+      throw new ProviderPurchaseUnknownError(
+        'Envíos Perros answered success without a tracking number',
+      );
+    }
+    return label;
+  }
+
+  /** v3 has no label listing: only a person can tell (P6). */
+  findPurchase(): Promise<PurchaseLookupResult> {
+    return Promise.resolve({ kind: 'unknown' });
+  }
+
+  async downloadLabel(
+    lookup: ShipmentLookup,
+    format: LabelFormat,
+  ): Promise<Buffer> {
+    const tracking = this.trackingOf(lookup);
+    const response = await this.labelClient().downloadLabel(
+      tracking,
+      DOCUMENT_SIZE[format],
+    );
+    if (response.status === 404) {
+      throw new ProviderDocumentNotAvailableError('Label not found');
+    }
+    return decodeBase64Pdf(response.body, 'Envíos Perros label download');
+  }
+
+  private async policy(lookup: ShipmentLookup): Promise<Buffer> {
+    const tracking = this.trackingOf(lookup);
+    const response = await this.labelClient().downloadPolicy(tracking);
+    if (response.status === 403 || response.status === 404) {
+      throw new ProviderDocumentNotAvailableError('Policy not found');
+    }
+    return decodeBase64Pdf(response.body, 'Envíos Perros policy download');
+  }
+
+  private trackingOf(lookup: ShipmentLookup): string {
+    const tracking = lookup.trackingNumber ?? lookup.providerShipmentId;
+    if (!tracking) {
+      throw new ProviderDocumentNotAvailableError('No tracking number');
+    }
+    return tracking;
+  }
+
+  private purchaseFailure(error: unknown): Error {
+    if (error instanceof EnviosPerrosAuthError) {
+      return new ProviderPurchaseRejectedError(
+        'PROVIDER_AUTH_FAILED',
+        'Envíos Perros refused the API token',
+      );
+    }
+    if (error instanceof EnviosPerrosError) {
+      const status = error.status;
+      // P4: no answer, a server error or an unreadable success may have
+      // spent the balance.
+      if (status === null || status >= 500 || (status >= 200 && status < 300)) {
+        return new ProviderPurchaseUnknownError(error.message);
+      }
+      return new ProviderPurchaseRejectedError(
+        'PROVIDER_ERROR',
+        `Envíos Perros refused the label (${status})`,
+      );
+    }
+    return new ProviderPurchaseUnknownError('Envíos Perros label call failed');
+  }
+
+  private labelClient(): EnviosPerrosLabelClient {
+    if (!isLabelClient(this.client)) {
+      throw new Error('This Envíos Perros client cannot buy labels');
+    }
+    return this.client;
+  }
 
   async quoteAll(
     request: ProviderQuoteRequest,

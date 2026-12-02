@@ -4,9 +4,10 @@
  * the caller may take, computed from the order state AND the caller's
  * permissions so the POS does not re-implement the rules.
  *
- * Shipments arrive with slice 4 (T4): `shipments` is always `[]` and the list
- * row `shipment` always null for now; `buy_label`, `reprint_label`, … join
- * `actions` then.
+ * T4 (S5): `shipments` lists the order's carrier labels (newest first,
+ * events capped at 50), the list row carries the current `shipment` summary,
+ * and `buy_label` / `reprint_label` / `reconcile` join `actions`, each gated
+ * by its own permission (`create` / `read` / `manage:Shipment`).
  *
  * The same detail block rides on the draft reads (`GET /sales/drafts[/:id]`)
  * so the POS restores order mode after a reload; drafts have no actions.
@@ -20,9 +21,31 @@ import {
   type PickupLocation,
 } from '../../shipping/pickup/application/pickup-location.service';
 import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import {
+  SHIPMENT_EVENT_SELECT,
+  SHIPMENT_RECORD_SELECT,
+} from './shipments/shipment-select';
 import type { SaleDeliveryMethod } from '../domain/sale.entity';
+import {
+  EMBEDDED_EVENTS_CAP,
+  isActiveShipmentStatus,
+  isReconcilable,
+  LABEL_STATUSES,
+  toShipmentSummary,
+  toShipmentView,
+  type ShipmentEventRecord,
+  type ShipmentRecord,
+  type ShipmentStatus,
+  type ShipmentSummaryView,
+  type ShipmentView,
+} from './shipments/shipment-view';
 
-export type OrderAction = 'handover' | 'collect_balance';
+export type OrderAction =
+  | 'buy_label'
+  | 'reprint_label'
+  | 'reconcile'
+  | 'handover'
+  | 'collect_balance';
 
 /** The CASL ability the permissions guard attaches to the request. */
 export interface OrderCaller {
@@ -34,6 +57,10 @@ export interface OrderActionState {
   deliveryMethod: SaleDeliveryMethod | null;
   deliveryStatus: string;
   openDebtCents: number;
+  /** T4 — the order's current (newest) shipment, null when none. */
+  shipment?: { status: ShipmentStatus; createdAt: Date } | null;
+  /** T4 — reference time for the PURCHASING lease (defaults to now). */
+  now?: Date;
 }
 
 export function orderActions(
@@ -42,8 +69,38 @@ export function orderActions(
 ): OrderAction[] {
   if (!caller || state.deliveryMethod === null) return [];
   if (state.status !== 'CONFIRMED') return [];
-  if (!caller.can('update', 'Sale')) return [];
   const actions: OrderAction[] = [];
+  if (state.deliveryMethod === 'CARRIER') {
+    // The newest shipment is the active one when any is active (one active
+    // per sale; a new one is only created when none is).
+    const shipment = state.shipment ?? null;
+    const active =
+      shipment !== null && isActiveShipmentStatus(shipment.status)
+        ? shipment
+        : null;
+    if (
+      active === null &&
+      state.openDebtCents === 0 &&
+      caller.can('create', 'Shipment')
+    ) {
+      actions.push('buy_label');
+    }
+    if (
+      active !== null &&
+      LABEL_STATUSES.has(active.status) &&
+      caller.can('read', 'Shipment')
+    ) {
+      actions.push('reprint_label');
+    }
+    if (
+      active !== null &&
+      isReconcilable(active, state.now ?? new Date()) &&
+      caller.can('manage', 'Shipment')
+    ) {
+      actions.push('reconcile');
+    }
+  }
+  if (!caller.can('update', 'Sale')) return actions;
   if (
     state.deliveryMethod === 'STORE_PICKUP' &&
     state.deliveryStatus === 'PENDING'
@@ -63,23 +120,49 @@ export interface OrderListFacts {
   deliveryMethod: SaleDeliveryMethod;
   pickupBy: string | null;
   openDebtCents: number;
+  /** T4 — absent when the order has no shipment. */
+  shipment?: ShipmentSummaryView;
+  /** T4 — for `actions` only; stripped from the wire by the service. */
+  shipmentState?: { status: ShipmentStatus; createdAt: Date };
 }
 
-export interface OrderListView extends OrderListFacts {
-  shipment: null;
+export interface OrderListView extends Omit<
+  OrderListFacts,
+  'shipment' | 'shipmentState'
+> {
+  shipment: ShipmentSummaryView | null;
   actions: OrderAction[];
+}
+
+/** T4 — the newest shipment of a list row, with its newest event. */
+export interface ListShipmentRow extends Pick<
+  ShipmentRecord,
+  'id' | 'status' | 'provider' | 'carrier' | 'trackingNumber' | 'createdAt'
+> {
+  events?: ShipmentEventRecord[];
 }
 
 export function toOrderListFacts(row: {
   deliveryMethod: SaleDeliveryMethod | null;
   pickupBy: Date | null;
   openDebtCents: number;
+  shipments?: ListShipmentRow[];
 }): OrderListFacts | null {
   if (row.deliveryMethod === null) return null;
+  const current = row.shipments?.[0];
   return {
     deliveryMethod: row.deliveryMethod,
     pickupBy: isoDate(row.pickupBy),
     openDebtCents: row.openDebtCents,
+    ...(current
+      ? {
+          shipment: toShipmentSummary(current, current.events?.[0]),
+          shipmentState: {
+            status: current.status,
+            createdAt: current.createdAt,
+          },
+        }
+      : {}),
   };
 }
 
@@ -111,6 +194,11 @@ export interface OrderDetailFacts {
     userId: string;
     userName: string | null;
     createdAt: Date;
+  }>;
+  /** T4 — newest first, each with its newest events (capped at 50). */
+  shipments?: Array<{
+    record: ShipmentRecord;
+    events: ShipmentEventRecord[];
   }>;
 }
 
@@ -155,7 +243,7 @@ export interface OrderDetailView {
   contact: OrderContactView;
   pickupLocation: PickupLocation | null;
   shipping: OrderShippingView | null;
-  shipments: [];
+  shipments: ShipmentView[];
   actions: OrderAction[];
 }
 
@@ -175,9 +263,11 @@ interface StoredOwnRouteView {
   creditCents: number;
 }
 
+type ShipmentWithEvents = ShipmentRecord & { events: ShipmentEventRecord[] };
+
 /**
  * Selection, adjustments, contact and pickup location of an order sale or
- * draft (a few small reads, only for orders).
+ * draft (a few small reads, only for orders); T4 adds its shipments.
  */
 export async function loadOrderDetailFacts(
   tenantPrisma: TenantPrismaService,
@@ -197,7 +287,7 @@ export async function loadOrderDetailFacts(
 ): Promise<OrderDetailFacts> {
   const prisma = tenantPrisma.getClient();
   const isPickup = sale.deliveryMethod === 'STORE_PICKUP';
-  const [quote, adjustments, customer, origin, pickupLocation] =
+  const [quote, adjustments, customer, origin, pickupLocation, shipments] =
     await Promise.all([
       sale.shippingQuoteRecordId
         ? prisma.shippingQuote.findFirst({
@@ -243,6 +333,21 @@ export async function loadOrderDetailFacts(
             new OpeningHoursService(tenantPrisma),
           ).resolve(tenantId)
         : Promise.resolve(null),
+      // T4 — every label of the order (cancelled / failed included).
+      sale.deliveryMethod === 'CARRIER'
+        ? (prisma.shipment.findMany({
+            where: { tenantId, saleId: sale.id },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+              ...SHIPMENT_RECORD_SELECT,
+              events: {
+                orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+                take: EMBEDDED_EVENTS_CAP,
+                select: SHIPMENT_EVENT_SELECT,
+              },
+            },
+          }) as Promise<ShipmentWithEvents[]>)
+        : Promise.resolve<ShipmentWithEvents[]>([]),
     ]);
   const userIds = [...new Set(adjustments.map((a) => a.userId))];
   const users =
@@ -274,6 +379,7 @@ export async function loadOrderDetailFacts(
       ...a,
       userName: names.get(a.userId) ?? null,
     })),
+    shipments: shipments.map(({ events, ...record }) => ({ record, events })),
   };
 }
 
@@ -293,9 +399,15 @@ export function toOrderDetailView(
     },
     pickupLocation: facts.pickupLocation,
     shipping: orderShippingView(facts),
-    shipments: [],
+    shipments: (facts.shipments ?? []).map(({ record, events }) =>
+      toShipmentView(record, events),
+    ),
     actions: orderActions(
-      { ...state, deliveryMethod: facts.deliveryMethod },
+      {
+        ...state,
+        deliveryMethod: facts.deliveryMethod,
+        shipment: facts.shipments?.[0]?.record ?? null,
+      },
       caller,
     ),
   };

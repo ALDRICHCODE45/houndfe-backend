@@ -142,6 +142,11 @@ export const TENANT_SCOPED_MODELS = new Set([
   // adjustments of a POS order. Same fail-open allowlist semantics; the
   // service also filters by `tenantId`.
   'SaleShippingChargeAdjustment',
+  // pos-orders-shipping / T4 — carrier labels of a POS order and their
+  // tracking events. Same fail-open allowlist semantics; the shipment store
+  // also filters by `tenantId` explicitly (and its raw SQL repeats it).
+  'Shipment',
+  'ShipmentTrackingEvent',
   // shipping-zones / T7 — sucursal opening hours for store pickup. Same
   // fail-open allowlist semantics; the service also filters by `tenantId`.
   'TenantOpeningHours',

@@ -89,6 +89,12 @@ export interface SkydropxRequester {
     body?: unknown,
     signal?: AbortSignal,
     timeoutMs?: number,
+    /**
+     * pos-orders-shipping / T4 — non-2xx statuses answered as a response
+     * (body included) instead of a `SkydropxError`, for the label adapter to
+     * map documented errors (e.g. 422 insufficient credits).
+     */
+    tolerated?: readonly number[],
   ): Promise<SkydropxResponse>;
 }
 
@@ -159,6 +165,7 @@ export class SkydropxHttpClient implements SkydropxRequester {
     body?: unknown,
     signal?: AbortSignal,
     timeoutMs?: number,
+    tolerated: readonly number[] = [],
   ): Promise<SkydropxResponse> {
     if (signal?.aborted) throw abortError(signal);
     const deadlineAt =
@@ -186,7 +193,10 @@ export class SkydropxHttpClient implements SkydropxRequester {
         deadlineAt,
       );
     }
-    if (response.status < 200 || response.status >= 300) {
+    if (
+      (response.status < 200 || response.status >= 300) &&
+      !tolerated.includes(response.status)
+    ) {
       throw new SkydropxError(
         `Skydropx ${method} ${path} answered ${response.status}`,
         response.status,

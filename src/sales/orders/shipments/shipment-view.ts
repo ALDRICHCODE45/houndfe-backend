@@ -1,0 +1,286 @@
+/**
+ * pos-orders-shipping / T4 (S5; contract §4.4, §10.3, §10.4) — the shipment
+ * response, the list-row summary, the `shipmentStatus` list filter mapping
+ * and the reconcile eligibility. Pure: no clock, database or provider.
+ *
+ * - `labelAvailable` = a private stored copy exists (a failed label download
+ *   after the purchase leaves it false; `GET /shipments/:id/label` retries).
+ * - `labelUrl` / `insurancePolicyUrl` are backend-relative and need the JWT
+ *   (files are streamed, as receipts).
+ * - Events come newest first; callers cap them (50 in embeds, all in
+ *   `GET /shipments/:id`).
+ */
+import type {
+  ShipmentEventSource,
+  ShipmentRefundStatus,
+  ShipmentStatus,
+  ShippingProviderCode,
+} from '@prisma/client';
+
+export type { ShipmentStatus };
+
+/** Statuses after which a label exists and can be (re)printed. */
+export const LABEL_STATUSES: ReadonlySet<ShipmentStatus> = new Set([
+  'PURCHASED',
+  'PICKUP_REQUESTED',
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+  'EXCEPTION',
+  'RETURNED',
+]);
+
+/** Not active: the sale may buy again (partial unique index of T4). */
+export const INACTIVE_SHIPMENT_STATUSES: readonly ShipmentStatus[] = [
+  'CANCELLED',
+  'FAILED',
+];
+
+/**
+ * A PURCHASING row older than this belongs to a request that died between
+ * committing the row and recording the outcome: it is treated as
+ * PURCHASE_UNKNOWN by reconcile (never retried automatically).
+ */
+export const PURCHASING_LEASE_MS = 10 * 60 * 1000;
+
+/** Events embedded in sale reads and `GET /sales/:id/shipments`. */
+export const EMBEDDED_EVENTS_CAP = 50;
+
+export function isActiveShipmentStatus(status: ShipmentStatus): boolean {
+  return !INACTIVE_SHIPMENT_STATUSES.includes(status);
+}
+
+export function isReconcilable(
+  shipment: { status: ShipmentStatus; createdAt: Date },
+  now: Date,
+): boolean {
+  if (shipment.status === 'PURCHASE_UNKNOWN') return true;
+  return (
+    shipment.status === 'PURCHASING' &&
+    now.getTime() - shipment.createdAt.getTime() >= PURCHASING_LEASE_MS
+  );
+}
+
+/** §10.3 `shipmentStatus` values other than NONE / CANCELLED. */
+export const SHIPMENT_STATUS_FILTER: Readonly<
+  Record<
+    'PURCHASING' | 'PURCHASE_UNKNOWN' | 'ACTIVE' | 'DELIVERED',
+    ShipmentStatus[]
+  >
+> = {
+  PURCHASING: ['PURCHASING'],
+  PURCHASE_UNKNOWN: ['PURCHASE_UNKNOWN'],
+  ACTIVE: [
+    'PURCHASED',
+    'PICKUP_REQUESTED',
+    'IN_TRANSIT',
+    'OUT_FOR_DELIVERY',
+    'EXCEPTION',
+    'RETURNED',
+    'CANCEL_REQUESTED',
+  ],
+  DELIVERED: ['DELIVERED'],
+};
+
+export interface ShipmentRecord {
+  id: string;
+  saleId: string;
+  provider: ShippingProviderCode;
+  providerShipmentId: string | null;
+  carrier: string;
+  service: string;
+  trackingNumber: string | null;
+  trackingUrl: string | null;
+  status: ShipmentStatus;
+  quotedCostCents: number;
+  costCents: number | null;
+  insuranceCostCents: number | null;
+  declaredValueCents: number | null;
+  policyNumber: string | null;
+  labelFormat: string;
+  labelStorageKey: string | null;
+  policyStorageKey: string | null;
+  insurance: unknown;
+  pickupStatus: string | null;
+  pickupDate: Date | null;
+  refundStatus: ShipmentRefundStatus;
+  refundedCents: number | null;
+  failureCode: string | null;
+  failureMessage: string | null;
+  purchasedAt: Date | null;
+  reconcileResolution: string | null;
+  reconcileReason: string | null;
+  reconciledByUserId: string | null;
+  reconciledAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ShipmentEventRecord {
+  status: string;
+  description: string | null;
+  location: string | null;
+  occurredAt: Date;
+  source: ShipmentEventSource;
+}
+
+export interface ShipmentLastEventView {
+  status: string;
+  description: string | null;
+  occurredAt: string;
+}
+
+export interface ShipmentView {
+  id: string;
+  saleId: string;
+  provider: ShippingProviderCode;
+  carrier: string;
+  service: string;
+  trackingNumber: string | null;
+  trackingUrl: string | null;
+  status: ShipmentStatus;
+  labelFormat: string;
+  labelAvailable: boolean;
+  quotedCostCents: number;
+  costCents: number | null;
+  insurance: {
+    declaredValueCents: number;
+    costCents: number | null;
+    policyNumber: string | null;
+    policyAvailable: boolean;
+  } | null;
+  pickup: { status: string; date: string | null } | null;
+  refund: { status: ShipmentRefundStatus; refundedCents: number | null } | null;
+  failure: { code: string; message: string | null } | null;
+  reconciliation: {
+    resolution: string;
+    reason: string | null;
+    userId: string | null;
+    at: string | null;
+  } | null;
+  lastEvent: ShipmentLastEventView | null;
+  labelUrl: string | null;
+  insurancePolicyUrl: string | null;
+  events: Array<{
+    status: string;
+    description: string | null;
+    location: string | null;
+    occurredAt: string;
+    source: ShipmentEventSource;
+  }>;
+  purchasedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ShipmentSummaryView {
+  id: string;
+  status: ShipmentStatus;
+  provider: ShippingProviderCode;
+  carrier: string;
+  trackingNumber: string | null;
+  lastEvent: ShipmentLastEventView | null;
+}
+
+const iso = (date: Date | null): string | null =>
+  date ? date.toISOString() : null;
+
+function lastEventView(
+  event: ShipmentEventRecord | null | undefined,
+): ShipmentLastEventView | null {
+  return event
+    ? {
+        status: event.status,
+        description: event.description,
+        occurredAt: event.occurredAt.toISOString(),
+      }
+    : null;
+}
+
+/** `events` newest first. */
+export function toShipmentView(
+  record: ShipmentRecord,
+  events: readonly ShipmentEventRecord[],
+): ShipmentView {
+  const hasLabel = LABEL_STATUSES.has(record.status);
+  const insured =
+    record.declaredValueCents !== null && record.insurance !== null;
+  return {
+    id: record.id,
+    saleId: record.saleId,
+    provider: record.provider,
+    carrier: record.carrier,
+    service: record.service,
+    trackingNumber: record.trackingNumber,
+    trackingUrl: record.trackingUrl,
+    status: record.status,
+    labelFormat: record.labelFormat,
+    labelAvailable: record.labelStorageKey !== null,
+    quotedCostCents: record.quotedCostCents,
+    costCents: record.costCents,
+    insurance: insured
+      ? {
+          declaredValueCents: record.declaredValueCents!,
+          costCents: record.insuranceCostCents,
+          policyNumber: record.policyNumber,
+          policyAvailable: record.policyStorageKey !== null,
+        }
+      : null,
+    pickup: record.pickupStatus
+      ? {
+          status: record.pickupStatus,
+          date: record.pickupDate
+            ? record.pickupDate.toISOString().slice(0, 10)
+            : null,
+        }
+      : null,
+    refund:
+      record.refundStatus === 'NONE'
+        ? null
+        : { status: record.refundStatus, refundedCents: record.refundedCents },
+    failure: record.failureCode
+      ? { code: record.failureCode, message: record.failureMessage }
+      : null,
+    reconciliation: record.reconcileResolution
+      ? {
+          resolution: record.reconcileResolution,
+          reason: record.reconcileReason,
+          userId: record.reconciledByUserId,
+          at: iso(record.reconciledAt),
+        }
+      : null,
+    lastEvent: lastEventView(events[0]),
+    labelUrl: hasLabel ? `/shipments/${record.id}/label` : null,
+    insurancePolicyUrl:
+      hasLabel && record.policyNumber
+        ? `/shipments/${record.id}/insurance-policy`
+        : null,
+    events: events.map((event) => ({
+      status: event.status,
+      description: event.description,
+      location: event.location,
+      occurredAt: event.occurredAt.toISOString(),
+      source: event.source,
+    })),
+    purchasedAt: iso(record.purchasedAt),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+export function toShipmentSummary(
+  record: Pick<
+    ShipmentRecord,
+    'id' | 'status' | 'provider' | 'carrier' | 'trackingNumber'
+  >,
+  lastEvent: ShipmentEventRecord | null | undefined,
+): ShipmentSummaryView {
+  return {
+    id: record.id,
+    status: record.status,
+    provider: record.provider,
+    carrier: record.carrier,
+    trackingNumber: record.trackingNumber,
+    lastEvent: lastEventView(lastEvent),
+  };
+}

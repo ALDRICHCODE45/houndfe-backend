@@ -28,7 +28,9 @@ import {
 import { PrismaService } from '../../../shared/prisma/prisma.service';
 import {
   deriveProviderEnvironment,
+  PROVIDER_LABEL_FORMATS,
   ShippingProviderError,
+  type ProviderLabelFormats,
   type ProviderBalance,
   type ProviderCapabilities,
   type ProviderEnvironment,
@@ -104,6 +106,8 @@ export interface ShippingProviderView {
   status: ProviderStatus;
   environment: ProviderEnvironment | null;
   capabilities: ProviderCapabilities;
+  /** T4 — label formats (purchase / reprint), contract D8 + Q9. */
+  labelFormats: ProviderLabelFormats;
   webhookConfigured: boolean;
   balance: ProviderBalance | null;
   balanceError: ProviderBalanceError | null;
@@ -236,6 +240,10 @@ export class ShippingProvidersService {
       status: connected ? 'connected' : 'not_configured',
       environment: deriveProviderEnvironment(source.provider, source.baseUrl),
       capabilities: { ...source.capabilities },
+      labelFormats: {
+        purchase: [...PROVIDER_LABEL_FORMATS[source.provider].purchase],
+        reprint: PROVIDER_LABEL_FORMATS[source.provider].reprint,
+      },
       webhookConfigured: source.webhookConfigured,
       balance: null,
       balanceError: null,

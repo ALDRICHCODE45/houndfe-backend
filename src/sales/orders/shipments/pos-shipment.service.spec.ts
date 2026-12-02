@@ -1,0 +1,1173 @@
+/* eslint-disable @typescript-eslint/require-await */
+/**
+ * pos-orders-shipping / T4 (S5, S10) — label purchase, reconcile and label
+ * downloads against an in-memory store and a FAKE provider (no HTTP).
+ */
+import { HttpException, HttpStatus } from '@nestjs/common';
+import { Readable } from 'node:stream';
+import type { ReceiptStoragePort } from '../../../receipts/domain/receipt-storage.port';
+import { ProductionPurchaseBlockedError } from '../../../shipping/pos-quotes/domain/purchase-guard';
+import {
+  LabelFormatNotSupportedError,
+  ProviderDocumentNotAvailableError,
+  ProviderPurchaseRejectedError,
+  ProviderPurchaseUnknownError,
+  type ProviderRate,
+  type PurchasedLabel,
+  type PurchaseLookupResult,
+  type PurchaseRequest,
+  type ShippingLabelPurchaser,
+} from '../../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import { PosShipmentService, type PurchaseInput } from './pos-shipment.service';
+import type { ShipmentRecord } from './shipment-view';
+import type {
+  BeginPurchaseOutcome,
+  IdempotencyLookup,
+  LockedPurchaseState,
+  NewShipment,
+  NewShipmentEvent,
+  PurchaseFacts,
+  ShipmentStore,
+  ShipmentUpdate,
+  ShipmentWithEvents,
+} from './shipment.store';
+
+const NOW = new Date('2026-12-02T18:00:00.000Z');
+const PDF = Buffer.from('%PDF-1.4 label');
+
+function facts(partial: Partial<PurchaseFacts> = {}): PurchaseFacts {
+  return {
+    sale: {
+      id: 'sale-1',
+      status: 'CONFIRMED',
+      deliveryMethod: 'CARRIER',
+      openDebtCents: 0,
+      customerId: 'cus-1',
+      shippingQuoteRecordId: 'q-1',
+      selectedShippingOptionId: 'opt_1',
+      shippingInsuranceChargedToCustomer: null,
+      address: {
+        street: 'Calle 12',
+        exteriorNumber: '456',
+        interiorNumber: null,
+        zipCode: '44630',
+        neighborhood: 'Providencia 1a Secc',
+        municipality: 'Guadalajara',
+        city: null,
+        state: 'Jalisco',
+        visualReferences: 'Portón negro',
+        carrierPhone: '3312345678',
+        label: null,
+        latitude: null,
+        longitude: null,
+      },
+    },
+    quote: {
+      id: 'q-1',
+      declaredValueCents: 150000,
+      package: { lengthCm: 30, widthCm: 20, heightCm: 15, weightGrams: 2500 },
+      options: [
+        {
+          optionId: 'opt_1',
+          provider: 'ENVIOS_PERROS',
+          carrier: 'Estafeta',
+          service: 'Económica',
+          costCents: 15000,
+          insuranceCostCents: 2500,
+          pickup: {
+            available: false,
+            requiredAtPurchase: false,
+            earliestDate: null,
+            latestDate: null,
+            weekdaysOnly: null,
+            windows: null,
+          },
+          providerRef: {
+            courier: 'Estafeta',
+            service: 'Económica',
+            neighborhood: 'Providencia 1a Secc',
+          },
+        },
+      ],
+    },
+    customer: {
+      firstName: 'Juan',
+      lastName: 'Cliente',
+      email: null,
+      phone: '3312345678',
+      rfc: null,
+    },
+    origin: {
+      addressLine1: 'Av. Juárez 123',
+      addressLine2: null,
+      neighborhood: 'Centro',
+      municipality: 'Cuauhtémoc',
+      state: 'Ciudad de México',
+      postalCode: '06000',
+      contactPhone: '5512345678',
+      contactName: 'Ana',
+      contactEmail: 'tienda@example.com',
+      rfc: 'GODE561231GR8',
+      defaultSatProductCode: '10121800',
+      defaultSatUnitCode: 'H87',
+      defaultSkydropxPackageType: '4G',
+    },
+    tenantName: 'Croquetas del Centro',
+    itemNames: ['Croquetas 2kg'],
+    ...partial,
+  };
+}
+
+class MemoryStore implements ShipmentStore {
+  facts: PurchaseFacts | null = facts();
+  shipments: Array<ShipmentRecord & { events: NewShipmentEvent[] }> = [];
+  slots = new Map<
+    string,
+    { hash: string; status: string; shipmentId?: string }
+  >();
+  begin = jest.fn();
+
+  tenantId() {
+    return 't1';
+  }
+  async loadPurchaseFacts() {
+    return this.facts;
+  }
+  async findActiveShipment() {
+    return (
+      this.shipments.find((s) => !['CANCELLED', 'FAILED'].includes(s.status)) ??
+      null
+    );
+  }
+  async saleExists(saleId: string) {
+    return saleId === 'sale-1';
+  }
+  async lookupIdempotency(
+    key: string,
+    hash: string,
+  ): Promise<IdempotencyLookup> {
+    const slot = this.slots.get(key);
+    if (!slot) return { kind: 'none' };
+    if (slot.hash !== hash) return { kind: 'conflict' };
+    if (slot.status === 'SUCCEEDED')
+      return { kind: 'replay', shipmentId: slot.shipmentId! };
+    if (slot.status === 'FAILED') return { kind: 'none' };
+    return { kind: 'in_flight' };
+  }
+  async beginPurchase(
+    saleId: string,
+    key: string,
+    hash: string,
+    check: (state: LockedPurchaseState) => void,
+    shipment: NewShipment,
+  ): Promise<BeginPurchaseOutcome> {
+    this.begin(shipment);
+    const prior = await this.lookupIdempotency(key, hash);
+    if (prior.kind !== 'none') return prior;
+    check({ sale: this.facts!.sale, active: await this.findActiveShipment() });
+    this.slots.set(key, { hash, status: 'IN_FLIGHT' });
+    const record: ShipmentRecord & { events: NewShipmentEvent[] } = {
+      id: `shp-${this.shipments.length + 1}`,
+      saleId,
+      provider: shipment.provider,
+      providerShipmentId: null,
+      carrier: shipment.carrier,
+      service: shipment.service,
+      trackingNumber: null,
+      trackingUrl: null,
+      status: 'PURCHASING',
+      quotedCostCents: shipment.quotedCostCents,
+      costCents: null,
+      insuranceCostCents: null,
+      declaredValueCents: shipment.declaredValueCents,
+      policyNumber: null,
+      labelFormat: shipment.labelFormat,
+      labelStorageKey: null,
+      policyStorageKey: null,
+      insurance: shipment.insurance,
+      pickupStatus: null,
+      pickupDate: null,
+      refundStatus: 'NONE',
+      refundedCents: null,
+      failureCode: null,
+      failureMessage: null,
+      purchasedAt: null,
+      reconcileResolution: null,
+      reconcileReason: null,
+      reconciledByUserId: null,
+      reconciledAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+      events: [],
+    };
+    this.shipments.push(record);
+    return { kind: 'started', shipment: record, token: key };
+  }
+  async finishPurchase(
+    id: string,
+    token: string,
+    update: ShipmentUpdate,
+    event: NewShipmentEvent | null,
+    idempotency: 'SUCCEEDED' | 'FAILED',
+  ) {
+    const record = this.shipments.find((s) => s.id === id)!;
+    Object.assign(record, update);
+    if (event) record.events.unshift(event);
+    const slot = this.slots.get(token)!;
+    slot.status = idempotency;
+    slot.shipmentId = id;
+    return record;
+  }
+  async findShipment(id: string) {
+    return this.shipments.find((s) => s.id === id) ?? null;
+  }
+  async getShipment(id: string): Promise<ShipmentWithEvents | null> {
+    const record = this.shipments.find((s) => s.id === id);
+    if (!record) return null;
+    return {
+      record,
+      events: record.events.map((e) => ({ ...e, location: null })),
+    };
+  }
+  async listShipments(): Promise<ShipmentWithEvents[]> {
+    return this.shipments.map((record) => ({
+      record,
+      events: record.events.map((e) => ({ ...e, location: null })),
+    }));
+  }
+  async updateShipment(id: string, update: ShipmentUpdate) {
+    Object.assign(this.shipments.find((s) => s.id === id)!, update);
+  }
+  async resolveShipment(
+    id: string,
+    expected: string,
+    update: ShipmentUpdate,
+    event: NewShipmentEvent | null,
+  ) {
+    const record = this.shipments.find((s) => s.id === id)!;
+    if (record.status !== expected) return null;
+    Object.assign(record, update);
+    if (event) record.events.unshift(event);
+    return record;
+  }
+}
+
+function rate(partial: Partial<ProviderRate> = {}): ProviderRate {
+  return {
+    carrier: 'Estafeta',
+    service: 'Económica',
+    etaDays: 3,
+    costCents: 15000,
+    insuranceCostCents: 2500,
+    validUntil: null,
+    pickupAvailable: false,
+    pickupRequiredAtPurchase: false,
+    providerRef: {
+      courier: 'Estafeta',
+      service: 'Económica',
+      neighborhood: 'Providencia 1a Secc',
+    },
+    ...partial,
+  };
+}
+
+const LABEL: PurchasedLabel = {
+  providerShipmentId: 'TN1',
+  trackingNumber: 'TN1',
+  trackingUrl: null,
+  costCents: 14800,
+  insuranceCostCents: 2500,
+  policyNumber: 'POL-1',
+};
+
+interface FakeProvider extends ShippingLabelPurchaser {
+  assertPurchaseAllowed: jest.Mock<void, []>;
+  quoteAll: jest.Mock<Promise<ProviderRate[]>, [unknown, AbortSignal]>;
+  purchase: jest.Mock<Promise<PurchasedLabel>, [PurchaseRequest]>;
+  findPurchase: jest.Mock<Promise<PurchaseLookupResult>, [unknown]>;
+  downloadLabel: jest.Mock<Promise<Buffer>, [unknown, string]>;
+  downloadPolicy: jest.Mock<Promise<Buffer>, [unknown]>;
+}
+
+function fakeProvider(partial: Partial<FakeProvider> = {}): FakeProvider {
+  return {
+    provider: 'ENVIOS_PERROS',
+    baseUrl: 'https://staging-app.enviosperros.com/api',
+    labelFormats: { purchase: ['thermal_4x6', 'letter'], reprint: 'any' },
+    requiredCartaPorte: [],
+    supportsInsurance: true,
+    supportsPickupAtPurchase: false,
+    assertPurchaseAllowed: jest.fn<void, []>(),
+    quoteAll: jest
+      .fn<Promise<ProviderRate[]>, [unknown, AbortSignal]>()
+      .mockResolvedValue([rate()]),
+    purchase: jest
+      .fn<Promise<PurchasedLabel>, [PurchaseRequest]>()
+      .mockResolvedValue(LABEL),
+    findPurchase: jest
+      .fn<Promise<PurchaseLookupResult>, [unknown]>()
+      .mockResolvedValue({ kind: 'unknown' }),
+    downloadLabel: jest
+      .fn<Promise<Buffer>, [unknown, string]>()
+      .mockResolvedValue(PDF),
+    downloadPolicy: jest
+      .fn<Promise<Buffer>, [unknown]>()
+      .mockResolvedValue(PDF),
+    ...partial,
+  };
+}
+
+function fakeFiles() {
+  const objects = new Map<string, Buffer>();
+  const files = {
+    putPrivate: jest.fn(async (input: { key: string; bytes: Buffer }) => {
+      objects.set(input.key, input.bytes);
+    }),
+    getPrivate: jest.fn(async (key: string) => {
+      const bytes = objects.get(key);
+      return bytes
+        ? { body: Readable.from([bytes]), contentLength: bytes.length }
+        : null;
+    }),
+    delete: jest.fn(),
+    remove: jest.fn(),
+  };
+  return {
+    files: files as unknown as ReceiptStoragePort & typeof files,
+    objects,
+  };
+}
+
+function setup(provider = fakeProvider(), store = new MemoryStore()) {
+  const { files, objects } = fakeFiles();
+  const service = new PosShipmentService(
+    store,
+    [provider],
+    { providerTimeoutMs: 1000, nodeEnv: 'test', allowProductionReads: null },
+    files,
+    () => NOW,
+  );
+  return { service, store, provider, files, objects };
+}
+
+const BODY: PurchaseInput = { labelFormat: 'thermal_4x6' };
+
+async function failure(promise: Promise<unknown>) {
+  const error = (await promise.catch((e: unknown) => e)) as HttpException;
+  expect(error).toBeInstanceOf(HttpException);
+  return {
+    status: error.getStatus(),
+    body: error.getResponse() as {
+      code: string;
+      details?: Record<string, unknown>;
+    },
+  };
+}
+
+describe('PosShipmentService.purchase — happy path', () => {
+  it('re-quotes, commits PURCHASING, buys, records PURCHASED and stores the label', async () => {
+    const { service, store, provider, objects } = setup();
+    const result = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(result.status).toBe(HttpStatus.CREATED);
+    expect(result.body).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'TN1',
+      quotedCostCents: 15000,
+      costCents: 14800,
+      labelAvailable: true,
+      labelUrl: '/shipments/shp-1/label',
+      lastEvent: { status: 'PURCHASED', description: 'Guía generada' },
+    });
+    expect(provider.quoteAll).toHaveBeenCalledTimes(1);
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+    const request = provider.purchase.mock.calls[0][0];
+    expect(request).toMatchObject({
+      reference: 'shp-1',
+      labelFormat: 'thermal_4x6',
+      cartaPorte: {
+        satProductCode: '10121800',
+        satUnitCode: 'H87',
+        packageType: '4G',
+      },
+      insurance: null,
+      origin: {
+        email: 'tienda@example.com',
+        rfc: 'GODE561231GR8',
+        company: 'Croquetas del Centro',
+      },
+      // Q3: customer without email → the store email.
+      destination: {
+        email: 'tienda@example.com',
+        name: 'Juan Cliente',
+        references: 'Portón negro',
+      },
+      contentDescription: 'Croquetas 2kg',
+    });
+    expect([...objects.keys()]).toEqual([
+      'pos-shipments/t1/shp-1/label-thermal_4x6.pdf',
+    ]);
+    expect(store.slots.get('k1')).toMatchObject({
+      status: 'SUCCEEDED',
+      shipmentId: 'shp-1',
+    });
+  });
+
+  it('recipient email is the customer email when present (§11.2)', async () => {
+    const store = new MemoryStore();
+    store.facts = facts({
+      customer: { ...facts().customer!, email: ' juan@example.com ' },
+    });
+    const { service, provider } = setup(fakeProvider(), store);
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(provider.purchase.mock.calls[0][0].destination.email).toBe(
+      'juan@example.com',
+    );
+  });
+
+  it('a label download failure never fails the purchase (labelAvailable=false)', async () => {
+    const provider = fakeProvider({
+      downloadLabel: jest.fn().mockRejectedValue(new Error('boom')),
+    });
+    const { service } = setup(provider);
+    const result = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(result.status).toBe(HttpStatus.CREATED);
+    expect(result.body).toMatchObject({
+      status: 'PURCHASED',
+      labelAvailable: false,
+    });
+  });
+
+  it('a cheaper current price buys without asking (Q4); real cost recorded', async () => {
+    const provider = fakeProvider({
+      quoteAll: jest.fn().mockResolvedValue([rate({ costCents: 12000 })]),
+    });
+    const { service } = setup(provider);
+    const result = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(result.body).toMatchObject({
+      status: 'PURCHASED',
+      quotedCostCents: 15000,
+    });
+  });
+});
+
+describe('PosShipmentService.purchase — guard (S10)', () => {
+  it('403 PRODUCTION_PURCHASE_BLOCKED before any row and any provider call', async () => {
+    const provider = fakeProvider({
+      assertPurchaseAllowed: jest.fn(() => {
+        throw new ProductionPurchaseBlockedError('ENVIOS_PERROS', 'production');
+      }),
+    });
+    const { service, store } = setup(provider);
+    const { status, body } = await failure(
+      service.purchase('sale-1', 'u1', BODY, 'k1'),
+    );
+    expect(status).toBe(403);
+    expect(body).toMatchObject({
+      code: 'PRODUCTION_PURCHASE_BLOCKED',
+      details: { provider: 'ENVIOS_PERROS', environment: 'production' },
+    });
+    expect(store.begin).not.toHaveBeenCalled();
+    expect(store.shipments).toEqual([]);
+    expect(provider.quoteAll).not.toHaveBeenCalled();
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+});
+
+describe('PosShipmentService.purchase — preconditions (§10.5)', () => {
+  const cases: Array<[string, Partial<PurchaseFacts['sale']>, number, string]> =
+    [
+      ['draft', { status: 'DRAFT' }, 409, 'SALE_NOT_CONFIRMED'],
+      ['own route', { deliveryMethod: 'OWN_ROUTE' }, 422, 'ORDER_NOT_CARRIER'],
+      ['balance due', { openDebtCents: 500 }, 422, 'ORDER_BALANCE_DUE'],
+      [
+        'no selection',
+        { selectedShippingOptionId: null },
+        422,
+        'SHIPPING_SELECTION_REQUIRED',
+      ],
+    ];
+  it.each(cases)(
+    '%s → %s %s, nothing stored or called',
+    async (_n, sale, status, code) => {
+      const store = new MemoryStore();
+      store.facts = facts({ sale: { ...facts().sale, ...sale } });
+      const { service, provider } = setup(fakeProvider(), store);
+      const result = await failure(
+        service.purchase('sale-1', 'u1', BODY, 'k1'),
+      );
+      expect(result.status).toBe(status);
+      expect(result.body.code).toBe(code);
+      expect(provider.purchase).not.toHaveBeenCalled();
+      expect(store.shipments).toEqual([]);
+    },
+  );
+
+  it('404 SALE_NOT_FOUND', async () => {
+    const store = new MemoryStore();
+    store.facts = null;
+    const { service } = setup(fakeProvider(), store);
+    expect(
+      (await failure(service.purchase('x', 'u1', BODY, 'k1'))).body.code,
+    ).toBe('SALE_NOT_FOUND');
+  });
+
+  it.each(['PURCHASING', 'PURCHASE_UNKNOWN', 'PURCHASED'] as const)(
+    'active %s shipment → 409 SHIPMENT_ALREADY_ACTIVE',
+    async (status) => {
+      const { service, store, provider } = setup();
+      await service.purchase('sale-1', 'u1', BODY, 'k1');
+      store.shipments[0].status = status;
+      const result = await failure(
+        service.purchase('sale-1', 'u1', BODY, 'k2'),
+      );
+      expect(result.status).toBe(409);
+      expect(result.body).toMatchObject({
+        code: 'SHIPMENT_ALREADY_ACTIVE',
+        details: { shipmentId: 'shp-1', status },
+      });
+      expect(provider.purchase).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('provider not connected → 503 PROVIDER_NOT_CONNECTED', async () => {
+    const store = new MemoryStore();
+    const { service } = setup(
+      fakeProvider({ provider: 'SKYDROPX' as never }),
+      store,
+    );
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 503,
+      body: {
+        code: 'PROVIDER_NOT_CONNECTED',
+        details: { provider: 'ENVIOS_PERROS' },
+      },
+    });
+  });
+
+  it('format the provider cannot buy → 422 LABEL_FORMAT_NOT_SUPPORTED', async () => {
+    const provider = fakeProvider({
+      labelFormats: { purchase: ['letter'], reprint: 'purchased_only' },
+    });
+    const { service } = setup(provider);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result.body).toMatchObject({
+      code: 'LABEL_FORMAT_NOT_SUPPORTED',
+      details: { provider: 'ENVIOS_PERROS', supported: ['letter'] },
+    });
+  });
+
+  it('no store email → 422 CONTACT_EMAIL_REQUIRED {party: sender}', async () => {
+    const store = new MemoryStore();
+    store.facts = facts({ origin: { ...facts().origin!, contactEmail: '  ' } });
+    const { service } = setup(fakeProvider(), store);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result.body).toMatchObject({
+      code: 'CONTACT_EMAIL_REQUIRED',
+      details: { party: 'sender' },
+    });
+  });
+
+  it('Carta Porte required by the provider and missing → 422 CARTA_PORTE_REQUIRED (never guessed)', async () => {
+    const store = new MemoryStore();
+    store.facts = facts({
+      origin: {
+        ...facts().origin!,
+        defaultSatProductCode: null,
+        defaultSkydropxPackageType: null,
+      },
+    });
+    const provider = fakeProvider({
+      requiredCartaPorte: ['satProductCode', 'packageType'],
+    });
+    const { service } = setup(provider, store);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result.body).toMatchObject({
+      code: 'CARTA_PORTE_REQUIRED',
+      details: { missing: ['satProductCode', 'packageType'] },
+    });
+    // The request override fills them.
+    const ok = await service.purchase(
+      'sale-1',
+      'u1',
+      {
+        ...BODY,
+        cartaPorte: { satProductCode: '53102400', packageType: '4G' },
+      },
+      'k2',
+    );
+    expect(ok.status).toBe(201);
+    expect(provider.purchase.mock.calls[0][0].cartaPorte).toEqual({
+      satProductCode: '53102400',
+      satUnitCode: 'H87',
+      packageType: '4G',
+    });
+  });
+
+  it('pickup required at purchase, not supported in the label call → 422 PICKUP_REQUIRED_AT_PURCHASE', async () => {
+    const store = new MemoryStore();
+    const base = facts();
+    const options = base.quote!.options as Array<Record<string, unknown>>;
+    store.facts = facts({
+      quote: {
+        ...base.quote!,
+        options: [
+          {
+            ...options[0],
+            service: 'Económica con Recolección',
+            pickup: {
+              available: true,
+              requiredAtPurchase: true,
+              earliestDate: '2026-12-03',
+              latestDate: '2026-12-06',
+              weekdaysOnly: true,
+              windows: [{ from: '11:00', to: '19:00' }],
+            },
+          },
+        ],
+      },
+    });
+    const { service, provider } = setup(fakeProvider(), store);
+    const result = await failure(
+      service.purchase(
+        'sale-1',
+        'u1',
+        { ...BODY, pickup: { date: '2026-12-03' } },
+        'k1',
+      ),
+    );
+    expect(result.body).toMatchObject({
+      code: 'PICKUP_REQUIRED_AT_PURCHASE',
+      details: {
+        earliestDate: '2026-12-03',
+        latestDate: '2026-12-06',
+        windows: [{ from: '11:00', to: '19:00' }],
+        supportedAtPurchase: false,
+      },
+    });
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+});
+
+describe('PosShipmentService.purchase — insurance from the selection (§11.3)', () => {
+  const insured = () => {
+    const store = new MemoryStore();
+    store.facts = facts({
+      sale: { ...facts().sale, shippingInsuranceChargedToCustomer: false },
+    });
+    return store;
+  };
+  const insurance = {
+    commodityId: 1669,
+    commodityDescription: 'Alimento para perro',
+    beneficiary: 'sender' as const,
+  };
+
+  it('passes the declared value of the quote and the provider data of the body', async () => {
+    const { service, provider } = setup(fakeProvider(), insured());
+    const result = await service.purchase(
+      'sale-1',
+      'u1',
+      { ...BODY, insurance },
+      'k1',
+    );
+    expect(provider.purchase.mock.calls[0][0].insurance).toEqual({
+      declaredValueCents: 150000,
+      commodityId: 1669,
+      commodityDescription: 'Alimento para perro',
+      beneficiary: 'sender',
+      condition: 'new',
+      nationality: null,
+    });
+    // quoted = shipping + insurance when insured.
+    expect(result.body).toMatchObject({
+      quotedCostCents: 17500,
+      insurance: {
+        declaredValueCents: 150000,
+        costCents: 2500,
+        policyNumber: 'POL-1',
+        policyAvailable: true,
+      },
+    });
+  });
+
+  it('missing provider data → 422 INSURANCE_DETAILS_REQUIRED', async () => {
+    const { service } = setup(fakeProvider(), insured());
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result.body).toMatchObject({
+      code: 'INSURANCE_DETAILS_REQUIRED',
+      details: {
+        missing: ['commodityId', 'commodityDescription', 'beneficiary'],
+      },
+    });
+  });
+
+  it('beneficiary without RFC → 422 INSURANCE_RFC_REQUIRED', async () => {
+    const { service } = setup(fakeProvider(), insured());
+    const result = await failure(
+      service.purchase(
+        'sale-1',
+        'u1',
+        { ...BODY, insurance: { ...insurance, beneficiary: 'recipient' } },
+        'k1',
+      ),
+    );
+    expect(result.body).toMatchObject({
+      code: 'INSURANCE_RFC_REQUIRED',
+      details: { beneficiary: 'recipient' },
+    });
+  });
+
+  it('provider without insurance → 422 INSURANCE_NOT_AVAILABLE', async () => {
+    const { service } = setup(
+      fakeProvider({ supportsInsurance: false }),
+      insured(),
+    );
+    const result = await failure(
+      service.purchase('sale-1', 'u1', { ...BODY, insurance }, 'k1'),
+    );
+    expect(result.body).toMatchObject({
+      code: 'INSURANCE_NOT_AVAILABLE',
+      details: { provider: 'ENVIOS_PERROS' },
+    });
+  });
+});
+
+describe('PosShipmentService.purchase — price check (Q4)', () => {
+  const higher = () =>
+    fakeProvider({
+      quoteAll: jest.fn().mockResolvedValue([rate({ costCents: 16200 })]),
+    });
+
+  it('any increase → 409 SHIPPING_COST_CHANGED and nothing bought', async () => {
+    const { service, provider, store } = setup(higher());
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 409,
+      body: {
+        code: 'SHIPPING_COST_CHANGED',
+        details: { quotedCostCents: 15000, currentCostCents: 16200 },
+      },
+    });
+    expect(provider.purchase).not.toHaveBeenCalled();
+    expect(store.shipments).toEqual([]);
+  });
+
+  it('acceptCostCents equal to the current cost buys; any other value does not', async () => {
+    const { service, provider } = setup(higher());
+    await failure(
+      service.purchase(
+        'sale-1',
+        'u1',
+        { ...BODY, acceptCostCents: 16000 },
+        'k1',
+      ),
+    );
+    const ok = await service.purchase(
+      'sale-1',
+      'u1',
+      { ...BODY, acceptCostCents: 16200 },
+      'k2',
+    );
+    expect(ok.status).toBe(201);
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+  });
+
+  it('service no longer offered → 409 SHIPPING_OPTION_UNAVAILABLE', async () => {
+    const provider = fakeProvider({
+      quoteAll: jest.fn().mockResolvedValue([rate({ service: 'Express' })]),
+    });
+    const { service } = setup(provider);
+    expect(
+      (await failure(service.purchase('sale-1', 'u1', BODY, 'k1'))).body.code,
+    ).toBe('SHIPPING_OPTION_UNAVAILABLE');
+  });
+
+  it('price check timeout → 502 PROVIDER_ERROR, nothing bought', async () => {
+    const provider = fakeProvider({
+      quoteAll: jest.fn().mockRejectedValue(new Error('timeout')),
+    });
+    const { service, store } = setup(provider);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 502,
+      body: { code: 'PROVIDER_ERROR' },
+    });
+    expect(store.shipments).toEqual([]);
+  });
+});
+
+describe('PosShipmentService.purchase — never buy twice (§4.3)', () => {
+  it('definite rejection → FAILED, error mapped, the order may buy again (same key retries)', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseRejectedError('PROVIDER_INSUFFICIENT_BALANCE', 'x', {
+        message: 'Saldo insuficiente (20 MXN)',
+      }),
+    );
+    const { service, store } = setup(provider);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 422,
+      body: {
+        code: 'PROVIDER_INSUFFICIENT_BALANCE',
+        details: {
+          provider: 'ENVIOS_PERROS',
+          message: 'Saldo insuficiente (20 MXN)',
+          shipmentId: 'shp-1',
+        },
+      },
+    });
+    expect(store.shipments[0]).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'PROVIDER_INSUFFICIENT_BALANCE',
+      failureMessage: 'Saldo insuficiente (20 MXN)',
+    });
+    expect(store.slots.get('k1')?.status).toBe('FAILED');
+    const again = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(again.status).toBe(201);
+    expect(provider.purchase).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['PROVIDER_VALIDATION', 422],
+    ['INSURANCE_RFC_REQUIRED', 422],
+    ['PROVIDER_AUTH_FAILED', 503],
+    ['PROVIDER_ERROR', 502],
+  ] as const)('rejection %s → HTTP %s', async (code, status) => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseRejectedError(code, 'x', {
+        fields: { 'destination.name': ['obligatorio'] },
+        message: 'm',
+      }),
+    );
+    const { service } = setup(provider);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result.status).toBe(status);
+    expect(result.body.code).toBe(code);
+  });
+
+  it('uncertain outcome → 202 PURCHASE_UNKNOWN, never retried, blocks a new purchase', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseUnknownError('timeout', 'sky-1'),
+    );
+    const { service, store } = setup(provider);
+    const result = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(result.status).toBe(HttpStatus.ACCEPTED);
+    expect(result.body).toMatchObject({
+      status: 'PURCHASE_UNKNOWN',
+      labelUrl: null,
+    });
+    expect(store.shipments[0].providerShipmentId).toBe('sky-1');
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+    const blocked = await failure(service.purchase('sale-1', 'u1', BODY, 'k2'));
+    expect(blocked.body).toMatchObject({
+      code: 'SHIPMENT_ALREADY_ACTIVE',
+      details: { status: 'PURCHASE_UNKNOWN' },
+    });
+    // Same key: the stored shipment (202), no new provider call.
+    const replay = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(replay.status).toBe(HttpStatus.ACCEPTED);
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unexpected error during the call is treated as UNKNOWN (safe side)', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(new TypeError('bug'));
+    const { service } = setup(provider);
+    expect((await service.purchase('sale-1', 'u1', BODY, 'k1')).status).toBe(
+      202,
+    );
+  });
+
+  it('replay of a purchased key returns the shipment without any provider call', async () => {
+    const { service, provider } = setup();
+    const first = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    const replay = await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(replay).toEqual({ status: 201, body: first.body });
+    expect(provider.quoteAll).toHaveBeenCalledTimes(1);
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+  });
+
+  it('same key, different body → 409 IDEMPOTENCY_KEY_CONFLICT; in flight → 409 IDEMPOTENCY_KEY_IN_FLIGHT', async () => {
+    const { service, store } = setup();
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(
+      (
+        await failure(
+          service.purchase('sale-1', 'u1', { labelFormat: 'letter' }, 'k1'),
+        )
+      ).body.code,
+    ).toBe('IDEMPOTENCY_KEY_CONFLICT');
+    store.slots.set('k9', { hash: 'whatever', status: 'IN_FLIGHT' });
+    store.slots.get('k9')!.hash = (
+      await import('./pos-shipment.service')
+    ).purchaseRequestHash('sale-1', BODY);
+    expect(
+      (await failure(service.purchase('sale-1', 'u1', BODY, 'k9'))).body.code,
+    ).toBe('IDEMPOTENCY_KEY_IN_FLIGHT');
+  });
+
+  it('the locked re-check runs inside beginPurchase (a concurrent payment / purchase wins)', async () => {
+    const store = new MemoryStore();
+    const { service, provider } = setup(fakeProvider(), store);
+    const original: ShipmentStore['beginPurchase'] = (...args) =>
+      MemoryStore.prototype.beginPurchase.call(
+        store,
+        ...args,
+      ) as Promise<BeginPurchaseOutcome>;
+    const concurrent = new MemoryStore();
+    store.beginPurchase = async (...args) => {
+      // Another purchase committed between the read pass and the lock.
+      const other = await concurrent.beginPurchase(...args);
+      if (other.kind === 'started') {
+        store.shipments.push({ ...other.shipment, events: [] });
+      }
+      return original(...args);
+    };
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result.body.code).toBe('SHIPMENT_ALREADY_ACTIVE');
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+});
+
+describe('PosShipmentService.reconcile (§4.3 step 5)', () => {
+  async function unknownShipment(provider = fakeProvider()) {
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseUnknownError('timeout'),
+    );
+    const ctx = setup(provider);
+    await ctx.service.purchase('sale-1', 'u1', BODY, 'k1');
+    return ctx;
+  }
+
+  it('provider finds it → PURCHASED (provider_found), audited, label stored', async () => {
+    const provider = fakeProvider({
+      findPurchase: jest
+        .fn()
+        .mockResolvedValue({ kind: 'purchased', label: LABEL }),
+    });
+    const { service, store } = await unknownShipment(provider);
+    const view = await service.reconcile('shp-1', 'u-mgr', {});
+    expect(view).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'TN1',
+      labelAvailable: true,
+      reconciliation: {
+        resolution: 'provider_found',
+        userId: 'u-mgr',
+        at: NOW.toISOString(),
+      },
+    });
+    expect(store.shipments[0].events[0]).toMatchObject({
+      status: 'PURCHASED',
+      source: 'SYSTEM',
+    });
+  });
+
+  it('provider confirms absence → FAILED (provider_absent): the order may buy again', async () => {
+    const provider = fakeProvider({
+      findPurchase: jest.fn().mockResolvedValue({ kind: 'not_purchased' }),
+    });
+    const { service } = await unknownShipment(provider);
+    expect(await service.reconcile('shp-1', 'u-mgr', {})).toMatchObject({
+      status: 'FAILED',
+      reconciliation: { resolution: 'provider_absent' },
+    });
+    expect((await service.purchase('sale-1', 'u1', BODY, 'k2')).status).toBe(
+      201,
+    );
+  });
+
+  it('provider cannot tell → 409 RECONCILE_RESOLUTION_REQUIRED; manual purchased with tracking + reason', async () => {
+    const { service } = await unknownShipment();
+    const auto = await failure(service.reconcile('shp-1', 'u-mgr', {}));
+    expect(auto.body).toMatchObject({
+      code: 'RECONCILE_RESOLUTION_REQUIRED',
+      details: { provider: 'ENVIOS_PERROS' },
+    });
+    expect(
+      (
+        await failure(
+          service.reconcile('shp-1', 'u-mgr', {
+            resolution: 'purchased',
+            reason: 'Visto en panel',
+          }),
+        )
+      ).body.code,
+    ).toBe('TRACKING_NUMBER_REQUIRED');
+    expect(
+      (
+        await failure(
+          service.reconcile('shp-1', 'u-mgr', {
+            resolution: 'purchased',
+            trackingNumber: 'TN77',
+          }),
+        )
+      ).body.code,
+    ).toBe('RECONCILE_REASON_REQUIRED');
+    const view = await service.reconcile('shp-1', 'u-mgr', {
+      resolution: 'purchased',
+      trackingNumber: 'TN77',
+      reason: 'Visto en el panel de Envíos Perros',
+    });
+    expect(view).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'TN77',
+      reconciliation: {
+        resolution: 'purchased',
+        reason: 'Visto en el panel de Envíos Perros',
+        userId: 'u-mgr',
+      },
+    });
+  });
+
+  it('manual not_purchased → FAILED with the reason', async () => {
+    const { service } = await unknownShipment();
+    expect(
+      await service.reconcile('shp-1', 'u-mgr', {
+        resolution: 'not_purchased',
+        reason: 'No aparece en el panel',
+      }),
+    ).toMatchObject({
+      status: 'FAILED',
+      failure: { code: 'RECONCILED_NOT_PURCHASED' },
+      reconciliation: {
+        resolution: 'not_purchased',
+        reason: 'No aparece en el panel',
+      },
+    });
+  });
+
+  it('a purchased shipment → 409 SHIPMENT_NOT_UNKNOWN; unknown id → 404', async () => {
+    const { service } = setup();
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(
+      (await failure(service.reconcile('shp-1', 'u', {}))).body,
+    ).toMatchObject({
+      code: 'SHIPMENT_NOT_UNKNOWN',
+      details: { status: 'PURCHASED' },
+    });
+    expect((await failure(service.reconcile('nope', 'u', {}))).status).toBe(
+      404,
+    );
+  });
+
+  it('reconcile never buys (no purchase call)', async () => {
+    const { service, provider } = await unknownShipment();
+    await service.reconcile('shp-1', 'u', {
+      resolution: 'not_purchased',
+      reason: 'nada',
+    });
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('PosShipmentService.label / policy', () => {
+  it('streams the stored copy without calling the provider', async () => {
+    const { service, provider } = setup();
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    provider.downloadLabel.mockClear();
+    const file = await service.label('shp-1', null);
+    expect(file.bytes.equals(PDF)).toBe(true);
+    expect(file.filename).toBe('guia-TN1-thermal_4x6.pdf');
+    expect(provider.downloadLabel).not.toHaveBeenCalled();
+  });
+
+  it('retries the provider download when no copy was stored, then stores it', async () => {
+    const provider = fakeProvider();
+    provider.downloadLabel.mockRejectedValueOnce(new Error('later'));
+    const { service, store } = setup(provider);
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect(store.shipments[0].labelStorageKey).toBeNull();
+    await service.label('shp-1', 'thermal_4x6');
+    expect(store.shipments[0].labelStorageKey).toBe(
+      'pos-shipments/t1/shp-1/label-thermal_4x6.pdf',
+    );
+  });
+
+  it('another format: fetched on demand (EP) or 422 LABEL_FORMAT_NOT_SUPPORTED (Skydropx)', async () => {
+    const { service, provider, store } = setup();
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    await service.label('shp-1', 'letter');
+    expect(provider.downloadLabel).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'letter',
+    );
+    expect(store.shipments[0].labelStorageKey).toContain('label-thermal_4x6');
+    provider.downloadLabel.mockRejectedValueOnce(
+      new LabelFormatNotSupportedError(['thermal_4x6']),
+    );
+    expect(
+      (await failure(service.label('shp-1', 'letter'))).body,
+    ).toMatchObject({
+      code: 'LABEL_FORMAT_NOT_SUPPORTED',
+      details: { provider: 'ENVIOS_PERROS', supported: ['thermal_4x6'] },
+    });
+  });
+
+  it('no label before PURCHASED → 404 LABEL_NOT_AVAILABLE; provider without document → 404', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseUnknownError('t'),
+    );
+    const { service, store } = setup(provider);
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    expect((await failure(service.label('shp-1', null))).body.code).toBe(
+      'LABEL_NOT_AVAILABLE',
+    );
+    Object.assign(store.shipments[0], {
+      status: 'PURCHASED',
+      trackingNumber: 'TN1',
+    });
+    provider.downloadLabel.mockRejectedValueOnce(
+      new ProviderDocumentNotAvailableError('x'),
+    );
+    expect((await failure(service.label('shp-1', null))).body.code).toBe(
+      'LABEL_NOT_AVAILABLE',
+    );
+  });
+
+  it('policy: stored after purchase; no policy → 404 POLICY_NOT_AVAILABLE', async () => {
+    const store = new MemoryStore();
+    store.facts = facts({
+      sale: { ...facts().sale, shippingInsuranceChargedToCustomer: true },
+    });
+    const { service } = setup(fakeProvider(), store);
+    await service.purchase(
+      'sale-1',
+      'u1',
+      {
+        ...BODY,
+        insurance: {
+          commodityId: 1,
+          commodityDescription: 'x',
+          beneficiary: 'sender',
+        },
+      },
+      'k1',
+    );
+    expect((await service.policy('shp-1')).filename).toBe('poliza-POL-1.pdf');
+    store.shipments[0].policyNumber = null;
+    expect((await failure(service.policy('shp-1'))).body.code).toBe(
+      'POLICY_NOT_AVAILABLE',
+    );
+  });
+});
+
+describe('PosShipmentService reads', () => {
+  it('lists the sale shipments; unknown sale → 404 SALE_NOT_FOUND', async () => {
+    const { service } = setup();
+    await service.purchase('sale-1', 'u1', BODY, 'k1');
+    const { shipments } = await service.listForSale('sale-1');
+    expect(shipments.map((s) => s.id)).toEqual(['shp-1']);
+    expect((await failure(service.listForSale('nope'))).body.code).toBe(
+      'SALE_NOT_FOUND',
+    );
+    expect((await failure(service.get('nope'))).body.code).toBe(
+      'SHIPMENT_NOT_FOUND',
+    );
+  });
+});

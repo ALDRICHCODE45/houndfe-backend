@@ -43,6 +43,43 @@ describe('buildShippingLabelProviders', () => {
     ]);
   });
 
+  it('T4 (S10): every adapter carries the purchase guard from the env flag', () => {
+    const prod = {
+      ...SKY,
+      SKYDROPX_BASE_URL: 'https://api-pro.skydropx.com',
+      ENVIOS_PERROS_API_TOKEN: 'ep-token',
+      ENVIOS_PERROS_BASE_URL: 'https://app.enviosperros.com/api',
+    };
+    const blocked = buildShippingLabelProviders(
+      env({ ...prod, NODE_ENV: 'development' }),
+      epClient(),
+    );
+    for (const provider of blocked) {
+      expect(() => provider.assertPurchaseAllowed()).toThrow(
+        'purchase blocked',
+      );
+    }
+    const flagged = buildShippingLabelProviders(
+      env({
+        ...prod,
+        NODE_ENV: 'development',
+        SHIPPING_ALLOW_PRODUCTION_PURCHASES: 'true',
+      }),
+      epClient(),
+    );
+    for (const provider of flagged) {
+      expect(() => provider.assertPurchaseAllowed()).not.toThrow();
+    }
+    // The read flag never authorizes purchases.
+    const readsOnly = buildShippingLabelProviders(
+      env({ ...prod, SHIPPING_ALLOW_PRODUCTION_READS: 'true' }),
+      epClient(),
+    );
+    for (const provider of readsOnly) {
+      expect(() => provider.assertPurchaseAllowed()).toThrow();
+    }
+  });
+
   it('skips Envíos Perros when its client is absent', () => {
     expect(
       buildShippingLabelProviders(env({ ...SKY }), null).map((p) => p.provider),

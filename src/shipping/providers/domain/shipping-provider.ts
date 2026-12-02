@@ -23,6 +23,26 @@ export interface ProviderCapabilities {
   webhooks: boolean;
 }
 
+/**
+ * T4 (S5, D8 / Q9) — label paper formats per provider. `purchase`: formats
+ * a label can be bought in; `reprint`: `any` (Envíos Perros downloads any
+ * size of a bought label: `GET /v3/labels/{tn}/download?documentSize=`) or
+ * `purchased_only` (Skydropx: `shipment.printing_format` is chosen per
+ * shipment at creation and the label is one `label_url`; the account
+ * setting `PATCH /api/v1/settings/printing_formats` is never touched).
+ */
+export interface ProviderLabelFormats {
+  purchase: ReadonlyArray<'thermal_4x6' | 'letter'>;
+  reprint: 'any' | 'purchased_only';
+}
+
+export const PROVIDER_LABEL_FORMATS: Readonly<
+  Record<ShippingProviderCode, ProviderLabelFormats>
+> = {
+  ENVIOS_PERROS: { purchase: ['thermal_4x6', 'letter'], reprint: 'any' },
+  SKYDROPX: { purchase: ['thermal_4x6', 'letter'], reprint: 'purchased_only' },
+};
+
 /** Provider account balance (Envíos Perros saldo, Skydropx credits). */
 export interface ProviderBalance {
   amountCents: number;

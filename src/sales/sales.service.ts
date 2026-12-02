@@ -2069,24 +2069,28 @@ export class SalesService {
 
     return {
       // pos-orders-shipping / T3 (§10.3) — `order` + the caller's actions.
-      data: data.map((row) => ({
-        ...row,
-        order: row.order
-          ? {
-              ...row.order,
-              shipment: null,
-              actions: orderActions(
-                {
-                  status: row.status,
-                  deliveryMethod: row.order.deliveryMethod,
-                  deliveryStatus: row.deliveryStatus,
-                  openDebtCents: row.order.openDebtCents,
-                },
-                caller,
-              ),
-            }
-          : null,
-      })),
+      // T4 — `order.shipment`: the current shipment summary (null if none).
+      data: data.map((row) => {
+        if (!row.order) return { ...row, order: null };
+        const { shipment, shipmentState, ...order } = row.order;
+        return {
+          ...row,
+          order: {
+            ...order,
+            shipment: shipment ?? null,
+            actions: orderActions(
+              {
+                status: row.status,
+                deliveryMethod: order.deliveryMethod,
+                deliveryStatus: row.deliveryStatus,
+                openDebtCents: order.openDebtCents,
+                shipment: shipmentState ?? null,
+              },
+              caller,
+            ),
+          },
+        };
+      }),
       pagination: { page, limit, total, totalPages },
       counts: {
         all: kpiTotal,
@@ -2150,9 +2154,7 @@ export class SalesService {
       .map(Number);
     // `YYYY-MM` of the month `offset` months after the current local one.
     const monthKey = (offset: number) =>
-      new Date(Date.UTC(year, month - 1 + offset, 1))
-        .toISOString()
-        .slice(0, 7);
+      new Date(Date.UTC(year, month - 1 + offset, 1)).toISOString().slice(0, 7);
     const keys = Array.from({ length: months }, (_, i) =>
       monthKey(i - months + 1),
     );

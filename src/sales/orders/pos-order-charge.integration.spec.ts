@@ -1253,10 +1253,185 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
       });
     });
 
-    it('unsupported values are 400 (shipmentStatus other than NONE is slice 4)', async () => {
+    it('T4: shipment states drive the row shipment, shipmentStatus filters, detail shipments and actions', async () => {
+      const { o, ids, list, idsOf } = await listWorld();
+      const confirmedCarrier = async () => {
+        const id = randomUUID();
+        await prisma.sale.create({
+          data: {
+            id,
+            tenantId: o.tenantId,
+            userId: o.member.userId,
+            customerId: o.customerId,
+            status: 'CONFIRMED',
+            confirmedAt: new Date(),
+            folio: `A-202612-${id.slice(0, 6)}`,
+            totalCents: 1000,
+            paidCents: 1000,
+            paymentStatus: 'PAID',
+            deliveryMethod: 'CARRIER',
+            fulfillmentMode: 'DELIVERY',
+            deliveryStatus: 'PENDING',
+          },
+        });
+        return id;
+      };
+      const shipment = (
+        saleId: string,
+        status:
+          | 'PURCHASING'
+          | 'PURCHASE_UNKNOWN'
+          | 'PURCHASED'
+          | 'DELIVERED'
+          | 'CANCELLED'
+          | 'FAILED',
+        createdAt: Date,
+      ) =>
+        prisma.shipment.create({
+          data: {
+            tenantId: o.tenantId,
+            saleId,
+            provider: 'ENVIOS_PERROS',
+            carrier: 'Estafeta',
+            service: 'Económica',
+            status,
+            trackingNumber: [
+              'PURCHASING',
+              'PURCHASE_UNKNOWN',
+              'FAILED',
+            ].includes(status)
+              ? null
+              : `TN-${saleId.slice(0, 8)}-${status}`,
+            quotedCostCents: 15000,
+            labelFormat: 'thermal_4x6',
+            cartaPorte: {},
+            package: {},
+            providerRef: {},
+            createdByUserId: o.member.userId,
+            createdAt,
+          },
+        });
+      const t = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+      const s = {
+        purchased: await confirmedCarrier(),
+        unknown: await confirmedCarrier(),
+        purchasing: await confirmedCarrier(),
+        delivered: await confirmedCarrier(),
+        cancelled: await confirmedCarrier(),
+      };
+      // A failed attempt first, then the bought label (newest = current).
+      await shipment(s.purchased, 'FAILED', t(5));
+      const bought = await shipment(s.purchased, 'PURCHASED', t(4));
+      await prisma.shipmentTrackingEvent.create({
+        data: {
+          tenantId: o.tenantId,
+          shipmentId: bought.id,
+          occurredAt: t(4),
+          status: 'PURCHASED',
+          description: 'Guía generada',
+          source: 'SYSTEM',
+          dedupeHash: 'it-1',
+        },
+      });
+      await shipment(s.unknown, 'PURCHASE_UNKNOWN', t(3));
+      await shipment(s.purchasing, 'PURCHASING', t(0));
+      await shipment(s.delivered, 'DELIVERED', t(2));
+      await shipment(s.cancelled, 'CANCELLED', t(1));
+      const sorted = (...values: string[]) => [...values].sort();
+
+      // NONE = no ACTIVE shipment (none, or only cancelled / failed).
+      expect(idsOf(await list('shipmentStatus=NONE'))).toEqual(
+        sorted(ids.carrier, s.cancelled),
+      );
+      expect(idsOf(await list('shipmentStatus=ACTIVE'))).toEqual([s.purchased]);
+      expect(idsOf(await list('shipmentStatus=PURCHASE_UNKNOWN'))).toEqual([
+        s.unknown,
+      ]);
+      expect(idsOf(await list('shipmentStatus=PURCHASING'))).toEqual([
+        s.purchasing,
+      ]);
+      expect(idsOf(await list('shipmentStatus=DELIVERED'))).toEqual([
+        s.delivered,
+      ]);
+      expect(idsOf(await list('shipmentStatus=CANCELLED'))).toEqual([
+        s.cancelled,
+      ]);
+      expect(
+        idsOf(await list('shipmentStatus=PURCHASING,PURCHASE_UNKNOWN')),
+      ).toEqual(sorted(s.purchasing, s.unknown));
+
+      // Row: the current shipment summary; actions need Shipment grants.
+      const manager = await world.member(o.tenantId, 'Gerente T4', [
+        'Sale:read',
+        'Sale:update',
+        'Shipment:read',
+        'Shipment:create',
+        'Shipment:manage',
+      ]);
+      const rows = await request(server())
+        .get('/sales?limit=100&deliveryMethod=CARRIER')
+        .set('Authorization', `Bearer ${manager.token}`);
+      const byId = new Map(
+        (
+          rows.body.data as Array<{
+            id: string;
+            order: { shipment: unknown; actions: string[] };
+          }>
+        ).map((r) => [r.id, r.order]),
+      );
+      expect(byId.get(s.purchased)).toEqual({
+        deliveryMethod: 'CARRIER',
+        pickupBy: null,
+        openDebtCents: 0,
+        shipment: {
+          id: bought.id,
+          status: 'PURCHASED',
+          provider: 'ENVIOS_PERROS',
+          carrier: 'Estafeta',
+          trackingNumber: bought.trackingNumber,
+          lastEvent: {
+            status: 'PURCHASED',
+            description: 'Guía generada',
+            occurredAt: expect.any(String),
+          },
+        },
+        actions: ['reprint_label'],
+      });
+      expect(byId.get(ids.carrier)?.actions).toEqual(['buy_label']);
+      expect(byId.get(s.cancelled)?.actions).toEqual(['buy_label']);
+      expect(byId.get(s.unknown)?.actions).toEqual(['reconcile']);
+      expect(byId.get(s.purchasing)?.actions).toEqual([]);
+
+      // Detail: every shipment newest first, with labelUrl and events.
+      const detail = await request(server())
+        .get(`/sales/${s.purchased}`)
+        .set('Authorization', `Bearer ${manager.token}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.order.shipments).toEqual([
+        expect.objectContaining({
+          id: bought.id,
+          status: 'PURCHASED',
+          labelUrl: `/shipments/${bought.id}/label`,
+          events: [
+            expect.objectContaining({ status: 'PURCHASED', source: 'SYSTEM' }),
+          ],
+        }),
+        expect.objectContaining({
+          status: 'FAILED',
+          labelUrl: null,
+          events: [],
+        }),
+      ]);
+      expect(detail.body.order.actions).toEqual(['reprint_label']);
+      // Tracking is slice 5: the sale stays PENDING.
+      expect(detail.body.deliveryStatus).toBe('PENDING');
+    });
+
+    it('unsupported values are 400 (slice 4 accepts every contract shipmentStatus)', async () => {
       const { list } = await listWorld();
 
-      expect((await list('shipmentStatus=ACTIVE')).status).toBe(400);
+      expect((await list('shipmentStatus=ACTIVE')).status).toBe(200);
+      expect((await list('shipmentStatus=LOST')).status).toBe(400);
       expect((await list('deliveryMethod=TELEPORT')).status).toBe(400);
       expect((await list('pickupOverdue=maybe')).status).toBe(400);
     });
