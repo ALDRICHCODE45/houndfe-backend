@@ -631,7 +631,9 @@ export class DeliveryRoutesService {
    * Build an `SaleEligibilitySnapshot` from the tenant-scoped Sale
    * projection. Returns null when the sale does not exist in the
    * tenant (the aggregate maps null → 422 via
-   * `DeliveryRouteSaleNotEligibleError`).
+   * `DeliveryRouteSaleNotEligibleError`). `deliveryMethod` lets the
+   * aggregate reject CARRIER / STORE_PICKUP orders (pos-orders-shipping T3),
+   * mirroring the eligible-sales reader filter.
    */
   private async checkSaleEligibility(
     saleId: string,
@@ -640,13 +642,18 @@ export class DeliveryRoutesService {
     const prisma = this.tenantPrisma.getClient();
     const row = await prisma.sale.findFirst({
       where: { id: saleId, tenantId },
-      select: { deliveryStatus: true, shippingStreet: true },
+      select: {
+        deliveryStatus: true,
+        shippingStreet: true,
+        deliveryMethod: true,
+      },
     });
     if (!row) return null;
     return {
       deliveryStatus:
         row.deliveryStatus as SaleEligibilitySnapshot['deliveryStatus'],
       hasShippingAddress: row.shippingStreet != null,
+      deliveryMethod: row.deliveryMethod,
     };
   }
 

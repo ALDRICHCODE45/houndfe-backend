@@ -151,6 +151,96 @@ describe('DeliveryRoute (delivery-routes / WU2)', () => {
     });
   });
 
+  // ── pos-orders-shipping T3 — only own-route deliveries may be routed ──
+
+  describe('delivery method eligibility (create + addStop)', () => {
+    const withMethod = (
+      deliveryMethod: SaleEligibilitySnapshot['deliveryMethod'],
+    ): SaleEligibilitySnapshot => ({ ...eligible(), deliveryMethod });
+
+    it.each(['CARRIER', 'STORE_PICKUP'] as const)(
+      'Given a PENDING %s sale with an address, when the route is created, then it throws DeliveryRouteSaleNotEligibleError (DELIVERY_METHOD_NOT_OWN_ROUTE)',
+      async (deliveryMethod) => {
+        const probe = makeProbe({ 'sale-1': withMethod(deliveryMethod) });
+        const error: unknown = await createRoute(['sale-1'], { probe }).catch(
+          (caught: unknown) => caught,
+        );
+        expect(error).toBeInstanceOf(DeliveryRouteSaleNotEligibleError);
+        expect(error).toMatchObject({
+          code: 'DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE',
+          details: {
+            reason: 'DELIVERY_METHOD_NOT_OWN_ROUTE',
+            saleId: 'sale-1',
+            deliveryMethod,
+          },
+        });
+      },
+    );
+
+    it.each(['CARRIER', 'STORE_PICKUP'] as const)(
+      'Given a DRAFT route, when a PENDING %s sale is appended, then it throws DeliveryRouteSaleNotEligibleError (DELIVERY_METHOD_NOT_OWN_ROUTE) and no stop is added',
+      async (deliveryMethod) => {
+        const route = await createRoute(['sale-1']);
+        const error: unknown = await route
+          .addStop({
+            saleId: 'sale-2',
+            checkSaleEligibility: makeProbe({
+              'sale-2': withMethod(deliveryMethod),
+            }),
+            now: NOW,
+          })
+          .catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(DeliveryRouteSaleNotEligibleError);
+        expect(error).toMatchObject({
+          code: 'DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE',
+          details: {
+            reason: 'DELIVERY_METHOD_NOT_OWN_ROUTE',
+            saleId: 'sale-2',
+            deliveryMethod,
+          },
+        });
+        expect(route.stops.map((stop) => stop.saleId)).toEqual(['sale-1']);
+      },
+    );
+
+    it.each([
+      ['OWN_ROUTE', 'OWN_ROUTE' as const],
+      ['legacy null', null],
+      ['legacy absent', undefined],
+    ])(
+      'Given a PENDING sale with an address and a %s delivery method, when it is routed (create + addStop), then it is accepted',
+      async (_label, deliveryMethod) => {
+        const route = await createRoute(['sale-1'], {
+          probe: makeProbe({ 'sale-1': withMethod(deliveryMethod) }),
+        });
+        await route.addStop({
+          saleId: 'sale-2',
+          checkSaleEligibility: makeProbe({
+            'sale-2': withMethod(deliveryMethod),
+          }),
+          now: NOW,
+        });
+        expect(route.stops.map((stop) => stop.saleId)).toEqual([
+          'sale-1',
+          'sale-2',
+        ]);
+      },
+    );
+
+    it('Given a DELIVERED CARRIER sale, when the route is created, then the status/address rule keeps reporting INELIGIBLE_SALE', async () => {
+      const probe = makeProbe({
+        'sale-1': {
+          deliveryStatus: 'DELIVERED',
+          hasShippingAddress: true,
+          deliveryMethod: 'CARRIER',
+        },
+      });
+      await expect(createRoute(['sale-1'], { probe })).rejects.toMatchObject({
+        details: { reason: 'INELIGIBLE_SALE', saleId: 'sale-1' },
+      });
+    });
+  });
+
   describe('start — DRAFT → ACTIVE', () => {
     it('Given a DRAFT route, when it is started, then it becomes ACTIVE, stamps startedAt, and sets activeRouteId on every stop (ADR-7)', async () => {
       const route = await createRoute(['sale-1', 'sale-2']);

@@ -158,6 +158,8 @@ Same method + same resolved `shippingAddressId` (sent or defaulted) + same `pick
 
 `GET /delivery-routes/eligible-sales` lists legacy deliveries (no `deliveryMethod`) and `OWN_ROUTE` orders only: `CARRIER` orders (the carrier delivers them) and `STORE_PICKUP` orders (the customer collects them) are never offered for a route.
 
+The same rule applies when a sale id is sent directly: `POST /delivery-routes` (create) and `POST /delivery-routes/:id/stops` (add stop) reject a `CARRIER` or `STORE_PICKUP` sale with `422 DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE`, `details: { reason: "DELIVERY_METHOD_NOT_OWN_ROUTE", saleId, deliveryMethod }`, and nothing is saved. `OWN_ROUTE` orders and legacy sales (no `deliveryMethod`) are accepted exactly as before; a sale that fails the existing status/address rule keeps `details.reason: "INELIGIBLE_SALE"`.
+
 ## 8. Errors added in this slice
 
 | Route | HTTP | `code` | `details` |
@@ -174,6 +176,7 @@ Same method + same resolved `shippingAddressId` (sent or defaulted) + same `pick
 | 〃 | 409 | `IDEMPOTENCY_KEY_CONFLICT` / `IDEMPOTENCY_KEY_IN_FLIGHT` | — |
 | 〃 | — | payment codes of `POST /sales/:id/payments` | — |
 | `GET /sales/drafts/:id` | 404 | `SALE_NOT_FOUND` | — |
+| `POST /delivery-routes`, `POST /delivery-routes/:id/stops` | 422 | `DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE` (existing code, new reason) | `{ reason: "DELIVERY_METHOD_NOT_OWN_ROUTE", saleId, deliveryMethod }` |
 | `GET /sales` | 400 | validation (`deliveryMethod`, `shipmentStatus` other than `NONE`, `pickupOverdue`) | — |
 
 Removed: `422 ORDER_CHARGE_NOT_AVAILABLE` (slice 2's temporary code).

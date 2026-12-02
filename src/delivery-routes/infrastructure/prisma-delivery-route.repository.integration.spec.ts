@@ -931,6 +931,93 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
     });
   });
 
+  // ── pos-orders-shipping T3 — only own-route deliveries may be routed ────
+
+  describe('create / addStop eligibility by delivery method (real DB)', () => {
+    const ctx = {
+      userId: randomUUID(),
+      ability: { can: () => true },
+    } as unknown as DeliveryRouteRequestContext;
+
+    const makeService = () =>
+      new DeliveryRoutesService(
+        repo,
+        saleRepo,
+        new ManualRouteOptimizer(),
+        tenantPrisma,
+        cls,
+        new OutboxWriterService(),
+      );
+
+    /** Seed a PENDING sale with an address, then mark it as a POS order. */
+    async function seedOrder(
+      customerId: string,
+      addressId: string,
+      deliveryMethod: 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP',
+    ): Promise<string> {
+      const { id } = await seedEligibleSale({
+        customerId,
+        addressId,
+        folio: `P-${randomUUID().slice(0, 8)}`,
+      });
+      await prisma.sale.update({
+        where: { id },
+        data: {
+          channel: 'POS',
+          deliveryMethod,
+          fulfillmentMode:
+            deliveryMethod === 'STORE_PICKUP' ? 'PICKUP' : 'DELIVERY',
+        },
+      });
+      return id;
+    }
+
+    it('rejects CARRIER and STORE_PICKUP orders with 422 DELIVERY_METHOD_NOT_OWN_ROUTE on add-stop and create, writing nothing, while OWN_ROUTE orders are appended', async () => {
+      const { route, driverId, saleIds, customerId, addressId } =
+        await seedDraftRoute(1);
+      const service = makeService();
+
+      for (const deliveryMethod of ['CARRIER', 'STORE_PICKUP'] as const) {
+        const saleId = await seedOrder(customerId, addressId, deliveryMethod);
+        const details = {
+          reason: 'DELIVERY_METHOD_NOT_OWN_ROUTE',
+          saleId,
+          deliveryMethod,
+        };
+
+        await expect(
+          service.addStop(ctx, route.id, { saleId }),
+        ).rejects.toMatchObject({
+          code: 'DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE',
+          details,
+        });
+        await expect(
+          service.create(ctx, { driverUserId: driverId, saleIds: [saleId] }),
+        ).rejects.toMatchObject({
+          code: 'DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE',
+          details,
+        });
+        expect(
+          await prisma.deliveryRouteStop.count({ where: { tenantId, saleId } }),
+        ).toBe(0);
+      }
+      expect(await prisma.deliveryRoute.count({ where: { tenantId } })).toBe(1);
+
+      const ownRouteSaleId = await seedOrder(
+        customerId,
+        addressId,
+        'OWN_ROUTE',
+      );
+      const result = await service.addStop(ctx, route.id, {
+        saleId: ownRouteSaleId,
+      });
+      expect(result.stops.map((stop) => stop.saleId)).toEqual([
+        ...saleIds,
+        ownRouteSaleId,
+      ]);
+    });
+  });
+
   // ── transferStop vs start — real lock serialization (two isolated ctx) ─
   //
   // Proven with TWO independent Prisma/CLS contexts: a shared CLS `tx` slot

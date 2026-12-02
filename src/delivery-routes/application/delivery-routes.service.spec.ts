@@ -43,6 +43,7 @@ import {
   DeliveryRouteInvalidTransitionError,
   DeliveryRouteNotFoundError,
   DeliveryRouteSaleAlreadyInActiveRouteError,
+  DeliveryRouteSaleNotEligibleError,
 } from '../domain/delivery-route.errors';
 import {
   BusinessRuleViolationError,
@@ -1197,6 +1198,89 @@ describe('DeliveryRoutesService (delivery-routes / WU2+WU3)', () => {
       expect(payload.nextCustomerName).toBe('Ada Lovelace');
       expect(payload.nextCustomerEmail).toBe('sale-2@example.com');
       expect(payload.nextAddressLabel).toBeNull();
+    });
+  });
+
+  // ── pos-orders-shipping T3 — add-stop eligibility by delivery method ──
+
+  describe('addStop — sale eligibility probe (delivery method)', () => {
+    const eligibilityRow = (
+      deliveryMethod: 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP' | null,
+    ): SaleProjection =>
+      ({
+        deliveryStatus: 'PENDING',
+        shippingStreet: 'Av. Reforma',
+        deliveryMethod,
+      }) as unknown as SaleProjection;
+
+    const setup = async (
+      deliveryMethod: 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP' | null,
+    ) => {
+      const route = await makeRoute(['sale-1'], 'DRAFT');
+      const projectionMap = new Map<string, SaleProjection | null>([
+        ['sale-2', eligibilityRow(deliveryMethod)],
+      ]);
+      const harness = makeService({
+        repo: {
+          findById: jest.fn(() => Promise.resolve(route)),
+          findOneWithStops: jest.fn(() => Promise.resolve(readModelFor(route))),
+        },
+        saleProjectionMap: projectionMap,
+      });
+      return { route, ...harness };
+    };
+
+    it('Given a DRAFT route, when a stop is added, then the tenant-scoped sale probe selects deliveryStatus, shippingStreet and deliveryMethod', async () => {
+      const { service, txPrisma, route } = await setup('OWN_ROUTE');
+
+      await service.addStop(makeCtx(), route.id, { saleId: 'sale-2' });
+
+      expect(txPrisma.sale.findFirst).toHaveBeenCalledWith({
+        where: { id: 'sale-2', tenantId: TENANT_ID },
+        select: {
+          deliveryStatus: true,
+          shippingStreet: true,
+          deliveryMethod: true,
+        },
+      });
+      expect(route.stops.map((stop) => stop.saleId)).toEqual([
+        'sale-1',
+        'sale-2',
+      ]);
+    });
+
+    it.each(['CARRIER', 'STORE_PICKUP'] as const)(
+      'Given a PENDING %s sale with an address, when it is added as a stop, then the service rejects with 422 DELIVERY_METHOD_NOT_OWN_ROUTE and saves nothing',
+      async (deliveryMethod) => {
+        const { service, repo, route } = await setup(deliveryMethod);
+
+        const error: unknown = await service
+          .addStop(makeCtx(), route.id, { saleId: 'sale-2' })
+          .catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(DeliveryRouteSaleNotEligibleError);
+        expect(error).toMatchObject({
+          code: 'DELIVERY_ROUTE_STOP_SALE_NOT_ELIGIBLE',
+          details: {
+            reason: 'DELIVERY_METHOD_NOT_OWN_ROUTE',
+            saleId: 'sale-2',
+            deliveryMethod,
+          },
+        });
+        expect(repo.save.mock.calls).toHaveLength(0);
+      },
+    );
+
+    it('Given a legacy sale with a null delivery method, when it is added as a stop, then it is accepted exactly as before', async () => {
+      const { service, repo, route } = await setup(null);
+
+      await service.addStop(makeCtx(), route.id, { saleId: 'sale-2' });
+
+      expect(repo.save.mock.calls).toHaveLength(1);
+      expect(route.stops.map((stop) => stop.saleId)).toEqual([
+        'sale-1',
+        'sale-2',
+      ]);
     });
   });
 

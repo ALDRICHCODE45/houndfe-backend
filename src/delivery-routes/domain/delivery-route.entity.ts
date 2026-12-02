@@ -51,6 +51,50 @@ export interface SaleEligibilitySnapshot {
   deliveryStatus: 'PENDING' | 'DELIVERED' | 'NOT_APPLICABLE' | 'SHIPPED';
   /** A sale snapshot is required; the live address reference is irrelevant. */
   hasShippingAddress: boolean;
+  /**
+   * pos-orders-shipping T3 — the sale's delivery method. Only `OWN_ROUTE`
+   * orders and legacy sales without a method (`null`/absent: bot and plain
+   * POS sales) may be routed; `CARRIER` and `STORE_PICKUP` are rejected.
+   */
+  deliveryMethod?: 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP' | null;
+}
+
+/**
+ * Shared create/addStop eligibility rule. Status/address failures keep the
+ * historical `INELIGIBLE_SALE` reason; a routable status with a carrier or
+ * store-pickup method reports `DELIVERY_METHOD_NOT_OWN_ROUTE` (same 422).
+ */
+function assertSaleRoutable(
+  saleId: string,
+  eligibility: SaleEligibilitySnapshot | null,
+): void {
+  if (
+    !eligibility ||
+    (eligibility.deliveryStatus !== 'PENDING' &&
+      eligibility.deliveryStatus !== 'SHIPPED') ||
+    !eligibility.hasShippingAddress
+  ) {
+    throw new DeliveryRouteSaleNotEligibleError(
+      `Sale "${saleId}" is not eligible for delivery`,
+      {
+        reason: 'INELIGIBLE_SALE',
+        saleId,
+        deliveryStatus: eligibility?.deliveryStatus ?? null,
+        hasShippingAddress: eligibility?.hasShippingAddress ?? false,
+      },
+    );
+  }
+  const deliveryMethod = eligibility.deliveryMethod ?? null;
+  if (deliveryMethod !== null && deliveryMethod !== 'OWN_ROUTE') {
+    throw new DeliveryRouteSaleNotEligibleError(
+      `Sale "${saleId}" is not an own-route delivery (${deliveryMethod})`,
+      {
+        reason: 'DELIVERY_METHOD_NOT_OWN_ROUTE',
+        saleId,
+        deliveryMethod,
+      },
+    );
+  }
 }
 
 export interface CreateDeliveryRouteInput {
@@ -215,23 +259,7 @@ export class DeliveryRoute {
     const stops: DeliveryRouteStop[] = [];
     for (let index = 0; index < input.saleIds.length; index++) {
       const saleId = input.saleIds[index];
-      const eligibility = await input.checkSaleEligibility(saleId);
-      if (
-        !eligibility ||
-        (eligibility.deliveryStatus !== 'PENDING' &&
-          eligibility.deliveryStatus !== 'SHIPPED') ||
-        !eligibility.hasShippingAddress
-      ) {
-        throw new DeliveryRouteSaleNotEligibleError(
-          `Sale "${saleId}" is not eligible for delivery`,
-          {
-            reason: 'INELIGIBLE_SALE',
-            saleId,
-            deliveryStatus: eligibility?.deliveryStatus ?? null,
-            hasShippingAddress: eligibility?.hasShippingAddress ?? false,
-          },
-        );
-      }
+      assertSaleRoutable(saleId, await input.checkSaleEligibility(saleId));
       const stop = DeliveryRouteStop.create({
         id: randomUUID(),
         tenantId: input.tenantId,
@@ -337,23 +365,10 @@ export class DeliveryRoute {
     if (typeof input.checkSaleEligibility !== 'function') {
       throw new Error('DeliveryRoute.addStop requires checkSaleEligibility');
     }
-    const eligibility = await input.checkSaleEligibility(input.saleId);
-    if (
-      !eligibility ||
-      (eligibility.deliveryStatus !== 'PENDING' &&
-        eligibility.deliveryStatus !== 'SHIPPED') ||
-      !eligibility.hasShippingAddress
-    ) {
-      throw new DeliveryRouteSaleNotEligibleError(
-        `Sale "${input.saleId}" is not eligible for delivery`,
-        {
-          reason: 'INELIGIBLE_SALE',
-          saleId: input.saleId,
-          deliveryStatus: eligibility?.deliveryStatus ?? null,
-          hasShippingAddress: eligibility?.hasShippingAddress ?? false,
-        },
-      );
-    }
+    assertSaleRoutable(
+      input.saleId,
+      await input.checkSaleEligibility(input.saleId),
+    );
     const now = input.now ?? new Date();
     const nextIndex = this._stops.length;
     const stop = DeliveryRouteStop.create({
