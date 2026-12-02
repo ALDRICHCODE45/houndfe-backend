@@ -3,6 +3,10 @@
  * Base client with an explicit `tenantId` in every WHERE, so it also works
  * outside a request CLS scope (the later checkout runs inside one anyway).
  * Rows are insert-only; nothing here updates or deletes a quote.
+ *
+ * pos-orders-shipping / T2 — this is the BOT repository: it writes
+ * `source: BOT` rows and reads only BOT rows, so a POS quote (bound to a
+ * draft sale, without phone) never reaches the bot checkout verifier.
  */
 import { Injectable } from '@nestjs/common';
 import type { Prisma, ShippingQuote } from '@prisma/client';
@@ -54,8 +58,9 @@ function toStored(row: ShippingQuote): StoredShippingQuote {
     id: row.id,
     tenantId: row.tenantId,
     customerId: row.customerId,
-    phoneCountryCode: row.phoneCountryCode,
-    phone: row.phone,
+    // BOT rows always have both (CHECK shipping_quotes_source_binding_chk).
+    phoneCountryCode: row.phoneCountryCode ?? '',
+    phone: row.phone ?? '',
     lines: readJson<PricedQuoteLine[]>(row.lines).map((line) => ({
       productId: line.productId,
       variantId: line.variantId,
@@ -90,6 +95,7 @@ export class PrismaShippingQuoteRepository implements IShippingQuoteRepository {
       data: {
         tenantId: quote.tenantId,
         tokenHash: quote.tokenHash,
+        source: 'BOT',
         customerId: quote.customerId,
         phoneCountryCode: quote.phoneCountryCode,
         phone: quote.phone,
@@ -123,7 +129,7 @@ export class PrismaShippingQuoteRepository implements IShippingQuoteRepository {
     tokenHash: string,
   ): Promise<StoredShippingQuote | null> {
     const row = await this.prisma.shippingQuote.findFirst({
-      where: { tenantId, tokenHash },
+      where: { tenantId, tokenHash, source: 'BOT' },
     });
     return row ? toStored(row) : null;
   }

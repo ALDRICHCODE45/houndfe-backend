@@ -1,0 +1,387 @@
+/**
+ * pos-orders-shipping / T2 (S1, S3; contract §1.2, §2.2, §2.3, §10.6,
+ * §11.1, §11.3) — pure POS quote rules. No clock, database or provider here.
+ *
+ *   resolveZoneMethods  — which methods a destination allows (owner Q1).
+ *   ownRouteCharge      — own-route price, the bot's FREE/SURCHARGE formula.
+ *   posCreditLines      — POS draft lines → the bot credit engine input (Q6).
+ *   buildPosOptions     — every provider rate, credit applied, sorted, the
+ *                         cheapest `recommended` (owner D1), §10.6 pickup.
+ *   computeSelectionCharge — option charge + insurance when charged (Q5).
+ *   findQuoteStaleness  — what changed since the quote (409 STALE).
+ */
+import { destinationKey } from '../../quotes/domain/shipping-quote-binding';
+import type { QuoteDestination } from '../../quotes/domain/shipping-quote-binding';
+import {
+  applyShippingCredit,
+  type CreditLine,
+  type ShippingCharge,
+  type ShippingCreditRule,
+} from '../../quotes/domain/shipping-credit';
+import type { ShippingProviderCode } from '../../providers/domain/shipping-provider';
+import type { ProviderRate } from './shipping-label-provider.port';
+
+export type PosDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
+
+export type PosZoneStatus =
+  | 'FREE'
+  | 'SURCHARGE'
+  | 'CARRIER_ONLY'
+  | 'DENIED'
+  | 'PENDING';
+
+export interface PosZone {
+  type: 'FREE' | 'SURCHARGE' | 'CARRIER_ONLY' | 'DENIED';
+  isActive: boolean;
+  surchargeCents: number | null;
+}
+
+/**
+ * Q1: FREE and SURCHARGE → own route + carrier; CARRIER_ONLY and DENIED →
+ * carrier; missing/inactive → carrier (own route ZONE_PENDING). Store pickup
+ * needs no zone.
+ */
+export function resolveZoneMethods(zone: PosZone | null): {
+  zoneStatus: PosZoneStatus;
+  methods: PosDeliveryMethod[];
+} {
+  const zoneStatus: PosZoneStatus =
+    zone && zone.isActive ? zone.type : 'PENDING';
+  const ownRoute = zoneStatus === 'FREE' || zoneStatus === 'SURCHARGE';
+  return {
+    zoneStatus,
+    methods: ownRoute
+      ? ['CARRIER', 'OWN_ROUTE', 'STORE_PICKUP']
+      : ['CARRIER', 'STORE_PICKUP'],
+  };
+}
+
+/**
+ * Own route at the zone price: FREE 0, SURCHARGE `surchargeCents`, the credit
+ * applied only when the rule covers surcharges — exactly the bot quote for
+ * FREE / SURCHARGE (`chatbot-api/application/shipping-quote.service.ts`).
+ */
+export function ownRouteCharge(
+  zone: PosZone | null,
+  earnedCreditCents: number,
+  rule: ShippingCreditRule,
+): ShippingCharge | null {
+  if (!resolveZoneMethods(zone).methods.includes('OWN_ROUTE')) return null;
+  const costCents = zone!.type === 'FREE' ? 0 : (zone!.surchargeCents ?? 0);
+  return applyShippingCredit(
+    { costCents, creditCents: earnedCreditCents },
+    rule.appliesToSurcharge,
+  );
+}
+
+export interface PosDraftLine {
+  productId: string;
+  variantId: string | null;
+  quantity: number;
+  /** Line total after line discounts (what the draft shows for the line). */
+  netCents: number;
+}
+
+export interface PosCreditLine extends CreditLine {
+  productId: string;
+  variantId: string | null;
+}
+
+/**
+ * The credit uses what the customer actually pays at the POS: each line's net
+ * total minus its share of the order discount (spread proportionally, the
+ * rounding remainder to the largest lines first), never below 0.
+ */
+export function posCreditLines(
+  lines: readonly PosDraftLine[],
+  orderDiscountCents: number,
+): PosCreditLine[] {
+  const total = lines.reduce(
+    (sum, line) => sum + Math.max(0, line.netCents),
+    0,
+  );
+  const discount = Math.max(0, Math.min(orderDiscountCents, total));
+  const shares = lines.map((line) =>
+    total === 0
+      ? 0
+      : Math.floor((Math.max(0, line.netCents) * discount) / total),
+  );
+  let remainder = discount - shares.reduce((sum, share) => sum + share, 0);
+  const order = lines
+    .map((line, index) => ({ index, net: line.netCents }))
+    .sort((a, b) => b.net - a.net || a.index - b.index);
+  for (const { index } of order) {
+    if (remainder <= 0) break;
+    if (shares[index] < Math.max(0, lines[index].netCents)) {
+      shares[index] += 1;
+      remainder -= 1;
+    }
+  }
+  return lines.map((line, index) => ({
+    productId: line.productId,
+    variantId: line.variantId,
+    quantity: line.quantity,
+    finalPriceCents: Math.max(0, line.netCents - shares[index]),
+  }));
+}
+
+export interface PickupInfo {
+  available: boolean;
+  requiredAtPurchase: boolean;
+  earliestDate: string | null;
+  latestDate: string | null;
+  weekdaysOnly: boolean | null;
+  windows: Array<{ from: string; to: string }> | null;
+}
+
+const PICKUP_TIME_ZONE = 'America/Mexico_City';
+
+function localDate(at: Date, plusDays: number): string {
+  const day = new Intl.DateTimeFormat('en-CA', {
+    timeZone: PICKUP_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(at);
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + plusDays)).toISOString().slice(0, 10);
+}
+
+/**
+ * Envíos Perros documented rules (v3 docs, «Información para recolecciones»):
+ * Estafeta has no pickup; PaqueteExpress / TresGuerras «Económica con
+ * Recolección» need it at purchase; otherwise from the day after the label up
+ * to 4 days after it, Monday–Friday 11:00–19:00. The label date is unknown at
+ * quote time, so the dates assume a label bought today (CDMX); the shipment
+ * recomputes them from the real label date (T4).
+ */
+export function enviosPerrosPickupRules(
+  rate: Pick<
+    ProviderRate,
+    'carrier' | 'pickupAvailable' | 'pickupRequiredAtPurchase'
+  >,
+  now: Date,
+): PickupInfo {
+  const available =
+    rate.pickupAvailable && rate.carrier.trim().toLowerCase() !== 'estafeta';
+  if (!available) {
+    return {
+      available: false,
+      requiredAtPurchase: false,
+      earliestDate: null,
+      latestDate: null,
+      weekdaysOnly: null,
+      windows: null,
+    };
+  }
+  return {
+    available: true,
+    requiredAtPurchase: rate.pickupRequiredAtPurchase,
+    earliestDate: localDate(now, 1),
+    latestDate: localDate(now, 4),
+    weekdaysOnly: true,
+    windows: [{ from: '11:00', to: '19:00' }],
+  };
+}
+
+/** Skydropx: availability from the rate; dates/windows unknown until sandbox. */
+function skydropxPickupRules(rate: ProviderRate): PickupInfo {
+  return {
+    available: rate.pickupAvailable,
+    requiredAtPurchase: rate.pickupRequiredAtPurchase,
+    earliestDate: null,
+    latestDate: null,
+    weekdaysOnly: null,
+    windows: null,
+  };
+}
+
+export interface PosQuoteOption {
+  optionId: string;
+  provider: ShippingProviderCode;
+  carrier: string;
+  service: string;
+  etaDays: number | null;
+  costCents: number;
+  insuranceCostCents: number | null;
+  creditCents: number;
+  customerChargeCents: number;
+  pickup: PickupInfo;
+  recommended: boolean;
+  /** Stored with the quote, never returned to the POS. */
+  providerRef: ProviderRate['providerRef'];
+  validUntil: Date | null;
+}
+
+function usable(rate: ProviderRate, now: Date): boolean {
+  return (
+    Number.isSafeInteger(rate.costCents) &&
+    rate.costCents >= 0 &&
+    (rate.insuranceCostCents === null ||
+      (Number.isSafeInteger(rate.insuranceCostCents) &&
+        rate.insuranceCostCents >= 0)) &&
+    (rate.etaDays === null ||
+      (Number.isInteger(rate.etaDays) && rate.etaDays >= 0)) &&
+    (rate.validUntil === null || rate.validUntil.getTime() > now.getTime())
+  );
+}
+
+const compareText = (a: string, b: string): number =>
+  a < b ? -1 : a > b ? 1 : 0;
+
+const etaRank = (etaDays: number | null): number =>
+  etaDays ?? Number.POSITIVE_INFINITY;
+
+/**
+ * Carrier credit always applies (as the bot's CARRIER_ONLY quote). Sorted by
+ * customer charge, then ETA (unknown last), then carrier, service and
+ * provider names, so the order never depends on answer timing.
+ */
+export function buildPosOptions(
+  rates: ReadonlyArray<{ provider: ShippingProviderCode; rate: ProviderRate }>,
+  earnedCreditCents: number,
+  now: Date,
+): PosQuoteOption[] {
+  const priced = rates
+    .filter(({ rate }) => usable(rate, now))
+    .map(({ provider, rate }) => {
+      const charge = applyShippingCredit(
+        { costCents: rate.costCents, creditCents: earnedCreditCents },
+        true,
+      );
+      return {
+        provider,
+        carrier: rate.carrier,
+        service: rate.service,
+        etaDays: rate.etaDays,
+        costCents: charge.costCents,
+        insuranceCostCents: rate.insuranceCostCents,
+        creditCents: charge.creditCents,
+        customerChargeCents: charge.customerChargeCents,
+        pickup:
+          provider === 'ENVIOS_PERROS'
+            ? enviosPerrosPickupRules(rate, now)
+            : skydropxPickupRules(rate),
+        providerRef: rate.providerRef,
+        validUntil: rate.validUntil,
+      };
+    });
+  priced.sort(
+    (a, b) =>
+      a.customerChargeCents - b.customerChargeCents ||
+      etaRank(a.etaDays) - etaRank(b.etaDays) ||
+      compareText(a.carrier, b.carrier) ||
+      compareText(a.service, b.service) ||
+      compareText(a.provider, b.provider),
+  );
+  return priced.map((option, index) => ({
+    optionId: `opt_${index + 1}`,
+    ...option,
+    recommended: index === 0,
+  }));
+}
+
+export interface InsuranceSelection {
+  enabled: boolean;
+  chargeToCustomer: boolean;
+}
+
+/** Q5: insurance is added to the charge only when the customer pays it. */
+export function computeSelectionCharge(
+  option: { customerChargeCents: number; insuranceCostCents: number | null },
+  insurance: InsuranceSelection | null,
+): number {
+  const insured =
+    insurance?.enabled === true &&
+    insurance.chargeToCustomer &&
+    option.insuranceCostCents !== null;
+  return (
+    option.customerChargeCents + (insured ? option.insuranceCostCents! : 0)
+  );
+}
+
+export interface PosQuotePackage {
+  source: 'BOX' | 'OVERRIDE';
+  boxId: string | null;
+  lengthCm: number;
+  widthCm: number;
+  heightCm: number;
+  weightGrams: number;
+}
+
+export interface PosQuoteBinding {
+  lines: PosCreditLine[];
+  destination: QuoteDestination;
+  declaredValueCents: number | null;
+  package: PosQuotePackage;
+}
+
+export type QuoteStaleness =
+  | 'LINES'
+  | 'DESTINATION'
+  | 'PACKAGE'
+  | 'DECLARED_VALUE';
+
+/** (productId, variantId) summed; quantity AND net price bind the quote. */
+function linesKey(lines: readonly PosCreditLine[]): string {
+  const summed = new Map<string, [string, string | null, number, number]>();
+  for (const line of lines) {
+    const key = JSON.stringify([line.productId, line.variantId ?? null]);
+    const current = summed.get(key);
+    summed.set(key, [
+      line.productId,
+      line.variantId ?? null,
+      (current?.[2] ?? 0) + line.quantity,
+      (current?.[3] ?? 0) + line.finalPriceCents,
+    ]);
+  }
+  return JSON.stringify(
+    [...summed.entries()]
+      .sort(([a], [b]) => compareText(a, b))
+      .map(([, v]) => v),
+  );
+}
+
+const packageKey = (pkg: PosQuotePackage): string =>
+  JSON.stringify([
+    pkg.source,
+    pkg.boxId,
+    pkg.lengthCm,
+    pkg.widthCm,
+    pkg.heightCm,
+    pkg.weightGrams,
+  ]);
+
+/**
+ * Compares the stored binding with the draft as it is now. `package` and
+ * `declaredValueCents` are skipped when the caller passes `undefined` (it has
+ * no way to know them).
+ */
+export function findQuoteStaleness(
+  stored: PosQuoteBinding,
+  current: Omit<PosQuoteBinding, 'declaredValueCents' | 'package'> & {
+    declaredValueCents?: number | null;
+    package?: PosQuotePackage;
+  },
+): QuoteStaleness[] {
+  const changed: QuoteStaleness[] = [];
+  if (linesKey(stored.lines) !== linesKey(current.lines)) changed.push('LINES');
+  if (
+    destinationKey(stored.destination) !== destinationKey(current.destination)
+  ) {
+    changed.push('DESTINATION');
+  }
+  if (
+    current.package !== undefined &&
+    packageKey(stored.package) !== packageKey(current.package)
+  ) {
+    changed.push('PACKAGE');
+  }
+  if (
+    current.declaredValueCents !== undefined &&
+    stored.declaredValueCents !== current.declaredValueCents
+  ) {
+    changed.push('DECLARED_VALUE');
+  }
+  return changed;
+}

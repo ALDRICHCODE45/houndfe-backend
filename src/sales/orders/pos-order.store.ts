@@ -1,0 +1,344 @@
+/**
+ * pos-orders-shipping / T2 — persistence of POS order fulfillment, POS
+ * quotes and shipping charge adjustments (contract §1, §2.3–§2.5).
+ *
+ * Every write runs inside `withLockedDraft`: one transaction that locks the
+ * sale row (`FOR UPDATE`, tenant-qualified) and re-reads it, so a concurrent
+ * charge or edit cannot interleave with a selection / adjustment. Every
+ * query repeats the tenant id (the adjustments table is not in the CLS
+ * tenant allowlist).
+ *
+ * Only the columns this feature owns are written; `PrismaSaleRepository.save`
+ * never touches them (nor `shippingChargeCents` / `shippingQuoteRecordId` /
+ * `fulfillmentMode`), so draft edits keep the order fields.
+ */
+import { Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { shippingAddressColumns } from '../infrastructure/shipping-address-snapshot.mapper';
+import type { ShippingAddressSnapshot } from '../domain/shipping-address-snapshot';
+
+export type OrderDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
+
+export interface OrderRow {
+  id: string;
+  status: string;
+  customerId: string | null;
+  shippingAddressId: string | null;
+  deliveryMethod: OrderDeliveryMethod | null;
+  fulfillmentMode: 'DELIVERY' | 'PICKUP' | null;
+  pickupBy: Date | null;
+  shippingQuoteRecordId: string | null;
+  selectedShippingOptionId: string | null;
+  shippingChargeCents: number;
+  shippingChargeComputedCents: number | null;
+  shippingInsuranceChargedToCustomer: boolean | null;
+  destination: {
+    zipCode: string | null;
+    state: string | null;
+    municipality: string | null;
+    neighborhood: string | null;
+  };
+}
+
+export interface AddressRow extends ShippingAddressSnapshot {
+  id: string;
+}
+
+export interface OriginRow {
+  postalCode: string;
+  state: string;
+  municipality: string;
+  neighborhood: string;
+  addressLine1: string;
+  addressLine2: string | null;
+  contactPhone: string;
+}
+
+/** Columns this feature writes on `sales`. */
+export interface OrderUpdate {
+  deliveryMethod?: OrderDeliveryMethod | null;
+  fulfillmentMode?: 'DELIVERY' | 'PICKUP' | null;
+  pickupBy?: Date | null;
+  shippingAddress?: { id: string; snapshot: ShippingAddressSnapshot };
+  shippingQuoteRecordId?: string | null;
+  selectedShippingOptionId?: string | null;
+  shippingChargeCents?: number;
+  shippingChargeComputedCents?: number | null;
+  shippingInsuranceChargedToCustomer?: boolean | null;
+}
+
+export interface NewAdjustment {
+  kind: 'CHARGE' | 'PACKAGE_OVERRIDE';
+  previousCents: number | null;
+  newCents: number | null;
+  computedCents: number | null;
+  reason: string;
+  userId: string;
+}
+
+export interface NewPosQuote {
+  tokenHash: string;
+  customerId: string | null;
+  lines: unknown;
+  destination: Record<string, unknown> & { shippingAddressId: string | null };
+  zoneType: 'FREE' | 'SURCHARGE' | 'CARRIER_ONLY' | 'DENIED' | null;
+  zone: unknown;
+  options: unknown;
+  ownRoute: unknown;
+  declaredValueCents: number | null;
+  package: unknown;
+  box: unknown;
+  carrier: string | null;
+  service: string | null;
+  carrierRateId: string | null;
+  etaDays: number | null;
+  costCents: number;
+  creditCents: number;
+  customerChargeCents: number;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+export interface StoredPosQuote {
+  id: string;
+  lines: unknown;
+  destination: unknown;
+  zone: unknown;
+  options: unknown;
+  ownRoute: unknown;
+  declaredValueCents: number | null;
+  package: unknown;
+  expiresAt: Date;
+}
+
+export interface PosOrderStore {
+  /** Tenant of the request (CLS). */
+  tenantId(): string;
+  findSale(saleId: string): Promise<OrderRow | null>;
+  /** `addressId` null → the customer's default (oldest) address. */
+  findCustomerAddress(
+    customerId: string,
+    addressId: string | null,
+  ): Promise<AddressRow | null>;
+  findOrigin(): Promise<OriginRow | null>;
+  findQuote(saleId: string, tokenHash: string): Promise<StoredPosQuote | null>;
+  /** The POS quote of this sale by row id (the current selection). */
+  findQuoteById(saleId: string, id: string): Promise<StoredPosQuote | null>;
+  /**
+   * Runs `work` in one transaction with the sale row locked and re-read;
+   * `row` is null when the sale is gone.
+   */
+  withLockedDraft<T>(
+    saleId: string,
+    work: (row: OrderRow | null, tx: PosOrderWriter) => Promise<T>,
+  ): Promise<T>;
+}
+
+export interface PosOrderWriter {
+  updateSale(saleId: string, data: OrderUpdate): Promise<void>;
+  insertQuote(saleId: string, quote: NewPosQuote): Promise<string>;
+  addAdjustment(saleId: string, adjustment: NewAdjustment): Promise<void>;
+}
+
+export const POS_ORDER_STORE = Symbol('POS_ORDER_STORE');
+
+const ORDER_SELECT = {
+  id: true,
+  status: true,
+  customerId: true,
+  shippingAddressId: true,
+  deliveryMethod: true,
+  fulfillmentMode: true,
+  pickupBy: true,
+  shippingQuoteRecordId: true,
+  selectedShippingOptionId: true,
+  shippingChargeCents: true,
+  shippingChargeComputedCents: true,
+  shippingInsuranceChargedToCustomer: true,
+  shippingZipCode: true,
+  shippingState: true,
+  shippingMunicipality: true,
+  shippingNeighborhood: true,
+} as const satisfies Prisma.SaleSelect;
+
+type SelectedOrder = Prisma.SaleGetPayload<{ select: typeof ORDER_SELECT }>;
+
+function toOrderRow(row: SelectedOrder): OrderRow {
+  return {
+    id: row.id,
+    status: row.status,
+    customerId: row.customerId,
+    shippingAddressId: row.shippingAddressId,
+    deliveryMethod: row.deliveryMethod,
+    fulfillmentMode: row.fulfillmentMode,
+    pickupBy: row.pickupBy,
+    shippingQuoteRecordId: row.shippingQuoteRecordId,
+    selectedShippingOptionId: row.selectedShippingOptionId,
+    shippingChargeCents: row.shippingChargeCents,
+    shippingChargeComputedCents: row.shippingChargeComputedCents,
+    shippingInsuranceChargedToCustomer: row.shippingInsuranceChargedToCustomer,
+    destination: {
+      zipCode: row.shippingZipCode,
+      state: row.shippingState,
+      municipality: row.shippingMunicipality,
+      neighborhood: row.shippingNeighborhood,
+    },
+  };
+}
+
+const json = (value: unknown): Prisma.InputJsonValue =>
+  // SAFETY: a JSON round trip of a plain object yields a JSON value (Dates
+  // become ISO strings, read back by the service).
+  JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+
+@Injectable()
+export class PrismaPosOrderStore implements PosOrderStore {
+  constructor(private readonly tenantPrisma: TenantPrismaService) {}
+
+  tenantId(): string {
+    return this.tenantPrisma.getTenantId();
+  }
+
+  async findSale(saleId: string): Promise<OrderRow | null> {
+    const row = await this.tenantPrisma.getClient().sale.findFirst({
+      where: { id: saleId, tenantId: this.tenantId() },
+      select: ORDER_SELECT,
+    });
+    return row ? toOrderRow(row) : null;
+  }
+
+  async findCustomerAddress(
+    customerId: string,
+    addressId: string | null,
+  ): Promise<AddressRow | null> {
+    const row = await this.tenantPrisma.getClient().customerAddress.findFirst({
+      where: {
+        tenantId: this.tenantId(),
+        customerId,
+        ...(addressId ? { id: addressId } : {}),
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    return row;
+  }
+
+  findOrigin(): Promise<OriginRow | null> {
+    return this.tenantPrisma.getClient().shippingOrigin.findFirst({
+      where: { tenantId: this.tenantId() },
+      select: {
+        postalCode: true,
+        state: true,
+        municipality: true,
+        neighborhood: true,
+        addressLine1: true,
+        addressLine2: true,
+        contactPhone: true,
+      },
+    });
+  }
+
+  findQuote(saleId: string, tokenHash: string): Promise<StoredPosQuote | null> {
+    return this.quoteWhere({ tokenHash, saleId });
+  }
+
+  findQuoteById(saleId: string, id: string): Promise<StoredPosQuote | null> {
+    return this.quoteWhere({ id, saleId });
+  }
+
+  private quoteWhere(
+    where: { saleId: string } & ({ tokenHash: string } | { id: string }),
+  ): Promise<StoredPosQuote | null> {
+    return this.tenantPrisma.getClient().shippingQuote.findFirst({
+      where: { tenantId: this.tenantId(), source: 'POS', ...where },
+      select: {
+        id: true,
+        lines: true,
+        destination: true,
+        zone: true,
+        options: true,
+        ownRoute: true,
+        declaredValueCents: true,
+        package: true,
+        expiresAt: true,
+      },
+    });
+  }
+
+  withLockedDraft<T>(
+    saleId: string,
+    work: (row: OrderRow | null, tx: PosOrderWriter) => Promise<T>,
+  ): Promise<T> {
+    return this.tenantPrisma.runInTransaction(async () => {
+      const prisma = this.tenantPrisma.getClient();
+      const tenantId = this.tenantId();
+      await prisma.$queryRaw`
+        SELECT id FROM sales
+        WHERE id = ${saleId} AND "tenantId" = ${tenantId}
+        FOR UPDATE
+      `;
+      const row = await this.findSale(saleId);
+      return work(row, this.writer(tenantId));
+    });
+  }
+
+  private writer(tenantId: string): PosOrderWriter {
+    const client = () => this.tenantPrisma.getClient();
+    return {
+      updateSale: async (saleId, data) => {
+        const { shippingAddress, ...columns } = data;
+        await client().sale.update({
+          where: { id: saleId, tenantId },
+          data: {
+            ...columns,
+            ...(shippingAddress
+              ? {
+                  shippingAddressId: shippingAddress.id,
+                  ...shippingAddressColumns(shippingAddress.snapshot),
+                }
+              : {}),
+          },
+        });
+      },
+      insertQuote: async (saleId, quote) => {
+        const row = await client().shippingQuote.create({
+          data: {
+            tenantId,
+            source: 'POS',
+            saleId,
+            tokenHash: quote.tokenHash,
+            customerId: quote.customerId,
+            lines: json(quote.lines),
+            destination: json(quote.destination),
+            shippingAddressId: quote.destination.shippingAddressId,
+            zoneType: quote.zoneType,
+            zone: json(quote.zone),
+            options: json(quote.options),
+            ownRoute:
+              quote.ownRoute === null ? undefined : json(quote.ownRoute),
+            declaredValueCents: quote.declaredValueCents,
+            package: json(quote.package),
+            box: quote.box === null ? undefined : json(quote.box),
+            carrier: quote.carrier,
+            service: quote.service,
+            carrierRateId: quote.carrierRateId,
+            etaDays: quote.etaDays,
+            costCents: quote.costCents,
+            creditCents: quote.creditCents,
+            customerChargeCents: quote.customerChargeCents,
+            currency: 'MXN',
+            expiresAt: quote.expiresAt,
+            createdAt: quote.createdAt,
+          },
+          select: { id: true },
+        });
+        return row.id;
+      },
+      addAdjustment: async (saleId, adjustment) => {
+        await client().saleShippingChargeAdjustment.create({
+          data: { tenantId, saleId, ...adjustment },
+        });
+      },
+    };
+  }
+}

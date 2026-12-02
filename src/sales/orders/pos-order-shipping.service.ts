@@ -1,0 +1,1074 @@
+/**
+ * pos-orders-shipping / T2 (S1, S3, S3b, S10) — «Pasar a pedido»: the
+ * fulfillment of a POS draft, its shipping quote, the chosen option and the
+ * audited charge adjustment (contract §1, §2, §10.5, §10.6, §10.8, §11.1,
+ * §11.3).
+ *
+ * Rules the routes share:
+ *   - Draft only (`409 SALE_NOT_DRAFT {status}`), tenant-scoped
+ *     (`404 SALE_NOT_FOUND`). Unlike the `/sales/drafts/*` editors there is
+ *     no draft-owner check: the manager adjusts the cashier's draft
+ *     (`update:ShippingCharge` is a manager permission).
+ *   - A POS quote is bound to the sale, the lines (product, variant,
+ *     quantity, net price), the destination, the declared value and the
+ *     package; selection and adjustment re-verify it (`409
+ *     SHIPPING_QUOTE_STALE {changed}`, `409 SHIPPING_QUOTE_EXPIRED`).
+ *   - A new quote or selection resets a manual adjustment and logs it.
+ *   - The sale `totalCents` is NOT changed here: the charge integration of
+ *     orders is T3. Responses show `totalCents = merchandise + shipping` for
+ *     display only.
+ */
+import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  DELIVERY_ZONE_REPOSITORY,
+  type DeliveryZoneRecord,
+  type IDeliveryZoneRepository,
+} from '../../delivery-zones/domain/delivery-zone.repository';
+import { ProductPackagingService } from '../../shipping/packaging/application/product-packaging.service';
+import { ShippingSettingsService } from '../../shipping/packaging/application/shipping-settings.service';
+import {
+  buildOrderPackage,
+  NoShippingBoxFitsError,
+  PackagingDataMissingError,
+  type PackageItem,
+} from '../../shipping/packaging/domain/order-package';
+import {
+  QuoteAbortedError,
+  quoteAllProviders,
+} from '../../shipping/pos-quotes/application/quote-all-providers';
+import {
+  buildPosOptions,
+  computeSelectionCharge,
+  findQuoteStaleness,
+  ownRouteCharge,
+  posCreditLines,
+  resolveZoneMethods,
+  type InsuranceSelection,
+  type PickupInfo,
+  type PosCreditLine,
+  type PosDeliveryMethod,
+  type PosQuoteOption,
+  type PosQuotePackage,
+  type PosZone,
+  type PosZoneStatus,
+} from '../../shipping/pos-quotes/domain/pos-quote';
+import {
+  SHIPPING_LABEL_PROVIDERS,
+  type ShippingLabelProvider,
+  type UnavailableProvider,
+} from '../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import {
+  POS_QUOTE_OPTIONS,
+  type PosQuoteOptions,
+} from '../../shipping/pos-quotes/shipping-pos-quotes.module';
+import {
+  computeQuoteExpiry,
+  generateQuoteToken,
+  hashQuoteToken,
+  type QuoteDestination,
+} from '../../shipping/quotes/domain/shipping-quote-binding';
+import {
+  computeShippingCredit,
+  type ShippingCharge,
+} from '../../shipping/quotes/domain/shipping-credit';
+import {
+  SHIPPING_QUOTES_CONFIG,
+  type ShippingQuotesConfig,
+} from '../../shipping/quotes/shipping-quotes.config';
+import { shippingHttpError } from '../../shipping/shipping-http-error';
+import type { Sale } from '../domain/sale.entity';
+import {
+  SALE_REPOSITORY,
+  type ISaleRepository,
+} from '../domain/sale.repository';
+import {
+  POS_ORDER_STORE,
+  type AddressRow,
+  type OrderRow,
+  type PosOrderStore,
+  type PosOrderWriter,
+  type StoredPosQuote,
+} from './pos-order.store';
+
+export const POS_ORDER_CLOCK = Symbol('POS_ORDER_CLOCK');
+
+export const OWN_ROUTE_OPTION_ID = 'own_route';
+const QUOTE_TOKEN = /^shq_[A-Za-z0-9_-]{43}$/;
+const ZIP_CODE = /^\d{5}$/;
+const REASON_MIN = 3;
+const REASON_MAX = 200;
+
+export interface SetFulfillmentInput {
+  method: PosDeliveryMethod;
+  shippingAddressId?: string | null;
+  /** YYYY-MM-DD, STORE_PICKUP only (informative, owner Q2). */
+  pickupBy?: string | null;
+}
+
+export interface QuoteInput {
+  declaredValueCents?: number | null;
+  packageOverride?: {
+    lengthCm: number;
+    widthCm: number;
+    heightCm: number;
+    weightGrams: number;
+  } | null;
+  packageOverrideReason?: unknown;
+}
+
+export interface SelectionInput {
+  quoteId: string;
+  optionId?: string | null;
+  ownRoute?: boolean | null;
+  insurance?: InsuranceSelection | null;
+}
+
+export interface ChargeInput {
+  chargeCents: unknown;
+  reason: unknown;
+}
+
+export interface QuoteContext {
+  userId: string;
+  /** The caller holds `update:ShippingCharge` (package override, Q8). */
+  canOverridePackage: boolean;
+  /** Client disconnect (S3b). */
+  signal?: AbortSignal;
+}
+
+export interface StoredOption extends Omit<PosQuoteOption, 'validUntil'> {
+  validUntil: string | null;
+}
+
+export interface StoredPackage extends PosQuotePackage {
+  boxName: string | null;
+}
+
+type ResolvedPackage = StoredPackage & {
+  contentWeightG: number | null;
+  boxSnapshot: unknown;
+};
+
+const err = shippingHttpError;
+
+function saleNotFound() {
+  return err(HttpStatus.NOT_FOUND, 'SALE_NOT_FOUND', 'Sale not found');
+}
+
+function requireDraft(row: OrderRow | null): OrderRow {
+  if (!row) throw saleNotFound();
+  if (row.status !== 'DRAFT') {
+    throw err(
+      HttpStatus.CONFLICT,
+      'SALE_NOT_DRAFT',
+      'The sale is not a draft',
+      {
+        status: row.status,
+      },
+    );
+  }
+  return row;
+}
+
+function toPosZone(zone: DeliveryZoneRecord | null): PosZone | null {
+  return zone
+    ? {
+        type: zone.type,
+        isActive: zone.isActive,
+        surchargeCents: zone.surchargeCents,
+      }
+    : null;
+}
+
+const isoDate = (date: Date | null): string | null =>
+  date ? date.toISOString().slice(0, 10) : null;
+
+function trimmed(value: string | null | undefined): string | null {
+  return value?.trim() || null;
+}
+
+function readJson<T>(value: unknown): T {
+  // SAFETY: POS quote JSON columns are written only by this service through
+  // `PosOrderWriter.insertQuote`, from the shapes they are read back as.
+  return value as T;
+}
+
+@Injectable()
+export class PosOrderShippingService {
+  private readonly logger = new Logger(PosOrderShippingService.name);
+
+  constructor(
+    @Inject(POS_ORDER_STORE) private readonly store: PosOrderStore,
+    @Inject(SALE_REPOSITORY) private readonly sales: ISaleRepository,
+    @Inject(DELIVERY_ZONE_REPOSITORY)
+    private readonly zones: IDeliveryZoneRepository,
+    private readonly packaging: ProductPackagingService,
+    private readonly shippingSettings: ShippingSettingsService,
+    @Inject(SHIPPING_QUOTES_CONFIG)
+    private readonly config: ShippingQuotesConfig,
+    @Inject(SHIPPING_LABEL_PROVIDERS)
+    private readonly providers: ShippingLabelProvider[],
+    @Inject(POS_QUOTE_OPTIONS) private readonly options: PosQuoteOptions,
+    @Inject(POS_ORDER_CLOCK) private readonly clock: () => Date,
+  ) {}
+
+  // ── PUT /sales/:id/fulfillment ────────────────────────────────────────
+
+  async setFulfillment(
+    saleId: string,
+    userId: string,
+    input: SetFulfillmentInput,
+  ) {
+    const before = requireDraft(await this.store.findSale(saleId));
+    if (!before.customerId) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'CUSTOMER_REQUIRED_FOR_ORDER',
+        'A customer is required to create an order',
+      );
+    }
+    let address: AddressRow | null = null;
+    let zoneStatus: PosZoneStatus | null = null;
+    let methods: PosDeliveryMethod[] | null = null;
+    if (input.method !== 'STORE_PICKUP') {
+      address = await this.resolveAddress(
+        before,
+        input.shippingAddressId ?? null,
+      );
+      const zip = address.zipCode?.trim() ?? '';
+      const zone = ZIP_CODE.test(zip)
+        ? toPosZone(await this.zones.findByZipCode(zip))
+        : null;
+      ({ zoneStatus, methods } = resolveZoneMethods(zone));
+      if (!methods.includes(input.method)) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'DELIVERY_METHOD_NOT_ALLOWED',
+          'This delivery method is not allowed for the destination zone',
+          { method: input.method, zoneStatus },
+        );
+      }
+    }
+    const pickupBy =
+      input.method === 'STORE_PICKUP' && input.pickupBy
+        ? new Date(`${input.pickupBy}T00:00:00.000Z`)
+        : null;
+
+    await this.store.withLockedDraft(saleId, async (locked, tx) => {
+      const row = requireDraft(locked);
+      await this.logResetIfAdjusted(
+        tx,
+        row,
+        0,
+        null,
+        userId,
+        'Reset: fulfillment changed',
+      );
+      await tx.updateSale(saleId, {
+        deliveryMethod: input.method,
+        fulfillmentMode:
+          input.method === 'STORE_PICKUP' ? 'PICKUP' : 'DELIVERY',
+        pickupBy,
+        ...(address
+          ? { shippingAddress: { id: address.id, snapshot: address } }
+          : {}),
+        ...CLEARED_SELECTION,
+      });
+    });
+    const after = (await this.store.findSale(saleId))!;
+    return this.fulfillmentView(after, zoneStatus, methods);
+  }
+
+  // ── DELETE /sales/:id/fulfillment ─────────────────────────────────────
+
+  async clearFulfillment(saleId: string, userId: string): Promise<void> {
+    await this.store.withLockedDraft(saleId, async (locked, tx) => {
+      const row = requireDraft(locked);
+      await this.logResetIfAdjusted(
+        tx,
+        row,
+        0,
+        null,
+        userId,
+        'Reset: fulfillment removed',
+      );
+      await tx.updateSale(saleId, {
+        deliveryMethod: null,
+        fulfillmentMode: null,
+        pickupBy: null,
+        ...CLEARED_SELECTION,
+      });
+    });
+  }
+
+  // ── POST /sales/:id/shipping-quotes ───────────────────────────────────
+
+  async quote(saleId: string, input: QuoteInput, context: QuoteContext) {
+    const row = requireDraft(await this.store.findSale(saleId));
+    this.requireCarrierFulfillment(row);
+    let overrideReason: string | null = null;
+    if (input.packageOverride) {
+      if (!context.canOverridePackage) {
+        throw err(
+          HttpStatus.FORBIDDEN,
+          'FORBIDDEN',
+          'Overriding the package needs update:ShippingCharge',
+        );
+      }
+      overrideReason = this.requireReason(input.packageOverrideReason);
+    }
+    const sale = await this.requireSale(saleId);
+    if (sale.items.length === 0) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'SALE_HAS_NO_ITEMS',
+        'Add items to the sale before quoting its shipping',
+      );
+    }
+    const destination = this.requireCompleteDestination(row);
+    const lines = this.creditLines(sale);
+    const pkg = input.packageOverride
+      ? overridePackage(input.packageOverride)
+      : await this.boxPackage(sale);
+    const origin = await this.store.findOrigin();
+    if (!origin) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'SHIPPING_ORIGIN_NOT_CONFIGURED',
+        'The sucursal has no shipping origin; set it before quoting by carrier',
+      );
+    }
+    const zoneRecord = await this.zones.findByZipCode(destination.zipCode);
+    const zone = toPosZone(zoneRecord);
+    const { zoneStatus } = resolveZoneMethods(zone);
+    const earnedCredit = computeShippingCredit(lines, this.config.credit);
+    const ownRoute = ownRouteCharge(zone, earnedCredit, this.config.credit);
+    const declaredValueCents = input.declaredValueCents ?? null;
+
+    let fanOut: Awaited<ReturnType<typeof quoteAllProviders>>;
+    try {
+      fanOut = await quoteAllProviders(
+        this.providers,
+        {
+          tenantId: this.store.tenantId(),
+          origin: { ...origin },
+          destination: {
+            postalCode: destination.zipCode,
+            state: destination.state,
+            municipality: destination.municipality,
+            neighborhood: destination.neighborhood,
+          },
+          parcel: {
+            weightG: pkg.weightGrams,
+            lengthCm: pkg.lengthCm,
+            widthCm: pkg.widthCm,
+            heightCm: pkg.heightCm,
+          },
+          declaredValueCents,
+        },
+        {
+          timeoutMs: this.options.providerTimeoutMs,
+          nodeEnv: this.options.nodeEnv,
+          allowProductionReads: this.options.allowProductionReads,
+          signal: context.signal,
+        },
+      );
+    } catch (error) {
+      if (error instanceof QuoteAbortedError) {
+        this.logger.log(`POS quote of sale ${saleId} aborted by the client`);
+      }
+      throw error;
+    }
+    const now = this.clock();
+    const options = buildPosOptions(fanOut.rates, earnedCredit, now);
+    if (options.length === 0 && !ownRoute) {
+      throw err(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'SHIPPING_QUOTE_UNAVAILABLE',
+        'No provider returned a usable rate',
+        { unavailableProviders: fanOut.unavailable },
+      );
+    }
+    const recommended = options[0] ?? null;
+    const headline: ShippingCharge = recommended ?? ownRoute!;
+    const validities = options.flatMap((o) =>
+      o.validUntil ? [o.validUntil.getTime()] : [],
+    );
+    const expiresAt = computeQuoteExpiry(
+      now,
+      this.config.ttlMinutes,
+      validities.length > 0 ? new Date(Math.min(...validities)) : null,
+    );
+    const token = generateQuoteToken();
+    const storedOptions: StoredOption[] = options.map((o) => ({
+      ...o,
+      validUntil: o.validUntil ? o.validUntil.toISOString() : null,
+    }));
+    const storedPackage: StoredPackage = {
+      source: pkg.source,
+      boxId: pkg.boxId,
+      boxName: pkg.boxName,
+      lengthCm: pkg.lengthCm,
+      widthCm: pkg.widthCm,
+      heightCm: pkg.heightCm,
+      weightGrams: pkg.weightGrams,
+    };
+    const rateId = recommended?.providerRef.rateId;
+
+    await this.store.withLockedDraft(saleId, async (locked, tx) => {
+      const current = requireDraft(locked);
+      await tx.insertQuote(saleId, {
+        tokenHash: hashQuoteToken(token),
+        customerId: current.customerId,
+        lines,
+        destination: {
+          ...destination,
+          source: 'ADDRESS',
+          shippingAddressId: current.shippingAddressId,
+        },
+        zoneType: zone && zone.isActive ? zone.type : null,
+        zone: zoneRecord
+          ? {
+              status: zoneStatus,
+              zoneId: zoneRecord.id,
+              zipCode: zoneRecord.zipCode,
+              type: zoneRecord.type,
+              surchargeCents: zoneRecord.surchargeCents,
+              etaDays: zoneRecord.etaDays,
+            }
+          : { status: zoneStatus },
+        options: storedOptions,
+        ownRoute,
+        declaredValueCents,
+        package: storedPackage,
+        box: pkg.boxSnapshot,
+        carrier: recommended?.carrier ?? null,
+        service: recommended?.service ?? null,
+        carrierRateId: typeof rateId === 'string' ? rateId : null,
+        etaDays: recommended?.etaDays ?? null,
+        costCents: headline.costCents,
+        creditCents: headline.creditCents,
+        customerChargeCents: headline.customerChargeCents,
+        expiresAt,
+        createdAt: now,
+      });
+      if (overrideReason !== null) {
+        await tx.addAdjustment(saleId, {
+          kind: 'PACKAGE_OVERRIDE',
+          previousCents: null,
+          newCents: null,
+          computedCents: null,
+          reason: overrideReason,
+          userId: context.userId,
+        });
+      }
+      // A new quote resets a manual adjustment of the current selection.
+      if (
+        current.shippingQuoteRecordId &&
+        current.shippingChargeComputedCents !== null &&
+        current.shippingChargeCents !== current.shippingChargeComputedCents
+      ) {
+        await this.logResetIfAdjusted(
+          tx,
+          current,
+          current.shippingChargeComputedCents,
+          current.shippingChargeComputedCents,
+          context.userId,
+          'Reset: new quote',
+        );
+        await tx.updateSale(saleId, {
+          shippingChargeCents: current.shippingChargeComputedCents,
+        });
+      }
+    });
+
+    return {
+      quoteId: token,
+      expiresAt: expiresAt.toISOString(),
+      zoneStatus,
+      package: storedPackage,
+      ownRoute,
+      options: options.map(publicOption),
+      unavailableProviders: fanOut.unavailable,
+    };
+  }
+
+  // ── PUT /sales/:id/shipping-selection ─────────────────────────────────
+
+  async select(saleId: string, userId: string, input: SelectionInput) {
+    return this.store.withLockedDraft(saleId, async (locked, tx) => {
+      const row = requireDraft(locked);
+      this.requireCarrierFulfillment(row);
+      const sale = await this.requireSale(saleId);
+      const quote = await this.verifiedQuote(row, sale, input.quoteId);
+      const options = readJson<StoredOption[]>(quote.options);
+      const ownRoute = readJson<ShippingCharge | null>(quote.ownRoute);
+      let chosen: {
+        optionId: string;
+        customerChargeCents: number;
+        insuranceCostCents: number | null;
+        provider: string | null;
+      };
+      let method: 'CARRIER' | 'OWN_ROUTE';
+      if (input.ownRoute === true && !input.optionId) {
+        if (!ownRoute) throw optionNotFound();
+        chosen = {
+          optionId: OWN_ROUTE_OPTION_ID,
+          customerChargeCents: ownRoute.customerChargeCents,
+          insuranceCostCents: null,
+          provider: null,
+        };
+        method = 'OWN_ROUTE';
+      } else {
+        const option = input.optionId
+          ? options.find((o) => o.optionId === input.optionId)
+          : undefined;
+        if (!option || input.ownRoute === true) throw optionNotFound();
+        chosen = option;
+        method = 'CARRIER';
+      }
+      const insurance = input.insurance?.enabled ? input.insurance : null;
+      if (insurance) {
+        if (quote.declaredValueCents === null) {
+          throw err(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'DECLARED_VALUE_REQUIRED',
+            'Quote again with declaredValueCents to insure the shipment',
+          );
+        }
+        if (chosen.insuranceCostCents === null) {
+          throw err(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'INSURANCE_NOT_AVAILABLE',
+            'This option cannot be insured',
+            { provider: chosen.provider },
+          );
+        }
+      }
+      const computed = computeSelectionCharge(chosen, insurance);
+      await this.logResetIfAdjusted(
+        tx,
+        row,
+        computed,
+        computed,
+        userId,
+        'Reset: new selection',
+      );
+      await tx.updateSale(saleId, {
+        deliveryMethod: method,
+        fulfillmentMode: 'DELIVERY',
+        shippingQuoteRecordId: quote.id,
+        selectedShippingOptionId: chosen.optionId,
+        shippingChargeComputedCents: computed,
+        shippingChargeCents: computed,
+        shippingInsuranceChargedToCustomer: insurance
+          ? insurance.chargeToCustomer
+          : null,
+      });
+      return this.chargeView(sale, input.quoteId, {
+        deliveryMethod: method,
+        selectedOptionId: chosen.optionId,
+        computed,
+        charged: computed,
+        insurance: insurance
+          ? {
+              enabled: true,
+              chargeToCustomer: insurance.chargeToCustomer,
+              costCents: chosen.insuranceCostCents,
+            }
+          : null,
+        adjustment: null,
+      });
+    });
+  }
+
+  // ── PUT /sales/:id/shipping-charge ────────────────────────────────────
+
+  async adjustCharge(saleId: string, userId: string, input: ChargeInput) {
+    return this.store.withLockedDraft(saleId, async (locked, tx) => {
+      const row = requireDraft(locked);
+      const chargeCents = input.chargeCents;
+      if (
+        typeof chargeCents !== 'number' ||
+        !Number.isSafeInteger(chargeCents) ||
+        chargeCents < 0
+      ) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'SHIPPING_CHARGE_INVALID',
+          'chargeCents must be a whole number of cents ≥ 0',
+          { min: 0 },
+        );
+      }
+      const reason = this.requireReason(input.reason);
+      if (!row.shippingQuoteRecordId || !row.selectedShippingOptionId) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'SHIPPING_SELECTION_REQUIRED',
+          'Select a shipping option before adjusting its charge',
+        );
+      }
+      const sale = await this.requireSale(saleId);
+      await this.verifiedQuote(row, sale, null);
+      await tx.addAdjustment(saleId, {
+        kind: 'CHARGE',
+        previousCents: row.shippingChargeCents,
+        newCents: chargeCents,
+        computedCents: row.shippingChargeComputedCents,
+        reason,
+        userId,
+      });
+      await tx.updateSale(saleId, { shippingChargeCents: chargeCents });
+      return this.chargeView(sale, null, {
+        deliveryMethod: row.deliveryMethod,
+        selectedOptionId: row.selectedShippingOptionId,
+        computed: row.shippingChargeComputedCents,
+        charged: chargeCents,
+        insurance:
+          row.shippingInsuranceChargedToCustomer === null
+            ? null
+            : {
+                enabled: true,
+                chargeToCustomer: row.shippingInsuranceChargedToCustomer,
+                costCents: null,
+              },
+        adjustment: {
+          previousCents: row.shippingChargeCents,
+          newCents: chargeCents,
+          computedCents: row.shippingChargeComputedCents,
+          reason,
+          userId,
+        },
+      });
+    });
+  }
+
+  // ── helpers ───────────────────────────────────────────────────────────
+
+  private requireCarrierFulfillment(row: OrderRow): void {
+    if (
+      row.deliveryMethod !== 'CARRIER' &&
+      row.deliveryMethod !== 'OWN_ROUTE'
+    ) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'FULFILLMENT_REQUIRED',
+        'Set the order fulfillment (carrier or own route) before quoting',
+      );
+    }
+  }
+
+  private requireReason(value: unknown): string {
+    const reason = typeof value === 'string' ? value.trim() : '';
+    if (reason.length < REASON_MIN || reason.length > REASON_MAX) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'ADJUSTMENT_REASON_REQUIRED',
+        `A reason of ${REASON_MIN}–${REASON_MAX} characters is required`,
+        { minLength: REASON_MIN, maxLength: REASON_MAX },
+      );
+    }
+    return reason;
+  }
+
+  private async requireSale(saleId: string): Promise<Sale> {
+    const sale = await this.sales.findById(saleId);
+    if (!sale) throw saleNotFound();
+    return sale;
+  }
+
+  private async resolveAddress(
+    row: OrderRow,
+    addressId: string | null,
+  ): Promise<AddressRow> {
+    if (addressId) {
+      const address = await this.store.findCustomerAddress(
+        row.customerId!,
+        addressId,
+      );
+      if (!address) {
+        throw err(
+          HttpStatus.NOT_FOUND,
+          'CUSTOMER_ADDRESS_NOT_FOUND',
+          'Address not found for this customer',
+        );
+      }
+      return address;
+    }
+    // The draft's current address (if it is this customer's), else the
+    // customer's default one (their oldest address, as the customers list).
+    if (row.shippingAddressId) {
+      const current = await this.store.findCustomerAddress(
+        row.customerId!,
+        row.shippingAddressId,
+      );
+      if (current) return current;
+    }
+    const fallback = await this.store.findCustomerAddress(
+      row.customerId!,
+      null,
+    );
+    if (!fallback) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'SHIPPING_ADDRESS_REQUIRED',
+        'The customer has no address; add one or send shippingAddressId',
+      );
+    }
+    return fallback;
+  }
+
+  private requireCompleteDestination(row: OrderRow): QuoteDestination {
+    const d = row.destination;
+    const zipCode = d.zipCode?.trim() ?? '';
+    const missing: string[] = [];
+    if (!ZIP_CODE.test(zipCode)) missing.push('zipCode');
+    if (!trimmed(d.state)) missing.push('state');
+    if (!trimmed(d.municipality)) missing.push('municipality');
+    if (!trimmed(d.neighborhood)) missing.push('neighborhood');
+    if (missing.length > 0) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'SHIPPING_ADDRESS_INCOMPLETE',
+        'The shipping address needs a 5-digit postal code, state, municipality and colonia',
+        { missing },
+      );
+    }
+    return {
+      zipCode,
+      state: trimmed(d.state),
+      municipality: trimmed(d.municipality),
+      neighborhood: trimmed(d.neighborhood),
+    };
+  }
+
+  /** POS draft prices (net of line and order discounts) → credit lines. */
+  private creditLines(sale: Sale): PosCreditLine[] {
+    return posCreditLines(
+      sale.items.map((item) => ({
+        productId: item.productId,
+        variantId: item.variantId,
+        quantity: item.quantity,
+        netCents:
+          item.subtotalCents -
+          (item.isBuyXGetYReward() ? (item.discountAmountCents ?? 0) : 0),
+      })),
+      sale.appliedOrderPromotion?.discountAmountCents ?? 0,
+    );
+  }
+
+  private async boxPackage(sale: Sale): Promise<ResolvedPackage> {
+    const lines = sale.items.map((item) => ({
+      productId: item.productId,
+      variantId: item.variantId,
+      quantity: item.quantity,
+    }));
+    const scope = this.store.tenantId();
+    const [items, boxes] = await Promise.all([
+      this.packaging.resolvePackageItems(scope, lines),
+      this.shippingSettings.listActiveBoxes(scope),
+    ]);
+    try {
+      const built = buildOrderPackage(items, boxes);
+      return {
+        source: 'BOX',
+        boxId: built.box.id,
+        boxName: built.box.name,
+        lengthCm: built.dims.lengthCm,
+        widthCm: built.dims.widthCm,
+        heightCm: built.dims.heightCm,
+        weightGrams: built.totalWeightG,
+        contentWeightG: built.contentWeightG,
+        boxSnapshot: {
+          box: built.box,
+          contentWeightG: built.contentWeightG,
+          totalWeightG: built.totalWeightG,
+        },
+      };
+    } catch (error) {
+      if (error instanceof PackagingDataMissingError) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'PACKAGING_DATA_MISSING',
+          'Some items have no package weight or dimensions',
+          { items: missingPackaging(sale, items) },
+        );
+      }
+      if (error instanceof NoShippingBoxFitsError) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'NO_SHIPPING_BOX_FITS',
+          'No active standard box fits the order items',
+          { package: packageFootprint(items) },
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Loads the POS quote of this sale and re-verifies it against the draft:
+   * 404 NOT_FOUND → 409 EXPIRED → 409 STALE.
+   */
+  private async verifiedQuote(
+    row: OrderRow,
+    sale: Sale,
+    quoteId: string | null,
+  ) {
+    let quote: StoredPosQuote | null;
+    if (quoteId !== null) {
+      quote = QUOTE_TOKEN.test(quoteId)
+        ? await this.store.findQuote(row.id, hashQuoteToken(quoteId))
+        : null;
+    } else {
+      quote = await this.store.findQuoteById(
+        row.id,
+        row.shippingQuoteRecordId!,
+      );
+    }
+    if (!quote) {
+      throw err(
+        HttpStatus.NOT_FOUND,
+        'SHIPPING_QUOTE_NOT_FOUND',
+        'Shipping quote not found',
+      );
+    }
+    if (this.clock().getTime() >= quote.expiresAt.getTime()) {
+      throw err(
+        HttpStatus.CONFLICT,
+        'SHIPPING_QUOTE_EXPIRED',
+        'The shipping quote expired; quote again',
+        {
+          expiredAt: quote.expiresAt.toISOString(),
+        },
+      );
+    }
+    const stored = {
+      lines: readJson<PosCreditLine[]>(quote.lines),
+      destination: readJson<QuoteDestination>(quote.destination),
+      declaredValueCents: quote.declaredValueCents,
+      package: readJson<StoredPackage>(quote.package),
+    };
+    const current = {
+      lines: this.creditLines(sale),
+      destination: {
+        zipCode: row.destination.zipCode?.trim() ?? '',
+        state: row.destination.state,
+        municipality: row.destination.municipality,
+        neighborhood: row.destination.neighborhood,
+      },
+    };
+    const changed = findQuoteStaleness(stored, current);
+    // The box follows the lines: re-checked only when the lines did not
+    // change (a new box catalog or packaging data). An override is fixed.
+    if (!changed.includes('LINES') && stored.package.source === 'BOX') {
+      let currentPackage: PosQuotePackage | null = null;
+      try {
+        currentPackage = await this.boxPackage(sale);
+      } catch {
+        currentPackage = null;
+      }
+      const packageChanged =
+        currentPackage === null ||
+        findQuoteStaleness(stored, {
+          ...current,
+          package: currentPackage,
+        }).includes('PACKAGE');
+      if (packageChanged) changed.push('PACKAGE');
+    }
+    if (changed.length > 0) {
+      throw err(
+        HttpStatus.CONFLICT,
+        'SHIPPING_QUOTE_STALE',
+        'The draft changed since the quote; quote again',
+        {
+          changed,
+        },
+      );
+    }
+    return quote;
+  }
+
+  private async logResetIfAdjusted(
+    tx: PosOrderWriter,
+    row: OrderRow,
+    newCents: number,
+    computedCents: number | null,
+    userId: string,
+    reason: string,
+  ): Promise<void> {
+    const adjusted =
+      row.shippingQuoteRecordId !== null &&
+      row.shippingChargeComputedCents !== null &&
+      row.shippingChargeCents !== row.shippingChargeComputedCents;
+    if (!adjusted) return;
+    await tx.addAdjustment(row.id, {
+      kind: 'CHARGE',
+      previousCents: row.shippingChargeCents,
+      newCents,
+      computedCents,
+      reason,
+      userId,
+    });
+  }
+
+  private fulfillmentView(
+    row: OrderRow,
+    zoneStatus: PosZoneStatus | null,
+    methods: PosDeliveryMethod[] | null,
+  ) {
+    const hasAddress = row.deliveryMethod !== 'STORE_PICKUP';
+    return {
+      saleId: row.id,
+      deliveryMethod: row.deliveryMethod,
+      fulfillmentMode: row.fulfillmentMode,
+      pickupBy: isoDate(row.pickupBy),
+      shippingAddressId: hasAddress ? row.shippingAddressId : null,
+      destination: hasAddress ? row.destination : null,
+      zoneStatus,
+      allowedMethods: methods ?? ['CARRIER', 'OWN_ROUTE', 'STORE_PICKUP'],
+      shipping: null,
+    };
+  }
+
+  private chargeView(
+    sale: Sale,
+    quoteId: string | null,
+    state: {
+      deliveryMethod: string | null;
+      selectedOptionId: string | null;
+      computed: number | null;
+      charged: number;
+      insurance: {
+        enabled: boolean;
+        chargeToCustomer: boolean;
+        costCents: number | null;
+      } | null;
+      adjustment: Record<string, unknown> | null;
+    },
+  ) {
+    const merchandiseTotalCents = sale.previewTotals().totalCents;
+    return {
+      saleId: sale.id,
+      ...(quoteId ? { quoteId } : {}),
+      deliveryMethod: state.deliveryMethod,
+      selectedOptionId: state.selectedOptionId,
+      insurance: state.insurance,
+      merchandiseTotalCents,
+      shippingChargeComputedCents: state.computed,
+      shippingChargeCents: state.charged,
+      totalCents: merchandiseTotalCents + state.charged,
+      ...(state.adjustment ? { adjustment: state.adjustment } : {}),
+    };
+  }
+}
+
+const CLEARED_SELECTION = {
+  shippingQuoteRecordId: null,
+  selectedShippingOptionId: null,
+  shippingChargeCents: 0,
+  shippingChargeComputedCents: null,
+  shippingInsuranceChargedToCustomer: null,
+} as const;
+
+function optionNotFound() {
+  return err(
+    HttpStatus.UNPROCESSABLE_ENTITY,
+    'SHIPPING_OPTION_NOT_FOUND',
+    'The option is not part of this quote',
+  );
+}
+
+function overridePackage(
+  input: NonNullable<QuoteInput['packageOverride']>,
+): ResolvedPackage {
+  return {
+    source: 'OVERRIDE',
+    boxId: null,
+    boxName: null,
+    lengthCm: input.lengthCm,
+    widthCm: input.widthCm,
+    heightCm: input.heightCm,
+    weightGrams: input.weightGrams,
+    contentWeightG: null,
+    boxSnapshot: null,
+  };
+}
+
+function publicOption(option: PosQuoteOption): {
+  optionId: string;
+  provider: string;
+  carrier: string;
+  service: string;
+  etaDays: number | null;
+  costCents: number;
+  insuranceCostCents: number | null;
+  creditCents: number;
+  customerChargeCents: number;
+  pickup: PickupInfo;
+  recommended: boolean;
+} {
+  return {
+    optionId: option.optionId,
+    provider: option.provider,
+    carrier: option.carrier,
+    service: option.service,
+    etaDays: option.etaDays,
+    costCents: option.costCents,
+    insuranceCostCents: option.insuranceCostCents,
+    creditCents: option.creditCents,
+    customerChargeCents: option.customerChargeCents,
+    pickup: option.pickup,
+    recommended: option.recommended,
+  };
+}
+
+/** §10.5 C8: every line without packaging data, with what it lacks. */
+function missingPackaging(sale: Sale, items: PackageItem[]) {
+  const seen = new Set<string>();
+  const result: Array<{
+    productId: string;
+    variantId: string | null;
+    name: string;
+    missing: string[];
+  }> = [];
+  for (const item of items) {
+    const missing = [
+      ...(item.packageWeightG === null ? ['weight'] : []),
+      ...(item.dims === null ? ['length', 'width', 'height'] : []),
+    ];
+    const key = `${item.productId}:${item.variantId ?? ''}`;
+    if (missing.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    const line = sale.items.find(
+      (l) => l.productId === item.productId && l.variantId === item.variantId,
+    );
+    result.push({
+      productId: item.productId,
+      variantId: item.variantId,
+      name: line
+        ? [line.productName, line.variantName].filter(Boolean).join(' ')
+        : item.productId,
+      missing,
+    });
+  }
+  return result;
+}
+
+function packageFootprint(items: PackageItem[]) {
+  let weightGrams = 0;
+  let volumeCm3 = 0;
+  let maxItemCm = 0;
+  for (const item of items) {
+    if (item.packageWeightG !== null)
+      weightGrams += item.packageWeightG * item.quantity;
+    if (item.dims) {
+      const { lengthCm, widthCm, heightCm } = item.dims;
+      volumeCm3 += lengthCm * widthCm * heightCm * item.quantity;
+      maxItemCm = Math.max(maxItemCm, lengthCm, widthCm, heightCm);
+    }
+  }
+  return { weightGrams, volumeCm3, maxItemCm };
+}
+
+export type { UnavailableProvider };

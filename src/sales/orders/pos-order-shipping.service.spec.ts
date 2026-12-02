@@ -1,0 +1,1138 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access */
+/**
+ * pos-orders-shipping / T2 (S1, S3, S3b, S10) — POS order shipping service
+ * with an in-memory store and fake providers (no database, no provider).
+ */
+import type { HttpException } from '@nestjs/common';
+import type { DeliveryZoneRecord } from '../../delivery-zones/domain/delivery-zone.repository';
+import { QuoteAbortedError } from '../../shipping/pos-quotes/application/quote-all-providers';
+import type {
+  ProviderRate,
+  ShippingLabelProvider,
+} from '../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import {
+  computeShippingCredit,
+  DEFAULT_SHIPPING_CREDIT_RULE,
+} from '../../shipping/quotes/domain/shipping-credit';
+import type { ShippingQuotesConfig } from '../../shipping/quotes/shipping-quotes.config';
+import type { Sale } from '../domain/sale.entity';
+import type {
+  AddressRow,
+  NewAdjustment,
+  NewPosQuote,
+  OrderRow,
+  OrderUpdate,
+  PosOrderStore,
+  StoredPosQuote,
+} from './pos-order.store';
+import { PosOrderShippingService } from './pos-order-shipping.service';
+
+const NOW = new Date('2026-12-01T18:00:00.000Z');
+const SALE_ID = '11111111-1111-4111-8111-111111111111';
+
+const ADDRESS: AddressRow = {
+  id: 'addr-1',
+  street: 'Calle 1',
+  exteriorNumber: '10',
+  interiorNumber: null,
+  zipCode: '44630',
+  neighborhood: 'Providencia 1a Secc',
+  municipality: 'Guadalajara',
+  city: 'Guadalajara',
+  state: 'Jalisco',
+  visualReferences: null,
+  carrierPhone: null,
+  label: null,
+  latitude: null,
+  longitude: null,
+};
+
+function baseRow(overrides: Partial<OrderRow> = {}): OrderRow {
+  return {
+    id: SALE_ID,
+    status: 'DRAFT',
+    customerId: 'cust-1',
+    shippingAddressId: 'addr-1',
+    deliveryMethod: 'CARRIER',
+    fulfillmentMode: 'DELIVERY',
+    pickupBy: null,
+    shippingQuoteRecordId: null,
+    selectedShippingOptionId: null,
+    shippingChargeCents: 0,
+    shippingChargeComputedCents: null,
+    shippingInsuranceChargedToCustomer: null,
+    destination: {
+      zipCode: '44630',
+      state: 'Jalisco',
+      municipality: 'Guadalajara',
+      neighborhood: 'Providencia 1a Secc',
+    },
+    ...overrides,
+  };
+}
+
+class MemoryStore implements PosOrderStore {
+  row: OrderRow | null = baseRow();
+  addresses: AddressRow[] = [ADDRESS];
+  origin: Awaited<ReturnType<PosOrderStore['findOrigin']>> = {
+    postalCode: '06000',
+    state: 'CDMX',
+    municipality: 'Cuauhtémoc',
+    neighborhood: 'Centro',
+    addressLine1: 'Juárez 1',
+    addressLine2: null,
+    contactPhone: '5512345678',
+  };
+  quotes: Array<NewPosQuote & { id: string }> = [];
+  adjustments: NewAdjustment[] = [];
+
+  tenantId() {
+    return 'tenant-1';
+  }
+  findSale() {
+    return Promise.resolve(this.row ? { ...this.row } : null);
+  }
+  findCustomerAddress(_customerId: string, addressId: string | null) {
+    return Promise.resolve(
+      (addressId
+        ? this.addresses.find((a) => a.id === addressId)
+        : this.addresses[0]) ?? null,
+    );
+  }
+  findOrigin() {
+    return Promise.resolve(this.origin);
+  }
+  private stored(q: NewPosQuote & { id: string }): StoredPosQuote {
+    return JSON.parse(
+      JSON.stringify({
+        id: q.id,
+        lines: q.lines,
+        destination: q.destination,
+        zone: q.zone,
+        options: q.options,
+        ownRoute: q.ownRoute,
+        declaredValueCents: q.declaredValueCents,
+        package: q.package,
+      }),
+    ) as StoredPosQuote & { expiresAt: Date };
+  }
+  findQuote(_saleId: string, tokenHash: string) {
+    const q = this.quotes.find((x) => x.tokenHash === tokenHash);
+    return Promise.resolve(
+      q ? { ...this.stored(q), expiresAt: q.expiresAt } : null,
+    );
+  }
+  findQuoteById(_saleId: string, id: string) {
+    const q = this.quotes.find((x) => x.id === id);
+    return Promise.resolve(
+      q ? { ...this.stored(q), expiresAt: q.expiresAt } : null,
+    );
+  }
+  withLockedDraft<T>(
+    _saleId: string,
+    work: Parameters<PosOrderStore['withLockedDraft']>[1],
+  ): Promise<T> {
+    return work(this.row ? { ...this.row } : null, {
+      updateSale: (_id: string, data: OrderUpdate) => {
+        const { shippingAddress, ...columns } = data;
+        Object.assign(this.row!, columns);
+        if (shippingAddress) {
+          this.row!.shippingAddressId = shippingAddress.id;
+          this.row!.destination = {
+            zipCode: shippingAddress.snapshot.zipCode,
+            state: shippingAddress.snapshot.state,
+            municipality: shippingAddress.snapshot.municipality,
+            neighborhood: shippingAddress.snapshot.neighborhood,
+          };
+        }
+        return Promise.resolve();
+      },
+      insertQuote: (_id: string, quote: NewPosQuote) => {
+        const id = `quote-${this.quotes.length + 1}`;
+        this.quotes.push({ ...quote, id });
+        return Promise.resolve(id);
+      },
+      addAdjustment: (_id: string, adjustment: NewAdjustment) => {
+        this.adjustments.push(adjustment);
+        return Promise.resolve();
+      },
+    }) as Promise<T>;
+  }
+}
+
+interface FakeLine {
+  productId: string;
+  quantity: number;
+  unitPriceCents: number;
+}
+
+function fakeSale(lines: FakeLine[], orderDiscountCents = 0): Sale {
+  const items = lines.map((l) => ({
+    productId: l.productId,
+    variantId: null,
+    productName: `Producto ${l.productId}`,
+    variantName: null,
+    quantity: l.quantity,
+    subtotalCents: l.unitPriceCents * l.quantity,
+    discountAmountCents: null,
+    isBuyXGetYReward: () => false,
+  }));
+  const merchandise =
+    items.reduce((sum, i) => sum + i.subtotalCents, 0) - orderDiscountCents;
+  return {
+    id: SALE_ID,
+    items,
+    appliedOrderPromotion: orderDiscountCents
+      ? { discountAmountCents: orderDiscountCents }
+      : null,
+    previewTotals: () => ({
+      subtotalCents: merchandise,
+      discountCents: 0,
+      totalCents: merchandise,
+    }),
+  } as unknown as Sale;
+}
+
+function rate(partial: Partial<ProviderRate> = {}): ProviderRate {
+  return {
+    carrier: 'Estafeta',
+    service: 'Económica',
+    etaDays: 3,
+    costCents: 15000,
+    insuranceCostCents: 2500,
+    validUntil: null,
+    pickupAvailable: true,
+    pickupRequiredAtPurchase: false,
+    providerRef: { courier: 'Estafeta', service: 'Económica' },
+    ...partial,
+  };
+}
+
+const zone = (
+  type: DeliveryZoneRecord['type'],
+  surchargeCents: number | null = null,
+) =>
+  ({
+    id: 'z1',
+    zipCode: '44630',
+    type,
+    surchargeCents,
+    etaDays: 1,
+    isActive: true,
+  }) as DeliveryZoneRecord;
+
+const CONFIG: ShippingQuotesConfig = {
+  ttlMinutes: 30,
+  carrierTimeoutMs: 1000,
+  credit: DEFAULT_SHIPPING_CREDIT_RULE,
+  fakeCarrierEnabled: false,
+  isProduction: false,
+};
+
+function setup(
+  opts: {
+    providers?: ShippingLabelProvider[];
+    zone?: DeliveryZoneRecord | null;
+    lines?: FakeLine[];
+    packaged?: boolean;
+    nodeEnv?: string;
+  } = {},
+) {
+  const store = new MemoryStore();
+  let sale = fakeSale(
+    opts.lines ?? [{ productId: 'p1', quantity: 2, unitPriceCents: 60000 }],
+  );
+  const sales = { findById: jest.fn(() => Promise.resolve(sale)) };
+  const zones = {
+    findByZipCode: jest
+      .fn()
+      .mockResolvedValue(opts.zone ?? zone('CARRIER_ONLY')),
+  };
+  const packaging = {
+    resolvePackageItems: jest.fn(
+      (
+        _t: string,
+        lines: Array<{
+          productId: string;
+          variantId: string | null;
+          quantity: number;
+        }>,
+      ) =>
+        Promise.resolve(
+          lines.map((l) => ({
+            ...l,
+            packageWeightG: opts.packaged === false ? null : 500,
+            dims:
+              opts.packaged === false
+                ? null
+                : { lengthCm: 10, widthCm: 10, heightCm: 10 },
+          })),
+        ),
+    ),
+  };
+  const settings = {
+    listActiveBoxes: jest.fn().mockResolvedValue([
+      {
+        id: 'box1',
+        name: 'Caja M',
+        innerLengthCm: 30,
+        innerWidthCm: 20,
+        innerHeightCm: 15,
+        weightG: 300,
+        maxContentWeightG: 20000,
+      },
+    ]),
+  };
+  const epQuote = jest.fn().mockResolvedValue([
+    rate(),
+    rate({
+      carrier: 'DHL',
+      service: 'Express',
+      costCents: 25000,
+      etaDays: 1,
+      insuranceCostCents: null,
+    }),
+  ]);
+  const providers = opts.providers ?? [
+    {
+      provider: 'ENVIOS_PERROS' as const,
+      baseUrl: 'https://staging-app.enviosperros.com/api',
+      quoteAll: epQuote,
+    },
+  ];
+  const service = new PosOrderShippingService(
+    store,
+    sales as never,
+    zones as never,
+    packaging as never,
+    settings as never,
+    CONFIG,
+    providers,
+    {
+      providerTimeoutMs: 1000,
+      nodeEnv: opts.nodeEnv ?? 'test',
+      allowProductionReads: null,
+    },
+    () => NOW,
+  );
+  return {
+    service,
+    store,
+    zones,
+    epQuote,
+    settings,
+    setSale: (next: Sale) => (sale = next),
+  };
+}
+
+const ctx = { userId: 'user-1', canOverridePackage: false };
+
+async function failure(promise: Promise<unknown>) {
+  const error = (await promise.catch((e: unknown) => e)) as HttpException;
+  expect(typeof error?.getStatus).toBe('function');
+  return {
+    status: error.getStatus(),
+    body: error.getResponse() as Record<string, unknown>,
+  };
+}
+
+describe('PosOrderShippingService', () => {
+  describe('setFulfillment (contract §2.1, §11.1)', () => {
+    it('404 SALE_NOT_FOUND / 409 SALE_NOT_DRAFT {status}', async () => {
+      const a = setup();
+      a.store.row = null;
+      expect(
+        await failure(
+          a.service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+        ),
+      ).toMatchObject({
+        status: 404,
+        body: { code: 'SALE_NOT_FOUND' },
+      });
+      const b = setup();
+      b.store.row!.status = 'CONFIRMED';
+      expect(
+        await failure(
+          b.service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+        ),
+      ).toMatchObject({
+        status: 409,
+        body: { code: 'SALE_NOT_DRAFT', details: { status: 'CONFIRMED' } },
+      });
+    });
+
+    it('422 CUSTOMER_REQUIRED_FOR_ORDER for every method', async () => {
+      const { service, store } = setup();
+      store.row!.customerId = null;
+      expect(
+        await failure(
+          service.setFulfillment(SALE_ID, 'u', { method: 'STORE_PICKUP' }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'CUSTOMER_REQUIRED_FOR_ORDER' },
+      });
+    });
+
+    it('OWN_ROUTE only in FREE / SURCHARGE: 422 DELIVERY_METHOD_NOT_ALLOWED {method, zoneStatus}', async () => {
+      for (const type of ['CARRIER_ONLY', 'DENIED'] as const) {
+        const { service } = setup({ zone: zone(type) });
+        expect(
+          await failure(
+            service.setFulfillment(SALE_ID, 'u', { method: 'OWN_ROUTE' }),
+          ),
+        ).toMatchObject({
+          status: 422,
+          body: {
+            code: 'DELIVERY_METHOD_NOT_ALLOWED',
+            details: { method: 'OWN_ROUTE', zoneStatus: type },
+          },
+        });
+      }
+      const ok = setup({ zone: zone('SURCHARGE', 5000) });
+      const view = await ok.service.setFulfillment(SALE_ID, 'u', {
+        method: 'OWN_ROUTE',
+      });
+      expect(view).toMatchObject({
+        deliveryMethod: 'OWN_ROUTE',
+        fulfillmentMode: 'DELIVERY',
+        zoneStatus: 'SURCHARGE',
+        allowedMethods: ['CARRIER', 'OWN_ROUTE', 'STORE_PICKUP'],
+      });
+    });
+
+    it('CARRIER is allowed in DENIED zones (owner Q1)', async () => {
+      const { service } = setup({ zone: zone('DENIED') });
+      await expect(
+        service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+      ).resolves.toMatchObject({
+        deliveryMethod: 'CARRIER',
+        zoneStatus: 'DENIED',
+      });
+    });
+
+    it('defaults to the customer default address; 404 / 422 address codes', async () => {
+      const a = setup();
+      a.store.row!.shippingAddressId = null;
+      a.store.row!.destination = {
+        zipCode: null,
+        state: null,
+        municipality: null,
+        neighborhood: null,
+      };
+      const view = await a.service.setFulfillment(SALE_ID, 'u', {
+        method: 'CARRIER',
+      });
+      expect(view).toMatchObject({
+        shippingAddressId: 'addr-1',
+        destination: { zipCode: '44630' },
+      });
+
+      const b = setup();
+      expect(
+        await failure(
+          b.service.setFulfillment(SALE_ID, 'u', {
+            method: 'CARRIER',
+            shippingAddressId: 'nope',
+          }),
+        ),
+      ).toMatchObject({
+        status: 404,
+        body: { code: 'CUSTOMER_ADDRESS_NOT_FOUND' },
+      });
+
+      const c = setup();
+      c.store.addresses = [];
+      expect(
+        await failure(
+          c.service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_ADDRESS_REQUIRED' },
+      });
+    });
+
+    it('STORE_PICKUP needs no address, keeps pickupBy and maps to PICKUP', async () => {
+      const { service, store, zones } = setup();
+      store.addresses = [];
+      const view = await service.setFulfillment(SALE_ID, 'u', {
+        method: 'STORE_PICKUP',
+        pickupBy: '2026-12-10',
+      });
+      expect(view).toMatchObject({
+        deliveryMethod: 'STORE_PICKUP',
+        fulfillmentMode: 'PICKUP',
+        pickupBy: '2026-12-10',
+        destination: null,
+      });
+      expect(zones.findByZipCode).not.toHaveBeenCalled();
+    });
+
+    it('clears the previous selection and logs a reset of an adjusted charge', async () => {
+      const { service, store } = setup();
+      Object.assign(store.row!, {
+        shippingQuoteRecordId: 'q',
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeComputedCents: 3000,
+        shippingChargeCents: 1000,
+      });
+      await service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' });
+      expect(store.row).toMatchObject({
+        shippingQuoteRecordId: null,
+        selectedShippingOptionId: null,
+        shippingChargeCents: 0,
+        shippingChargeComputedCents: null,
+      });
+      expect(store.adjustments).toEqual([
+        expect.objectContaining({
+          kind: 'CHARGE',
+          previousCents: 1000,
+          newCents: 0,
+        }),
+      ]);
+    });
+
+    it('DELETE clears method, selection and charge', async () => {
+      const { service, store } = setup();
+      Object.assign(store.row!, {
+        shippingQuoteRecordId: 'q',
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeCents: 3000,
+        shippingChargeComputedCents: 3000,
+      });
+      await service.clearFulfillment(SALE_ID, 'u');
+      expect(store.row).toMatchObject({
+        deliveryMethod: null,
+        fulfillmentMode: null,
+        shippingQuoteRecordId: null,
+        shippingChargeCents: 0,
+      });
+      expect(store.adjustments).toEqual([]);
+    });
+  });
+
+  describe('quote (contract §2.2, §10.5, §10.6, §10.8)', () => {
+    it('quotes every option, sorted, cheapest recommended, own route by zone, credit as the bot', async () => {
+      const { service, store } = setup({ zone: zone('SURCHARGE', 9000) });
+      const result = await service.quote(
+        SALE_ID,
+        { declaredValueCents: 150000 },
+        ctx,
+      );
+      // 2 units at $600 > $500 → 2 × 12000 credit (bot engine).
+      const credit = computeShippingCredit(
+        [{ quantity: 2, finalPriceCents: 120000 }],
+        DEFAULT_SHIPPING_CREDIT_RULE,
+      );
+      expect(credit).toBe(24000);
+      expect(result).toMatchObject({
+        quoteId: expect.stringMatching(/^shq_/),
+        zoneStatus: 'SURCHARGE',
+        package: {
+          source: 'BOX',
+          boxId: 'box1',
+          boxName: 'Caja M',
+          lengthCm: 30,
+          widthCm: 20,
+          heightCm: 15,
+          weightGrams: 1300,
+        },
+        ownRoute: {
+          costCents: 9000,
+          creditCents: 9000,
+          customerChargeCents: 0,
+        },
+        unavailableProviders: [
+          { provider: 'SKYDROPX', reason: 'PROVIDER_NOT_CONNECTED' },
+        ],
+      });
+      expect(
+        result.options.map((o) => [
+          o.optionId,
+          o.carrier,
+          o.customerChargeCents,
+          o.recommended,
+        ]),
+      ).toEqual([
+        ['opt_1', 'Estafeta', 0, true],
+        ['opt_2', 'DHL', 1000, false],
+      ]);
+      expect(result.options[0]).toMatchObject({
+        creditCents: 15000,
+        insuranceCostCents: 2500,
+      });
+      expect(result.options[0]).not.toHaveProperty('providerRef');
+      expect(result.expiresAt).toBe('2026-12-01T18:30:00.000Z');
+      expect(store.quotes[0]).toMatchObject({
+        declaredValueCents: 150000,
+        costCents: 15000,
+        creditCents: 15000,
+      });
+    });
+
+    it('422 FULFILLMENT_REQUIRED without a carrier / own-route fulfillment', async () => {
+      for (const method of [null, 'STORE_PICKUP'] as const) {
+        const { service, store } = setup();
+        store.row!.deliveryMethod = method;
+        expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
+          status: 422,
+          body: { code: 'FULFILLMENT_REQUIRED' },
+        });
+      }
+    });
+
+    it('422 SHIPPING_ADDRESS_INCOMPLETE lists what is missing', async () => {
+      const { service, store } = setup();
+      store.row!.destination = {
+        zipCode: '446',
+        state: 'Jalisco',
+        municipality: ' ',
+        neighborhood: null,
+      };
+      expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 422,
+        body: {
+          code: 'SHIPPING_ADDRESS_INCOMPLETE',
+          details: { missing: ['zipCode', 'municipality', 'neighborhood'] },
+        },
+      });
+    });
+
+    it('422 PACKAGING_DATA_MISSING names each item and what it lacks', async () => {
+      const { service } = setup({ packaged: false });
+      expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 422,
+        body: {
+          code: 'PACKAGING_DATA_MISSING',
+          details: {
+            items: [
+              {
+                productId: 'p1',
+                variantId: null,
+                name: 'Producto p1',
+                missing: ['weight', 'length', 'width', 'height'],
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    it('422 SHIPPING_ORIGIN_NOT_CONFIGURED', async () => {
+      const { service, store } = setup();
+      store.origin = null;
+      expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_ORIGIN_NOT_CONFIGURED' },
+      });
+    });
+
+    it('503 SHIPPING_QUOTE_UNAVAILABLE when every provider fails and no own route', async () => {
+      const { service, store } = setup({
+        providers: [
+          {
+            provider: 'ENVIOS_PERROS',
+            baseUrl: 'https://staging-app.enviosperros.com/api',
+            quoteAll: () => Promise.reject(new Error('x')),
+          },
+        ],
+      });
+      expect(await failure(service.quote(SALE_ID, {}, ctx))).toMatchObject({
+        status: 503,
+        body: {
+          code: 'SHIPPING_QUOTE_UNAVAILABLE',
+          details: {
+            unavailableProviders: [
+              { provider: 'SKYDROPX', reason: 'PROVIDER_NOT_CONNECTED' },
+              { provider: 'ENVIOS_PERROS', reason: 'PROVIDER_ERROR' },
+            ],
+          },
+        },
+      });
+      expect(store.quotes).toEqual([]);
+    });
+
+    it('every provider failing still quotes the own route in FREE zones', async () => {
+      const { service } = setup({
+        zone: zone('FREE'),
+        providers: [
+          {
+            provider: 'ENVIOS_PERROS',
+            baseUrl: 'https://staging-app.enviosperros.com/api',
+            quoteAll: () => Promise.reject(new Error('x')),
+          },
+        ],
+      });
+      const result = await service.quote(SALE_ID, {}, ctx);
+      expect(result.options).toEqual([]);
+      expect(result.ownRoute).toEqual({
+        costCents: 0,
+        creditCents: 0,
+        customerChargeCents: 0,
+      });
+    });
+
+    it('production guard: a production provider is skipped in non-production (S10)', async () => {
+      const quoteAll = jest.fn();
+      const { service } = setup({
+        zone: zone('FREE'),
+        providers: [
+          {
+            provider: 'SKYDROPX',
+            baseUrl: 'https://api-pro.skydropx.com',
+            quoteAll,
+          },
+        ],
+      });
+      const result = await service.quote(SALE_ID, {}, ctx);
+      expect(quoteAll).not.toHaveBeenCalled();
+      expect(result.unavailableProviders).toContainEqual({
+        provider: 'SKYDROPX',
+        reason: 'PRODUCTION_BLOCKED_IN_NON_PRODUCTION',
+      });
+    });
+
+    it('client abort: rejects with QuoteAbortedError and stores nothing (S3b)', async () => {
+      const controller = new AbortController();
+      const { service, store } = setup({
+        providers: [
+          {
+            provider: 'ENVIOS_PERROS',
+            baseUrl: 'https://staging-app.enviosperros.com/api',
+            quoteAll: (_r, signal) =>
+              new Promise((_resolve, reject) => {
+                signal.addEventListener('abort', () =>
+                  reject(new Error('aborted')),
+                );
+                setTimeout(() => controller.abort(), 5);
+              }),
+          },
+        ],
+      });
+      await expect(
+        service.quote(SALE_ID, {}, { ...ctx, signal: controller.signal }),
+      ).rejects.toBeInstanceOf(QuoteAbortedError);
+      expect(store.quotes).toEqual([]);
+    });
+
+    it('packageOverride needs update:ShippingCharge (403) and a reason (422), and is audited', async () => {
+      const override = {
+        lengthCm: 50,
+        widthCm: 40,
+        heightCm: 30,
+        weightGrams: 4000,
+      };
+      const a = setup();
+      expect(
+        await failure(
+          a.service.quote(
+            SALE_ID,
+            { packageOverride: override, packageOverrideReason: 'Caja rara' },
+            ctx,
+          ),
+        ),
+      ).toMatchObject({
+        status: 403,
+      });
+      const b = setup();
+      expect(
+        await failure(
+          b.service.quote(
+            SALE_ID,
+            { packageOverride: override, packageOverrideReason: 'no' },
+            { ...ctx, canOverridePackage: true },
+          ),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: {
+          code: 'ADJUSTMENT_REASON_REQUIRED',
+          details: { minLength: 3, maxLength: 200 },
+        },
+      });
+      const c = setup();
+      const result = await c.service.quote(
+        SALE_ID,
+        {
+          packageOverride: override,
+          packageOverrideReason: '  Bulto irregular  ',
+        },
+        { ...ctx, canOverridePackage: true },
+      );
+      expect(result.package).toEqual({
+        source: 'OVERRIDE',
+        boxId: null,
+        boxName: null,
+        ...override,
+      });
+      expect(c.store.adjustments).toEqual([
+        {
+          kind: 'PACKAGE_OVERRIDE',
+          previousCents: null,
+          newCents: null,
+          computedCents: null,
+          reason: 'Bulto irregular',
+          userId: 'user-1',
+        },
+      ]);
+      expect(c.epQuote.mock.calls[0][0].parcel).toEqual({
+        weightG: 4000,
+        lengthCm: 50,
+        widthCm: 40,
+        heightCm: 30,
+      });
+    });
+
+    it('a new quote resets a manual adjustment and logs it', async () => {
+      const { service, store } = setup();
+      Object.assign(store.row!, {
+        shippingQuoteRecordId: 'q0',
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeComputedCents: 3000,
+        shippingChargeCents: 500,
+      });
+      await service.quote(SALE_ID, {}, ctx);
+      expect(store.row!.shippingChargeCents).toBe(3000);
+      expect(store.adjustments).toEqual([
+        expect.objectContaining({
+          kind: 'CHARGE',
+          previousCents: 500,
+          newCents: 3000,
+          reason: 'Reset: new quote',
+        }),
+      ]);
+    });
+  });
+
+  describe('select (contract §2.4, §11.3)', () => {
+    async function quoted(
+      declaredValueCents: number | null = 150000,
+      z = zone('SURCHARGE', 9000),
+    ) {
+      const env = setup({ zone: z });
+      const quote = await env.service.quote(
+        SALE_ID,
+        { declaredValueCents },
+        ctx,
+      );
+      return { ...env, quote };
+    }
+
+    it('writes the option charge on the draft and answers the totals', async () => {
+      const { service, store, quote } = await quoted();
+      const view = await service.select(SALE_ID, 'u', {
+        quoteId: quote.quoteId,
+        optionId: 'opt_2',
+      });
+      expect(view).toMatchObject({
+        deliveryMethod: 'CARRIER',
+        selectedOptionId: 'opt_2',
+        merchandiseTotalCents: 120000,
+        shippingChargeComputedCents: 1000,
+        shippingChargeCents: 1000,
+        totalCents: 121000,
+        insurance: null,
+      });
+      expect(store.row).toMatchObject({
+        shippingQuoteRecordId: 'quote-1',
+        selectedShippingOptionId: 'opt_2',
+        shippingChargeCents: 1000,
+        shippingChargeComputedCents: 1000,
+        shippingInsuranceChargedToCustomer: null,
+      });
+    });
+
+    it('insurance charged to the customer adds its cost; absorbed does not (Q5)', async () => {
+      const a = await quoted();
+      await a.service.select(SALE_ID, 'u', {
+        quoteId: a.quote.quoteId,
+        optionId: 'opt_1',
+        insurance: { enabled: true, chargeToCustomer: true },
+      });
+      expect(a.store.row).toMatchObject({
+        shippingChargeCents: 2500,
+        shippingInsuranceChargedToCustomer: true,
+      });
+      const b = await quoted();
+      await b.service.select(SALE_ID, 'u', {
+        quoteId: b.quote.quoteId,
+        optionId: 'opt_1',
+        insurance: { enabled: true, chargeToCustomer: false },
+      });
+      expect(b.store.row).toMatchObject({
+        shippingChargeCents: 0,
+        shippingInsuranceChargedToCustomer: false,
+      });
+    });
+
+    it('422 DECLARED_VALUE_REQUIRED / INSURANCE_NOT_AVAILABLE', async () => {
+      const a = await quoted(null);
+      expect(
+        await failure(
+          a.service.select(SALE_ID, 'u', {
+            quoteId: a.quote.quoteId,
+            optionId: 'opt_1',
+            insurance: { enabled: true, chargeToCustomer: true },
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'DECLARED_VALUE_REQUIRED' },
+      });
+      const b = await quoted();
+      expect(
+        await failure(
+          b.service.select(SALE_ID, 'u', {
+            quoteId: b.quote.quoteId,
+            optionId: 'opt_2',
+            insurance: { enabled: true, chargeToCustomer: true },
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: {
+          code: 'INSURANCE_NOT_AVAILABLE',
+          details: { provider: 'ENVIOS_PERROS' },
+        },
+      });
+    });
+
+    it('own route selection switches the method to OWN_ROUTE', async () => {
+      const { service, store, quote } = await quoted();
+      await service.select(SALE_ID, 'u', {
+        quoteId: quote.quoteId,
+        ownRoute: true,
+      });
+      expect(store.row).toMatchObject({
+        deliveryMethod: 'OWN_ROUTE',
+        selectedShippingOptionId: 'own_route',
+        shippingChargeCents: 0,
+      });
+    });
+
+    it('404 SHIPPING_QUOTE_NOT_FOUND / 422 SHIPPING_OPTION_NOT_FOUND', async () => {
+      const { service, quote } = await quoted(150000, zone('CARRIER_ONLY'));
+      expect(
+        await failure(
+          service.select(SALE_ID, 'u', {
+            quoteId: 'shq_nope',
+            optionId: 'opt_1',
+          }),
+        ),
+      ).toMatchObject({
+        status: 404,
+        body: { code: 'SHIPPING_QUOTE_NOT_FOUND' },
+      });
+      expect(
+        await failure(
+          service.select(SALE_ID, 'u', {
+            quoteId: quote.quoteId,
+            optionId: 'opt_9',
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_OPTION_NOT_FOUND' },
+      });
+      expect(
+        await failure(
+          service.select(SALE_ID, 'u', {
+            quoteId: quote.quoteId,
+            ownRoute: true,
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_OPTION_NOT_FOUND' },
+      });
+    });
+
+    it('409 SHIPPING_QUOTE_EXPIRED {expiredAt}', async () => {
+      const { service, store, quote } = await quoted();
+      store.quotes[0].expiresAt = new Date(NOW.getTime() - 1);
+      expect(
+        await failure(
+          service.select(SALE_ID, 'u', {
+            quoteId: quote.quoteId,
+            optionId: 'opt_1',
+          }),
+        ),
+      ).toMatchObject({
+        status: 409,
+        body: {
+          code: 'SHIPPING_QUOTE_EXPIRED',
+          details: { expiredAt: '2026-12-01T17:59:59.999Z' },
+        },
+      });
+    });
+
+    it('409 SHIPPING_QUOTE_STALE {changed} after a draft edit', async () => {
+      const { service, store, quote, setSale } = await quoted();
+      setSale(
+        fakeSale([{ productId: 'p1', quantity: 3, unitPriceCents: 60000 }]),
+      );
+      store.row!.destination = { ...store.row!.destination, zipCode: '44600' };
+      expect(
+        await failure(
+          service.select(SALE_ID, 'u', {
+            quoteId: quote.quoteId,
+            optionId: 'opt_1',
+          }),
+        ),
+      ).toMatchObject({
+        status: 409,
+        body: {
+          code: 'SHIPPING_QUOTE_STALE',
+          details: { changed: ['LINES', 'DESTINATION'] },
+        },
+      });
+    });
+  });
+
+  describe('package binding', () => {
+    it('409 SHIPPING_QUOTE_STALE {changed:[PACKAGE]} when the box catalog changed', async () => {
+      const env = setup();
+      const quote = await env.service.quote(SALE_ID, {}, ctx);
+      env.settings.listActiveBoxes.mockResolvedValue([
+        {
+          id: 'box2',
+          name: 'Caja L',
+          innerLengthCm: 40,
+          innerWidthCm: 30,
+          innerHeightCm: 20,
+          weightG: 400,
+          maxContentWeightG: 20000,
+        },
+      ]);
+      expect(
+        await failure(
+          env.service.select(SALE_ID, 'u', {
+            quoteId: quote.quoteId,
+            optionId: 'opt_1',
+          }),
+        ),
+      ).toMatchObject({
+        status: 409,
+        body: {
+          code: 'SHIPPING_QUOTE_STALE',
+          details: { changed: ['PACKAGE'] },
+        },
+      });
+    });
+  });
+
+  describe('adjustCharge (contract §2.5)', () => {
+    async function selected() {
+      const env = setup();
+      const quote = await env.service.quote(SALE_ID, {}, ctx);
+      await env.service.select(SALE_ID, 'u', {
+        quoteId: quote.quoteId,
+        optionId: 'opt_2',
+      });
+      return env;
+    }
+
+    it('sets the charge and appends the audit row', async () => {
+      const { service, store } = await selected();
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: ' Cliente frecuente ',
+      });
+      expect(view).toMatchObject({
+        shippingChargeCents: 400,
+        shippingChargeComputedCents: 1000,
+        totalCents: 120400,
+      });
+      expect(store.adjustments).toEqual([
+        {
+          kind: 'CHARGE',
+          previousCents: 1000,
+          newCents: 400,
+          computedCents: 1000,
+          reason: 'Cliente frecuente',
+          userId: 'mgr',
+        },
+      ]);
+    });
+
+    it('422 SHIPPING_CHARGE_INVALID {min} / ADJUSTMENT_REASON_REQUIRED', async () => {
+      const { service } = await selected();
+      for (const chargeCents of [-1, 1.5, '100', null]) {
+        expect(
+          await failure(
+            service.adjustCharge(SALE_ID, 'mgr', {
+              chargeCents,
+              reason: 'Motivo',
+            }),
+          ),
+        ).toMatchObject({
+          status: 422,
+          body: { code: 'SHIPPING_CHARGE_INVALID', details: { min: 0 } },
+        });
+      }
+      for (const reason of ['ab', 'x'.repeat(201), undefined]) {
+        expect(
+          await failure(
+            service.adjustCharge(SALE_ID, 'mgr', { chargeCents: 0, reason }),
+          ),
+        ).toMatchObject({
+          status: 422,
+          body: { code: 'ADJUSTMENT_REASON_REQUIRED' },
+        });
+      }
+    });
+
+    it('422 SHIPPING_SELECTION_REQUIRED without a selection', async () => {
+      const { service } = setup();
+      expect(
+        await failure(
+          service.adjustCharge(SALE_ID, 'mgr', {
+            chargeCents: 0,
+            reason: 'Motivo',
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_SELECTION_REQUIRED' },
+      });
+    });
+
+    it('409 SHIPPING_QUOTE_STALE when the draft changed after the selection', async () => {
+      const { service, setSale } = await selected();
+      setSale(
+        fakeSale([{ productId: 'p2', quantity: 1, unitPriceCents: 100 }]),
+      );
+      expect(
+        await failure(
+          service.adjustCharge(SALE_ID, 'mgr', {
+            chargeCents: 0,
+            reason: 'Motivo',
+          }),
+        ),
+      ).toMatchObject({
+        status: 409,
+        body: { code: 'SHIPPING_QUOTE_STALE', details: { changed: ['LINES'] } },
+      });
+    });
+
+    it('a new selection resets the adjustment and logs it', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 0,
+        reason: 'Cortesía',
+      });
+      const quote = await service.quote(SALE_ID, {}, ctx);
+      // The quote already reset it; select again logs nothing new.
+      expect(store.row!.shippingChargeCents).toBe(1000);
+      await service.select(SALE_ID, 'u', {
+        quoteId: quote.quoteId,
+        optionId: 'opt_1',
+      });
+      expect(store.adjustments.map((a) => a.reason)).toEqual([
+        'Cortesía',
+        'Reset: new quote',
+      ]);
+    });
+  });
+});

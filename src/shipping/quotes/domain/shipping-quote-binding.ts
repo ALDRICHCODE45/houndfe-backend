@@ -166,7 +166,8 @@ const linesKey = (lines: readonly QuoteLineInput[]): string => {
   );
 };
 
-const destinationKey = (destination: QuoteDestinationInput): string =>
+/** Also the POS quote destination binding (pos-orders-shipping / T2). */
+export const destinationKey = (destination: QuoteDestinationInput): string =>
   JSON.stringify([
     destination.zipCode.trim(),
     normalizeLabel(destination.state),

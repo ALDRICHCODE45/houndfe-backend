@@ -138,6 +138,10 @@ export const TENANT_SCOPED_MODELS = new Set([
   // semantics; the repository also filters by `tenantId` explicitly, so a
   // quote id from another sucursal resolves to NOT_FOUND.
   'ShippingQuote',
+  // pos-orders-shipping / T2 — audited shipping charge and package override
+  // adjustments of a POS order. Same fail-open allowlist semantics; the
+  // service also filters by `tenantId`.
+  'SaleShippingChargeAdjustment',
   // shipping-zones / T7 — sucursal opening hours for store pickup. Same
   // fail-open allowlist semantics; the service also filters by `tenantId`.
   'TenantOpeningHours',

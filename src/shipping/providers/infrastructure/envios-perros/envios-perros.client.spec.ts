@@ -272,3 +272,84 @@ describe('mapEnviosPerrosBalance', () => {
     },
   );
 });
+
+describe('EnviosPerrosClient — POS quote endpoints (pos-orders-shipping / T2)', () => {
+  it('POSTs /v3/rates with the JSON body and returns the raw answer', async () => {
+    const calls: Call[] = [];
+    const answer = [{ summary: 'DHL Express', available: true, details: {} }];
+    const body = {
+      package: { type: 'Box', depth: 30, width: 20, height: 15, weight: 2.5 },
+      originZipCode: '06000',
+      destinationZipCode: '44630',
+    };
+    const result = await client(() => jsonResponse(200, answer), calls).rates(
+      body,
+    );
+    expect(result).toEqual(answer);
+    expect(calls[0].url).toBe(
+      'https://staging-app.enviosperros.com/api/v3/rates',
+    );
+    expect(calls[0].init.method).toBe('POST');
+    expect(JSON.parse(calls[0].init.body as string)).toEqual(body);
+    expect(calls[0].init.headers).toMatchObject({
+      Authorization: 'Bearer secret-token',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  it('a 422 on /v3/rates is a provider error without the body', async () => {
+    const error = await client(() =>
+      jsonResponse(422, { message: 'El campo origin zip code es inválido' }),
+    )
+      .rates({})
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(EnviosPerrosError);
+    expect((error as Error).message).not.toContain('inválido');
+  });
+
+  it('GETs /v3/insurance/commodities and maps { data: [...] }', async () => {
+    const calls: Call[] = [];
+    const result = await client(
+      () =>
+        jsonResponse(200, {
+          data: [
+            {
+              id: 1631,
+              description: 'MEDICAMENTOS DE PATENTE',
+              category: 'FARMACÉUTICA',
+            },
+            { id: 'bad', description: 'x' },
+            { id: 1624, description: '  ', category: 'X' },
+          ],
+        }),
+      calls,
+    ).insuranceCommodities();
+    expect(calls[0].url).toBe(
+      'https://staging-app.enviosperros.com/api/v3/insurance/commodities',
+    );
+    expect(result).toEqual([
+      {
+        id: 1631,
+        description: 'MEDICAMENTOS DE PATENTE',
+        category: 'FARMACÉUTICA',
+      },
+    ]);
+  });
+
+  it('passes the caller abort signal to fetch', async () => {
+    const controller = new AbortController();
+    const calls: Call[] = [];
+    const pending = client(
+      (call) =>
+        new Promise<Response>((_resolve, reject) => {
+          call.init.signal!.addEventListener('abort', () =>
+            reject(new Error('aborted')),
+          );
+        }),
+      calls,
+    ).rates({}, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(EnviosPerrosError);
+    expect(calls[0].init.signal!.aborted).toBe(true);
+  });
+});

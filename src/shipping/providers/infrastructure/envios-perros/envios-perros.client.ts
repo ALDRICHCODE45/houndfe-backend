@@ -8,8 +8,10 @@
  *   (any other failure: timeout, network, 4xx/5xx, malformed answer). They
  *   never carry response bodies or the token.
  *
- * Slice 1 implements only locations (Sepomex colonias) and balance. Quotes,
- * labels, tracking, cancel and pickups come with T2–T6.
+ * Slice 1 implements locations (Sepomex colonias) and balance; T2 adds rates
+ * (`POST /v3/rates`, raw answer mapped by the POS quote adapter) and the
+ * insurable goods catalog. Labels, tracking, cancel and pickups come with
+ * T4–T6.
  */
 import {
   ShippingProviderError,
@@ -60,6 +62,48 @@ export interface EnviosPerrosClientOptions {
 
 const LOCATIONS_PATH = '/v3/locations';
 const BALANCE_PATH = '/v3/balance';
+const RATES_PATH = '/v3/rates';
+const COMMODITIES_PATH = '/v3/insurance/commodities';
+
+/** One insurable good (`GET /v3/insurance/commodities`). */
+export interface EnviosPerrosCommodity {
+  id: number;
+  description: string;
+  category: string | null;
+}
+
+/**
+ * `{ data: [{ id, description, category }] }`. Rows without an integer id or
+ * a description are dropped (the label needs both verbatim).
+ */
+export function mapEnviosPerrosCommodities(
+  body: unknown,
+): EnviosPerrosCommodity[] {
+  const data =
+    typeof body === 'object' && body !== null
+      ? (body as Record<string, unknown>).data
+      : undefined;
+  if (!Array.isArray(data)) {
+    throw new EnviosPerrosError(
+      'Envíos Perros commodities answer has no data list',
+      200,
+    );
+  }
+  const rows: EnviosPerrosCommodity[] = [];
+  for (const item of data as unknown[]) {
+    if (typeof item !== 'object' || item === null) continue;
+    const row = item as Record<string, unknown>;
+    const description =
+      typeof row.description === 'string' ? row.description : '';
+    if (!Number.isSafeInteger(row.id) || description.trim() === '') continue;
+    rows.push({
+      id: row.id as number,
+      description,
+      category: str(row.category) || null,
+    });
+  }
+  return rows;
+}
 
 const str = (value: unknown): string =>
   typeof value === 'string' ? value.trim() : '';
@@ -164,18 +208,42 @@ export class EnviosPerrosClient {
     return mapEnviosPerrosBalance(response.body);
   }
 
-  private async get(
+  /** `POST /v3/rates`; the raw answer (mapped by the POS quote adapter). */
+  async rates(body: unknown, signal?: AbortSignal): Promise<unknown> {
+    const response = await this.send('POST', RATES_PATH, signal, [], body);
+    return response.body;
+  }
+
+  async insuranceCommodities(
+    signal?: AbortSignal,
+  ): Promise<EnviosPerrosCommodity[]> {
+    const response = await this.get(COMMODITIES_PATH, signal);
+    return mapEnviosPerrosCommodities(response.body);
+  }
+
+  private get(
     path: string,
     signal: AbortSignal | undefined,
     tolerated: number[] = [],
   ): Promise<EnviosPerrosResponse> {
-    const label = `Envíos Perros GET ${path.split('?')[0]}`;
+    return this.send('GET', path, signal, tolerated);
+  }
+
+  private async send(
+    method: 'GET' | 'POST',
+    path: string,
+    signal: AbortSignal | undefined,
+    tolerated: number[] = [],
+    body?: unknown,
+  ): Promise<EnviosPerrosResponse> {
+    const label = `Envíos Perros ${method} ${path.split('?')[0]}`;
     const timeout = this.timeoutSignal(this.options.requestTimeoutMs);
     let response: Response;
     let text: string;
     try {
       response = await this.fetch(`${this.baseUrl}${path}`, {
-        method: 'GET',
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
@@ -208,10 +276,10 @@ export class EnviosPerrosClient {
         response.status,
       );
     }
-    let body: unknown = null;
+    let parsed: unknown = null;
     if (text !== '') {
       try {
-        body = JSON.parse(text);
+        parsed = JSON.parse(text);
       } catch {
         if (ok) {
           throw new EnviosPerrosError(
@@ -221,6 +289,6 @@ export class EnviosPerrosClient {
         }
       }
     }
-    return { status: response.status, body };
+    return { status: response.status, body: parsed };
   }
 }

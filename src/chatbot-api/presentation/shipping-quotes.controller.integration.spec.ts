@@ -320,6 +320,52 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
     );
   });
 
+  it('pos-orders-shipping / T2: bot rows stay source BOT and still require the phone', async () => {
+    const s = await sucursal();
+    await zone(s.tenantId, 'FREE', { etaDays: 1 });
+    await post(s.token, body(s.productId, 1)).expect(201);
+    const stored = await prisma.shippingQuote.findFirstOrThrow({
+      where: { tenantId: s.tenantId },
+    });
+    expect(stored).toMatchObject({
+      source: 'BOT',
+      saleId: null,
+      options: null,
+      phoneCountryCode: PHONE.phoneCountryCode,
+      phone: PHONE.phone,
+    });
+    // CHECK shipping_quotes_source_binding_chk: a BOT row without phone
+    // (or with a sale) is rejected by the database itself.
+    const botRow = {
+      tenantId: s.tenantId,
+      phoneCountryCode: PHONE.phoneCountryCode as string | null,
+      phone: PHONE.phone as string | null,
+      lines: [],
+      destination: DEST,
+      zoneType: 'FREE' as const,
+      zone: {},
+      costCents: 0,
+      creditCents: 0,
+      customerChargeCents: 0,
+      expiresAt: new Date(Date.now() + 60_000),
+    };
+    const hash = () => randomUUID().replace(/-/g, '').padEnd(64, '0');
+    await expect(
+      prisma.shippingQuote.create({ data: { ...botRow, tokenHash: hash() } }),
+    ).resolves.toMatchObject({ source: 'BOT' });
+    for (const broken of [
+      { phone: null },
+      { phoneCountryCode: null },
+      { zoneType: null },
+    ]) {
+      await expect(
+        prisma.shippingQuote.create({
+          data: { ...botRow, ...broken, tokenHash: hash() },
+        }),
+      ).rejects.toThrow(/shipping_quotes_source_binding_chk/);
+    }
+  });
+
   it('SURCHARGE: credit from real repricing lowers the surcharge (per unit above $500)', async () => {
     const s = await sucursal({ priceCents: 60000 });
     await zone(s.tenantId, 'SURCHARGE', { surchargeCents: 30000, etaDays: 2 });

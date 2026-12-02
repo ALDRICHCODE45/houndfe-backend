@@ -1,0 +1,198 @@
+# 35 — POS orders («Pasar a pedido»), slice 2: fulfillment, quote, selection, charge adjustment
+
+Contract: `docs/proposals/pos-orders-shipping-contract.md` v1 (§1, §2, §10.5, §10.6, §10.8, §11.1, §11.3, §11.6). Previous slice: [34-pos-orders-slice1-providers.md](34-pos-orders-slice1-providers.md). Everything is additive: `POST /sales/drafts/:id/charge`, `PUT/DELETE /sales/drafts/:id/shipping-address` and the bot routes keep their exact behaviour.
+
+**Not yet (slice 3):** charging an order. The selection writes the shipping charge on the draft, but `POST /sales/drafts/:id/charge` still charges the merchandise only and ignores the fulfillment. The `totalCents` in these responses is for display (`merchandiseTotalCents + shippingChargeCents`).
+
+All routes work on a **draft** of the caller's tenant (`404 SALE_NOT_FOUND` for another tenant). Unlike `/sales/drafts/*`, they do not require the caller to own the draft, so a manager can adjust the cashier's draft.
+
+## 1. Flow
+
+1. Customer assigned (`PUT /sales/drafts/:id/customer`).
+2. `PUT /sales/:id/fulfillment {method}`; for `CARRIER`/`OWN_ROUTE` the address defaults to the draft's current address, else the customer's default (their oldest) address.
+3. `POST /sales/:id/shipping-quotes` → all options + own route block. Preselect `recommended`.
+4. `PUT /sales/:id/shipping-selection {quoteId, optionId | ownRoute:true, insurance?}`.
+5. Optional, manager: `PUT /sales/:id/shipping-charge {chargeCents, reason}`.
+
+Store pickup: step 2 with `STORE_PICKUP` (no address, optional `pickupBy`), no quote.
+
+## 2. `PUT /sales/:id/fulfillment` — `update:Sale`
+
+```json
+{ "method": "CARRIER", "shippingAddressId": "uuid (optional)", "pickupBy": "2026-12-10 (STORE_PICKUP only, optional)" }
+```
+
+`200`:
+
+```json
+{
+  "saleId": "…",
+  "deliveryMethod": "CARRIER",
+  "fulfillmentMode": "DELIVERY",
+  "pickupBy": null,
+  "shippingAddressId": "…",
+  "destination": { "zipCode": "44630", "state": "Jalisco", "municipality": "Guadalajara", "neighborhood": "Providencia 1a Secc" },
+  "zoneStatus": "CARRIER_ONLY",
+  "allowedMethods": ["CARRIER", "STORE_PICKUP"],
+  "shipping": null
+}
+```
+
+- Zones (owner Q1): FREE and SURCHARGE → `CARRIER`, `OWN_ROUTE`, `STORE_PICKUP`; CARRIER_ONLY, DENIED and no/inactive zone (`PENDING`) → `CARRIER`, `STORE_PICKUP`.
+- `STORE_PICKUP`: `fulfillmentMode: "PICKUP"`, `destination: null`, `zoneStatus: null`; the draft address is left untouched (not used).
+- Every call clears the previous selection and charge (re-quote after changing the method).
+- The chosen address is copied to the draft the same way as `PUT /sales/drafts/:id/shipping-address`.
+
+`DELETE /sales/:id/fulfillment` (`update:Sale`) → `204`: back to a counter sale (method, selection and charge cleared; the address stays).
+
+## 3. `POST /sales/:id/shipping-quotes` — `update:Sale`
+
+```json
+{
+  "declaredValueCents": 150000,
+  "packageOverride": { "lengthCm": 30, "widthCm": 20, "heightCm": 15, "weightGrams": 2500 },
+  "packageOverrideReason": "Bulto irregular"
+}
+```
+
+All optional. `packageOverride` (integers, cm / g) also needs `update:ShippingCharge` and `packageOverrideReason` (3–200 chars); it is audited (owner Q8).
+
+`201`:
+
+```json
+{
+  "quoteId": "shq_…",
+  "expiresAt": "2026-12-01T19:30:00.000Z",
+  "zoneStatus": "SURCHARGE",
+  "package": { "source": "BOX", "boxId": "…", "boxName": "Caja mediana", "lengthCm": 40, "widthCm": 30, "heightCm": 30, "weightGrams": 1200 },
+  "ownRoute": { "costCents": 9000, "creditCents": 9000, "customerChargeCents": 0 },
+  "options": [
+    {
+      "optionId": "opt_1",
+      "provider": "ENVIOS_PERROS",
+      "carrier": "Estafeta",
+      "service": "Económica",
+      "etaDays": 5,
+      "costCents": 15000,
+      "insuranceCostCents": 2500,
+      "creditCents": 15000,
+      "customerChargeCents": 0,
+      "pickup": { "available": false, "requiredAtPurchase": false, "earliestDate": null, "latestDate": null, "weekdaysOnly": null, "windows": null },
+      "recommended": true
+    },
+    {
+      "optionId": "opt_2",
+      "provider": "SKYDROPX",
+      "carrier": "FedEx",
+      "service": "Express",
+      "etaDays": 1,
+      "costCents": 30000,
+      "insuranceCostCents": null,
+      "creditCents": 24000,
+      "customerChargeCents": 6000,
+      "pickup": { "available": true, "requiredAtPurchase": false, "earliestDate": null, "latestDate": null, "weekdaysOnly": null, "windows": null },
+      "recommended": false
+    }
+  ],
+  "unavailableProviders": [
+    { "provider": "ENVIOS_PERROS", "reason": "NEIGHBORHOOD_NOT_RECOGNIZED", "neighborhood": "Providencia", "suggestions": ["Providencia 1a Secc", "Providencia 2a Secc"] }
+  ]
+}
+```
+
+- `options`: every priced rate of every connected provider (not only the cheapest), sorted by `customerChargeCents`, then `etaDays` (unknown last), then carrier/service/provider name. `recommended` marks the first (owner D1).
+- Credit: same engine and config as the bot ($120 per unit priced over $500, from the **POS draft prices**: line net totals with the order discount spread over the lines). Carrier options always get it (never above the cost); the own route gets it only while the credit applies to surcharges (current config: yes).
+- `ownRoute`: present for FREE/SURCHARGE zones only (FREE costs 0, SURCHARGE `surchargeCents`), else `null`.
+- `customerChargeCents` excludes insurance. `insuranceCostCents` is the price for `declaredValueCents` (Envíos Perros only, when 20–300000 MXN; Skydropx always `null` for now).
+- `pickup` (§10.6): Envíos Perros from its documented rules (Estafeta none; «Económica con Recolección» `requiredAtPurchase: true`; otherwise tomorrow → today + 4 days, Mon–Fri 11:00–19:00, assuming the label is bought today). Skydropx: `available: true`, dates/windows `null` until confirmed in sandbox.
+- `unavailableProviders[].reason`: `PROVIDER_NOT_CONNECTED`, `PROVIDER_TIMEOUT`, `PROVIDER_ERROR`, `NEIGHBORHOOD_NOT_RECOGNIZED` (with `neighborhood` and `suggestions`: offer `GET /shipping/locations` and correct the address, then re-quote), `PRODUCTION_BLOCKED_IN_NON_PRODUCTION` (dev pointing at a production account without the owner flag).
+- `package.source`: `BOX` (smallest standard box that fits) or `OVERRIDE` (`boxId`/`boxName` null).
+- Validity: 30 min, capped by the shortest provider validity.
+- A new quote resets a manual charge adjustment of the current selection back to the computed charge (logged); the current selection otherwise stays until you select again.
+
+### Re-quote guidance (S3b)
+
+- Debounce **800 ms** and cancel the previous request with an `AbortController`. When the request is aborted the backend aborts every provider call and Skydropx poll (nothing is stored; the server answers `499 QUOTE_ABORTED`, which the aborted client never sees).
+- Re-quote **only** when the lines (product, quantity or price), the address, the declared value or the package override change. Selecting an option, toggling insurance or adjusting the charge needs no re-quote.
+- A quote can take several seconds (Skydropx polls until its quotation is complete; each provider is bounded by `SHIPPING_CARRIER_TIMEOUT_MS`, default 15 s).
+
+## 4. `PUT /sales/:id/shipping-selection` — `update:Sale`
+
+```json
+{ "quoteId": "shq_…", "optionId": "opt_1", "insurance": { "enabled": true, "chargeToCustomer": true } }
+```
+
+or `{ "quoteId": "shq_…", "ownRoute": true }`. Selecting a carrier option sets `deliveryMethod: CARRIER`; the own route sets `OWN_ROUTE` (the cashier can switch from the quote view without calling fulfillment again).
+
+`200`:
+
+```json
+{
+  "saleId": "…",
+  "quoteId": "shq_…",
+  "deliveryMethod": "CARRIER",
+  "selectedOptionId": "opt_1",
+  "insurance": { "enabled": true, "chargeToCustomer": true, "costCents": 2500 },
+  "merchandiseTotalCents": 120000,
+  "shippingChargeComputedCents": 2500,
+  "shippingChargeCents": 2500,
+  "totalCents": 122500
+}
+```
+
+- Insurance (owner Q5): `chargeToCustomer: true` adds `insuranceCostCents` to the charge; `false` records it as internal cost only. `insurance: null` or `enabled: false` → no insurance.
+- The quote is re-verified against the draft: lines, address, package (box catalog / packaging data) → `409 SHIPPING_QUOTE_STALE` with `changed`.
+
+## 5. `PUT /sales/:id/shipping-charge` — `update:ShippingCharge`
+
+```json
+{ "chargeCents": 1000, "reason": "Cliente frecuente" }
+```
+
+`200`: same shape as §4 plus `adjustment: { previousCents, newCents, computedCents, reason, userId }`. Whole cents ≥ 0, no upper bound (owner Q4); `reason` 3–200 chars (trimmed). Every adjustment is appended to an audit table; a new quote or selection resets it to the computed charge (also logged). Needs a current selection and re-verifies its quote (expired / stale → `409`).
+
+## 6. `GET /shipping/insurance/commodities?q=perro` — `read:Shipment`
+
+```json
+{ "commodities": [ { "id": 1669, "description": "Alimento para perro", "category": "ALIMENTOS" } ], "source": "ENVIOS_PERROS" }
+```
+
+Envíos Perros catalog (its labels need the exact `id` + `description`; used at label purchase, slice 4). `q` matches description or category, accent/case-insensitive; at most 100 rows; cached 1 h on the server. `503 INSURANCE_COMMODITIES_UNAVAILABLE { details: { provider: "ENVIOS_PERROS", reason } }` with `reason` `PROVIDER_NOT_CONNECTED`, `PRODUCTION_BLOCKED_IN_NON_PRODUCTION`, `PROVIDER_TIMEOUT`, `PROVIDER_AUTH_FAILED` or `PROVIDER_ERROR`.
+
+## 7. Errors
+
+Body: `{ statusCode, error, code, message, details? }` (`error` = `code`). Malformed bodies (wrong types, unknown keys, bad `method`, bad `pickupBy` format) are the standard `400` validation error.
+
+| Route | HTTP | `code` | `details` |
+|---|---|---|---|
+| all | 404 | `SALE_NOT_FOUND` | — |
+| all | 409 | `SALE_NOT_DRAFT` | `{ status }` |
+| all | 403 | permission guard (`error: "INSUFFICIENT_PERMISSIONS"`) | — |
+| fulfillment | 422 | `CUSTOMER_REQUIRED_FOR_ORDER` | — |
+| 〃 | 422 | `SHIPPING_ADDRESS_REQUIRED` | — |
+| 〃 | 404 | `CUSTOMER_ADDRESS_NOT_FOUND` | — |
+| 〃 | 422 | `DELIVERY_METHOD_NOT_ALLOWED` | `{ method, zoneStatus }` |
+| quote | 422 | `FULFILLMENT_REQUIRED` | — (no method or `STORE_PICKUP`; also on selection) |
+| 〃 | 403 | `FORBIDDEN` | — (`packageOverride` without `update:ShippingCharge`) |
+| 〃 | 422 | `ADJUSTMENT_REASON_REQUIRED` | `{ minLength: 3, maxLength: 200 }` (`packageOverrideReason`) |
+| 〃 | 422 | `SALE_HAS_NO_ITEMS` | — (not in the contract: empty draft) |
+| 〃 | 422 | `SHIPPING_ADDRESS_INCOMPLETE` | `{ missing: ["zipCode","state","municipality","neighborhood"] }` |
+| 〃 | 422 | `PACKAGING_DATA_MISSING` | `{ items: [ { productId, variantId, name, missing: ["weight","length","width","height"] } ] }` |
+| 〃 | 422 | `NO_SHIPPING_BOX_FITS` | `{ package: { weightGrams, volumeCm3, maxItemCm } }` |
+| 〃 | 422 | `SHIPPING_ORIGIN_NOT_CONFIGURED` | — |
+| 〃 | 503 | `SHIPPING_QUOTE_UNAVAILABLE` | `{ unavailableProviders: [...] }` |
+| selection / charge | 404 | `SHIPPING_QUOTE_NOT_FOUND` | — (also a quote of another sale) |
+| 〃 | 409 | `SHIPPING_QUOTE_EXPIRED` | `{ expiredAt }` |
+| 〃 | 409 | `SHIPPING_QUOTE_STALE` | `{ changed: ["LINES" \| "DESTINATION" \| "PACKAGE"] }` |
+| selection | 422 | `SHIPPING_OPTION_NOT_FOUND` | — (also `ownRoute: true` when the quote has no own route) |
+| 〃 | 422 | `DECLARED_VALUE_REQUIRED` | — (insurance on a quote without `declaredValueCents`) |
+| 〃 | 422 | `INSURANCE_NOT_AVAILABLE` | `{ provider }` |
+| charge | 422 | `SHIPPING_CHARGE_INVALID` | `{ min: 0 }` |
+| 〃 | 422 | `ADJUSTMENT_REASON_REQUIRED` | `{ minLength: 3, maxLength: 200 }` |
+| 〃 | 422 | `SHIPPING_SELECTION_REQUIRED` | — |
+
+`DELIVERY_ZONE_DENIED` is never returned: a DENIED zone gets carrier options (owner Q1).
+
+## 8. Provider data still to confirm
+
+Neither provider has been called live from this backend for quotes (built from the public docs, tested with fakes). To confirm in Skydropx sandbox / Envíos Perros staging: Envíos Perros `shippingTotal` vs `total`, `insuranceTotal`, `deliveryCommitment` text → `etaDays` (largest number in the text); Skydropx per-rate insurance price (none today → `null`) and pickup availability/windows per carrier.

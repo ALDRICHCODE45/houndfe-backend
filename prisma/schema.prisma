@@ -190,6 +190,26 @@ enum SaleFulfillmentMode {
   PICKUP
 }
 
+// pos-orders-shipping / T2 (contract §1.1) — how a POS order («pedido») is
+// fulfilled. Null for counter sales and every bot sale.
+enum SaleDeliveryMethod {
+  CARRIER
+  OWN_ROUTE
+  STORE_PICKUP
+}
+
+// pos-orders-shipping / T2 (contract §2.3) — who created a shipping quote.
+enum ShippingQuoteSource {
+  BOT
+  POS
+}
+
+// pos-orders-shipping / T2 (contract §2.5, §11.1 Q8) — audited change kind.
+enum SaleShippingAdjustmentKind {
+  CHARGE
+  PACKAGE_OVERRIDE
+}
+
 enum ReceiptEvidenceStatus {
   PENDING
   CONFIRMED
@@ -501,6 +521,8 @@ model Tenant {
   shippingOrigin            ShippingOrigin?
   // shipping-zones / T3 — persisted shipping quotes.
   shippingQuotes            ShippingQuote[]
+  // pos-orders-shipping / T2 — audited shipping charge / package changes.
+  saleShippingChargeAdjustments SaleShippingChargeAdjustment[]
   // shipping-zones / T7 — weekly opening hours for store pickup.
   openingHours              TenantOpeningHours?
       // delivery-routes / WU1 — tenant-scoped delivery routes + per-route stops.
@@ -1513,6 +1535,17 @@ model Sale {
   // Unique: one quote backs at most one sale.
   shippingQuoteRecordId String?             @unique
   fulfillmentMode       SaleFulfillmentMode?
+  // pos-orders-shipping / T2 (contract §1, §2.4, §2.5, §11.3) — POS order
+  // fulfillment and the chosen quote option. `shippingChargeComputedCents`
+  // is the engine value of the selection (insurance included when charged to
+  // the customer); `shippingChargeCents` is what is charged (it differs only
+  // after an audited adjustment). `shippingInsuranceChargedToCustomer`: null
+  // = no insurance, true/false = insured and whether the customer pays it.
+  deliveryMethod                     SaleDeliveryMethod?
+  pickupBy                           DateTime?           @db.Date
+  selectedShippingOptionId           String?
+  shippingChargeComputedCents        Int?
+  shippingInsuranceChargedToCustomer Boolean?
   status              SaleStatus         @default(DRAFT)
   channel             SaleChannel        @default(POS)
   register            String             @default("Principal")
@@ -1567,7 +1600,11 @@ model Sale {
   customer           Customer?             @relation(fields: [customerId], references: [id], onDelete: SetNull)
   shippingAddress    CustomerAddress?      @relation(fields: [shippingAddressId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   globalPriceList    GlobalPriceList?      @relation(fields: [globalPriceListId], references: [id], onDelete: SetNull)
-  shippingQuote      ShippingQuote?        @relation(fields: [shippingQuoteRecordId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  shippingQuote      ShippingQuote?        @relation("SaleShippingQuoteRecord", fields: [shippingQuoteRecordId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  // pos-orders-shipping / T2 — POS quotes of this draft and audited charge /
+  // package adjustments.
+  posShippingQuotes         ShippingQuote[]                 @relation("PosShippingQuoteSale")
+  shippingChargeAdjustments SaleShippingChargeAdjustment[]
   items              SaleItem[]
   payments           SalePayment[]
   refunds            SaleRefund[]
@@ -3847,18 +3884,30 @@ model ShippingOrigin {
 // opaque quote id given to the bot is never stored, only its SHA-256
 // (`tokenHash`). The binding (customer phone, lines, destination) is what the
 // checkout verifies; `zone` and `box` are snapshots at quote time.
+//
+// pos-orders-shipping / T2 (contract §2.3) — `source` POS rows are bound to a
+// draft sale (`saleId`, tenant-consistent FK) instead of a phone; they carry
+// every provider option (`options`), the own-route block, the declared value
+// and the package. CHECKs (migration): BOT ⇒ phone, POS ⇒ saleId; the bot
+// shape CHECK applies to BOT rows only.
 model ShippingQuote {
   id                  String           @id @default(uuid())
   tenantId            String
   tokenHash           String           @unique @db.Char(64)
+  source              ShippingQuoteSource @default(BOT)
+  saleId              String?
   customerId          String?
-  phoneCountryCode    String
-  phone               String
+  phoneCountryCode    String?
+  phone               String?
   lines               Json
   destination         Json
   shippingAddressId   String?
-  zoneType            DeliveryZoneType
+  zoneType            DeliveryZoneType?
   zone                Json
+  options             Json?
+  ownRoute            Json?
+  declaredValueCents  Int?
+  package             Json?
   carrier             String?
   service             String?
   carrierRateId       String?
@@ -3872,11 +3921,36 @@ model ShippingQuote {
   expiresAt           DateTime
   createdAt           DateTime         @default(now())
 
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  sale   Sale?
+  tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale    Sale?  @relation("SaleShippingQuoteRecord")
+  posSale Sale?  @relation("PosShippingQuoteSale", fields: [tenantId, saleId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
 
   @@index([tenantId, createdAt])
+  @@index([tenantId, saleId])
   @@map("shipping_quotes")
+}
+
+// pos-orders-shipping / T2 (contract §2.5, §11.1 Q8) — append-only audit of
+// shipping charge adjustments (`CHARGE`, incl. automatic resets) and package
+// dimension overrides (`PACKAGE_OVERRIDE`). Never updated or deleted by the
+// app; it goes with its sale (tenant-consistent FK, cascade).
+model SaleShippingChargeAdjustment {
+  id            String                     @id @default(uuid())
+  tenantId      String
+  saleId        String
+  kind          SaleShippingAdjustmentKind
+  previousCents Int?
+  newCents      Int?
+  computedCents Int?
+  reason        String
+  userId        String
+  createdAt     DateTime                   @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale   Sale   @relation(fields: [tenantId, saleId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([tenantId, saleId, createdAt])
+  @@map("sale_shipping_charge_adjustments")
 }
 
 // shipping-zones / T7 (S10) — weekly opening hours of the sucursal, shown to
