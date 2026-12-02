@@ -110,13 +110,22 @@ export function shipmentPickupRules(
       now,
     );
     if (ep.available) {
-      return {
-        ...labels,
-        ...ep,
-        requiredAtPurchase,
-        earliestDate:
-          ep.earliestDate && ep.earliestDate > today ? ep.earliestDate : today,
-      };
+      const earliestDate =
+        ep.earliestDate && ep.earliestDate > today ? ep.earliestDate : today;
+      // Verify D4 — the label window is already behind today: never show an
+      // impossible range (the validator refuses every date either way).
+      if (ep.latestDate !== null && ep.latestDate < earliestDate) {
+        return {
+          ...labels,
+          available: false,
+          requiredAtPurchase,
+          earliestDate: null,
+          latestDate: null,
+          weekdaysOnly: null,
+          windows: null,
+        };
+      }
+      return { ...labels, ...ep, requiredAtPurchase, earliestDate };
     }
     return { ...labels, ...ep, requiredAtPurchase };
   }

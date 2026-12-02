@@ -55,6 +55,7 @@ import { parseMxnToCents } from '../../quotes/infrastructure/skydropx/skydropx-r
 import {
   EnviosPerrosAuthError,
   EnviosPerrosError,
+  boundEnviosPerrosText,
   type EnviosPerrosDocumentSize,
   type EnviosPerrosLocation,
   type EnviosPerrosRawResponse,
@@ -717,7 +718,12 @@ const IN_TRANSIT_TEXT = /recolect|tr[aá]nsito|en camino|entregad/i;
 const CANCEL_WINDOW_TEXT =
   /pasad[oa]s?\s+\d+\s+d[ií]as|d[ií]as\s+de\s+su\s+creaci[oó]n/i;
 
-function cancelRefusal(text: string): ProviderCancelRefusedError {
+/** Verify D2 — the refusal text is trimmed + capped like every EP text. */
+function cancelRefusal(raw: string): ProviderCancelRefusedError {
+  const text = boundEnviosPerrosText(raw);
+  if (text === null) {
+    return new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+  }
   return new ProviderCancelRefusedError(
     CANCEL_WINDOW_TEXT.test(text)
       ? 'CANCEL_WINDOW_EXPIRED'
@@ -770,9 +776,7 @@ export function mapEnviosPerrosCancel(
   trackingNumber: string,
 ): CancelLabelResult {
   if (status === 422) {
-    const message = messageOf(body);
-    if (message !== null) throw cancelRefusal(message);
-    throw new ProviderCancelRefusedError('PROVIDER_REFUSED', null);
+    throw cancelRefusal(messageOf(body) ?? '');
   }
   const root = asObject(body);
   const errors = asObject(root?.errors);

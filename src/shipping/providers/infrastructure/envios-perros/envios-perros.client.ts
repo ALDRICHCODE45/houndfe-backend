@@ -79,8 +79,18 @@ export function enviosPerrosErrorText(text: string): string | null {
       : typeof record.error === 'string'
         ? record.error
         : null;
-  const trimmed = raw?.trim() ?? '';
-  return trimmed === '' ? null : trimmed.slice(0, PROVIDER_MESSAGE_MAX);
+  return raw === null ? null : boundEnviosPerrosText(raw);
+}
+
+/**
+ * Trim + cap a provider text at {@link PROVIDER_MESSAGE_MAX} code points (an
+ * emoji at the boundary is never split into a lone surrogate). Blank → null.
+ */
+export function boundEnviosPerrosText(text: string): string | null {
+  const trimmed = text.trim();
+  return trimmed === ''
+    ? null
+    : Array.from(trimmed).slice(0, PROVIDER_MESSAGE_MAX).join('');
 }
 
 /** One Sepomex colonia as Envíos Perros spells it (used verbatim on labels). */

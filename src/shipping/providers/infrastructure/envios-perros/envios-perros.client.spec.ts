@@ -8,6 +8,8 @@ import {
   EnviosPerrosAuthError,
   EnviosPerrosClient,
   EnviosPerrosError,
+  boundEnviosPerrosText,
+  enviosPerrosErrorText,
   mapEnviosPerrosBalance,
   mapEnviosPerrosLocations,
 } from './envios-perros.client';
@@ -351,5 +353,22 @@ describe('EnviosPerrosClient — POS quote endpoints (pos-orders-shipping / T2)'
     controller.abort();
     await expect(pending).rejects.toBeInstanceOf(EnviosPerrosError);
     expect(calls[0].init.signal!.aborted).toBe(true);
+  });
+});
+
+describe('provider text cap (verify 9dcd10f6 / D3)', () => {
+  it('caps at 300 code points, never splitting an emoji at the boundary', () => {
+    const text = `${'a'.repeat(299)}🐶tail`;
+    const capped = boundEnviosPerrosText(`  ${text}  `)!;
+    expect(Array.from(capped)).toHaveLength(300);
+    expect(capped.endsWith('🐶')).toBe(true);
+    expect(capped).not.toMatch(/[\uD800-\uDBFF]$/);
+    expect(enviosPerrosErrorText(JSON.stringify({ message: text }))).toBe(
+      capped,
+    );
+  });
+
+  it('blank after trim → null', () => {
+    expect(boundEnviosPerrosText('   ')).toBeNull();
   });
 });

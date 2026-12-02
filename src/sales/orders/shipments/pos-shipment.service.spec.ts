@@ -654,6 +654,49 @@ describe('PosShipmentService.purchase — preconditions (§10.5)', () => {
     });
   });
 
+  it('verify D1: the RE-QUOTED reference is validated too — a failing colonia/option → typed 422, nothing written', async () => {
+    const requotedRef = {
+      courier: 'Estafeta',
+      service: 'Económica',
+      neighborhood: 'Colonia Re-cotizada',
+    };
+    const validatePurchase = jest.fn<void, [PurchaseDraft]>((draft) => {
+      const ref = draft.rateRef as { neighborhood?: string };
+      if (ref.neighborhood === requotedRef.neighborhood) {
+        throw new PurchaseRequestInvalidError(
+          'LABEL_FIELD_INVALID',
+          'neighborhood is too long',
+          {
+            party: 'recipient',
+            field: 'neighborhood',
+            rule: 'MAX_LENGTH',
+            limit: 35,
+          },
+        );
+      }
+    });
+    const provider = fakeProvider({ validatePurchase });
+    provider.quoteAll.mockResolvedValue([rate({ providerRef: requotedRef })]);
+    const { service, store } = setup(provider);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 422,
+      body: {
+        code: 'LABEL_FIELD_INVALID',
+        details: { party: 'recipient', field: 'neighborhood' },
+      },
+    });
+    expect(validatePurchase).toHaveBeenCalledTimes(2);
+    expect(validatePurchase.mock.calls[1][0]).toMatchObject({
+      rateRef: requotedRef,
+    });
+    expect(provider.quoteAll).toHaveBeenCalled();
+    expect(store.begin).not.toHaveBeenCalled();
+    expect(store.shipments).toEqual([]);
+    expect(store.slots.size).toBe(0);
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+
   it('Carta Porte required by the provider and missing → 422 CARTA_PORTE_REQUIRED (never guessed)', async () => {
     const store = new MemoryStore();
     store.facts = facts({

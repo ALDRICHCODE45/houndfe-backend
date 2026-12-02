@@ -255,3 +255,39 @@ describe('selectPickupOption / storedPickupInfo', () => {
     expect(storedPickupInfo({ requiredAtPurchase: false })).toBeNull();
   });
 });
+
+describe('an inverted range is never shown (verify 9dcd10f6 / D4)', () => {
+  // Label Wed 2026-12-02; on Tue 2026-12-08 the label window (+4 days →
+  // 2026-12-06) is behind today: earliest (today) > latest.
+  const LATE = new Date('2026-12-08T17:00:00.000Z');
+
+  it('latestDate < earliestDate → available:false, dates and windows null', () => {
+    const rules = shipmentPickupRules(shipment(), ep(), LATE);
+    expect(rules).toMatchObject({
+      available: false,
+      earliestDate: null,
+      latestDate: null,
+      weekdaysOnly: null,
+      windows: null,
+    });
+    expect(pickupRulesView(shipment(), ep(), LATE)).toMatchObject({
+      available: false,
+      earliestDate: null,
+      latestDate: null,
+      windows: null,
+    });
+  });
+
+  it('the validator still refuses any date that day', () => {
+    const rules = shipmentPickupRules(shipment(), ep(), LATE);
+    for (const date of ['2026-12-06', '2026-12-08', '2026-12-09']) {
+      expect(
+        pickupRequestViolation(rules, {
+          date,
+          windowFrom: '12:00',
+          windowTo: null,
+        }),
+      ).not.toBeNull();
+    }
+  });
+});

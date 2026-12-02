@@ -154,6 +154,39 @@ describe('EnviosPerrosLabelProvider.cancel', () => {
     });
   });
 
+  it.each([
+    ['422 message', 422, (t: string) => ({ message: t, errors: {} })],
+    [
+      'errors[tn]',
+      200,
+      (t: string) => ({ cancelations: [], errors: { [TN]: t } }),
+    ],
+    [
+      'errors[tn] as array',
+      200,
+      (t: string) => ({ cancelations: [], errors: { [TN]: [t] } }),
+    ],
+  ])(
+    '%s refusal text is trimmed and capped at 300 code points (verify D2)',
+    async (_n, status, body) => {
+      const long = `  ${'x'.repeat(299)}🐶${'y'.repeat(50)}  `;
+      const { provider } = setup(jsonResponse(status, body(long)));
+      const error = (await provider
+        .cancel(CANCEL)
+        .catch((e: unknown) => e)) as ProviderCancelRefusedError;
+      expect(error).toBeInstanceOf(ProviderCancelRefusedError);
+      expect(error.providerMessage).toBe(`${'x'.repeat(299)}🐶`);
+    },
+  );
+
+  it('a blank 422 message → PROVIDER_REFUSED without text (verify D2)', async () => {
+    const { provider } = setup(jsonResponse(422, { message: '   ' }));
+    await expect(provider.cancel(CANCEL)).rejects.toMatchObject({
+      reason: 'PROVIDER_REFUSED',
+      providerMessage: null,
+    });
+  });
+
   it('another status for the label → pending (not confirmed yet)', async () => {
     const { provider } = setup(
       jsonResponse(200, {

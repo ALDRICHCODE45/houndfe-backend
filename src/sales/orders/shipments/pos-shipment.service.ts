@@ -475,6 +475,10 @@ export class PosShipmentService {
       parcel,
       declaredValueCents: facts.quote!.declaredValueCents,
     });
+    // Verify D1 — the label is bought with the RE-QUOTED reference (its
+    // colonia / option may differ): validate that one too, still before any
+    // write.
+    this.validateDraft(provider, { ...draft, rateRef: current.providerRef });
     if (insured && current.insuranceCostCents === null) {
       throw err(
         HttpStatus.UNPROCESSABLE_ENTITY,
