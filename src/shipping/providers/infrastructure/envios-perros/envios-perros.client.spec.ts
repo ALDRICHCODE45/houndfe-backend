@@ -372,3 +372,107 @@ describe('provider text cap (verify 9dcd10f6 / D3)', () => {
     expect(boundEnviosPerrosText('   ')).toBeNull();
   });
 });
+
+/**
+ * Live incident 2026-12-02 (Log L37) — `POST /v3/labels` quotes, charges and
+ * generates with the carrier in one call; the 10 s read timeout cut it while
+ * EP still created and charged the label. Money-moving calls get their own,
+ * longer bound (`labelTimeoutMs`); reads keep `requestTimeoutMs`.
+ */
+describe('EnviosPerrosClient timeouts per call kind', () => {
+  function timed(labelTimeoutMs?: number) {
+    const asked: Array<{ path: string; ms: number }> = [];
+    let lastPath = '';
+    const instance = new EnviosPerrosClient({
+      baseUrl: 'https://staging-app.enviosperros.com/api',
+      apiToken: 'secret-token',
+      requestTimeoutMs: 10_000,
+      ...(labelTimeoutMs === undefined ? {} : { labelTimeoutMs }),
+      fetch: (url) => {
+        lastPath = new URL(url).pathname;
+        asked[asked.length - 1].path = lastPath;
+        return Promise.resolve(
+          jsonResponse(200, url.endsWith('/balance') ? { balance: 1 } : []),
+        );
+      },
+      timeoutSignal: (ms) => {
+        asked.push({ path: '', ms });
+        return new AbortController().signal;
+      },
+    });
+    return { instance, asked };
+  }
+
+  it('createLabel, cancelLabels and requestPickup use labelTimeoutMs', async () => {
+    const { instance, asked } = timed(60_000);
+    await instance.createLabel({});
+    await instance.cancelLabels(['TN1']);
+    await instance.requestPickup('TN1', { pickupAt: '2026-12-03' });
+    expect(asked).toEqual([
+      { path: '/api/v3/labels', ms: 60_000 },
+      { path: '/api/v3/labels', ms: 60_000 },
+      { path: '/api/v3/labels/TN1/pickup', ms: 60_000 },
+    ]);
+  });
+
+  it('reads and quotes keep requestTimeoutMs (10 s)', async () => {
+    const { instance, asked } = timed(60_000);
+    await instance.rates({});
+    await instance.balance();
+    await instance.locations('44630');
+    await instance.tracking('TN1');
+    await instance.downloadLabel('TN1', 'thermal');
+    await instance.downloadPolicy('TN1');
+    expect(asked.map((a) => a.ms)).toEqual([
+      10_000, 10_000, 10_000, 10_000, 10_000, 10_000,
+    ]);
+  });
+
+  it('defaults labelTimeoutMs to 60 s when not given', async () => {
+    const { instance, asked } = timed();
+    await instance.createLabel({});
+    expect(asked.map((a) => a.ms)).toEqual([60_000]);
+  });
+
+  it('a label call outlasting the read timeout is not cut at 10 s (fake timers)', async () => {
+    jest.useFakeTimers();
+    try {
+      const instance = new EnviosPerrosClient({
+        baseUrl: 'https://staging-app.enviosperros.com/api',
+        apiToken: 'secret-token',
+        requestTimeoutMs: 10_000,
+        labelTimeoutMs: 60_000,
+        timeoutSignal: (ms) => {
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(), ms);
+          return controller.signal;
+        },
+        fetch: (_url, init) =>
+          new Promise<Response>((resolve, reject) => {
+            const timer = setTimeout(
+              () => resolve(jsonResponse(200, { trackingNumber: 'TN1' })),
+              25_000,
+            );
+            init.signal?.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(new Error('aborted'));
+            });
+          }),
+      });
+      const label = instance.createLabel({});
+      await jest.advanceTimersByTimeAsync(25_000);
+      await expect(label).resolves.toEqual({
+        status: 200,
+        body: { trackingNumber: 'TN1' },
+      });
+
+      const read = instance.rates({}).catch((e: unknown) => e);
+      await jest.advanceTimersByTimeAsync(10_000);
+      const error = await read;
+      expect(error).toBeInstanceOf(EnviosPerrosError);
+      expect((error as EnviosPerrosError).code).toBe('PROVIDER_TIMEOUT');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

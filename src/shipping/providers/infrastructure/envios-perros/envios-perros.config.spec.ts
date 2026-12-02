@@ -2,9 +2,11 @@
  * pos-orders-shipping / T1 (S2, contract §6.1) — Envíos Perros settings from
  * the environment only.
  */
+import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import {
   ENVIOS_PERROS_DEFAULT_BASE_URL,
+  ENVIOS_PERROS_LABEL_TIMEOUT_MS,
   ENVIOS_PERROS_REQUEST_TIMEOUT_MS,
   readEnviosPerrosConfig,
 } from './envios-perros.config';
@@ -32,7 +34,10 @@ describe('readEnviosPerrosConfig', () => {
       apiToken: 'tok',
       baseUrl: 'https://app.enviosperros.com/api',
       requestTimeoutMs: ENVIOS_PERROS_REQUEST_TIMEOUT_MS,
+      labelTimeoutMs: ENVIOS_PERROS_LABEL_TIMEOUT_MS,
     });
+    expect(ENVIOS_PERROS_REQUEST_TIMEOUT_MS).toBe(10_000);
+    expect(ENVIOS_PERROS_LABEL_TIMEOUT_MS).toBe(60_000);
     expect(ENVIOS_PERROS_DEFAULT_BASE_URL).toBe(
       'https://app.enviosperros.com/api',
     );
@@ -76,4 +81,57 @@ describe('readEnviosPerrosConfig', () => {
       ).toBeNull();
     },
   );
+
+  describe('ENVIOS_PERROS_LABEL_TIMEOUT_MS (incident 2026-12-02, Log L37)', () => {
+    const labelTimeout = (value: string | undefined) =>
+      readEnviosPerrosConfig(
+        env({
+          ENVIOS_PERROS_API_TOKEN: 'secret-token',
+          ENVIOS_PERROS_LABEL_TIMEOUT_MS: value,
+        }),
+      )?.labelTimeoutMs;
+    let warn: jest.SpyInstance;
+
+    beforeEach(() => {
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => warn.mockRestore());
+
+    it('defaults to 60 s when unset or blank, without warning', () => {
+      expect(labelTimeout(undefined)).toBe(60_000);
+      expect(labelTimeout('  ')).toBe(60_000);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['5000', 5000],
+      ['90000', 90_000],
+      [' 180000 ', 180_000],
+    ])('reads a valid value (%s)', (raw, expected) => {
+      expect(labelTimeout(raw)).toBe(expected);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it.each(['4999', '180001', '0', '-60000', '60000.5', '60s', 'abc', '1e5'])(
+      'falls back to 60 s with a warning on an invalid value (%s), never logging the token',
+      (raw) => {
+        expect(labelTimeout(raw)).toBe(60_000);
+        expect(warn).toHaveBeenCalledTimes(1);
+        const [[message]] = warn.mock.calls as [[string]];
+        expect(message).toContain('ENVIOS_PERROS_LABEL_TIMEOUT_MS');
+        expect(message).not.toContain('secret-token');
+      },
+    );
+
+    it('keeps reads at 10 s whatever the label timeout is', () => {
+      expect(
+        readEnviosPerrosConfig(
+          env({
+            ENVIOS_PERROS_API_TOKEN: 'tok',
+            ENVIOS_PERROS_LABEL_TIMEOUT_MS: '120000',
+          }),
+        ),
+      ).toMatchObject({ requestTimeoutMs: 10_000, labelTimeoutMs: 120_000 });
+    });
+  });
 });

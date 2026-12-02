@@ -403,7 +403,9 @@ describe('EnviosPerrosLabelProvider.purchase', () => {
     const client = new EnviosPerrosClient({
       baseUrl: STAGING,
       apiToken: 't',
-      requestTimeoutMs: 5,
+      requestTimeoutMs: 10_000,
+      // The purchase is bounded by the money-moving timeout (Log L37).
+      labelTimeoutMs: 5,
       fetch,
     });
     const provider = new EnviosPerrosLabelProvider(client, STAGING, DEV_GUARD);

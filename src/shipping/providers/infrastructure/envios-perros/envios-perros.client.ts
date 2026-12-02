@@ -3,7 +3,11 @@
  * (`enviosperros.readme.io`, read 2026-12-01; never called live yet).
  *
  * - Bearer token auth (`Authorization: Bearer <token>`), JSON headers.
- * - Every call is bounded by `requestTimeoutMs` and by the caller signal.
+ * - Every call is bounded by the caller signal and by `requestTimeoutMs`
+ *   (reads / quotes, 10 s) or `labelTimeoutMs` (money-moving calls: label
+ *   purchase, cancel, pickup; default 60 s). Live incident 2026-12-02
+ *   (Log L37): `POST /v3/labels` quotes, charges and generates with the
+ *   carrier in one call and outlasted 10 s while EP still charged it.
  * - Errors are typed: `EnviosPerrosAuthError` (401/403) vs `EnviosPerrosError`
  *   (any other failure: timeout, network, 4xx/5xx, malformed answer). They
  *   never carry response bodies or the token; only the provider's own text
@@ -26,6 +30,7 @@ import {
   type ProviderBalance,
   type ProviderErrorCode,
 } from '../../domain/shipping-provider';
+import { ENVIOS_PERROS_LABEL_TIMEOUT_MS } from './envios-perros.config';
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -105,7 +110,13 @@ export interface EnviosPerrosClientOptions {
   /** API root without `/v3` (see envios-perros.config.ts). */
   baseUrl: string;
   apiToken: string;
+  /** Bound of reads and quotes. */
   requestTimeoutMs: number;
+  /**
+   * Bound of the money-moving calls (createLabel, cancelLabels,
+   * requestPickup); defaults to {@link ENVIOS_PERROS_LABEL_TIMEOUT_MS}.
+   */
+  labelTimeoutMs?: number;
   fetch?: FetchLike;
   /** Abort signal of one call; tests replace it to observe the timeout. */
   timeoutSignal?: (ms: number) => AbortSignal;
@@ -289,7 +300,7 @@ export class EnviosPerrosClient {
    * called directly by services: only through the guarded label adapter.
    */
   createLabel(body: unknown): Promise<EnviosPerrosRawResponse> {
-    return this.send('POST', LABELS_PATH, undefined, [403, 422], body);
+    return this.send('POST', LABELS_PATH, undefined, [403, 422], body, true);
   }
 
   /** T4 — `GET /v3/labels/{tn}/download?documentSize=`; 404 comes back raw. */
@@ -336,9 +347,14 @@ export class EnviosPerrosClient {
    * raw; only through the guarded label adapter.
    */
   cancelLabels(trackingNumbers: string[]): Promise<EnviosPerrosRawResponse> {
-    return this.send('DELETE', LABELS_PATH, undefined, [422], {
-      trackingNumbers,
-    });
+    return this.send(
+      'DELETE',
+      LABELS_PATH,
+      undefined,
+      [422],
+      { trackingNumbers },
+      true,
+    );
   }
 
   /**
@@ -356,6 +372,7 @@ export class EnviosPerrosClient {
       undefined,
       [403, 404, 422],
       body,
+      true,
     );
   }
 
@@ -373,9 +390,14 @@ export class EnviosPerrosClient {
     signal: AbortSignal | undefined,
     tolerated: number[] = [],
     body?: unknown,
+    movesMoney = false,
   ): Promise<EnviosPerrosResponse> {
     const label = `Envíos Perros ${method} ${path.split('?')[0]}`;
-    const timeout = this.timeoutSignal(this.options.requestTimeoutMs);
+    const timeout = this.timeoutSignal(
+      movesMoney
+        ? (this.options.labelTimeoutMs ?? ENVIOS_PERROS_LABEL_TIMEOUT_MS)
+        : this.options.requestTimeoutMs,
+    );
     let response: Response;
     let text: string;
     try {
