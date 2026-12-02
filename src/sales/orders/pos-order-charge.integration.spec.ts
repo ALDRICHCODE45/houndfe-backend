@@ -62,6 +62,14 @@ import { POS_ORDER_STORE, PrismaPosOrderStore } from './pos-order.store';
 
 const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
 
+const ESTAFETA_PICKUP = {
+  available: false,
+  requiredAtPurchase: false,
+  earliestDate: null,
+  latestDate: null,
+  weekdaysOnly: null,
+  windows: null,
+};
 const DEST = {
   zipCode: '44630',
   state: 'Jalisco',
@@ -343,6 +351,8 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
             insuranceCostCents: 2500,
             creditCents: 12000,
             customerChargeCents: overrides.customerChargeCents ?? 3000,
+            // §10.6 — Estafeta at Envíos Perros has no carrier pickup.
+            pickup: ESTAFETA_PICKUP,
             validUntil: null,
             recommended: true,
           },
@@ -999,6 +1009,8 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
           declaredValueCents: null,
           computedChargeCents: 3000,
           chargeCents: 2000,
+          // T6 (§10.6) — the selected option's pickup rules.
+          pickup: ESTAFETA_PICKUP,
           adjustments: [
             {
               kind: 'CHARGE',
@@ -1013,6 +1025,37 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
         },
         shipments: [],
         actions: ['collect_balance'],
+      });
+
+      // T6 (§10.6) — a label of the selected service carries the option's
+      // pickup rules (no pickup asked yet: status null).
+      await prisma.shipment.create({
+        data: {
+          tenantId: o.tenantId,
+          saleId: o.saleId,
+          provider: 'ENVIOS_PERROS',
+          carrier: 'Estafeta',
+          service: 'Económica',
+          status: 'PURCHASED',
+          trackingNumber: `TN-${o.saleId.slice(0, 8)}`,
+          quotedCostCents: 15000,
+          labelFormat: 'thermal_4x6',
+          cartaPorte: {},
+          package: {},
+          providerRef: {},
+          purchasedAt: new Date(),
+          createdByUserId: o.member.userId,
+        },
+      });
+      const withLabel = await detail(o);
+      expect(withLabel.body.order.shipping.pickup).toEqual(ESTAFETA_PICKUP);
+      expect(withLabel.body.order.shipments[0].pickup).toEqual({
+        status: null,
+        date: null,
+        windowFrom: null,
+        windowTo: null,
+        ref: null,
+        rules: ESTAFETA_PICKUP,
       });
     });
 
@@ -1440,6 +1483,8 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
       ]);
       // T6 (FE) — lastTrackedAt on every embedded shipment.
       expect(detail.body.order.shipments[0].lastTrackedAt).toBeNull();
+      // T6 (§10.6) — no POS quote / selection: no pickup rules to show.
+      expect(detail.body.order.shipments[0].pickup).toBeNull();
       // Nothing tracked yet (no provider event ingested): still PENDING.
       expect(detail.body.deliveryStatus).toBe('PENDING');
     });

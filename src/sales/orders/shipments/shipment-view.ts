@@ -9,6 +9,10 @@
  *   (files are streamed, as receipts).
  * - Events come newest first; callers cap them (50 in embeds, all in
  *   `GET /shipments/:id`).
+ * - T6 (§10.6) — `pickup.rules`: the selected option's pickup rules
+ *   recomputed from the label date by `pickupRulesView`, the same function
+ *   `POST /shipments/:id/pickup` validates against. The clock comes from the
+ *   caller (`ShipmentPickupContext.now`).
  */
 import type {
   ShipmentEventSource,
@@ -16,8 +20,17 @@ import type {
   ShipmentStatus,
   ShippingProviderCode,
 } from '@prisma/client';
+import type { PickupInfo } from '../../../shipping/pos-quotes/domain/pos-quote';
+import { pickupRulesView, type PickupOption } from './shipment-pickup-rules';
 
 export type { ShipmentStatus };
+
+/** T6 (§10.6) — what `pickup.rules` needs besides the shipment. */
+export interface ShipmentPickupContext {
+  /** The order's selected option when it is the bought service. */
+  option: PickupOption | null;
+  now: Date;
+}
 
 /** Statuses after which a label exists and can be (re)printed. */
 export const LABEL_STATUSES: ReadonlySet<ShipmentStatus> = new Set([
@@ -161,14 +174,23 @@ export interface ShipmentView {
     policyNumber: string | null;
     policyAvailable: boolean;
   } | null;
+  /**
+   * Null when no pickup was asked and the option's pickup rules are unknown.
+   * `status` is null while none was asked (only `rules` known).
+   */
   pickup: {
-    status: string;
+    status: string | null;
     date: string | null;
     /** T6 — HH:MM (Mexico City) asked / confirmed; null when unknown. */
     windowFrom: string | null;
     windowTo: string | null;
     /** T6 — provider folio / request number. */
     ref: string | null;
+    /**
+     * T6 (§10.6) — the option's rules recomputed from the label date; null
+     * when the option has no pickup info.
+     */
+    rules: PickupInfo | null;
   } | null;
   refund: { status: ShipmentRefundStatus; refundedCents: number | null } | null;
   /** T6 (§4.5) — set once a cancel was requested. */
@@ -235,8 +257,12 @@ function lastEventView(
 export function toShipmentView(
   record: ShipmentRecord,
   events: readonly ShipmentEventRecord[],
+  pickupContext?: ShipmentPickupContext,
 ): ShipmentView {
   const hasLabel = LABEL_STATUSES.has(record.status);
+  const rules = pickupContext
+    ? pickupRulesView(record, pickupContext.option, pickupContext.now)
+    : null;
   const insured =
     record.declaredValueCents !== null && record.insurance !== null;
   return {
@@ -260,17 +286,19 @@ export function toShipmentView(
           policyAvailable: record.policyStorageKey !== null,
         }
       : null,
-    pickup: record.pickupStatus
-      ? {
-          status: record.pickupStatus,
-          date: record.pickupDate
-            ? record.pickupDate.toISOString().slice(0, 10)
-            : null,
-          windowFrom: record.pickupWindowFrom ?? null,
-          windowTo: record.pickupWindowTo ?? null,
-          ref: record.pickupRef ?? null,
-        }
-      : null,
+    pickup:
+      record.pickupStatus || rules
+        ? {
+            status: record.pickupStatus ?? null,
+            date: record.pickupDate
+              ? record.pickupDate.toISOString().slice(0, 10)
+              : null,
+            windowFrom: record.pickupWindowFrom ?? null,
+            windowTo: record.pickupWindowTo ?? null,
+            ref: record.pickupRef ?? null,
+            rules,
+          }
+        : null,
     refund:
       record.refundStatus === 'NONE'
         ? null

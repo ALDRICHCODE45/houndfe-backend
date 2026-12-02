@@ -42,6 +42,11 @@ import {
   type ShipmentView,
 } from './shipments/shipment-view';
 import { TRACKABLE_SHIPMENT_STATUSES } from './shipments/tracking/shipment-tracking';
+import type { PickupInfo } from '../../shipping/pos-quotes/domain/pos-quote';
+import {
+  selectPickupOption,
+  storedPickupInfo,
+} from './shipments/shipment-pickup-rules';
 
 /** T6 (§4.5) — statuses a label cancel may be asked in. */
 export const CANCELLABLE_SHIPMENT_STATUSES: readonly ShipmentStatus[] = [
@@ -278,6 +283,13 @@ export interface OrderShippingView {
   declaredValueCents: number | null;
   computedChargeCents: number | null;
   chargeCents: number;
+  /**
+   * T6 (§10.6) — the selected carrier option's pickup rules as quoted
+   * (dates assume a label bought at quote time; the shipment's
+   * `pickup.rules` recomputes them from the label date). Null without a
+   * carrier selection (none / own route / store pickup).
+   */
+  pickup: PickupInfo | null;
   adjustments: Array<{
     kind: 'CHARGE' | 'PACKAGE_OVERRIDE' | 'OPTION_CHANGE';
     previousCents: number | null;
@@ -318,6 +330,7 @@ interface StoredOptionView {
   costCents: number;
   creditCents: number;
   insuranceCostCents: number | null;
+  pickup?: unknown;
 }
 
 interface StoredOwnRouteView {
@@ -451,6 +464,7 @@ export function toOrderDetailView(
   state: Omit<OrderActionState, 'deliveryMethod'>,
   caller: OrderCaller | null | undefined,
 ): OrderDetailView {
+  const now = state.now ?? new Date();
   return {
     deliveryMethod: facts.deliveryMethod,
     pickupBy: isoDate(facts.pickupBy),
@@ -463,7 +477,14 @@ export function toOrderDetailView(
     pickupLocation: facts.pickupLocation,
     shipping: orderShippingView(facts),
     shipments: (facts.shipments ?? []).map(({ record, events }) =>
-      toShipmentView(record, events),
+      toShipmentView(record, events, {
+        option: selectPickupOption(
+          facts.quote?.options ?? null,
+          facts.selectedShippingOptionId,
+          record,
+        ),
+        now,
+      }),
     ),
     actions: orderActions(
       {
@@ -514,6 +535,10 @@ export function orderShippingView(
     declaredValueCents: facts.quote.declaredValueCents ?? null,
     computedChargeCents: facts.shippingChargeComputedCents,
     chargeCents: facts.shippingChargeCents,
+    pickup:
+      option && facts.deliveryMethod === 'CARRIER'
+        ? storedPickupInfo(option.pickup)
+        : null,
     adjustments: facts.adjustments.map((a) => ({
       kind: a.kind,
       previousCents: a.previousCents,

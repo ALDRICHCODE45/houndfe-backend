@@ -51,7 +51,7 @@ The order stays `CONFIRMED` and its `deliveryStatus` `PENDING` (an `EXCEPTION` l
   - `CANCEL_REQUESTED` (a cancel is running) → `409 SHIPMENT_NOT_ACTIVE { status: "CANCEL_REQUESTED" }`, even when a pickup is on record;
   - a pickup already asked (`pickup.status` `REQUESTING`, `REQUESTED`, `UNKNOWN`) or `PICKUP_REQUESTED` → `409 PICKUP_ALREADY_REQUESTED { pickupDate, pickupStatus }`;
   - any other status → `409 SHIPMENT_NOT_ACTIVE { status }`.
-- Rules from the selected option (`option.pickup`, §10.6), recomputed from the **real label date**:
+- Rules from the selected option (`option.pickup`, §10.6), recomputed from the **real label date** — exactly the shipment's `pickup.rules` (§6.1): a date / window inside them is never refused locally:
   - no pickup for the service (Estafeta at Envíos Perros; `pickup.available: false`; «Económica con Recolección», which only takes it at purchase) → `422 PICKUP_NOT_AVAILABLE { carrier, service }`;
   - Envíos Perros: from the day after the label (and not before today), at most 4 days after it, Monday–Friday, window inside 11:00–19:00 (`windowFrom < windowTo`) → else `422 PICKUP_DATE_OUT_OF_RANGE { earliestDate, latestDate, windows }`. Without `windowFrom` the backend asks for 11:00;
   - Skydropx: only a past date is refused locally (`earliestDate` = today, `latestDate`/`windows` `null`); the backend then reads the Skydropx **coverage** for the label (`GET /api/v1/pickups/coverage`) and refuses a date / window it does not offer with `422 PICKUP_DATE_OUT_OF_RANGE` carrying the offered `earliestDate`, `latestDate`, `windows` — before the paid call. Without a window the coverage window of that date is used.
@@ -97,7 +97,15 @@ The rules still apply on the routes (e.g. `request_pickup` does not know the opt
     "date": "2026-12-03",
     "windowFrom": "11:00",
     "windowTo": "16:00",
-    "ref": "PICKUP-123456"
+    "ref": "PICKUP-123456",
+    "rules": {
+      "available": true,
+      "requiredAtPurchase": false,
+      "earliestDate": "2026-12-03",
+      "latestDate": "2026-12-06",
+      "weekdaysOnly": true,
+      "windows": [{ "from": "11:00", "to": "19:00" }]
+    }
   },
   "refund": { "status": "PENDING", "refundedCents": null },
   "cancellation": {
@@ -110,12 +118,35 @@ The rules still apply on the routes (e.g. `request_pickup` does not know the opt
 }
 ```
 
-- `pickup.status`: `REQUESTING` (being asked right now), `REQUESTED`, `UNKNOWN`; `pickup` is `null` when none was asked. `windowFrom` / `windowTo` / `ref` are new (`null` when unknown).
+- `pickup.status`: `REQUESTING` (being asked right now), `REQUESTED`, `UNKNOWN`, or `null` when none was asked yet (only `rules` known, §6.1). `pickup` is `null` when none was asked **and** the option's pickup rules are unknown. `windowFrom` / `windowTo` / `ref` are new (`null` when unknown). **Do not** use `pickup !== null` as «pickup asked»: use `pickup?.status` (or the `request_pickup` action).
 - `refund`: `null` until a cancel is confirmed or pending; then `{ status: "PENDING" | "REFUNDED" | "REJECTED", refundedCents }`.
 - `cancellation` (**new**): `null` until a cancel is requested; `cancelledAt` `null` while `CANCEL_REQUESTED`. A refused cancel clears it.
 - `lastTrackedAt` (**new**, ISO or `null`): the last time the provider was asked by the poller or a refresh, **even when it returned no new event**. Present in `GET /shipments/:id`, `GET /sales/:id/shipments`, `order.shipments[]` of `GET /sales/:id`, the refresh response, and `order.shipment` of `GET /sales` rows. Use it for «Actualizado hace N min».
 - `labelUrl` is `null` once `CANCELLED` (a void label is never reprinted).
 - New event descriptions (`source: "SYSTEM"`): «Cancelación solicitada», «Guía cancelada; reembolso pendiente en el saldo del proveedor» / «…acreditado…», «Cancelación en revisión del proveedor», «No se pudo confirmar la cancelación con el proveedor», «Cancelación rechazada por el proveedor: …», «Recolección solicitada para el 2026-12-03 (11:00–16:00), folio …», «No se pudo confirmar la recolección con el proveedor».
+
+### 6.1 Pickup rules: `pickup.rules` (shipment) and `order.shipping.pickup` (order)
+
+Both carry the §10.6 object:
+
+```json
+{
+  "available": true,
+  "requiredAtPurchase": false,
+  "earliestDate": "2026-12-03",
+  "latestDate": "2026-12-06",
+  "weekdaysOnly": true,
+  "windows": [{ "from": "11:00", "to": "19:00" }]
+}
+```
+
+- **`pickup.rules`** on every shipment body (`GET /shipments/:id`, `GET /sales/:id/shipments`, `order.shipments[]` of `GET /sales/:id`, the tracking refresh response, the cancel / pickup responses): the selected option's rules **recomputed from the label purchase date** by the same function `POST /shipments/:id/pickup` validates with. Pre-fill the date picker with it: a weekday in `[earliestDate, latestDate]` and a window inside `windows` passes the local check (Skydropx may still refuse after reading its coverage, §2).
+  - Envíos Perros: `earliestDate` = the day after the label, but never before today (Mexico City); `latestDate` = 4 days after the label; `weekdaysOnly: true`; `windows` 11:00–19:00. Once the window has passed, `earliestDate > latestDate` (no valid day; the pickup route answers `422 PICKUP_DATE_OUT_OF_RANGE`).
+  - Estafeta (no pickup) → `available: false`, dates / `weekdaysOnly` / `windows` `null`.
+  - «Económica con Recolección» (pickup only at purchase) → `requiredAtPurchase: true`, `available: false` (no pickup after the label), dates `null`.
+  - Skydropx: `available` from the option, `earliestDate` = today (only the past is refused locally), `latestDate` / `weekdaysOnly` / `windows` `null` (the coverage is read when the pickup is requested).
+  - `rules: null` when the order's selected option is unknown for the label (no POS quote, or an older label of another service than the selected one).
+- **`order.shipping.pickup`** (`GET /sales/:id` draft and detail, selection responses): the selected carrier option's `pickup` **as quoted** (dates assume a label bought at quote time). `null` without a carrier selection (none, own route, store pickup). After the label, prefer the shipment's `pickup.rules`.
 
 ## 7. Label purchase changes (handoff 37 §2.2, §2.4)
 

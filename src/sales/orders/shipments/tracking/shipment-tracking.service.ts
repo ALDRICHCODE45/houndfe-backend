@@ -153,7 +153,10 @@ export class ShipmentTrackingService {
     await this.ingest(shipmentId, result, 'POLL');
     const row = await this.shipments.getShipment(shipmentId, null);
     if (!row) throw this.notFound();
-    return toShipmentView(row.record, row.events);
+    return toShipmentView(row.record, row.events, {
+      option: row.pickupOption ?? null,
+      now: this.clock(),
+    });
   }
 
   // ── poller ────────────────────────────────────────────────────────────

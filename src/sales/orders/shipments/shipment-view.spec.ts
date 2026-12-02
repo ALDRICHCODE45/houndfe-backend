@@ -187,6 +187,158 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
     });
   });
 
+  describe('T6 (§10.6): pickup.rules recomputed from the label date', () => {
+    const EP_OPTION = {
+      carrier: 'DHL',
+      service: 'Económica',
+      pickup: {
+        available: true,
+        requiredAtPurchase: false,
+        earliestDate: '2026-11-28',
+        latestDate: '2026-12-01',
+        weekdaysOnly: true,
+        windows: [{ from: '11:00', to: '19:00' }],
+      },
+    };
+    const dhl = (partial: Partial<ShipmentRecord> = {}) =>
+      shipmentRecord({ carrier: 'DHL', ...partial });
+
+    it('Envíos Perros with pickup, none asked yet → pickup {status null, rules}', () => {
+      expect(
+        toShipmentView(dhl(), [], { option: EP_OPTION, now: NOW }).pickup,
+      ).toEqual({
+        status: null,
+        date: null,
+        windowFrom: null,
+        windowTo: null,
+        ref: null,
+        rules: {
+          available: true,
+          requiredAtPurchase: false,
+          earliestDate: '2026-12-03',
+          latestDate: '2026-12-06',
+          weekdaysOnly: true,
+          windows: [{ from: '11:00', to: '19:00' }],
+        },
+      });
+    });
+
+    it('the label purchase date shifts the window (not the quote dates)', () => {
+      const labelAt = new Date('2026-12-04T23:00:00.000Z'); // Fri 17:00 CDMX
+      expect(
+        toShipmentView(dhl({ purchasedAt: labelAt }), [], {
+          option: EP_OPTION,
+          now: labelAt,
+        }).pickup?.rules,
+      ).toMatchObject({ earliestDate: '2026-12-05', latestDate: '2026-12-08' });
+    });
+
+    it('a requested pickup keeps its fields and carries the rules', () => {
+      expect(
+        toShipmentView(
+          dhl({
+            status: 'PICKUP_REQUESTED',
+            pickupStatus: 'REQUESTED',
+            pickupDate: new Date('2026-12-03T00:00:00.000Z'),
+          }),
+          [],
+          { option: EP_OPTION, now: NOW },
+        ).pickup,
+      ).toMatchObject({
+        status: 'REQUESTED',
+        date: '2026-12-03',
+        rules: { available: true, earliestDate: '2026-12-03' },
+      });
+    });
+
+    it('Estafeta (no pickup) → rules available false; option without pickup info / unknown option → pickup null', () => {
+      expect(
+        toShipmentView(shipmentRecord(), [], {
+          option: {
+            carrier: 'Estafeta',
+            service: 'Económica',
+            pickup: {
+              available: false,
+              requiredAtPurchase: false,
+              earliestDate: null,
+              latestDate: null,
+              weekdaysOnly: null,
+              windows: null,
+            },
+          },
+          now: NOW,
+        }).pickup?.rules,
+      ).toEqual({
+        available: false,
+        requiredAtPurchase: false,
+        earliestDate: null,
+        latestDate: null,
+        weekdaysOnly: null,
+        windows: null,
+      });
+      expect(
+        toShipmentView(dhl(), [], {
+          option: { ...EP_OPTION, pickup: null },
+          now: NOW,
+        }).pickup,
+      ).toBeNull();
+      expect(
+        toShipmentView(dhl(), [], { option: null, now: NOW }).pickup,
+      ).toBeNull();
+    });
+
+    it('requiredAtPurchase service → not available after the label', () => {
+      expect(
+        toShipmentView(dhl(), [], {
+          option: {
+            ...EP_OPTION,
+            pickup: { ...EP_OPTION.pickup, requiredAtPurchase: true },
+          },
+          now: NOW,
+        }).pickup?.rules,
+      ).toMatchObject({
+        available: false,
+        requiredAtPurchase: true,
+        earliestDate: null,
+      });
+    });
+
+    it('Skydropx: only today as earliest day; latest / weekdays / windows null', () => {
+      expect(
+        toShipmentView(dhl({ provider: 'SKYDROPX' }), [], {
+          option: {
+            ...EP_OPTION,
+            pickup: {
+              available: true,
+              requiredAtPurchase: false,
+              earliestDate: null,
+              latestDate: null,
+              weekdaysOnly: null,
+              windows: null,
+            },
+          },
+          now: NOW,
+        }).pickup?.rules,
+      ).toEqual({
+        available: true,
+        requiredAtPurchase: false,
+        earliestDate: '2026-12-02',
+        latestDate: null,
+        weekdaysOnly: null,
+        windows: null,
+      });
+    });
+
+    it('a requested pickup without context → rules null', () => {
+      expect(
+        toShipmentView(
+          shipmentRecord({ pickupStatus: 'UNKNOWN', pickupDate: null }),
+          [],
+        ).pickup,
+      ).toMatchObject({ status: 'UNKNOWN', rules: null });
+    });
+  });
+
   it('lastEvent is the newest of the given events (newest first)', () => {
     const later = {
       ...EVENT,

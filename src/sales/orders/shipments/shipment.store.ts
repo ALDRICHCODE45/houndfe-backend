@@ -18,6 +18,8 @@ import {
   shippingAddressSnapshotSelect,
 } from '../../infrastructure/shipping-address-snapshot.mapper';
 import type { ShippingAddressSnapshot } from '../../domain/shipping-address-snapshot';
+import { loadSalePickupOptions } from './shipment-pickup-option';
+import type { PickupOption } from './shipment-pickup-rules';
 import {
   SHIPMENT_EVENT_SELECT,
   SHIPMENT_RECORD_SELECT,
@@ -154,6 +156,11 @@ export interface LockedPurchaseState {
 export interface ShipmentWithEvents {
   record: ShipmentRecord;
   events: ShipmentEventRecord[];
+  /**
+   * T6 (§10.6) — the order's selected option when it is the bought service
+   * (the view's `pickup.rules` input); optional so fakes stay valid.
+   */
+  pickupOption?: PickupOption | null;
 }
 
 export interface ShipmentStore {
@@ -645,7 +652,12 @@ export class PrismaShipmentStore implements ShipmentStore {
     });
     if (!row) return null;
     const { events, ...record } = row;
-    return { record, events };
+    const optionFor = await loadSalePickupOptions(
+      this.client(),
+      this.tenantId(),
+      record.saleId,
+    );
+    return { record, events, pickupOption: optionFor(record) };
   }
 
   async listShipments(
@@ -664,7 +676,17 @@ export class PrismaShipmentStore implements ShipmentStore {
         },
       },
     });
-    return rows.map(({ events, ...record }) => ({ record, events }));
+    if (rows.length === 0) return [];
+    const optionFor = await loadSalePickupOptions(
+      this.client(),
+      this.tenantId(),
+      saleId,
+    );
+    return rows.map(({ events, ...record }) => ({
+      record,
+      events,
+      pickupOption: optionFor(record),
+    }));
   }
 
   async updateShipment(

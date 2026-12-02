@@ -42,7 +42,10 @@ import {
   type ShippingLabelPurchaser,
 } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
 import { POS_QUOTE_OPTIONS } from '../../../../shipping/pos-quotes/shipping-pos-quotes.module';
-import { SaleShipmentsController } from '../pos-shipment.controller';
+import {
+  SaleShipmentsController,
+  ShipmentsController,
+} from '../pos-shipment.controller';
 import {
   PosShipmentService,
   SHIPMENT_CLOCK,
@@ -164,7 +167,11 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
         ClsModule.forRoot({ global: true, middleware: { mount: true } }),
         DatabaseModule,
       ],
-      controllers: [ShipmentActionsController, SaleShipmentsController],
+      controllers: [
+        ShipmentActionsController,
+        SaleShipmentsController,
+        ShipmentsController,
+      ],
       providers: [
         ShipmentActionsService,
         { provide: SHIPMENT_ACTION_STORE, useClass: PrismaShipmentActionStore },
@@ -720,6 +727,52 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
       details: { pickupDate: '2026-12-03' },
     });
     expect(requestPickup).toHaveBeenCalledTimes(1);
+  });
+
+  it('§10.6: GET /shipments/:id and the pickup response carry pickup.rules recomputed from the label date', async () => {
+    const { shipmentId, manager } = await seedShipment();
+    const read = await request(server())
+      .get(`/shipments/${shipmentId}`)
+      .set(manager.auth as Record<string, string>);
+    expect(read.status).toBe(200);
+    // Label bought Wed 2026-12-02 → up to Sun 6; the earliest day is the day
+    // after the label but never before the (real) clock of this route.
+    expect(read.body.pickup).toEqual({
+      status: null,
+      date: null,
+      windowFrom: null,
+      windowTo: null,
+      ref: null,
+      rules: {
+        available: true,
+        requiredAtPurchase: false,
+        earliestDate: String(read.body.pickup?.rules?.earliestDate),
+        latestDate: '2026-12-06',
+        weekdaysOnly: true,
+        windows: [{ from: '11:00', to: '19:00' }],
+      },
+    });
+    const earliest = String(read.body.pickup.rules.earliestDate);
+    expect(earliest).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(earliest >= '2026-12-03').toBe(true);
+    const res = await post(
+      `/shipments/${shipmentId}/pickup`,
+      manager.auth,
+      'r-1',
+      { date: '2026-12-04' },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.pickup).toMatchObject({
+      status: 'REQUESTED',
+      rules: {
+        available: true,
+        requiredAtPurchase: false,
+        earliestDate: '2026-12-03',
+        latestDate: '2026-12-06',
+        weekdaysOnly: true,
+        windows: [{ from: '11:00', to: '19:00' }],
+      },
+    });
   });
 
   it('pickup: out of the Envíos Perros rules → 422 PICKUP_DATE_OUT_OF_RANGE, nothing written; bad date → 400', async () => {

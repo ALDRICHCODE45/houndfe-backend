@@ -735,9 +735,13 @@ export class PosShipmentService {
   async listForSale(saleId: string): Promise<{ shipments: ShipmentView[] }> {
     if (!(await this.store.saleExists(saleId))) throw saleNotFound();
     const rows = await this.store.listShipments(saleId, EMBEDDED_EVENTS_CAP);
+    const now = this.clock();
     return {
-      shipments: rows.map(({ record, events }) =>
-        toShipmentView(record, events),
+      shipments: rows.map(({ record, events, pickupOption }) =>
+        toShipmentView(record, events, {
+          option: pickupOption ?? null,
+          now,
+        }),
       ),
     };
   }
@@ -1343,7 +1347,10 @@ export class PosShipmentService {
   ): Promise<ShipmentView> {
     const row = await this.store.getShipment(shipmentId, eventsCap);
     if (!row) throw shipmentNotFound();
-    return toShipmentView(row.record, row.events);
+    return toShipmentView(row.record, row.events, {
+      option: row.pickupOption ?? null,
+      now: this.clock(),
+    });
   }
 
   private requireReason(value: unknown): string {

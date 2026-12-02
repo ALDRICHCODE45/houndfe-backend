@@ -45,7 +45,6 @@ import {
   PRODUCTION_PURCHASE_BLOCKED,
   ProductionPurchaseBlockedError,
 } from '../../../../shipping/pos-quotes/domain/purchase-guard';
-import { enviosPerrosPickupRules } from '../../../../shipping/pos-quotes/domain/pos-quote';
 import {
   ProviderActionRejectedError,
   ProviderCancelRefusedError,
@@ -57,6 +56,11 @@ import {
 } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
 import { shippingHttpError } from '../../../../shipping/shipping-http-error';
 import { CANCELLABLE_SHIPMENT_STATUSES } from '../../pos-order-read';
+import {
+  pickupRequestViolation,
+  shipmentPickupRules,
+  type ShipmentPickupRules,
+} from '../shipment-pickup-rules';
 import {
   toShipmentView,
   type ShipmentRecord,
@@ -76,8 +80,6 @@ export const SHIPMENT_ACTIONS_CLOCK = Symbol('SHIPMENT_ACTIONS_CLOCK');
 const err = shippingHttpError;
 const REASON_MIN = 3;
 const REASON_MAX = 200;
-const EP_WINDOWS = [{ from: '11:00', to: '19:00' }];
-const PICKUP_TIME_ZONE = 'America/Mexico_City';
 
 export interface CancelInput {
   reason?: string | null;
@@ -157,23 +159,6 @@ function assertPickupable(shipment: ShipmentRecord): void {
     );
   }
 }
-
-/** Calendar day in Mexico City, shifted by `plusDays`. */
-function localDate(at: Date, plusDays = 0): string {
-  const day = new Intl.DateTimeFormat('en-CA', {
-    timeZone: PICKUP_TIME_ZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(at);
-  const [y, m, d] = day.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d + plusDays)).toISOString().slice(0, 10);
-}
-
-const isWeekday = (date: string): boolean => {
-  const day = new Date(`${date}T12:00:00.000Z`).getUTCDay();
-  return day >= 1 && day <= 5;
-};
 
 function hash(parts: unknown): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -344,7 +329,7 @@ export class ShipmentActionsService {
     const shipment = await this.requireShipment(shipmentId);
     assertPickupable(shipment);
     const context = await this.store.findPickupContext(shipment);
-    const rules = this.pickupRules(shipment, context.option);
+    const rules = shipmentPickupRules(shipment, context.option, this.clock());
     this.assertPickupRequest(rules, date, windowFrom, windowTo);
     const manager = this.managerFor(shipment.provider);
     this.assertGuard(manager, 'pickup');
@@ -458,7 +443,7 @@ export class ShipmentActionsService {
   private async pickupFailure(
     shipment: ShipmentRecord,
     token: string,
-    rules: PickupRules,
+    rules: ShipmentPickupRules,
     error: unknown,
   ): Promise<ActionResult> {
     const provider = shipment.provider;
@@ -497,7 +482,7 @@ export class ShipmentActionsService {
 
   private pickupRefusedHttp(
     shipment: ShipmentRecord,
-    rules: PickupRules,
+    rules: ShipmentPickupRules,
     error: ProviderPickupRefusedError,
   ) {
     if (error.code === 'PICKUP_ALREADY_REQUESTED') {
@@ -538,67 +523,19 @@ export class ShipmentActionsService {
     );
   }
 
-  /**
-   * §10.6 — the option's rules recomputed from the real label date. Without
-   * the stored option (should not happen): Envíos Perros keeps its
-   * documented rules (Estafeta none), Skydropx assumes available.
-   */
-  private pickupRules(
-    shipment: ShipmentRecord,
-    option: {
-      carrier: string;
-      service: string;
-      pickup: {
-        available: boolean;
-        requiredAtPurchase: boolean;
-      } | null;
-    } | null,
-  ): PickupRules {
-    const now = this.clock();
-    const labelAt = shipment.purchasedAt ?? shipment.createdAt;
-    const available = option?.pickup
-      ? option.pickup.available && !option.pickup.requiredAtPurchase
-      : shipment.provider === 'SKYDROPX' ||
-        shipment.carrier.trim().toLowerCase() !== 'estafeta';
-    if (shipment.provider === 'ENVIOS_PERROS') {
-      const ep = enviosPerrosPickupRules(
-        {
-          carrier: shipment.carrier,
-          pickupAvailable: available,
-          pickupRequiredAtPurchase: false,
-        },
-        labelAt,
-      );
-      const today = localDate(now);
-      return {
-        carrier: shipment.carrier,
-        service: shipment.service,
-        available: ep.available,
-        earliestDate:
-          ep.earliestDate && ep.earliestDate > today ? ep.earliestDate : today,
-        latestDate: ep.latestDate,
-        weekdaysOnly: true,
-        windows: EP_WINDOWS,
-      };
-    }
-    return {
-      carrier: shipment.carrier,
-      service: shipment.service,
-      available,
-      earliestDate: localDate(now),
-      latestDate: null,
-      weekdaysOnly: false,
-      windows: null,
-    };
-  }
-
+  /** §10.6 — the shared rules (`pickupRequestViolation`) as HTTP errors. */
   private assertPickupRequest(
-    rules: PickupRules,
+    rules: ShipmentPickupRules,
     date: string,
     windowFrom: string | null,
     windowTo: string | null,
   ): void {
-    if (!rules.available) {
+    const violation = pickupRequestViolation(rules, {
+      date,
+      windowFrom,
+      windowTo,
+    });
+    if (violation === 'PICKUP_NOT_AVAILABLE') {
       throw err(
         HttpStatus.UNPROCESSABLE_ENTITY,
         'PICKUP_NOT_AVAILABLE',
@@ -606,20 +543,7 @@ export class ShipmentActionsService {
         { carrier: rules.carrier, service: rules.service },
       );
     }
-    const outOfWindow =
-      (windowFrom !== null && windowTo !== null && windowFrom >= windowTo) ||
-      (rules.windows !== null &&
-        !rules.windows.some(
-          (w) =>
-            (windowFrom === null ||
-              (windowFrom >= w.from && windowFrom < w.to)) &&
-            (windowTo === null || (windowTo > w.from && windowTo <= w.to)),
-        ));
-    const outOfRange =
-      date < (rules.earliestDate ?? date) ||
-      (rules.latestDate !== null && date > rules.latestDate) ||
-      (rules.weekdaysOnly && !isWeekday(date));
-    if (outOfWindow || outOfRange) {
+    if (violation === 'PICKUP_DATE_OUT_OF_RANGE') {
       throw err(
         HttpStatus.UNPROCESSABLE_ENTITY,
         'PICKUP_DATE_OUT_OF_RANGE',
@@ -662,7 +586,10 @@ export class ShipmentActionsService {
   ): Promise<ActionResult> {
     const row = await this.store.getShipment(shipmentId, null);
     if (!row) throw this.notFound();
-    const body = toShipmentView(row.record, row.events);
+    const body = toShipmentView(row.record, row.events, {
+      option: row.pickupOption ?? null,
+      now: this.clock(),
+    });
     const open =
       kind === 'cancel'
         ? row.record.status === 'CANCEL_REQUESTED'
@@ -736,14 +663,4 @@ export class ShipmentActionsService {
       'Shipment not found',
     );
   }
-}
-
-interface PickupRules {
-  available: boolean;
-  earliestDate: string | null;
-  latestDate: string | null;
-  weekdaysOnly: boolean;
-  windows: Array<{ from: string; to: string }> | null;
-  carrier: string;
-  service: string;
 }

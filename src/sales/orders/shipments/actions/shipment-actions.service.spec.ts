@@ -17,7 +17,7 @@ import {
   type RequestedPickup,
   type ShippingLabelManager,
 } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
-import type { ShipmentRecord } from '../shipment-view';
+import { toShipmentView, type ShipmentRecord } from '../shipment-view';
 import type { IdempotencyLookup, NewShipmentEvent } from '../shipment.store';
 import { ShipmentActionsService } from './shipment-actions.service';
 import type {
@@ -117,6 +117,7 @@ class MemoryActionStore implements ShipmentActionStore {
     return {
       record: { ...this.shipment },
       events: this.shipment.events.map((e) => ({ ...e, location: null })),
+      pickupOption: this.context.option,
     };
   }
   async findPickupContext() {
@@ -883,6 +884,52 @@ describe('ShipmentActionsService.pickup (§4.6, §10.6)', () => {
       status: 409,
       body: { code: 'PICKUP_ALREADY_REQUESTED' },
     });
+  });
+
+  it('§10.6: the shipment view pickup.rules are exactly what this validation accepts', async () => {
+    const probe = new MemoryActionStore();
+    const rules = toShipmentView(probe.shipment, [], {
+      option: probe.context.option,
+      now: NOW,
+    }).pickup!.rules!;
+    expect(rules).toMatchObject({
+      earliestDate: '2026-12-03',
+      latestDate: '2026-12-06',
+    });
+    const outside = [
+      { date: '2026-12-02' }, // before earliestDate
+      { date: '2026-12-07' }, // after latestDate
+      { date: rules.earliestDate!, windowFrom: '10:00' }, // outside windows
+    ];
+    for (const body of outside) {
+      const { service, manager } = setup();
+      expect(
+        await failure(service.pickup('shp-1', 'u', body, 'p')),
+      ).toMatchObject({
+        status: 422,
+        body: {
+          code: 'PICKUP_DATE_OUT_OF_RANGE',
+          details: {
+            earliestDate: rules.earliestDate,
+            latestDate: rules.latestDate,
+            windows: rules.windows,
+          },
+        },
+      });
+      expect(manager.requestPickup).not.toHaveBeenCalled();
+    }
+    for (const date of [rules.earliestDate!, '2026-12-04']) {
+      const { service } = setup();
+      const result = await service.pickup(
+        'shp-1',
+        'u',
+        { date, windowFrom: rules.windows![0].from },
+        'p',
+      );
+      expect(result.status).toBe(200);
+      // Action responses carry the same rules.
+      expect(result.body.pickup).toMatchObject({ status: 'REQUESTED', rules });
+    }
   });
 
   it('Skydropx: only the past is refused locally; the provider coverage decides the rest', async () => {

@@ -22,13 +22,14 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { ShipmentRefundStatus } from '@prisma/client';
-import type { PickupInfo } from '../../../../shipping/pos-quotes/domain/pos-quote';
 import type { RequestedPickup } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
 import { TenantPrismaService } from '../../../../shared/prisma/tenant-prisma.service';
 import {
   SHIPMENT_EVENT_SELECT,
   SHIPMENT_RECORD_SELECT,
 } from '../shipment-select';
+import { loadSalePickupOptions } from '../shipment-pickup-option';
+import type { PickupOption } from '../shipment-pickup-rules';
 import type { ShipmentRecord, ShipmentStatus } from '../shipment-view';
 import {
   acquireShipmentSlot,
@@ -64,11 +65,7 @@ class CancelInProgressSignal extends Error {}
 /** What the pickup rules need besides the shipment (§10.6). */
 export interface PickupContext {
   /** The order's selected POS option when it is the shipment's service. */
-  option: {
-    carrier: string;
-    service: string;
-    pickup: PickupInfo | null;
-  } | null;
+  option: PickupOption | null;
   /** Package weight as bought (grams); null when unreadable. */
   weightGrams: number | null;
 }
@@ -171,22 +168,6 @@ const json = (value: unknown): Prisma.InputJsonValue =>
 
 const dateOnly = (date: string): Date => new Date(`${date}T00:00:00.000Z`);
 
-/** The stored POS option / package shapes this store reads. */
-interface StoredOptionShape {
-  optionId?: unknown;
-  carrier?: unknown;
-  service?: unknown;
-  pickup?: unknown;
-}
-
-const normalize = (value: string): string =>
-  value
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
-
 @Injectable()
 export class PrismaShipmentActionStore implements ShipmentActionStore {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
@@ -223,64 +204,28 @@ export class PrismaShipmentActionStore implements ShipmentActionStore {
     });
     if (!row) return null;
     const { events, ...record } = row;
-    return { record, events };
+    const optionFor = await loadSalePickupOptions(
+      this.client(),
+      this.tenantId(),
+      record.saleId,
+    );
+    return { record, events, pickupOption: optionFor(record) };
   }
 
   async findPickupContext(shipment: ShipmentRecord): Promise<PickupContext> {
     const tenantId = this.tenantId();
     const prisma = this.client();
-    const [sale, row] = await Promise.all([
-      prisma.sale.findFirst({
-        where: { id: shipment.saleId, tenantId },
-        select: {
-          shippingQuoteRecordId: true,
-          selectedShippingOptionId: true,
-        },
-      }),
+    const [optionFor, row] = await Promise.all([
+      loadSalePickupOptions(prisma, tenantId, shipment.saleId),
       prisma.shipment.findFirst({
         where: { id: shipment.id, tenantId },
         select: { package: true },
       }),
     ]);
-    const quote = sale?.shippingQuoteRecordId
-      ? await prisma.shippingQuote.findFirst({
-          where: {
-            id: sale.shippingQuoteRecordId,
-            tenantId,
-            source: 'POS',
-            saleId: shipment.saleId,
-          },
-          select: { options: true },
-        })
-      : null;
-    // SAFETY: POS quote JSON is written only by `PosOrderShippingService`.
-    const options = Array.isArray(quote?.options)
-      ? (quote.options as StoredOptionShape[])
-      : [];
-    const selected = options.find(
-      (o) => o.optionId === sale?.selectedShippingOptionId,
-    );
-    // Only when it is the bought service (a re-selection is blocked while
-    // a shipment is active, so this is the normal case).
-    const matches =
-      selected &&
-      typeof selected.carrier === 'string' &&
-      typeof selected.service === 'string' &&
-      normalize(selected.carrier) === normalize(shipment.carrier) &&
-      normalize(selected.service) === normalize(shipment.service);
     const weight = (row?.package as { weightGrams?: unknown } | null)
       ?.weightGrams;
     return {
-      option: matches
-        ? {
-            carrier: selected.carrier as string,
-            service: selected.service as string,
-            pickup:
-              typeof selected.pickup === 'object' && selected.pickup !== null
-                ? (selected.pickup as PickupInfo)
-                : null,
-          }
-        : null,
+      option: optionFor(shipment),
       weightGrams:
         typeof weight === 'number' && Number.isFinite(weight) && weight > 0
           ? weight

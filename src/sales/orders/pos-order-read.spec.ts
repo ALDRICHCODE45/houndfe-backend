@@ -336,9 +336,167 @@ describe('toOrderDetailView (contract §10.4)', () => {
         computedChargeCents: 1500,
         chargeCents: 1000,
         adjustments: [],
+        pickup: null,
       },
       shipments: [],
       actions: [],
+    });
+  });
+
+  describe('T6 (§10.6): order.shipping.pickup = the selected option rules', () => {
+    const EP_PICKUP = {
+      available: true,
+      requiredAtPurchase: false,
+      earliestDate: '2026-12-02',
+      latestDate: '2026-12-05',
+      weekdaysOnly: true,
+      windows: [{ from: '11:00', to: '19:00' }],
+    };
+    const withOptions = (
+      options: unknown[],
+      partial: Partial<OrderDetailFacts> = {},
+    ): OrderDetailFacts => ({
+      ...base,
+      selectedShippingOptionId: 'opt_1',
+      quote: { ...base.quote!, options },
+      ...partial,
+    });
+    const option = (pickup: unknown, extra: Record<string, unknown> = {}) => ({
+      optionId: 'opt_1',
+      provider: 'ENVIOS_PERROS',
+      carrier: 'DHL',
+      service: 'Económica',
+      etaDays: 2,
+      costCents: 15000,
+      creditCents: 0,
+      insuranceCostCents: null,
+      pickup,
+      ...extra,
+    });
+    const pickupOf = (facts: OrderDetailFacts) =>
+      toOrderDetailView(facts, state, null).shipping?.pickup;
+
+    it('Envíos Perros option with pickup → the stored §10.6 object', () => {
+      expect(pickupOf(withOptions([option(EP_PICKUP)]))).toEqual(EP_PICKUP);
+    });
+
+    it('Estafeta → available false; «con Recolección» → requiredAtPurchase', () => {
+      const none = {
+        available: false,
+        requiredAtPurchase: false,
+        earliestDate: null,
+        latestDate: null,
+        weekdaysOnly: null,
+        windows: null,
+      };
+      expect(
+        pickupOf(withOptions([option(none, { carrier: 'Estafeta' })])),
+      ).toEqual(none);
+      expect(
+        pickupOf(
+          withOptions([option({ ...EP_PICKUP, requiredAtPurchase: true })]),
+        ),
+      ).toMatchObject({ available: true, requiredAtPurchase: true });
+    });
+
+    it('Skydropx → availability with null dates / windows', () => {
+      const sky = {
+        available: true,
+        requiredAtPurchase: false,
+        earliestDate: null,
+        latestDate: null,
+        weekdaysOnly: null,
+        windows: null,
+      };
+      expect(
+        pickupOf(withOptions([option(sky, { provider: 'SKYDROPX' })])),
+      ).toEqual(sky);
+    });
+
+    it('no selection / own route / store pickup → null', () => {
+      expect(
+        pickupOf(
+          withOptions([option(EP_PICKUP)], { selectedShippingOptionId: null }),
+        ),
+      ).toBeNull();
+      expect(
+        pickupOf(
+          withOptions([option(EP_PICKUP)], {
+            deliveryMethod: 'OWN_ROUTE',
+            selectedShippingOptionId: null,
+            quote: {
+              ...base.quote!,
+              options: [option(EP_PICKUP)],
+              ownRoute: { costCents: 5000, creditCents: 0 },
+            },
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        toOrderDetailView(
+          { ...base, deliveryMethod: 'STORE_PICKUP', quote: null },
+          state,
+          null,
+        ).shipping,
+      ).toBeNull();
+    });
+
+    it('order.shipments[] carry pickup.rules from the selected option and the label date', () => {
+      const facts = withOptions([option(EP_PICKUP)], {
+        shipments: [
+          {
+            record: {
+              id: 'shp-1',
+              saleId: 'sale-1',
+              provider: 'ENVIOS_PERROS',
+              providerShipmentId: 'TN1',
+              carrier: 'DHL',
+              service: 'Económica',
+              trackingNumber: 'TN1',
+              trackingUrl: null,
+              status: 'PURCHASED',
+              quotedCostCents: 15000,
+              costCents: 15000,
+              insuranceCostCents: null,
+              declaredValueCents: null,
+              policyNumber: null,
+              labelFormat: 'thermal_4x6',
+              labelStorageKey: 'k',
+              policyStorageKey: null,
+              insurance: null,
+              pickupStatus: null,
+              pickupDate: null,
+              refundStatus: 'NONE',
+              refundedCents: null,
+              failureCode: null,
+              failureMessage: null,
+              purchasedAt: new Date('2026-12-04T23:00:00.000Z'),
+              reconcileResolution: null,
+              reconcileReason: null,
+              reconciledByUserId: null,
+              reconciledAt: null,
+              createdAt: new Date('2026-12-04T23:00:00.000Z'),
+              updatedAt: new Date('2026-12-04T23:00:00.000Z'),
+            },
+            events: [],
+          },
+        ],
+      });
+      expect(
+        toOrderDetailView(
+          facts,
+          { ...state, now: new Date('2026-12-05T18:00:00.000Z') },
+          null,
+        ).shipments[0].pickup,
+      ).toMatchObject({
+        status: null,
+        rules: {
+          available: true,
+          earliestDate: '2026-12-05',
+          latestDate: '2026-12-08',
+          weekdaysOnly: true,
+        },
+      });
     });
   });
 
