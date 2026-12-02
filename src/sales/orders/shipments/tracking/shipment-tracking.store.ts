@@ -129,6 +129,24 @@ export interface ShipmentTrackingStore {
     purchasingBefore: Date,
     now: Date,
   ): Promise<boolean>;
+  /**
+   * FE refund follow-up — cross-tenant: FAILED shipments of `providers`
+   * with a provider shipment id and `providerRef.providerPaymentStatus =
+   * 'paid'` (charged, refund pending), created after `createdAfter`, not
+   * looked at since `staleBefore` (`lastTrackedAt`), oldest look first.
+   */
+  findRefundChecks(
+    providers: readonly ShippingProviderCode[],
+    staleBefore: Date,
+    createdAfter: Date,
+    limit: number,
+  ): Promise<DueShipment[]>;
+  /** FE — cross-tenant compare-and-set of `lastTrackedAt`; false when lost. */
+  claimRefundCheck(
+    candidate: DueShipment,
+    staleBefore: Date,
+    now: Date,
+  ): Promise<boolean>;
   /** Cross-tenant: shipments of the provider with that id / tracking number. */
   findWebhookShipments(
     provider: ShippingProviderCode,
@@ -525,6 +543,43 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
       WHERE "id" = ${candidate.id} AND "tenantId" = ${candidate.tenantId}
         AND ("status" = 'PURCHASE_UNKNOWN'
           OR ("status" = 'PURCHASING' AND "createdAt" <= ${purchasingBefore}))
+        AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})`;
+    return claimed === 1;
+  }
+
+  findRefundChecks(
+    providers: readonly ShippingProviderCode[],
+    staleBefore: Date,
+    createdAfter: Date,
+    limit: number,
+  ): Promise<DueShipment[]> {
+    if (providers.length === 0) return Promise.resolve([]);
+    const providerList = Prisma.join(
+      providers.map((p) => Prisma.sql`${p}::"ShippingProviderCode"`),
+    );
+    return this.prisma.$queryRaw<DueShipment[]>`
+      SELECT "id", "tenantId", "provider"::text AS "provider"
+      FROM "shipments"
+      WHERE "status" = 'FAILED'
+        AND "providerRef"->>'providerPaymentStatus' = 'paid'
+        AND "providerShipmentId" IS NOT NULL
+        AND "provider" IN (${providerList})
+        AND "createdAt" >= ${createdAfter}
+        AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})
+      ORDER BY "lastTrackedAt" ASC NULLS FIRST, "id"
+      LIMIT ${limit}`;
+  }
+
+  async claimRefundCheck(
+    candidate: DueShipment,
+    staleBefore: Date,
+    now: Date,
+  ): Promise<boolean> {
+    const claimed = await this.prisma.$executeRaw`
+      UPDATE "shipments" SET "lastTrackedAt" = ${now}
+      WHERE "id" = ${candidate.id} AND "tenantId" = ${candidate.tenantId}
+        AND "status" = 'FAILED'
+        AND "providerRef"->>'providerPaymentStatus' = 'paid'
         AND ("lastTrackedAt" IS NULL OR "lastTrackedAt" <= ${staleBefore})`;
     return claimed === 1;
   }

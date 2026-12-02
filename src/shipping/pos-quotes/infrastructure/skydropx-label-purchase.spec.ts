@@ -18,6 +18,7 @@ import {
   ProviderPurchaseRejectedError,
   ProviderLabelPendingError,
   ProviderPurchaseUnknownError,
+  toProviderPaymentStatus,
   type PurchaseRequest,
 } from '../domain/shipping-label-provider.port';
 import {
@@ -582,6 +583,7 @@ describe('SkydropxLabelProvider documents + reconcile', () => {
     });
     await expect(failed.provider.findPurchase(lookup)).resolves.toEqual({
       kind: 'not_purchased',
+      providerPaymentStatus: 'paid',
     });
     const pending = setup({
       get: () =>
@@ -639,8 +641,44 @@ describe('SkydropxLabelProvider documents + reconcile', () => {
     await expect(failed.provider.findPurchase(lookup)).resolves.toEqual({
       kind: 'not_purchased',
       message: 'La dirección de destino no es válida',
+      providerPaymentStatus: 'paid',
     });
   });
+
+  it.each<[string, unknown, 'paid' | 'refunded' | null]>([
+    ['refunded (live L49)', 'refunded', 'refunded'],
+    ['paid', 'paid', 'paid'],
+    ['upper case PAID', 'PAID', 'paid'],
+    ['failed', 'failed', null],
+    ['absent', undefined, null],
+  ])(
+    'findPurchase: a failed shipment carries payment_status %s → providerPaymentStatus',
+    async (_name, payment, expected) => {
+      const failed = setup({
+        get: () =>
+          json(
+            200,
+            shipmentBody(
+              {
+                workflow_status: 'error',
+                payment_status: payment,
+                master_tracking_number: null,
+                error_detail: {
+                  error_code: 'CARRIER_SERVICES_NOT_FOUND',
+                  error_message: 'No hay servicios disponibles',
+                },
+              },
+              { tracking_number: null, label_url: null },
+            ),
+          ),
+      });
+      await expect(failed.provider.findPurchase(lookup)).resolves.toEqual({
+        kind: 'not_purchased',
+        message: 'No hay servicios disponibles',
+        providerPaymentStatus: expected,
+      });
+    },
+  );
 
   it('findPurchase: GET failing → unknown (never a failure)', async () => {
     const { provider } = setup({ get: () => json(500, {}) });
@@ -665,6 +703,24 @@ describe('SkydropxLabelProvider documents + reconcile', () => {
  * `pending`, `success`, `completed`; `paid`), `error_detail` as «Detalles del
  * error cuando el envío falla» and `label_url` / `tracking_number` nullable.
  */
+describe('toProviderPaymentStatus (FE failure.providerPaymentStatus)', () => {
+  it.each<[unknown, 'paid' | 'refunded' | null]>([
+    ['refunded', 'refunded'],
+    [' Refunded ', 'refunded'],
+    ['paid', 'paid'],
+    ['PAID', 'paid'],
+    ['pending', null],
+    ['failed', null],
+    ['cancelled', null],
+    ['', null],
+    [null, null],
+    [undefined, null],
+    [42, null],
+  ])('%p → %p', (raw, expected) => {
+    expect(toProviderPaymentStatus(raw)).toBe(expected);
+  });
+});
+
 describe('readSkydropxShipment — classification (S5, L45)', () => {
   const LABEL = {
     tracking_number: '7712345678',

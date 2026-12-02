@@ -214,7 +214,18 @@ export interface ShipmentView {
     requestedAt: string | null;
     cancelledAt: string | null;
   } | null;
-  failure: { code: string; message: string | null } | null;
+  /**
+   * On FAILED. `providerPaymentStatus` (FE, 2026-12-02; key always present):
+   * `paid` = the provider charged and has not refunded yet (Skydropx async
+   * failure; POS «Reembolso pendiente en {proveedor}», re-checked until
+   * refunded); `refunded` = the charge went back; null = nothing charged
+   * (synchronous rejection) or unknown (manual reconcile, other values).
+   */
+  failure: {
+    code: string;
+    message: string | null;
+    providerPaymentStatus: 'paid' | 'refunded' | null;
+  } | null;
   /**
    * S5 async labels (Log L45) — why an uncertain purchase is still open:
    * `LABEL_PENDING` = the provider confirmed the purchase (charged) and is
@@ -293,6 +304,21 @@ function refundDaysRemaining(
   if (!now || !since) return Math.max(0, reported);
   const elapsed = Math.floor((now.getTime() - since.getTime()) / DAY_MS);
   return Math.max(0, reported - Math.max(0, elapsed));
+}
+
+/**
+ * FE — `ShipmentView.failure.providerPaymentStatus` from the stored
+ * `providerRef.providerPaymentStatus` (only `paid` / `refunded` survive).
+ */
+export function shipmentProviderPaymentStatus(
+  record: Pick<ShipmentRecord, 'providerRef'>,
+): 'paid' | 'refunded' | null {
+  const ref = record.providerRef;
+  const value =
+    typeof ref === 'object' && ref !== null && !Array.isArray(ref)
+      ? (ref as Record<string, unknown>).providerPaymentStatus
+      : null;
+  return value === 'paid' || value === 'refunded' ? value : null;
 }
 
 /** S5 (L45) — `ShipmentView.pendingReason`. */
@@ -374,7 +400,11 @@ export function toShipmentView(
         }
       : null,
     failure: record.failureCode
-      ? { code: record.failureCode, message: record.failureMessage }
+      ? {
+          code: record.failureCode,
+          message: record.failureMessage,
+          providerPaymentStatus: shipmentProviderPaymentStatus(record),
+        }
       : null,
     pendingReason: shipmentPendingReason(record),
     reconciliation: record.reconcileResolution

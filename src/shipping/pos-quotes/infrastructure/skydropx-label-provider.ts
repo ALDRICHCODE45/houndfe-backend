@@ -46,6 +46,8 @@ import {
   type PickupLabelRequest,
   type RequestedPickup,
   type ShippingLabelManager,
+  type ProviderPaymentStatus,
+  toProviderPaymentStatus,
 } from '../domain/shipping-label-provider.port';
 import {
   assertReadAllowed,
@@ -362,6 +364,11 @@ interface ShipmentState {
   id: string;
   /** `workflow_status` lower-cased; null when absent. */
   workflow: string | null;
+  /**
+   * FE (2026-12-02) — `payment_status` mapped by `toProviderPaymentStatus`
+   * (`paid` | `refunded`, anything else null).
+   */
+  paymentStatus: ProviderPaymentStatus | null;
   /** See the classification table above. */
   kind: SkydropxShipmentKind;
   failed: boolean;
@@ -416,6 +423,7 @@ export function readSkydropxShipment(body: unknown): ShipmentState | null {
   return {
     id,
     workflow,
+    paymentStatus: toProviderPaymentStatus(payment),
     kind,
     failed: kind === 'failed',
     errorMessage,
@@ -944,9 +952,17 @@ export class SkydropxLabelProvider
           ? { kind: 'purchased', label: state.label }
           : { kind: 'unknown' };
       case 'failed':
+        // FE — the payment state rides along (paid = refund pending).
         return state.errorMessage
-          ? { kind: 'not_purchased', message: state.errorMessage }
-          : { kind: 'not_purchased' };
+          ? {
+              kind: 'not_purchased',
+              message: state.errorMessage,
+              providerPaymentStatus: state.paymentStatus,
+            }
+          : {
+              kind: 'not_purchased',
+              providerPaymentStatus: state.paymentStatus,
+            };
       case 'label_pending':
         return {
           kind: 'label_pending',

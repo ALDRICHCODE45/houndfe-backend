@@ -34,6 +34,14 @@
  * next tick (~3 min). Only when the Skydropx READ guard allows it; Envíos
  * Perros has no lookup endpoint (manual reconcile only). The tick runs every
  * 3 min; the per-shipment tracking cadence stays 2 h (`findDue`).
+ *
+ * FE refund follow-up (2026-12-02) — right after it, the same step re-checks
+ * FAILED Skydropx shipments whose provider still reported `payment_status:
+ * paid` (`providerRef.providerPaymentStatus`), created in the last 7 days,
+ * not looked at for 10 min (same `lastTrackedAt` claim), through
+ * `PosShipmentService.checkProviderRefund` (never buys, never changes the
+ * status nor the idempotency slot) until Skydropx reports `refunded`. Same
+ * READ guard; Envíos Perros never.
  */
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
@@ -63,6 +71,8 @@ export const TRACKING_POLL_TICK_MS = 3 * 60 * 1000;
 export const LABEL_RESOLVE_EVERY_MS = 2 * 60 * 1000;
 /** S5 (L45) — older uncertain purchases are left to a person (reconcile). */
 export const LABEL_RESOLVE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** FE — minimum gap between two refund checks of one FAILED «paid» shipment. */
+export const REFUND_CHECK_EVERY_MS = 10 * 60 * 1000;
 /** Providers with a shipment lookup (Envíos Perros has none). */
 const LABEL_RESOLVABLE: readonly ShippingProviderCode[] = ['SKYDROPX'];
 
@@ -97,6 +107,19 @@ export interface LabelResolveResult {
   errors: number;
 }
 
+/** FE — counters of the refund follow-up of one tick. */
+export interface RefundCheckResult {
+  candidates: number;
+  claimed: number;
+  lost: number;
+  refunded: number;
+  paid: number;
+  unknown: number;
+  skipped: number;
+  /** Checks (or the candidate query) that threw. */
+  errors: number;
+}
+
 export interface TrackingPollResult {
   disabled: boolean;
   candidates: number;
@@ -107,6 +130,7 @@ export interface TrackingPollResult {
   skipped: number;
   failed: number;
   labels: LabelResolveResult;
+  refunds: RefundCheckResult;
 }
 
 const emptyLabels = (): LabelResolveResult => ({
@@ -121,6 +145,17 @@ const emptyLabels = (): LabelResolveResult => ({
   errors: 0,
 });
 
+const emptyRefunds = (): RefundCheckResult => ({
+  candidates: 0,
+  claimed: 0,
+  lost: 0,
+  refunded: 0,
+  paid: 0,
+  unknown: 0,
+  skipped: 0,
+  errors: 0,
+});
+
 const empty = (disabled: boolean): TrackingPollResult => ({
   disabled,
   candidates: 0,
@@ -130,6 +165,7 @@ const empty = (disabled: boolean): TrackingPollResult => ({
   skipped: 0,
   failed: 0,
   labels: emptyLabels(),
+  refunds: emptyRefunds(),
 });
 
 @Injectable()
@@ -166,6 +202,12 @@ export class ShipmentTrackingScheduler {
           `pending labels: ${labels.purchased} purchased, ${labels.failed} failed, ${labels.pending} pending, ${labels.unknown} unknown, ${labels.skipped} skipped, ${labels.errors} errors, ${labels.lost} lost`,
         );
       }
+      const refunds = result.refunds;
+      if (refunds.claimed + refunds.errors > 0) {
+        this.logger.log(
+          `refund checks: ${refunds.refunded} refunded, ${refunds.paid} still paid, ${refunds.unknown} unknown, ${refunds.skipped} skipped, ${refunds.errors} errors, ${refunds.lost} lost`,
+        );
+      }
     } catch (error) {
       this.logger.error(
         `tracking poll failed: ${error instanceof Error ? error.name : 'error'}`,
@@ -181,6 +223,7 @@ export class ShipmentTrackingScheduler {
     if (providers.length === 0) return empty(true);
     const result = empty(false);
     result.labels = await this.resolvePendingLabels(providers, now);
+    result.refunds = await this.checkRefunds(providers, now);
     const staleBefore = new Date(now.getTime() - TRACKING_POLL_EVERY_MS);
     for (let batch = 0; batch < this.options.maxBatches; batch++) {
       const candidates = await this.store.findDue(
@@ -266,6 +309,60 @@ export class ShipmentTrackingScheduler {
           result.errors += 1;
           this.logger.warn(
             `pending label failed for shipment ${candidate.id} tenant ${candidate.tenantId}: ${error instanceof Error ? error.name : 'error'}`,
+          );
+        }
+        await this.options.sleep(this.options.spacingMs[candidate.provider]);
+      }
+      if (candidates.length < this.options.batchSize) break;
+    }
+    return result;
+  }
+
+  /** FE — refund follow-up of FAILED «paid» Skydropx shipments; never throws. */
+  private async checkRefunds(
+    readable: readonly ShippingProviderCode[],
+    now: Date,
+  ): Promise<RefundCheckResult> {
+    const result = emptyRefunds();
+    const providers = LABEL_RESOLVABLE.filter((p) => readable.includes(p));
+    if (providers.length === 0) return result;
+    const staleBefore = new Date(now.getTime() - REFUND_CHECK_EVERY_MS);
+    const createdAfter = new Date(now.getTime() - LABEL_RESOLVE_MAX_AGE_MS);
+    for (let batch = 0; batch < this.options.maxBatches; batch++) {
+      let candidates: DueShipment[];
+      try {
+        candidates = await this.store.findRefundChecks(
+          providers,
+          staleBefore,
+          createdAfter,
+          this.options.batchSize,
+        );
+      } catch (error) {
+        result.errors += 1;
+        this.logger.warn(
+          `refund checks query failed: ${error instanceof Error ? error.name : 'error'}`,
+        );
+        return result;
+      }
+      result.candidates += candidates.length;
+      for (const candidate of candidates) {
+        try {
+          if (
+            !(await this.store.claimRefundCheck(candidate, staleBefore, now))
+          ) {
+            result.lost += 1;
+            continue;
+          }
+          result.claimed += 1;
+          const outcome = await this.runner.runWithTenant(
+            candidate.tenantId,
+            () => this.labels.checkProviderRefund(candidate.id),
+          );
+          result[outcome] += 1;
+        } catch (error) {
+          result.errors += 1;
+          this.logger.warn(
+            `refund check failed for shipment ${candidate.id} tenant ${candidate.tenantId}: ${error instanceof Error ? error.name : 'error'}`,
           );
         }
         await this.options.sleep(this.options.spacingMs[candidate.provider]);

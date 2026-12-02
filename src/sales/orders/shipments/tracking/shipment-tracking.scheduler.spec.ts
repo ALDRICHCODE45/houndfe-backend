@@ -3,13 +3,17 @@ import type { ShippingTrackingProvider } from '../../../../shipping/pos-quotes/d
 import {
   LABEL_RESOLVE_EVERY_MS,
   LABEL_RESOLVE_MAX_AGE_MS,
+  REFUND_CHECK_EVERY_MS,
   ShipmentTrackingScheduler,
   TRACKING_POLL_EVERY_MS,
   TRACKING_POLL_TICK_MS,
   type TrackingPollOptions,
 } from './shipment-tracking.scheduler';
 import { PURCHASING_LEASE_MS } from '../shipment-view';
-import type { PendingLabelOutcome } from '../pos-shipment.service';
+import type {
+  PendingLabelOutcome,
+  RefundCheckOutcome,
+} from '../pos-shipment.service';
 import type {
   DueShipment,
   ShipmentTrackingStore,
@@ -39,7 +43,17 @@ function setup(options: {
   pendingLabels?: DueShipment[][];
   claimLabel?: (c: DueShipment) => boolean;
   resolve?: (id: string) => Promise<PendingLabelOutcome>;
+  refundChecks?: DueShipment[][];
+  claimRefund?: (c: DueShipment) => boolean;
+  checkRefund?: (id: string) => Promise<RefundCheckOutcome>;
 }) {
+  const refundBatches = [...(options.refundChecks ?? [])];
+  const findRefundChecks = jest.fn<Promise<DueShipment[]>, unknown[]>(() =>
+    Promise.resolve(refundBatches.shift() ?? []),
+  );
+  const claimRefundCheck = jest.fn((c: DueShipment) =>
+    Promise.resolve(options.claimRefund ? options.claimRefund(c) : true),
+  );
   const batches = [...(options.due ?? [])];
   const labelBatches = [...(options.pendingLabels ?? [])];
   const findPendingLabels = jest.fn<Promise<DueShipment[]>, unknown[]>(() =>
@@ -54,10 +68,20 @@ function setup(options: {
   const claimDue = jest.fn((c: DueShipment) =>
     Promise.resolve(options.claim ? options.claim(c) : true),
   );
-  const mocks = { findDue, claimDue, findPendingLabels, claimPendingLabel };
+  const mocks = {
+    findDue,
+    claimDue,
+    findPendingLabels,
+    claimPendingLabel,
+    findRefundChecks,
+    claimRefundCheck,
+  };
   const labels = {
     resolvePendingLabel: jest.fn(
       options.resolve ?? (() => Promise.resolve('pending' as const)),
+    ),
+    checkProviderRefund: jest.fn(
+      options.checkRefund ?? (() => Promise.resolve('paid' as const)),
     ),
   };
   const store = mocks as unknown as ShipmentTrackingStore;
@@ -335,6 +359,103 @@ describe('ShipmentTrackingScheduler.tick — Skydropx pending labels (S5, L45)',
     store.findPendingLabels.mockRejectedValueOnce(new Error('db down'));
     const result = await scheduler.tick(NOW);
     expect(result.labels.errors).toBe(1);
+    expect(result.tracked).toBe(1);
+  });
+});
+
+describe('ShipmentTrackingScheduler.tick — Skydropx refund follow-up (FE providerPaymentStatus)', () => {
+  it('re-checks FAILED Skydropx «paid» shipments of the last 7 days not asked for ~10 min, claimed, in ITS tenant', async () => {
+    const outcomes: Record<string, RefundCheckOutcome> = {
+      a: 'refunded',
+      b: 'paid',
+      c: 'unknown',
+    };
+    const { scheduler, store, labels, tenants } = setup({
+      trackers: [tracker('SKYDROPX'), tracker('ENVIOS_PERROS')],
+      refundChecks: [
+        [due('a', 'SKYDROPX'), due('b', 'SKYDROPX')],
+        [due('c', 'SKYDROPX')],
+      ],
+      checkRefund: (id) => Promise.resolve(outcomes[id]),
+    });
+    const result = await scheduler.tick(NOW);
+    expect(REFUND_CHECK_EVERY_MS).toBe(10 * 60 * 1000);
+    expect(store.findRefundChecks).toHaveBeenCalledWith(
+      ['SKYDROPX'],
+      new Date(NOW.getTime() - REFUND_CHECK_EVERY_MS),
+      new Date(NOW.getTime() - LABEL_RESOLVE_MAX_AGE_MS),
+      2,
+    );
+    expect(store.claimRefundCheck).toHaveBeenCalledWith(
+      due('a', 'SKYDROPX'),
+      new Date(NOW.getTime() - REFUND_CHECK_EVERY_MS),
+      NOW,
+    );
+    expect(labels.checkProviderRefund.mock.calls.map(([id]) => id)).toEqual([
+      'a',
+      'b',
+      'c',
+    ]);
+    expect(tenants.slice(0, 3)).toEqual(['t-a', 't-b', 't-c']);
+    expect(result.refunds).toEqual({
+      candidates: 3,
+      claimed: 3,
+      lost: 0,
+      refunded: 1,
+      paid: 1,
+      unknown: 1,
+      skipped: 0,
+      errors: 0,
+    });
+    expect(labels.resolvePendingLabel).not.toHaveBeenCalled();
+    expect(store.findDue).toHaveBeenCalled();
+  });
+
+  it('Skydropx blocked by the production read guard → no refund read at all', async () => {
+    const { scheduler, store, labels } = setup({
+      trackers: [tracker('SKYDROPX', true), tracker('ENVIOS_PERROS')],
+      refundChecks: [[due('a', 'SKYDROPX')]],
+    });
+    const result = await scheduler.tick(NOW);
+    expect(store.findRefundChecks).not.toHaveBeenCalled();
+    expect(labels.checkProviderRefund).not.toHaveBeenCalled();
+    expect(result.refunds.candidates).toBe(0);
+  });
+
+  it('claim race and failures never stop the batch nor the tracking step', async () => {
+    const { scheduler, store, labels } = setup({
+      trackers: [tracker('SKYDROPX')],
+      refundChecks: [
+        [due('a', 'SKYDROPX'), due('b', 'SKYDROPX'), due('c', 'SKYDROPX')],
+        [],
+      ],
+      batchSize: 3,
+      claimRefund: (c) => c.id !== 'a',
+      checkRefund: (id) =>
+        id === 'b' ? Promise.reject(new Error('db')) : Promise.resolve('paid'),
+    });
+    const result = await scheduler.tick(NOW);
+    expect(labels.checkProviderRefund.mock.calls.map(([id]) => id)).toEqual([
+      'b',
+      'c',
+    ]);
+    expect(result.refunds).toMatchObject({
+      lost: 1,
+      claimed: 2,
+      errors: 1,
+      paid: 1,
+    });
+    expect(store.findDue).toHaveBeenCalled();
+  });
+
+  it('a failing refund query never stops the tracking step', async () => {
+    const { scheduler, store } = setup({
+      trackers: [tracker('SKYDROPX')],
+      due: [[due('t', 'SKYDROPX')]],
+    });
+    store.findRefundChecks.mockRejectedValueOnce(new Error('db down'));
+    const result = await scheduler.tick(NOW);
+    expect(result.refunds.errors).toBe(1);
     expect(result.tracked).toBe(1);
   });
 });

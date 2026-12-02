@@ -168,7 +168,11 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
       insurancePolicyUrl: null,
       insurance: null,
       lastEvent: null,
-      failure: { code: 'RECONCILED_NOT_PURCHASED', message: null },
+      failure: {
+        code: 'RECONCILED_NOT_PURCHASED',
+        message: null,
+        providerPaymentStatus: null,
+      },
       reconciliation: {
         resolution: 'not_purchased',
         reason: 'Verificado en el panel',
@@ -177,6 +181,36 @@ describe('toShipmentView (§4.4 + §10.4)', () => {
       },
     });
   });
+
+  it.each<[unknown, 'paid' | 'refunded' | null]>([
+    [{ rateId: 'r', providerPaymentStatus: 'paid' }, 'paid'],
+    [{ rateId: 'r', providerPaymentStatus: 'refunded' }, 'refunded'],
+    [{ rateId: 'r', providerPaymentStatus: null }, null],
+    [{ rateId: 'r', providerPaymentStatus: 'pending' }, null],
+    [{ rateId: 'r' }, null],
+    [null, null],
+    [undefined, null],
+  ])(
+    'FE: FAILED providerRef %p → failure.providerPaymentStatus %p (key always present)',
+    (providerRef, expected) => {
+      const view = toShipmentView(
+        shipmentRecord({
+          status: 'FAILED',
+          trackingNumber: null,
+          labelStorageKey: null,
+          failureCode: 'RECONCILED_NOT_PURCHASED',
+          failureMessage: 'No hay servicios disponibles',
+          providerRef,
+        }),
+        [],
+      );
+      expect(view.failure).toStrictEqual({
+        code: 'RECONCILED_NOT_PURCHASED',
+        message: 'No hay servicios disponibles',
+        providerPaymentStatus: expected,
+      });
+    },
+  );
 
   it('T6: pickup (window + folio), cancellation and refund blocks', () => {
     const view = toShipmentView(

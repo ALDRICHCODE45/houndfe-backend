@@ -1099,6 +1099,12 @@ describe('PosShipmentService.purchase — never buy twice (§4.3)', () => {
       failureMessage: 'Saldo insuficiente (20 MXN)',
     });
     expect(store.slots.get('k1')?.status).toBe('FAILED');
+    // FE — a synchronous definite rejection charged nothing.
+    expect((await service.get('shp-1')).failure).toEqual({
+      code: 'PROVIDER_INSUFFICIENT_BALANCE',
+      message: 'Saldo insuficiente (20 MXN)',
+      providerPaymentStatus: null,
+    });
     const again = await service.purchase('sale-1', 'u1', BODY, 'k1');
     expect(again.status).toBe(201);
     expect(provider.purchase).toHaveBeenCalledTimes(2);
@@ -1921,5 +1927,203 @@ describe('PosShipmentService.resolvePendingLabel — automatic resolver (S5, L45
       'purchased',
     );
     expect(store.slots.get('k-sky')?.status).toBe('SUCCEEDED');
+  });
+});
+
+describe('PosShipmentService — failure.providerPaymentStatus (FE, Skydropx async failures)', () => {
+  it.each<['paid' | 'refunded' | null | undefined, 'paid' | 'refunded' | null]>(
+    [
+      ['refunded', 'refunded'],
+      ['paid', 'paid'],
+      [null, null],
+      [undefined, null],
+    ],
+  )(
+    'resolver FAILED with provider payment %p → providerRef + view %p',
+    async (payment, expected) => {
+      const provider = skydropx({
+        kind: 'not_purchased',
+        message: 'No hay servicios disponibles',
+        ...(payment === undefined ? {} : { providerPaymentStatus: payment }),
+      });
+      const store = new MemoryStore();
+      seedSkydropxUnknown(store);
+      const { service } = setup(provider, store);
+      await expect(service.resolvePendingLabel('shp-sky')).resolves.toBe(
+        'failed',
+      );
+      expect(store.shipments[0].providerRef).toEqual({
+        rateId: 'rate-1',
+        labelPending: true,
+        providerWorkflowStatus: 'in_progress',
+        providerPaymentStatus: expected,
+      });
+      expect((await service.get('shp-sky')).failure).toEqual({
+        code: 'RECONCILED_NOT_PURCHASED',
+        message: 'No hay servicios disponibles',
+        providerPaymentStatus: expected,
+      });
+    },
+  );
+
+  it('empty-body reconcile FAILED stores the provider payment status too', async () => {
+    const provider = skydropx({
+      kind: 'not_purchased',
+      message: null,
+      providerPaymentStatus: 'paid',
+    });
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store);
+    const { service } = setup(provider, store);
+    const view = await service.reconcile('shp-sky', 'u-mgr', {});
+    expect(view.failure).toEqual({
+      code: 'RECONCILED_NOT_PURCHASED',
+      message: null,
+      providerPaymentStatus: 'paid',
+    });
+    expect(store.shipments[0].providerRef).toMatchObject({
+      providerPaymentStatus: 'paid',
+    });
+  });
+
+  it('manual not_purchased reconcile → providerPaymentStatus null (unknown)', async () => {
+    const store = new MemoryStore();
+    seedSkydropxUnknown(store);
+    const { service } = setup(skydropx({ kind: 'unknown' }), store);
+    const view = await service.reconcile('shp-sky', 'u-mgr', {
+      resolution: 'not_purchased',
+      reason: 'No aparece en el panel',
+    });
+    expect(view.failure).toEqual({
+      code: 'RECONCILED_NOT_PURCHASED',
+      message: null,
+      providerPaymentStatus: null,
+    });
+  });
+});
+
+describe('PosShipmentService.checkProviderRefund — refund follow-up (FE)', () => {
+  function seedPaidFailure(
+    store: MemoryStore,
+    partial: Partial<ShipmentRecord> = {},
+  ) {
+    const record = seedSkydropxUnknown(store, {
+      status: 'FAILED',
+      failureCode: 'RECONCILED_NOT_PURCHASED',
+      failureMessage: 'No hay servicios disponibles',
+      reconcileResolution: 'provider_absent',
+      reconciledAt: NOW,
+      providerRef: {
+        rateId: 'rate-1',
+        labelPending: true,
+        providerWorkflowStatus: 'in_progress',
+        providerPaymentStatus: 'paid',
+      },
+      ...partial,
+    });
+    store.slots.get('k-sky')!.status = 'FAILED';
+    return record;
+  }
+
+  it('Skydropx now reports refunded → providerRef flipped + SYSTEM event; status and slot untouched', async () => {
+    const provider = skydropx({
+      kind: 'not_purchased',
+      message: 'No hay servicios disponibles',
+      providerPaymentStatus: 'refunded',
+    });
+    const store = new MemoryStore();
+    seedPaidFailure(store);
+    const { service } = setup(provider, store);
+    await expect(service.checkProviderRefund('shp-sky')).resolves.toBe(
+      'refunded',
+    );
+    expect(store.shipments[0]).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'RECONCILED_NOT_PURCHASED',
+      reconcileResolution: 'provider_absent',
+      providerRef: {
+        rateId: 'rate-1',
+        providerPaymentStatus: 'refunded',
+      },
+    });
+    expect(store.shipments[0].events).toEqual([
+      expect.objectContaining({
+        status: 'FAILED',
+        description: 'Skydropx reembolsó el cobro',
+        source: 'SYSTEM',
+      }),
+    ]);
+    expect(store.slots.get('k-sky')?.status).toBe('FAILED');
+    expect((await service.get('shp-sky')).failure?.providerPaymentStatus).toBe(
+      'refunded',
+    );
+    // Stops: refunded is no longer a candidate.
+    provider.findPurchase.mockClear();
+    await expect(service.checkProviderRefund('shp-sky')).resolves.toBe(
+      'skipped',
+    );
+    expect(provider.findPurchase).not.toHaveBeenCalled();
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+
+  it('still paid → nothing written (asked again later)', async () => {
+    const provider = skydropx({
+      kind: 'not_purchased',
+      message: 'x',
+      providerPaymentStatus: 'paid',
+    });
+    const store = new MemoryStore();
+    seedPaidFailure(store);
+    const { service } = setup(provider, store);
+    await expect(service.checkProviderRefund('shp-sky')).resolves.toBe('paid');
+    expect(store.shipments[0].providerRef).toMatchObject({
+      providerPaymentStatus: 'paid',
+    });
+    expect(store.shipments[0].events).toEqual([]);
+  });
+
+  it('provider cannot tell / other answers / lookup error → unknown, nothing written', async () => {
+    for (const found of [
+      { kind: 'unknown' } as const,
+      { kind: 'not_purchased', providerPaymentStatus: null } as const,
+      new Error('503'),
+    ]) {
+      const store = new MemoryStore();
+      seedPaidFailure(store);
+      const { service } = setup(skydropx(found), store);
+      await expect(service.checkProviderRefund('shp-sky')).resolves.toBe(
+        'unknown',
+      );
+      expect(store.shipments[0].providerRef).toMatchObject({
+        providerPaymentStatus: 'paid',
+      });
+      expect(store.shipments[0].events).toEqual([]);
+    }
+  });
+
+  it.each<[string, Partial<ShipmentRecord>]>([
+    ['not FAILED', { status: 'PURCHASE_UNKNOWN' }],
+    ['Envíos Perros', { provider: 'ENVIOS_PERROS' }],
+    ['no provider shipment id', { providerShipmentId: null }],
+    [
+      'not charged (null)',
+      { providerRef: { rateId: 'rate-1', providerPaymentStatus: null } },
+    ],
+    [
+      'already refunded',
+      { providerRef: { rateId: 'rate-1', providerPaymentStatus: 'refunded' } },
+    ],
+  ])('%s → skipped without any provider call', async (_name, partial) => {
+    const provider = skydropx({
+      kind: 'not_purchased',
+      providerPaymentStatus: 'refunded',
+    });
+    const store = new MemoryStore();
+    seedPaidFailure(store, partial);
+    const { service } = setup(provider, store);
+    await expect(service.checkProviderRefund('shp-sky')).resolves.toBe(
+      'skipped',
+    );
+    expect(provider.findPurchase).not.toHaveBeenCalled();
   });
 });

@@ -63,6 +63,7 @@ import {
   type CartaPorte,
   type CartaPorteField,
   type LabelFormat,
+  type ProviderPaymentStatus,
   type ProviderRate,
   type PurchasedLabel,
   type PurchaseDraft,
@@ -80,6 +81,7 @@ import { shippingHttpError } from '../../../shipping/shipping-http-error';
 import {
   EMBEDDED_EVENTS_CAP,
   isActiveShipmentStatus,
+  shipmentProviderPaymentStatus,
   isReconcilable,
   LABEL_STATUSES,
   toShipmentView,
@@ -194,22 +196,39 @@ const AUTO_RESOLVABLE: ReadonlySet<ShippingProviderCode> = new Set([
   'SKYDROPX',
 ]);
 
+type ProviderRefJson = Record<string, string | number | boolean | null>;
+
+/** The stored provider ref as an object (`{}` when absent / not an object). */
+function refObject(providerRef: unknown): ProviderRefJson {
+  return typeof providerRef === 'object' &&
+    providerRef !== null &&
+    !Array.isArray(providerRef)
+    ? (providerRef as ProviderRefJson)
+    : {};
+}
+
 /** S5 (L45) — merge the label-pending markers into the stored provider ref. */
 function withLabelPending(
   providerRef: unknown,
   workflowStatus: string | null,
-): Record<string, string | number | boolean | null> {
-  const base =
-    typeof providerRef === 'object' &&
-    providerRef !== null &&
-    !Array.isArray(providerRef)
-      ? (providerRef as Record<string, string | number | boolean | null>)
-      : {};
+): ProviderRefJson {
   return {
-    ...base,
+    ...refObject(providerRef),
     labelPending: true,
     providerWorkflowStatus: workflowStatus,
   };
+}
+
+/**
+ * FE (2026-12-02) — merge `providerPaymentStatus` (`paid` | `refunded` |
+ * null, see `toProviderPaymentStatus`) into the stored provider ref; the
+ * view exposes it as `failure.providerPaymentStatus`.
+ */
+function withProviderPaymentStatus(
+  providerRef: unknown,
+  status: ProviderPaymentStatus | null | undefined,
+): ProviderRefJson {
+  return { ...refObject(providerRef), providerPaymentStatus: status ?? null };
 }
 
 /** Outcome of one automatic resolution attempt (`resolvePendingLabel`). */
@@ -219,6 +238,9 @@ export type PendingLabelOutcome =
   | 'pending'
   | 'unknown'
   | 'skipped';
+
+/** Outcome of one refund follow-up attempt (`checkProviderRefund`). */
+export type RefundCheckOutcome = 'refunded' | 'paid' | 'unknown' | 'skipped';
 
 function saleNotFound() {
   return err(HttpStatus.NOT_FOUND, 'SALE_NOT_FOUND', 'Sale not found');
@@ -738,6 +760,10 @@ export class PosShipmentService {
               failureCode: 'RECONCILED_NOT_PURCHASED',
               failureMessage: found.message ?? null,
               reconcileResolution: 'provider_absent',
+              providerRef: withProviderPaymentStatus(
+                shipment.providerRef,
+                found.providerPaymentStatus,
+              ),
             };
       description =
         found.kind === 'purchased'
@@ -869,6 +895,11 @@ export class PosShipmentService {
             reconcileResolution: 'provider_absent',
             reconciledByUserId: null,
             reconciledAt: now,
+            // FE — `paid` = charged, refund pending (follow-up re-checks).
+            providerRef: withProviderPaymentStatus(
+              shipment.providerRef,
+              found.providerPaymentStatus,
+            ),
           };
     const resolved = await this.store.resolveShipment(
       shipmentId,
@@ -893,6 +924,68 @@ export class PosShipmentService {
       return 'purchased';
     }
     return 'failed';
+  }
+
+  /**
+   * FE (2026-12-02) — refund follow-up of a FAILED Skydropx shipment whose
+   * provider still reported `payment_status: paid` (charged, refund
+   * pending). The tracking tick calls it for claimed candidates (every ~10
+   * min, last 7 days). Never buys, never changes the shipment status nor the
+   * idempotency slot: once the provider reports `refunded`, only
+   * `providerRef.providerPaymentStatus` flips (compare-and-set on FAILED) and
+   * a SYSTEM event «Skydropx reembolsó el cobro» is added. Still paid /
+   * anything else → nothing written (asked again later).
+   */
+  async checkProviderRefund(shipmentId: string): Promise<RefundCheckOutcome> {
+    const shipment = await this.store.findShipment(shipmentId);
+    if (
+      !shipment ||
+      shipment.status !== 'FAILED' ||
+      !AUTO_RESOLVABLE.has(shipment.provider) ||
+      !shipment.providerShipmentId ||
+      shipmentProviderPaymentStatus(shipment) !== 'paid'
+    ) {
+      return 'skipped';
+    }
+    const provider = this.purchasers.find(
+      (p) => p.provider === shipment.provider,
+    );
+    if (!provider) return 'skipped';
+    let found: Awaited<ReturnType<ShippingLabelPurchaser['findPurchase']>>;
+    try {
+      found = await provider.findPurchase(this.lookupOf(shipment));
+    } catch (error) {
+      this.logger.warn(
+        `Refund check ${shipmentId}: provider lookup failed (${failureName(error)})`,
+      );
+      return 'unknown';
+    }
+    if (found.kind !== 'not_purchased') return 'unknown';
+    if (found.providerPaymentStatus === 'paid') return 'paid';
+    if (found.providerPaymentStatus !== 'refunded') return 'unknown';
+    const name = PROVIDER_NAMES[shipment.provider];
+    const updated = await this.store.resolveShipment(
+      shipmentId,
+      'FAILED',
+      // No `status`: the store leaves the idempotency slot untouched.
+      {
+        providerRef: withProviderPaymentStatus(
+          shipment.providerRef,
+          'refunded',
+        ),
+      },
+      {
+        status: 'FAILED',
+        description: `${name} reembolsó el cobro`,
+        occurredAt: this.clock(),
+        source: 'SYSTEM',
+      },
+    );
+    if (!updated) return 'skipped';
+    this.logger.log(
+      `Refund check ${shipmentId}: ${shipment.provider} shipment ${shipment.providerShipmentId} refunded`,
+    );
+    return 'refunded';
   }
 
   // ── reads ─────────────────────────────────────────────────────────────

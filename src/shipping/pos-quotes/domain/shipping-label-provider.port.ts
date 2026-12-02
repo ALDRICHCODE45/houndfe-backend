@@ -356,11 +356,43 @@ export interface ShipmentLookup {
   labelFormat: LabelFormat;
 }
 
+/**
+ * FE request (2026-12-02) — what the provider says about the money of a
+ * shipment it did NOT generate: `paid` = it charged and has not refunded
+ * yet (POS: «Reembolso pendiente en {proveedor}»), `refunded` = the charge
+ * went back to the balance. Null = not charged / unknown (POS: «No se
+ * cobró»).
+ */
+export type ProviderPaymentStatus = 'paid' | 'refunded';
+
+/**
+ * Raw provider payment string → `ProviderPaymentStatus`. Skydropx
+ * `payment_status` is a free string in the OpenAPI (example `paid`; live L49
+ * `refunded`): `refunded` → refunded, `paid` → paid (trimmed, any case);
+ * anything else (`pending`, `failed`, `cancelled`, absent, non-string) →
+ * null, never guessed.
+ */
+export function toProviderPaymentStatus(
+  raw: unknown,
+): ProviderPaymentStatus | null {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim().toLowerCase();
+  return value === 'paid' || value === 'refunded' ? value : null;
+}
+
 /** `findPurchase` answer for reconcile (§4.3 step 5). */
 export type PurchaseLookupResult =
   | { kind: 'purchased'; label: PurchasedLabel }
-  /** Definitely not bought; `message` = the provider text when it sent one. */
-  | { kind: 'not_purchased'; message?: string | null }
+  /**
+   * Definitely not bought; `message` = the provider text when it sent one.
+   * `providerPaymentStatus` (Skydropx) = the provider payment state of the
+   * failed shipment (`toProviderPaymentStatus`); absent / null = unknown.
+   */
+  | {
+      kind: 'not_purchased';
+      message?: string | null;
+      providerPaymentStatus?: ProviderPaymentStatus | null;
+    }
   /**
    * S5 (L45) — definitely bought (charged), label still being generated:
    * never FAILED, never bought again; ask again later.

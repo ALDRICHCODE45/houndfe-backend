@@ -35,6 +35,7 @@ import {
 } from '../shipment.store';
 import {
   LABEL_RESOLVE_EVERY_MS,
+  REFUND_CHECK_EVERY_MS,
   ShipmentTrackingScheduler,
   TRACKING_POLL_OPTIONS,
 } from './shipment-tracking.scheduler';
@@ -363,6 +364,103 @@ describeDb('Skydropx pending-label resolver (PostgreSQL)', () => {
     const now = new Date();
     await Promise.all([scheduler.tick(now), scheduler.tick(now)]);
     expect(callsFor(s.providerShipmentId)).toBe(1);
+  });
+
+  it('FE — failed while charged (paid) → FAILED with providerPaymentStatus paid; refund follow-up every ~10 min flips it to refunded once (status + slot untouched), then stops', async () => {
+    const s = await seedPending();
+    const failedAnswer = (
+      providerPaymentStatus: 'paid' | 'refunded',
+    ): PurchaseLookupResult => ({
+      kind: 'not_purchased',
+      message: 'No hay servicios disponibles',
+      providerPaymentStatus,
+    });
+    answers.set(s.providerShipmentId, failedAnswer('paid'));
+    const now = new Date();
+    await scheduler.tick(now);
+    const failed = await db.shipment.findUniqueOrThrow({
+      where: { id: s.shipment.id },
+    });
+    expect(failed).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'RECONCILED_NOT_PURCHASED',
+      providerRef: expect.objectContaining({
+        rateId: 'rate-1',
+        providerPaymentStatus: 'paid',
+      }) as unknown,
+    });
+    expect((await slotOf(s.tenantId, s.key)).status).toBe('FAILED');
+    expect(callsFor(s.providerShipmentId)).toBe(1);
+
+    // Before the 10-min gap: not asked again.
+    await scheduler.tick(new Date(now.getTime() + LABEL_RESOLVE_EVERY_MS));
+    expect(callsFor(s.providerShipmentId)).toBe(1);
+
+    // Still paid after the gap: asked, nothing written.
+    const second = new Date(now.getTime() + REFUND_CHECK_EVERY_MS);
+    const paidTick = await scheduler.tick(second);
+    expect(callsFor(s.providerShipmentId)).toBe(2);
+    expect(paidTick.refunds.paid).toBeGreaterThanOrEqual(1);
+
+    // Refunded: providerRef flipped + one SYSTEM event.
+    answers.set(s.providerShipmentId, failedAnswer('refunded'));
+    const third = new Date(second.getTime() + REFUND_CHECK_EVERY_MS);
+    const refundTick = await scheduler.tick(third);
+    expect(callsFor(s.providerShipmentId)).toBe(3);
+    expect(refundTick.refunds.refunded).toBeGreaterThanOrEqual(1);
+    const refunded = await db.shipment.findUniqueOrThrow({
+      where: { id: s.shipment.id },
+    });
+    expect(refunded).toMatchObject({
+      status: 'FAILED',
+      failureCode: 'RECONCILED_NOT_PURCHASED',
+      failureMessage: 'No hay servicios disponibles',
+      reconcileResolution: 'provider_absent',
+      trackingNumber: null,
+      providerRef: expect.objectContaining({
+        rateId: 'rate-1',
+        providerPaymentStatus: 'refunded',
+      }) as unknown,
+    });
+    expect((await slotOf(s.tenantId, s.key)).status).toBe('FAILED');
+    const events = await db.shipmentTrackingEvent.findMany({
+      where: { shipmentId: s.shipment.id },
+      orderBy: { occurredAt: 'asc' },
+    });
+    expect(events.map((e) => [e.status, e.description, e.source])).toEqual([
+      ['FAILED', 'Skydropx no generó la guía', 'SYSTEM'],
+      ['FAILED', 'Skydropx reembolsó el cobro', 'SYSTEM'],
+    ]);
+
+    // Stops: refunded is never asked again.
+    await scheduler.tick(new Date(third.getTime() + REFUND_CHECK_EVERY_MS));
+    expect(callsFor(s.providerShipmentId)).toBe(3);
+    expect(purchase).not.toHaveBeenCalled();
+  });
+
+  it('FE — failed without a charge (refunded / unknown) is never re-checked', async () => {
+    const refunded = await seedPending();
+    answers.set(refunded.providerShipmentId, {
+      kind: 'not_purchased',
+      providerPaymentStatus: 'refunded',
+    });
+    const unknown = await seedPending();
+    answers.set(unknown.providerShipmentId, { kind: 'not_purchased' });
+    const now = new Date();
+    await scheduler.tick(now);
+    expect(
+      await db.shipment.findUniqueOrThrow({
+        where: { id: unknown.shipment.id },
+      }),
+    ).toMatchObject({
+      status: 'FAILED',
+      providerRef: expect.objectContaining({
+        providerPaymentStatus: null,
+      }) as unknown,
+    });
+    await scheduler.tick(new Date(now.getTime() + REFUND_CHECK_EVERY_MS));
+    expect(callsFor(refunded.providerShipmentId)).toBe(1);
+    expect(callsFor(unknown.providerShipmentId)).toBe(1);
   });
 
   it('Envíos Perros uncertain purchases are never looked up (no lookup endpoint)', async () => {
