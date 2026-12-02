@@ -26,6 +26,7 @@ import {
   ProviderLabelPendingError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
+  ProviderShipmentFailedError,
   type CartaPorteField,
   type LabelFormat,
   type LabelFormatSupport,
@@ -812,10 +813,15 @@ export class SkydropxLabelProvider
       if (next) state = next;
     }
     if (state.failed || !state.label) {
-      throw new ProviderPurchaseRejectedError(
+      // L51 — the shipment exists (POST gave its id) and then failed:
+      // Skydropx may have charged, so the id + payment state ride along
+      // (stored on the FAILED shipment; `paid` → refund follow-up).
+      throw new ProviderShipmentFailedError(
         'PROVIDER_VALIDATION',
         'Skydropx could not create the shipment',
         { fields: {}, message: state.errorMessage },
+        state.id,
+        state.paymentStatus,
       );
     }
     return state.label;

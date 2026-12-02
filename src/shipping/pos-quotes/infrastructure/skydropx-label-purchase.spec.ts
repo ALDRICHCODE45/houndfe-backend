@@ -374,10 +374,13 @@ describe('SkydropxLabelProvider.purchase', () => {
           ),
         ),
     });
+    // L51 — created then failed: a definite rejection subtype with the id.
     await expect(provider.purchase(REQUEST)).rejects.toMatchObject({
-      name: 'ProviderPurchaseRejectedError',
+      name: 'ProviderShipmentFailedError',
       code: 'PROVIDER_VALIDATION',
       details: { message: 'La dirección de destino no es válida' },
+      providerShipmentId: 'shp-sky-1',
+      providerPaymentStatus: 'paid',
     });
   });
 
@@ -926,5 +929,91 @@ describe('SkydropxLabelProvider.purchase — label pending at the bound (S5, L45
     await expect(provider.purchase(REQUEST)).rejects.toBeInstanceOf(
       ProviderPurchaseRejectedError,
     );
+  });
+});
+
+/**
+ * T4 / S5 (Log L51) — the shipment was CREATED (POST answered with an id)
+ * and then failed during the in-purchase poll: Skydropx may have charged,
+ * so the rejection carries the shipment id + mapped payment status (the
+ * POS stores both on the FAILED shipment and the refund follow-up picks a
+ * `paid` one). A POST 4xx created nothing: no id, no payment status.
+ */
+describe('SkydropxLabelProvider.purchase — created then failed (S5, L51)', () => {
+  const created = () =>
+    json(
+      202,
+      shipmentBody(
+        {
+          workflow_status: 'in_progress',
+          payment_status: 'pending',
+          master_tracking_number: null,
+          error_detail: null,
+        },
+        { tracking_number: null, label_url: null },
+      ),
+    );
+  const failedWith = (payment: string | null) => () =>
+    json(
+      200,
+      shipmentBody(
+        {
+          workflow_status: 'error',
+          payment_status: payment,
+          master_tracking_number: null,
+          error_detail: {
+            error_code: 'CARRIER_SERVICES_NOT_FOUND',
+            error_message: 'No hay servicios disponibles',
+          },
+        },
+        { tracking_number: null, label_url: null },
+      ),
+    );
+
+  it.each([
+    ['paid', 'paid'],
+    ['refunded', 'refunded'],
+    [null, null],
+  ])(
+    'poll sees error with payment_status %s → rejection carries the shipment id + %s',
+    async (payment, expected) => {
+      const { provider } = setup({
+        create: created,
+        get: failedWith(payment),
+      });
+      const error = (await provider
+        .purchase(REQUEST)
+        .catch((e: unknown) => e)) as ProviderPurchaseRejectedError & {
+        providerShipmentId?: unknown;
+        providerPaymentStatus?: unknown;
+      };
+      expect(error).toBeInstanceOf(ProviderPurchaseRejectedError);
+      expect(error.code).toBe('PROVIDER_VALIDATION');
+      expect(error.details.message).toBe('No hay servicios disponibles');
+      expect(error.providerShipmentId).toBe('shp-sky-1');
+      expect(error.providerPaymentStatus).toBe(expected);
+    },
+  );
+
+  it('the POST answer itself already failed (paid) → id + paid too', async () => {
+    const { provider } = setup({ create: failedWith('paid') });
+    await expect(provider.purchase(REQUEST)).rejects.toMatchObject({
+      name: 'ProviderShipmentFailedError',
+      providerShipmentId: 'shp-sky-1',
+      providerPaymentStatus: 'paid',
+    });
+  });
+
+  it('POST 422 (nothing created) → no shipment id, no payment status', async () => {
+    const { provider } = setup({
+      create: () => json(422, { errors: { rate_id: ['no existe'] } }),
+    });
+    const error = (await provider
+      .purchase(REQUEST)
+      .catch((e: unknown) => e)) as Record<string, unknown>;
+    expect(error).toBeInstanceOf(ProviderPurchaseRejectedError);
+    expect(error.name).toBe('ProviderPurchaseRejectedError');
+    expect(error.providerShipmentId).toBeUndefined();
+    expect(error.providerPaymentStatus).toBeUndefined();
   });
 });

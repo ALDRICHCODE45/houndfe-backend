@@ -295,6 +295,31 @@ export class ProviderPurchaseRejectedError extends Error {
 }
 
 /**
+ * T4 / S5 (Log L51) — the provider CREATED the shipment (it answered with
+ * its id) and then reported a definite failure (Skydropx: error workflow,
+ * `error_detail`, refunded payment) before any label existed. Still a
+ * definite rejection (FAILED, the order may buy again), but the provider
+ * may have charged: the POS stores `providerShipmentId` and
+ * `providerPaymentStatus` on the FAILED shipment, and a `paid` one is
+ * picked up by the refund follow-up. A rejection BEFORE any shipment
+ * existed (POST 4xx) stays a plain `ProviderPurchaseRejectedError`.
+ */
+export class ProviderShipmentFailedError extends ProviderPurchaseRejectedError {
+  override name = 'ProviderShipmentFailedError';
+
+  constructor(
+    code: PurchaseRejectionCode,
+    message: string,
+    details: ProviderPurchaseRejectedError['details'],
+    readonly providerShipmentId: string,
+    /** `toProviderPaymentStatus` of the provider answer; null = unknown. */
+    readonly providerPaymentStatus: ProviderPaymentStatus | null,
+  ) {
+    super(code, message, details);
+  }
+}
+
+/**
  * The outcome is uncertain (timeout, network error, 5xx, an unreadable 2xx
  * answer, or a label still not confirmed when the poll bound ran out): the
  * label MAY have been bought. Never retried automatically (§4.3).

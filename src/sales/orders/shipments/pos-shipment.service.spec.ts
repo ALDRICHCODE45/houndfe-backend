@@ -13,6 +13,7 @@ import {
   ProviderLabelPendingError,
   ProviderPurchaseRejectedError,
   ProviderPurchaseUnknownError,
+  ProviderShipmentFailedError,
   PurchaseRequestInvalidError,
   type ProviderRate,
   type PurchaseDraft,
@@ -1108,6 +1109,67 @@ describe('PosShipmentService.purchase — never buy twice (§4.3)', () => {
     const again = await service.purchase('sale-1', 'u1', BODY, 'k1');
     expect(again.status).toBe(201);
     expect(provider.purchase).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['paid', 'refunded', null] as const)(
+    'created then failed (L51, payment %p) → FAILED with providerShipmentId + providerPaymentStatus; slot FAILED, may buy again',
+    async (payment) => {
+      const provider = fakeProvider();
+      provider.purchase.mockRejectedValueOnce(
+        new ProviderShipmentFailedError(
+          'PROVIDER_VALIDATION',
+          'Skydropx could not create the shipment',
+          { fields: {}, message: 'No hay servicios disponibles' },
+          'sky-created-1',
+          payment,
+        ),
+      );
+      const { service, store } = setup(provider);
+      const result = await failure(
+        service.purchase('sale-1', 'u1', BODY, 'k1'),
+      );
+      expect(result).toMatchObject({
+        status: 422,
+        body: {
+          code: 'PROVIDER_VALIDATION',
+          details: {
+            message: 'No hay servicios disponibles',
+            shipmentId: 'shp-1',
+          },
+        },
+      });
+      expect(store.shipments[0]).toMatchObject({
+        status: 'FAILED',
+        failureCode: 'PROVIDER_VALIDATION',
+        failureMessage: 'No hay servicios disponibles',
+        providerShipmentId: 'sky-created-1',
+        providerRef: { courier: 'Estafeta', providerPaymentStatus: payment },
+      });
+      expect((await service.get('shp-1')).failure).toEqual({
+        code: 'PROVIDER_VALIDATION',
+        message: 'No hay servicios disponibles',
+        providerPaymentStatus: payment,
+      });
+      expect(store.slots.get('k1')?.status).toBe('FAILED');
+      const again = await service.purchase('sale-1', 'u1', BODY, 'k1');
+      expect(again.status).toBe(201);
+      expect(provider.purchase).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('plain rejection (nothing created) stores no provider id nor payment status', async () => {
+    const provider = fakeProvider();
+    provider.purchase.mockRejectedValueOnce(
+      new ProviderPurchaseRejectedError('PROVIDER_VALIDATION', 'x', {
+        message: 'm',
+      }),
+    );
+    const { service, store } = setup(provider);
+    await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(store.shipments[0].providerShipmentId).toBeNull();
+    expect(store.shipments[0].providerRef).not.toHaveProperty(
+      'providerPaymentStatus',
+    );
   });
 
   it.each([

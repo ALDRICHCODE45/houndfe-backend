@@ -56,6 +56,7 @@ import {
   ProviderDocumentNotAvailableError,
   ProviderLabelPendingError,
   ProviderPurchaseRejectedError,
+  ProviderShipmentFailedError,
   ProviderPurchaseUnknownError,
   ProviderQuoteUnavailableError,
   PurchaseRequestInvalidError,
@@ -1147,17 +1148,34 @@ export class PosShipmentService {
         error instanceof ProviderPurchaseRejectedError
           ? (error.details.message ?? null)
           : null;
+      // L51 — the provider created the shipment and then failed: it may
+      // have charged. Keep its id + payment state on the FAILED shipment
+      // (a `paid` one is picked up by the refund follow-up). The slot still
+      // settles FAILED: the order may buy again.
+      const created =
+        error instanceof ProviderShipmentFailedError ? error : null;
       const failed = await this.store.finishPurchase(
         shipment.id,
         token,
-        { status: 'FAILED', failureCode: code, failureMessage: message },
+        created
+          ? {
+              status: 'FAILED',
+              failureCode: code,
+              failureMessage: message,
+              providerShipmentId: created.providerShipmentId,
+              providerRef: withProviderPaymentStatus(
+                shipment.providerRef,
+                created.providerPaymentStatus,
+              ),
+            }
+          : { status: 'FAILED', failureCode: code, failureMessage: message },
         null,
         'FAILED',
       );
       if (!failed) {
         await this.lateOutcome(shipment.id, provider, {
           status: 'FAILED',
-          providerShipmentId: null,
+          providerShipmentId: created?.providerShipmentId ?? null,
           trackingNumber: null,
         });
       }
