@@ -815,6 +815,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         (persistedSale.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
       sourceQuotationId: persistedSale.sourceQuotation?.id ?? null,
+      deliveryMethod: saleData.deliveryMethod ?? null,
     });
   }
 
@@ -932,6 +933,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         (saleData.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
       sourceQuotationId: saleData.sourceQuotation?.id ?? null,
+      deliveryMethod: saleData.deliveryMethod ?? null,
     });
 
     return {
@@ -1099,6 +1101,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         sourceQuotationId:
           ((saleData as any).sourceQuotation as { id: string } | null)?.id ??
           null,
+        deliveryMethod: saleData.deliveryMethod ?? null,
       }),
     }));
   }
@@ -1250,6 +1253,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       optedInManualPromotionIds: (
         (persistedSale.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
+      // pos-orders-shipping / T2 fix D1 — the charge refuses order drafts.
+      deliveryMethod: saleData.deliveryMethod ?? null,
     });
   }
 

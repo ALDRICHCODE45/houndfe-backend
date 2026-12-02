@@ -69,12 +69,42 @@ describe('PosOrderShippingController', () => {
     await controller.quote('s1', {}, user, { ability: { can } }, res);
     const context = quote.mock.calls[0][2] as {
       signal: AbortSignal;
-      canOverridePackage: boolean;
+      canManageShippingCharge: boolean;
     };
     expect(can).toHaveBeenCalledWith('update', 'ShippingCharge');
-    expect(context.canOverridePackage).toBe(true);
+    expect(context.canManageShippingCharge).toBe(true);
     expect(context.signal.aborted).toBe(false);
     expect(res.listenerCount('close')).toBe(0);
+  });
+
+  it('passes the actor (userId + update:ShippingCharge) to fulfillment and selection for the owner rule', async () => {
+    const orders = {
+      setFulfillment: jest.fn().mockResolvedValue({}),
+      clearFulfillment: jest.fn().mockResolvedValue(undefined),
+      select: jest.fn().mockResolvedValue({}),
+    };
+    const controller = new PosOrderShippingController(
+      orders as unknown as PosOrderShippingService,
+    );
+    const manager = { ability: { can: jest.fn().mockReturnValue(true) } };
+    const actor = { userId: 'u1', canManageShippingCharge: true };
+    await controller.setFulfillment(
+      's1',
+      { method: 'CARRIER' } as never,
+      user,
+      manager,
+    );
+    await controller.clearFulfillment('s1', user, manager);
+    await controller.select('s1', {} as never, user, {});
+    expect(orders.setFulfillment).toHaveBeenCalledWith('s1', actor, {
+      method: 'CARRIER',
+    });
+    expect(orders.clearFulfillment).toHaveBeenCalledWith('s1', actor);
+    expect(orders.select).toHaveBeenCalledWith(
+      's1',
+      { userId: 'u1', canManageShippingCharge: false },
+      {},
+    );
   });
 
   it('aborts the running quote when the client disconnects', async () => {
@@ -97,6 +127,8 @@ describe('PosOrderShippingController', () => {
     const error = (await pending.catch((e: unknown) => e)) as HttpException;
     expect(seen?.aborted).toBe(true);
     expect(error.getStatus()).toBe(499);
-    expect(quote.mock.calls[0][2]).toMatchObject({ canOverridePackage: false });
+    expect(quote.mock.calls[0][2]).toMatchObject({
+      canManageShippingCharge: false,
+    });
   });
 });

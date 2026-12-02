@@ -125,7 +125,15 @@ export interface SaleFromPersistenceProps {
    * so every existing `fromPersistence` call site stays unchanged.
    */
   sourceQuotationId?: string | null;
+  /**
+   * pos-orders-shipping / T2 — «Pasar a pedido» delivery method (read-only
+   * here; written by the POS order store). Optional so every existing
+   * `fromPersistence` call site stays unchanged.
+   */
+  deliveryMethod?: SaleDeliveryMethod | null;
 }
+
+export type SaleDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
 
 /**
  * Sale-level ORDER_DISCOUNT snapshot. Mirrors the columns on
@@ -175,6 +183,7 @@ export class Sale {
   // quotation-sale-conversion / T1 — read-only provenance, hydrated by the
   // repository read paths that load the `sourceQuotation` back-relation.
   private _sourceQuotationId: string | null = null;
+  private _deliveryMethod: SaleDeliveryMethod | null = null;
 
   private constructor(
     public readonly id: string,
@@ -296,7 +305,13 @@ export class Sale {
       props.shippingAddressSnapshot ?? null,
     );
     sale._sourceQuotationId = props.sourceQuotationId ?? null;
+    sale._deliveryMethod = props.deliveryMethod ?? null;
     return sale;
+  }
+
+  /** pos-orders-shipping / T2 — null for a plain counter sale. */
+  get deliveryMethod(): SaleDeliveryMethod | null {
+    return this._deliveryMethod;
   }
 
   /** quotation-sale-conversion / T1 — the quotation this sale came from. */

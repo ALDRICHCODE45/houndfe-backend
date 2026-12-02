@@ -1,10 +1,12 @@
 # 35 — POS orders («Pasar a pedido»), slice 2: fulfillment, quote, selection, charge adjustment
 
-Contract: `docs/proposals/pos-orders-shipping-contract.md` v1 (§1, §2, §10.5, §10.6, §10.8, §11.1, §11.3, §11.6). Previous slice: [34-pos-orders-slice1-providers.md](34-pos-orders-slice1-providers.md). Everything is additive: `POST /sales/drafts/:id/charge`, `PUT/DELETE /sales/drafts/:id/shipping-address` and the bot routes keep their exact behaviour.
+Contract: `docs/proposals/pos-orders-shipping-contract.md` v1 (§1, §2, §10.5, §10.6, §10.8, §11.1, §11.3, §11.6). Previous slice: [34-pos-orders-slice1-providers.md](34-pos-orders-slice1-providers.md). Everything is additive: `PUT/DELETE /sales/drafts/:id/shipping-address` and the bot routes keep their exact behaviour; `POST /sales/drafts/:id/charge` is unchanged for drafts without a delivery method (below).
 
-**Not yet (slice 3):** charging an order. The selection writes the shipping charge on the draft, but `POST /sales/drafts/:id/charge` still charges the merchandise only and ignores the fulfillment. The `totalCents` in these responses is for display (`merchandiseTotalCents + shippingChargeCents`).
+**Not yet (slice 3): charging an order.** The selection writes the shipping charge on the draft, but the charge does not include it yet. Until slice 3, `POST /sales/drafts/:id/charge` on a draft with a `deliveryMethod` (CARRIER, OWN_ROUTE or STORE_PICKUP) answers **`422 ORDER_CHARGE_NOT_AVAILABLE`** `{ details: { deliveryMethod } }` and writes nothing (no folio, stock, payment or cash movement; the idempotency key is not marked succeeded). This code is **temporary**: slice 3 replaces it with the real order charge. To charge such a draft as a plain counter sale today, `DELETE /sales/:id/fulfillment` first. Drafts without a delivery method and the legacy `delivery: true` flag charge exactly as before. The `totalCents` in these responses is for display (`merchandiseTotalCents + shippingChargeCents`).
 
-All routes work on a **draft** of the caller's tenant (`404 SALE_NOT_FOUND` for another tenant). Unlike `/sales/drafts/*`, they do not require the caller to own the draft, so a manager can adjust the cashier's draft.
+All routes work on a **draft** of the caller's tenant (`404 SALE_NOT_FOUND` for another tenant, and for an `:id` that is not a UUID).
+
+**Draft owner rule.** `PUT/DELETE /sales/:id/fulfillment`, `POST /sales/:id/shipping-quotes` and `PUT /sales/:id/shipping-selection` follow the `/sales/drafts/*` editors: only the user who owns the draft may call them (`403 SALE_UPDATE_FORBIDDEN` otherwise), **unless** the caller holds `update:ShippingCharge` (the manager), who can edit any draft of the tenant. `PUT /sales/:id/shipping-charge` is manager-only (`update:ShippingCharge`) and has no owner check. Order of checks: `404` → `409 SALE_NOT_DRAFT` → `403 SALE_UPDATE_FORBIDDEN`.
 
 ## 1. Flow
 
@@ -41,7 +43,7 @@ Store pickup: step 2 with `STORE_PICKUP` (no address, optional `pickupBy`), no q
 - Zones (owner Q1): FREE and SURCHARGE → `CARRIER`, `OWN_ROUTE`, `STORE_PICKUP`; CARRIER_ONLY, DENIED and no/inactive zone (`PENDING`) → `CARRIER`, `STORE_PICKUP`.
 - `STORE_PICKUP`: `fulfillmentMode: "PICKUP"`, `destination: null`, `zoneStatus: null`; the draft address is left untouched (not used).
 - Every call clears the previous selection and charge (re-quote after changing the method).
-- The chosen address is copied to the draft the same way as `PUT /sales/drafts/:id/shipping-address`.
+- The chosen address is copied to the draft the same way as `PUT /sales/drafts/:id/shipping-address`, and when it sets or changes the draft address it records the same `sale.shipping-address.set` timeline event.
 
 `DELETE /sales/:id/fulfillment` (`update:Sale`) → `204`: back to a counter sale (method, selection and charge cleared; the address stays).
 
@@ -55,7 +57,7 @@ Store pickup: step 2 with `STORE_PICKUP` (no address, optional `pickupBy`), no q
 }
 ```
 
-All optional. `packageOverride` (integers, cm / g) also needs `update:ShippingCharge` and `packageOverrideReason` (3–200 chars); it is audited (owner Q8).
+All optional. `packageOverride` (integers, cm / g) also needs `update:ShippingCharge` and `packageOverrideReason` (3–200 chars); it is audited (owner Q8) with the reason, the user, the override dimensions/weight and the quote it priced.
 
 `201`:
 
@@ -103,7 +105,7 @@ All optional. `packageOverride` (integers, cm / g) also needs `update:ShippingCh
 - `options`: every priced rate of every connected provider (not only the cheapest), sorted by `customerChargeCents`, then `etaDays` (unknown last), then carrier/service/provider name. `recommended` marks the first (owner D1).
 - Credit: same engine and config as the bot ($120 per unit priced over $500, from the **POS draft prices**: line net totals with the order discount spread over the lines). Carrier options always get it (never above the cost); the own route gets it only while the credit applies to surcharges (current config: yes).
 - `ownRoute`: present for FREE/SURCHARGE zones only (FREE costs 0, SURCHARGE `surchargeCents`), else `null`.
-- `customerChargeCents` excludes insurance. `insuranceCostCents` is the price for `declaredValueCents` (Envíos Perros only, when 20–300000 MXN; Skydropx always `null` for now).
+- `customerChargeCents` excludes insurance. `insuranceCostCents` is the price for `declaredValueCents` (Envíos Perros only, when 20–300000 MXN; Skydropx always `null` for now). Without a declared value, or outside 20–300000 MXN, every option has `insuranceCostCents: null`.
 - `pickup` (§10.6): Envíos Perros from its documented rules (Estafeta none; «Económica con Recolección» `requiredAtPurchase: true`; otherwise tomorrow → today + 4 days, Mon–Fri 11:00–19:00, assuming the label is bought today). Skydropx: `available: true`, dates/windows `null` until confirmed in sandbox.
 - `unavailableProviders[].reason`: `PROVIDER_NOT_CONNECTED`, `PROVIDER_TIMEOUT`, `PROVIDER_ERROR`, `NEIGHBORHOOD_NOT_RECOGNIZED` (with `neighborhood` and `suggestions`: offer `GET /shipping/locations` and correct the address, then re-quote), `PRODUCTION_BLOCKED_IN_NON_PRODUCTION` (dev pointing at a production account without the owner flag).
 - `package.source`: `BOX` (smallest standard box that fits) or `OVERRIDE` (`boxId`/`boxName` null).
@@ -165,15 +167,16 @@ Body: `{ statusCode, error, code, message, details? }` (`error` = `code`). Malfo
 
 | Route | HTTP | `code` | `details` |
 |---|---|---|---|
-| all | 404 | `SALE_NOT_FOUND` | — |
+| all | 404 | `SALE_NOT_FOUND` | — (also a non-UUID `:id`) |
 | all | 409 | `SALE_NOT_DRAFT` | `{ status }` |
-| all | 403 | permission guard (`error: "INSUFFICIENT_PERMISSIONS"`) | — |
+| all | 403 | permission guard: body `error: "INSUFFICIENT_PERMISSIONS"` (missing `update:Sale`, or `update:ShippingCharge` on the charge route) | — |
+| fulfillment / quote / selection | 403 | `SALE_UPDATE_FORBIDDEN` | — (another user's draft, caller without `update:ShippingCharge`) |
 | fulfillment | 422 | `CUSTOMER_REQUIRED_FOR_ORDER` | — |
 | 〃 | 422 | `SHIPPING_ADDRESS_REQUIRED` | — |
 | 〃 | 404 | `CUSTOMER_ADDRESS_NOT_FOUND` | — |
 | 〃 | 422 | `DELIVERY_METHOD_NOT_ALLOWED` | `{ method, zoneStatus }` |
 | quote | 422 | `FULFILLMENT_REQUIRED` | — (no method or `STORE_PICKUP`; also on selection) |
-| 〃 | 403 | `FORBIDDEN` | — (`packageOverride` without `update:ShippingCharge`) |
+| 〃 | 403 | `FORBIDDEN` | — (`packageOverride` without `update:ShippingCharge`; a service check, so the body has `code: "FORBIDDEN"`, unlike the guard's `INSUFFICIENT_PERMISSIONS`) |
 | 〃 | 422 | `ADJUSTMENT_REASON_REQUIRED` | `{ minLength: 3, maxLength: 200 }` (`packageOverrideReason`) |
 | 〃 | 422 | `SALE_HAS_NO_ITEMS` | — (not in the contract: empty draft) |
 | 〃 | 422 | `SHIPPING_ADDRESS_INCOMPLETE` | `{ missing: ["zipCode","state","municipality","neighborhood"] }` |
@@ -190,6 +193,10 @@ Body: `{ statusCode, error, code, message, details? }` (`error` = `code`). Malfo
 | charge | 422 | `SHIPPING_CHARGE_INVALID` | `{ min: 0 }` |
 | 〃 | 422 | `ADJUSTMENT_REASON_REQUIRED` | `{ minLength: 3, maxLength: 200 }` |
 | 〃 | 422 | `SHIPPING_SELECTION_REQUIRED` | — |
+
+| `POST /sales/drafts/:id/charge` | 422 | `ORDER_CHARGE_NOT_AVAILABLE` | `{ deliveryMethod }` — **temporary until slice 3**; the draft has a delivery method |
+
+Three different `403`s: the permission guard (`error: "INSUFFICIENT_PERMISSIONS"`, no `code`), `SALE_UPDATE_FORBIDDEN` (draft owner rule) and `FORBIDDEN` (package override). Tell them apart by `code` / `error`.
 
 `DELIVERY_ZONE_DENIED` is never returned: a DENIED zone gets carrier options (owner Q1).
 

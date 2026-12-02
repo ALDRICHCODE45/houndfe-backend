@@ -9,7 +9,10 @@
  *   PUT    /sales/:id/shipping-selection   update:Sale
  *   PUT    /sales/:id/shipping-charge      update:ShippingCharge
  *
- * The quote aborts every provider call when the client disconnects (S3b).
+ * Fulfillment, quote and selection apply the draft-owner rule unless the
+ * caller holds `update:ShippingCharge`; a non-UUID `:id` is `404
+ * SALE_NOT_FOUND`. The quote aborts every provider call when the client
+ * disconnects (S3b).
  */
 import {
   Body,
@@ -19,7 +22,6 @@ import {
   HttpException,
   HttpStatus,
   Param,
-  ParseUUIDPipe,
   Post,
   Put,
   Req,
@@ -43,10 +45,22 @@ import {
   ShippingChargeDto,
   ShippingSelectionDto,
 } from './dto/pos-order-shipping.dto';
-import { PosOrderShippingService } from './pos-order-shipping.service';
+import {
+  PosOrderShippingService,
+  type OrderActor,
+} from './pos-order-shipping.service';
+import { SaleIdPipe } from './sale-id.pipe';
 
 interface RequestWithAbility {
   ability?: { can(action: string, subject: string): boolean };
+}
+
+function actorOf(user: AuthenticatedUser, req: RequestWithAbility): OrderActor {
+  return {
+    userId: user.userId,
+    canManageShippingCharge:
+      req.ability?.can('update', 'ShippingCharge') ?? false,
+  };
 }
 
 /** nginx's «client closed request»; never seen by a client that left. */
@@ -61,28 +75,30 @@ export class PosOrderShippingController {
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(['update', 'Sale'])
   setFulfillment(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', SaleIdPipe) id: string,
     @Body() dto: SetFulfillmentDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: RequestWithAbility,
   ) {
-    return this.orders.setFulfillment(id, user.userId, dto);
+    return this.orders.setFulfillment(id, actorOf(user, req), dto);
   }
 
   @Delete(':id/fulfillment')
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermissions(['update', 'Sale'])
   clearFulfillment(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', SaleIdPipe) id: string,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: RequestWithAbility,
   ) {
-    return this.orders.clearFulfillment(id, user.userId);
+    return this.orders.clearFulfillment(id, actorOf(user, req));
   }
 
   @Post(':id/shipping-quotes')
   @HttpCode(HttpStatus.CREATED)
   @RequirePermissions(['update', 'Sale'])
   async quote(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', SaleIdPipe) id: string,
     @Body() dto: QuoteShippingDto,
     @CurrentUser() user: AuthenticatedUser,
     @Req() req: RequestWithAbility,
@@ -91,9 +107,7 @@ export class PosOrderShippingController {
     const disconnect = clientDisconnectSignal(res);
     try {
       return await this.orders.quote(id, dto, {
-        userId: user.userId,
-        canOverridePackage:
-          req.ability?.can('update', 'ShippingCharge') ?? false,
+        ...actorOf(user, req),
         signal: disconnect.signal,
       });
     } catch (error) {
@@ -118,18 +132,19 @@ export class PosOrderShippingController {
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(['update', 'Sale'])
   select(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', SaleIdPipe) id: string,
     @Body() dto: ShippingSelectionDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: RequestWithAbility,
   ) {
-    return this.orders.select(id, user.userId, dto);
+    return this.orders.select(id, actorOf(user, req), dto);
   }
 
   @Put(':id/shipping-charge')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(['update', 'ShippingCharge'])
   adjustCharge(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', SaleIdPipe) id: string,
     @Body() dto: ShippingChargeDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {

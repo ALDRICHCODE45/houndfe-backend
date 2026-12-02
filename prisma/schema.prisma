@@ -3944,6 +3944,9 @@ model SaleShippingChargeAdjustment {
   computedCents Int?
   reason        String
   userId        String
+  /// PACKAGE_OVERRIDE: `{ packageOverride: {lengthCm, widthCm, heightCm,
+  /// weightGrams}, shippingQuoteId }` (the quote row it priced); null for CHARGE.
+  details       Json?
   createdAt     DateTime                   @default(now())
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)

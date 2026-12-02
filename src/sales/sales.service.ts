@@ -8,6 +8,7 @@ import { Prisma } from '@prisma/client';
 import {
   BadRequestException,
   HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
@@ -20,6 +21,7 @@ import { Sale, type SaleCancelReason } from './domain/sale.entity';
 import type { SaleItem, SaleItemProps } from './domain/sale-item.entity';
 import { CustomerPetError } from '../customer-pets/domain/customer-pet-error';
 import { businessToday } from '../inventory/domain/fefo-allocator';
+import { shippingHttpError } from '../shipping/shipping-http-error';
 import {
   resolveSaleLinePet,
   type SaleLinePetFacts,
@@ -3533,6 +3535,18 @@ export class SalesService {
         throw new BusinessRuleViolationError(
           'SALE_ALREADY_CONFIRMED',
           'SALE_ALREADY_CONFIRMED',
+        );
+      }
+      // pos-orders-shipping / T2 — an order draft («Pasar a pedido») carries
+      // a shipping charge this path does not add to totalCents; until slice 3
+      // (T3) charges orders, refuse it before any price/stock/folio/payment
+      // write (the transaction rolls back; no SUCCEEDED idempotency slot).
+      if (sale.deliveryMethod !== null) {
+        throw shippingHttpError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'ORDER_CHARGE_NOT_AVAILABLE',
+          'Charging an order (draft with a delivery method) is not available yet; remove the fulfillment to charge it as a counter sale',
+          { deliveryMethod: sale.deliveryMethod },
         );
       }
 

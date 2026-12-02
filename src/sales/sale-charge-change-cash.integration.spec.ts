@@ -296,4 +296,131 @@ describeIfDb('counter charge change never exceeds cash tendered (PostgreSQL)', (
     ).toBe(200);
     expect(after.idempotency.map((r) => r.status)).toEqual(['SUCCEEDED']);
   });
+
+  // pos-orders-shipping / T2 fix D1 — until T3 charges orders, a draft with
+  // a delivery method cannot be charged (its shipping charge would not be
+  // in totalCents). Plain drafts and legacy `delivery:true` are unchanged.
+  describe('order drafts (deliveryMethod set) → 422 ORDER_CHARGE_NOT_AVAILABLE until slice 3', () => {
+    async function withCustomerAddress(c: Counter) {
+      const customerId = randomUUID();
+      await prisma.customer.create({
+        data: { id: customerId, tenantId: c.tenantId, firstName: 'Ana' },
+      });
+      const address = await prisma.customerAddress.create({
+        data: {
+          tenantId: c.tenantId,
+          customerId,
+          street: 'Calle 1',
+          zipCode: '44630',
+          state: 'Jalisco',
+          municipality: 'Guadalajara',
+          neighborhood: 'Providencia 1a Secc',
+        },
+      });
+      await prisma.sale.update({
+        where: { id: c.saleId },
+        data: { customerId, shippingAddressId: address.id },
+      });
+    }
+
+    it.each([
+      ['CARRIER', 'DELIVERY', true],
+      ['OWN_ROUTE', 'DELIVERY', false],
+      ['STORE_PICKUP', 'PICKUP', true],
+    ] as const)(
+      '%s draft (%s): typed 422 with code, nothing written (session-bound: %s)',
+      async (deliveryMethod, fulfillmentMode, bound) => {
+        const c = await counter();
+        await withCustomerAddress(c);
+        // CARRIER: a selected POS quote backs a 5000 shipping charge (the
+        // sales CHECKs need the quote record for a non-zero charge).
+        const selected =
+          deliveryMethod === 'CARRIER'
+            ? await prisma.shippingQuote.create({
+                data: {
+                  tenantId: c.tenantId,
+                  source: 'POS',
+                  saleId: c.saleId,
+                  tokenHash: randomUUID().replace(/-/g, '').padEnd(64, '0'),
+                  lines: [],
+                  destination: {},
+                  zone: {},
+                  options: [],
+                  costCents: 5000,
+                  creditCents: 0,
+                  customerChargeCents: 5000,
+                  expiresAt: new Date(Date.now() + 60_000),
+                },
+              })
+            : null;
+        const shippingChargeCents = selected ? 5000 : 0;
+        await prisma.sale.update({
+          where: { id: c.saleId },
+          data: {
+            deliveryMethod,
+            fulfillmentMode,
+            shippingChargeCents,
+            ...(selected
+              ? {
+                  shippingQuoteRecordId: selected.id,
+                  selectedShippingOptionId: 'opt_1',
+                  shippingChargeComputedCents: 5000,
+                }
+              : {}),
+          },
+        });
+
+        const res = await charge(c, {
+          ...(bound ? { cashSessionId: c.sessionId } : {}),
+          payments: [{ method: 'cash', amountCents: 1000 }],
+        });
+
+        expect(res.status).toBe(422);
+        expect(res.body).toMatchObject({
+          statusCode: 422,
+          error: 'ORDER_CHARGE_NOT_AVAILABLE',
+          code: 'ORDER_CHARGE_NOT_AVAILABLE',
+        });
+        const after = await writes(c);
+        expect(after.sale).toMatchObject({
+          status: 'DRAFT',
+          folio: null,
+          deliveryMethod,
+          shippingChargeCents,
+          totalCents: 0,
+        });
+        expect(after.product.quantity).toBe(10);
+        expect(after.payments).toEqual([]);
+        expect(after.movements).toEqual([]);
+        expect(after.stock).toBe(0);
+        expect(
+          after.idempotency.filter((r) => r.status === 'SUCCEEDED'),
+        ).toEqual([]);
+      },
+    );
+
+    it('legacy delivery:true on a plain draft still charges with deliveryStatus PENDING', async () => {
+      const c = await counter();
+      await withCustomerAddress(c);
+
+      const res = await charge(c, {
+        delivery: true,
+        payments: [{ method: 'cash', amountCents: 1000 }],
+      });
+
+      expect(res.status).toBe(201);
+      expect(res.body).toMatchObject({
+        totalCents: 1000,
+        paymentStatus: 'PAID',
+      });
+      const after = await writes(c);
+      expect(after.sale).toMatchObject({
+        status: 'CONFIRMED',
+        deliveryStatus: 'PENDING',
+        deliveryMethod: null,
+      });
+      expect(after.product.quantity).toBe(9);
+      expect(after.idempotency.map((r) => r.status)).toEqual(['SUCCEEDED']);
+    });
+  });
 });

@@ -251,6 +251,43 @@ describe('EnviosPerrosLabelProvider.quoteAll', () => {
     );
   });
 
+  it.each([
+    ['absent', null],
+    ['below 20 MXN', 1999],
+    ['above 300000 MXN', 30_000_001],
+  ])(
+    'declared value %s (contentValue not sent) → every insuranceCostCents is null even if the provider prices it',
+    async (_label, declaredValueCents) => {
+      const client = fakeClient();
+      const provider = new EnviosPerrosLabelProvider(
+        client,
+        'https://staging-app.enviosperros.com/api',
+      );
+      const rates = await provider.quoteAll(
+        { ...REQUEST, declaredValueCents },
+        new AbortController().signal,
+      );
+      const [body] = client.rates.mock.calls[0] as [{ package: object }];
+      expect(body.package).not.toHaveProperty('contentValue');
+      expect(rates.map((r) => [r.costCents, r.insuranceCostCents])).toEqual([
+        [11900, null],
+        [18055, null],
+      ]);
+    },
+  );
+
+  it('declared value inside the range keeps the provider insurance price', async () => {
+    const provider = new EnviosPerrosLabelProvider(
+      fakeClient(),
+      'https://staging-app.enviosperros.com/api',
+    );
+    const rates = await provider.quoteAll(
+      REQUEST,
+      new AbortController().signal,
+    );
+    expect(rates.map((r) => r.insuranceCostCents)).toEqual([2500, null]);
+  });
+
   it('an unknown colonia → NEIGHBORHOOD_NOT_RECOGNIZED with suggestions', async () => {
     const provider = new EnviosPerrosLabelProvider(
       fakeClient(),

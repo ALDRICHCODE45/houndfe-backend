@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { Test } from '@nestjs/testing';
@@ -98,6 +99,7 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     Promise<ProviderRate[]>,
     [unknown, AbortSignal]
   >();
+  const events = { emit: jest.fn<boolean, [string, unknown]>() };
   const providers: ShippingLabelProvider[] = [
     {
       provider: 'SKYDROPX',
@@ -143,6 +145,7 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
           },
         },
         { provide: SHIPPING_LABEL_PROVIDERS, useValue: providers },
+        { provide: EventEmitter2, useValue: events },
         {
           provide: POS_QUOTE_OPTIONS,
           useValue: {
@@ -179,6 +182,7 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
   });
 
   beforeEach(() => {
+    events.emit.mockReset();
     skydropx.mockReset().mockResolvedValue([
       rate({
         carrier: 'FedEx',
@@ -533,6 +537,9 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
       boxName: null,
       ...override,
     });
+    const overrideQuote = await db.shippingQuote.findFirstOrThrow({
+      where: { tenantId: s.tenantId, saleId: s.saleId },
+    });
     expect(
       await db.saleShippingChargeAdjustment.findMany({
         where: { tenantId: s.tenantId },
@@ -542,9 +549,118 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
         kind: 'PACKAGE_OVERRIDE',
         reason: 'Bulto raro',
         newCents: null,
+        userId: s.manager.userId,
+        details: {
+          packageOverride: override,
+          shippingQuoteId: overrideQuote.id,
+        },
       }),
     ]);
     await http().put(`/sales/${s.saleId}/fulfillment`).expect(401);
+  });
+
+  it('draft owner rule: another cashier gets 403 SALE_UPDATE_FORBIDDEN on every update:Sale order route; update:ShippingCharge bypasses it', async () => {
+    const s = await seed();
+    const intruder = await seedUser(s.tenantId, CASHIER);
+    const forbidden = (res: request.Response) => {
+      expect([res.status, res.body.code]).toEqual([
+        403,
+        'SALE_UPDATE_FORBIDDEN',
+      ]);
+    };
+    forbidden(await fulfillment(s, intruder.auth, { method: 'CARRIER' }));
+    forbidden(
+      await http().delete(`/sales/${s.saleId}/fulfillment`).set(intruder.auth),
+    );
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    forbidden(await quote(s, intruder.auth));
+    const q = await quote(s, s.cashier.auth).expect(201);
+    forbidden(
+      await select(s, intruder.auth, {
+        quoteId: q.body.quoteId,
+        optionId: 'opt_1',
+      }),
+    );
+    // Nothing written by the rejected calls.
+    expect(
+      await db.shippingQuote.count({ where: { tenantId: s.tenantId } }),
+    ).toBe(1);
+    expect(
+      await db.sale.findUniqueOrThrow({ where: { id: s.saleId } }),
+    ).toMatchObject({ deliveryMethod: 'CARRIER', shippingQuoteRecordId: null });
+
+    // The manager (update:ShippingCharge) edits the cashier's draft.
+    const mq = await quote(s, s.manager.auth).expect(201);
+    await select(s, s.manager.auth, {
+      quoteId: mq.body.quoteId,
+      optionId: 'opt_1',
+    }).expect(200);
+    await fulfillment(s, s.manager.auth, { method: 'STORE_PICKUP' }).expect(
+      200,
+    );
+    await http()
+      .delete(`/sales/${s.saleId}/fulfillment`)
+      .set(s.manager.auth)
+      .expect(204);
+  });
+
+  it('fulfillment emits sale.shipping-address.set when it sets or changes the address (not when unchanged)', async () => {
+    const s = await seed();
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    const setEvents = () =>
+      events.emit.mock.calls.filter(
+        ([name]) => name === 'sale.shipping-address.set',
+      );
+    expect(setEvents()).toEqual([
+      [
+        'sale.shipping-address.set',
+        expect.objectContaining({
+          saleId: s.saleId,
+          tenantId: s.tenantId,
+          userId: s.cashier.userId,
+          previousShippingAddressId: null,
+          shippingAddressId: s.addressId,
+        }),
+      ],
+    ]);
+    // Same address again → no new event.
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    expect(setEvents()).toHaveLength(1);
+    // Another address of the customer → event with the previous one.
+    const second = await db.customerAddress.create({
+      data: {
+        tenantId: s.tenantId,
+        customerId: s.customerId!,
+        street: 'Calle 2',
+        ...DEST,
+      },
+    });
+    await fulfillment(s, s.cashier.auth, {
+      method: 'CARRIER',
+      shippingAddressId: second.id,
+    }).expect(200);
+    expect(setEvents()[1][1]).toMatchObject({
+      previousShippingAddressId: s.addressId,
+      shippingAddressId: second.id,
+    });
+  });
+
+  it('a non-UUID :id is 404 SALE_NOT_FOUND on every order route (§10.5)', async () => {
+    const s = await seed();
+    const bad = { saleId: 'not-a-uuid' };
+    const responses = [
+      await fulfillment(bad, s.manager.auth, { method: 'CARRIER' }),
+      await http().delete('/sales/not-a-uuid/fulfillment').set(s.manager.auth),
+      await quote(bad, s.manager.auth),
+      await select(bad, s.manager.auth, {
+        quoteId: 'shq_x',
+        optionId: 'opt_1',
+      }),
+      await charge(bad, s.manager.auth, { chargeCents: 0, reason: 'Cortesía' }),
+    ];
+    for (const res of responses) {
+      expect([res.status, res.body.code]).toEqual([404, 'SALE_NOT_FOUND']);
+    }
   });
 
   describe('§10.5 codes', () => {

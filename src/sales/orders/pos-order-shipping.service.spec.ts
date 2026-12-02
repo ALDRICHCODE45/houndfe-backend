@@ -51,6 +51,7 @@ function baseRow(overrides: Partial<OrderRow> = {}): OrderRow {
   return {
     id: SALE_ID,
     status: 'DRAFT',
+    userId: 'u',
     customerId: 'cust-1',
     shippingAddressId: 'addr-1',
     deliveryMethod: 'CARRIER',
@@ -300,6 +301,7 @@ function setup(
       quoteAll: epQuote,
     },
   ];
+  const events = { emit: jest.fn() };
   const service = new PosOrderShippingService(
     store,
     sales as never,
@@ -314,9 +316,11 @@ function setup(
       allowProductionReads: null,
     },
     () => NOW,
+    events as never,
   );
   return {
     service,
+    events,
     store,
     zones,
     epQuote,
@@ -325,7 +329,9 @@ function setup(
   };
 }
 
-const ctx = { userId: 'user-1', canOverridePackage: false };
+/** The draft owner, a cashier (no update:ShippingCharge). */
+const CASHIER = { userId: 'u', canManageShippingCharge: false };
+const ctx = CASHIER;
 
 async function failure(promise: Promise<unknown>) {
   const error = (await promise.catch((e: unknown) => e)) as HttpException;
@@ -343,7 +349,7 @@ describe('PosOrderShippingService', () => {
       a.store.row = null;
       expect(
         await failure(
-          a.service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+          a.service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' }),
         ),
       ).toMatchObject({
         status: 404,
@@ -353,7 +359,7 @@ describe('PosOrderShippingService', () => {
       b.store.row!.status = 'CONFIRMED';
       expect(
         await failure(
-          b.service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+          b.service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' }),
         ),
       ).toMatchObject({
         status: 409,
@@ -366,7 +372,7 @@ describe('PosOrderShippingService', () => {
       store.row!.customerId = null;
       expect(
         await failure(
-          service.setFulfillment(SALE_ID, 'u', { method: 'STORE_PICKUP' }),
+          service.setFulfillment(SALE_ID, CASHIER, { method: 'STORE_PICKUP' }),
         ),
       ).toMatchObject({
         status: 422,
@@ -379,7 +385,7 @@ describe('PosOrderShippingService', () => {
         const { service } = setup({ zone: zone(type) });
         expect(
           await failure(
-            service.setFulfillment(SALE_ID, 'u', { method: 'OWN_ROUTE' }),
+            service.setFulfillment(SALE_ID, CASHIER, { method: 'OWN_ROUTE' }),
           ),
         ).toMatchObject({
           status: 422,
@@ -390,7 +396,7 @@ describe('PosOrderShippingService', () => {
         });
       }
       const ok = setup({ zone: zone('SURCHARGE', 5000) });
-      const view = await ok.service.setFulfillment(SALE_ID, 'u', {
+      const view = await ok.service.setFulfillment(SALE_ID, CASHIER, {
         method: 'OWN_ROUTE',
       });
       expect(view).toMatchObject({
@@ -404,7 +410,7 @@ describe('PosOrderShippingService', () => {
     it('CARRIER is allowed in DENIED zones (owner Q1)', async () => {
       const { service } = setup({ zone: zone('DENIED') });
       await expect(
-        service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+        service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' }),
       ).resolves.toMatchObject({
         deliveryMethod: 'CARRIER',
         zoneStatus: 'DENIED',
@@ -420,7 +426,7 @@ describe('PosOrderShippingService', () => {
         municipality: null,
         neighborhood: null,
       };
-      const view = await a.service.setFulfillment(SALE_ID, 'u', {
+      const view = await a.service.setFulfillment(SALE_ID, CASHIER, {
         method: 'CARRIER',
       });
       expect(view).toMatchObject({
@@ -431,7 +437,7 @@ describe('PosOrderShippingService', () => {
       const b = setup();
       expect(
         await failure(
-          b.service.setFulfillment(SALE_ID, 'u', {
+          b.service.setFulfillment(SALE_ID, CASHIER, {
             method: 'CARRIER',
             shippingAddressId: 'nope',
           }),
@@ -445,7 +451,7 @@ describe('PosOrderShippingService', () => {
       c.store.addresses = [];
       expect(
         await failure(
-          c.service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' }),
+          c.service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' }),
         ),
       ).toMatchObject({
         status: 422,
@@ -456,7 +462,7 @@ describe('PosOrderShippingService', () => {
     it('STORE_PICKUP needs no address, keeps pickupBy and maps to PICKUP', async () => {
       const { service, store, zones } = setup();
       store.addresses = [];
-      const view = await service.setFulfillment(SALE_ID, 'u', {
+      const view = await service.setFulfillment(SALE_ID, CASHIER, {
         method: 'STORE_PICKUP',
         pickupBy: '2026-12-10',
       });
@@ -477,7 +483,7 @@ describe('PosOrderShippingService', () => {
         shippingChargeComputedCents: 3000,
         shippingChargeCents: 1000,
       });
-      await service.setFulfillment(SALE_ID, 'u', { method: 'CARRIER' });
+      await service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' });
       expect(store.row).toMatchObject({
         shippingQuoteRecordId: null,
         selectedShippingOptionId: null,
@@ -501,7 +507,7 @@ describe('PosOrderShippingService', () => {
         shippingChargeCents: 3000,
         shippingChargeComputedCents: 3000,
       });
-      await service.clearFulfillment(SALE_ID, 'u');
+      await service.clearFulfillment(SALE_ID, CASHIER);
       expect(store.row).toMatchObject({
         deliveryMethod: null,
         fulfillmentMode: null,
@@ -509,6 +515,96 @@ describe('PosOrderShippingService', () => {
         shippingChargeCents: 0,
       });
       expect(store.adjustments).toEqual([]);
+    });
+  });
+
+  describe('draft owner rule and address event', () => {
+    const INTRUDER = { userId: 'other', canManageShippingCharge: false };
+    const MANAGER = { userId: 'mgr', canManageShippingCharge: true };
+
+    it('another user without update:ShippingCharge gets 403 SALE_UPDATE_FORBIDDEN and nothing is written', async () => {
+      const { service, store, epQuote } = setup();
+      const before = { ...store.row! };
+      for (const call of [
+        () => service.setFulfillment(SALE_ID, INTRUDER, { method: 'CARRIER' }),
+        () => service.clearFulfillment(SALE_ID, INTRUDER),
+        () => service.quote(SALE_ID, {}, INTRUDER),
+        () =>
+          service.select(SALE_ID, INTRUDER, {
+            quoteId: 'shq_x',
+            optionId: 'opt_1',
+          }),
+      ]) {
+        expect(await failure(call())).toMatchObject({
+          status: 403,
+          body: { code: 'SALE_UPDATE_FORBIDDEN' },
+        });
+      }
+      expect(store.row).toEqual(before);
+      expect(store.quotes).toEqual([]);
+      expect(epQuote).not.toHaveBeenCalled();
+    });
+
+    it('404/409 come before the owner check', async () => {
+      const gone = setup();
+      gone.store.row = null;
+      expect(
+        await failure(gone.service.quote(SALE_ID, {}, INTRUDER)),
+      ).toMatchObject({ status: 404, body: { code: 'SALE_NOT_FOUND' } });
+      const confirmed = setup();
+      confirmed.store.row!.status = 'CONFIRMED';
+      expect(
+        await failure(confirmed.service.clearFulfillment(SALE_ID, INTRUDER)),
+      ).toMatchObject({ status: 409, body: { code: 'SALE_NOT_DRAFT' } });
+    });
+
+    it("update:ShippingCharge edits another user's draft", async () => {
+      const { service, store } = setup();
+      const quote = await service.quote(SALE_ID, {}, MANAGER);
+      await service.select(SALE_ID, MANAGER, {
+        quoteId: quote.quoteId,
+        optionId: 'opt_1',
+      });
+      expect(store.row!.selectedShippingOptionId).toBe('opt_1');
+      await service.setFulfillment(SALE_ID, MANAGER, {
+        method: 'STORE_PICKUP',
+      });
+      await service.clearFulfillment(SALE_ID, MANAGER);
+      expect(store.row!.deliveryMethod).toBeNull();
+    });
+
+    it('emits sale.shipping-address.set only when the address is set or changes', async () => {
+      const { service, store, events } = setup();
+      store.row!.shippingAddressId = null;
+      store.addresses.push({ ...ADDRESS, id: 'addr-2' });
+      await service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' });
+      await service.setFulfillment(SALE_ID, CASHIER, { method: 'CARRIER' });
+      await service.setFulfillment(SALE_ID, CASHIER, {
+        method: 'CARRIER',
+        shippingAddressId: 'addr-2',
+      });
+      await service.setFulfillment(SALE_ID, CASHIER, {
+        method: 'STORE_PICKUP',
+      });
+      expect(events.emit.mock.calls).toEqual([
+        [
+          'sale.shipping-address.set',
+          {
+            saleId: SALE_ID,
+            tenantId: 'tenant-1',
+            userId: 'u',
+            previousShippingAddressId: null,
+            shippingAddressId: 'addr-1',
+          },
+        ],
+        [
+          'sale.shipping-address.set',
+          expect.objectContaining({
+            previousShippingAddressId: 'addr-1',
+            shippingAddressId: 'addr-2',
+          }),
+        ],
+      ]);
     });
   });
 
@@ -741,7 +837,7 @@ describe('PosOrderShippingService', () => {
           b.service.quote(
             SALE_ID,
             { packageOverride: override, packageOverrideReason: 'no' },
-            { ...ctx, canOverridePackage: true },
+            { ...ctx, canManageShippingCharge: true },
           ),
         ),
       ).toMatchObject({
@@ -758,7 +854,7 @@ describe('PosOrderShippingService', () => {
           packageOverride: override,
           packageOverrideReason: '  Bulto irregular  ',
         },
-        { ...ctx, canOverridePackage: true },
+        { ...ctx, canManageShippingCharge: true },
       );
       expect(result.package).toEqual({
         source: 'OVERRIDE',
@@ -773,7 +869,8 @@ describe('PosOrderShippingService', () => {
           newCents: null,
           computedCents: null,
           reason: 'Bulto irregular',
-          userId: 'user-1',
+          userId: 'u',
+          details: { packageOverride: override, shippingQuoteId: 'quote-1' },
         },
       ]);
       expect(c.epQuote.mock.calls[0][0].parcel).toEqual({
@@ -821,7 +918,7 @@ describe('PosOrderShippingService', () => {
 
     it('writes the option charge on the draft and answers the totals', async () => {
       const { service, store, quote } = await quoted();
-      const view = await service.select(SALE_ID, 'u', {
+      const view = await service.select(SALE_ID, CASHIER, {
         quoteId: quote.quoteId,
         optionId: 'opt_2',
       });
@@ -845,7 +942,7 @@ describe('PosOrderShippingService', () => {
 
     it('insurance charged to the customer adds its cost; absorbed does not (Q5)', async () => {
       const a = await quoted();
-      await a.service.select(SALE_ID, 'u', {
+      await a.service.select(SALE_ID, CASHIER, {
         quoteId: a.quote.quoteId,
         optionId: 'opt_1',
         insurance: { enabled: true, chargeToCustomer: true },
@@ -855,7 +952,7 @@ describe('PosOrderShippingService', () => {
         shippingInsuranceChargedToCustomer: true,
       });
       const b = await quoted();
-      await b.service.select(SALE_ID, 'u', {
+      await b.service.select(SALE_ID, CASHIER, {
         quoteId: b.quote.quoteId,
         optionId: 'opt_1',
         insurance: { enabled: true, chargeToCustomer: false },
@@ -870,7 +967,7 @@ describe('PosOrderShippingService', () => {
       const a = await quoted(null);
       expect(
         await failure(
-          a.service.select(SALE_ID, 'u', {
+          a.service.select(SALE_ID, CASHIER, {
             quoteId: a.quote.quoteId,
             optionId: 'opt_1',
             insurance: { enabled: true, chargeToCustomer: true },
@@ -883,7 +980,7 @@ describe('PosOrderShippingService', () => {
       const b = await quoted();
       expect(
         await failure(
-          b.service.select(SALE_ID, 'u', {
+          b.service.select(SALE_ID, CASHIER, {
             quoteId: b.quote.quoteId,
             optionId: 'opt_2',
             insurance: { enabled: true, chargeToCustomer: true },
@@ -900,7 +997,7 @@ describe('PosOrderShippingService', () => {
 
     it('own route selection switches the method to OWN_ROUTE', async () => {
       const { service, store, quote } = await quoted();
-      await service.select(SALE_ID, 'u', {
+      await service.select(SALE_ID, CASHIER, {
         quoteId: quote.quoteId,
         ownRoute: true,
       });
@@ -915,7 +1012,7 @@ describe('PosOrderShippingService', () => {
       const { service, quote } = await quoted(150000, zone('CARRIER_ONLY'));
       expect(
         await failure(
-          service.select(SALE_ID, 'u', {
+          service.select(SALE_ID, CASHIER, {
             quoteId: 'shq_nope',
             optionId: 'opt_1',
           }),
@@ -926,7 +1023,7 @@ describe('PosOrderShippingService', () => {
       });
       expect(
         await failure(
-          service.select(SALE_ID, 'u', {
+          service.select(SALE_ID, CASHIER, {
             quoteId: quote.quoteId,
             optionId: 'opt_9',
           }),
@@ -937,7 +1034,7 @@ describe('PosOrderShippingService', () => {
       });
       expect(
         await failure(
-          service.select(SALE_ID, 'u', {
+          service.select(SALE_ID, CASHIER, {
             quoteId: quote.quoteId,
             ownRoute: true,
           }),
@@ -953,7 +1050,7 @@ describe('PosOrderShippingService', () => {
       store.quotes[0].expiresAt = new Date(NOW.getTime() - 1);
       expect(
         await failure(
-          service.select(SALE_ID, 'u', {
+          service.select(SALE_ID, CASHIER, {
             quoteId: quote.quoteId,
             optionId: 'opt_1',
           }),
@@ -975,7 +1072,7 @@ describe('PosOrderShippingService', () => {
       store.row!.destination = { ...store.row!.destination, zipCode: '44600' };
       expect(
         await failure(
-          service.select(SALE_ID, 'u', {
+          service.select(SALE_ID, CASHIER, {
             quoteId: quote.quoteId,
             optionId: 'opt_1',
           }),
@@ -1007,7 +1104,7 @@ describe('PosOrderShippingService', () => {
       ]);
       expect(
         await failure(
-          env.service.select(SALE_ID, 'u', {
+          env.service.select(SALE_ID, CASHIER, {
             quoteId: quote.quoteId,
             optionId: 'opt_1',
           }),
@@ -1026,7 +1123,7 @@ describe('PosOrderShippingService', () => {
     async function selected() {
       const env = setup();
       const quote = await env.service.quote(SALE_ID, {}, ctx);
-      await env.service.select(SALE_ID, 'u', {
+      await env.service.select(SALE_ID, CASHIER, {
         quoteId: quote.quoteId,
         optionId: 'opt_2',
       });
@@ -1125,7 +1222,7 @@ describe('PosOrderShippingService', () => {
       const quote = await service.quote(SALE_ID, {}, ctx);
       // The quote already reset it; select again logs nothing new.
       expect(store.row!.shippingChargeCents).toBe(1000);
-      await service.select(SALE_ID, 'u', {
+      await service.select(SALE_ID, CASHIER, {
         quoteId: quote.quoteId,
         optionId: 'opt_1',
       });

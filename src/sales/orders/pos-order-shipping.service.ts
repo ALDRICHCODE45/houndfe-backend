@@ -6,9 +6,14 @@
  *
  * Rules the routes share:
  *   - Draft only (`409 SALE_NOT_DRAFT {status}`), tenant-scoped
- *     (`404 SALE_NOT_FOUND`). Unlike the `/sales/drafts/*` editors there is
- *     no draft-owner check: the manager adjusts the cashier's draft
- *     (`update:ShippingCharge` is a manager permission).
+ *     (`404 SALE_NOT_FOUND`).
+ *   - Draft owner: fulfillment, quote and selection follow the
+ *     `/sales/drafts/*` editors (`403 SALE_UPDATE_FORBIDDEN` for another
+ *     user's draft) unless the caller holds `update:ShippingCharge` (the
+ *     manager edits the cashier's draft). The charge adjustment is
+ *     manager-only (route permission) and has no owner check.
+ *   - Setting or changing the draft address emits
+ *     `sale.shipping-address.set`, as `PUT /sales/drafts/:id/shipping-address`.
  *   - A POS quote is bound to the sale, the lines (product, variant,
  *     quantity, net price), the destination, the declared value and the
  *     package; selection and adjustment re-verify it (`409
@@ -19,6 +24,7 @@
  *     display only.
  */
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   DELIVERY_ZONE_REPOSITORY,
   type DeliveryZoneRecord,
@@ -77,6 +83,7 @@ import {
 } from '../../shipping/quotes/shipping-quotes.config';
 import { shippingHttpError } from '../../shipping/shipping-http-error';
 import type { Sale } from '../domain/sale.entity';
+import { SaleShippingAddressSetEvent } from '../domain/events/sale.events';
 import {
   SALE_REPOSITORY,
   type ISaleRepository,
@@ -128,10 +135,16 @@ export interface ChargeInput {
   reason: unknown;
 }
 
-export interface QuoteContext {
+export interface OrderActor {
   userId: string;
-  /** The caller holds `update:ShippingCharge` (package override, Q8). */
-  canOverridePackage: boolean;
+  /**
+   * The caller holds `update:ShippingCharge`: may override the package (Q8)
+   * and edit another user's draft (bypasses the draft-owner rule).
+   */
+  canManageShippingCharge: boolean;
+}
+
+export interface QuoteContext extends OrderActor {
   /** Client disconnect (S3b). */
   signal?: AbortSignal;
 }
@@ -168,6 +181,22 @@ function requireDraft(row: OrderRow | null): OrderRow {
     );
   }
   return row;
+}
+
+/** Draft + the `/sales/drafts/*` owner rule (bypassed by update:ShippingCharge). */
+function requireEditableDraft(
+  row: OrderRow | null,
+  actor: OrderActor,
+): OrderRow {
+  const draft = requireDraft(row);
+  if (!actor.canManageShippingCharge && draft.userId !== actor.userId) {
+    throw err(
+      HttpStatus.FORBIDDEN,
+      'SALE_UPDATE_FORBIDDEN',
+      'Only the draft owner (or a manager) can edit this order',
+    );
+  }
+  return draft;
 }
 
 function toPosZone(zone: DeliveryZoneRecord | null): PosZone | null {
@@ -210,16 +239,21 @@ export class PosOrderShippingService {
     private readonly providers: ShippingLabelProvider[],
     @Inject(POS_QUOTE_OPTIONS) private readonly options: PosQuoteOptions,
     @Inject(POS_ORDER_CLOCK) private readonly clock: () => Date,
+    private readonly events: EventEmitter2,
   ) {}
 
   // ── PUT /sales/:id/fulfillment ────────────────────────────────────────
 
   async setFulfillment(
     saleId: string,
-    userId: string,
+    actor: OrderActor,
     input: SetFulfillmentInput,
   ) {
-    const before = requireDraft(await this.store.findSale(saleId));
+    const userId = actor.userId;
+    const before = requireEditableDraft(
+      await this.store.findSale(saleId),
+      actor,
+    );
     if (!before.customerId) {
       throw err(
         HttpStatus.UNPROCESSABLE_ENTITY,
@@ -254,42 +288,58 @@ export class PosOrderShippingService {
         ? new Date(`${input.pickupBy}T00:00:00.000Z`)
         : null;
 
-    await this.store.withLockedDraft(saleId, async (locked, tx) => {
-      const row = requireDraft(locked);
-      await this.logResetIfAdjusted(
-        tx,
-        row,
-        0,
-        null,
-        userId,
-        'Reset: fulfillment changed',
+    const previousAddressId = await this.store.withLockedDraft(
+      saleId,
+      async (locked, tx) => {
+        const row = requireEditableDraft(locked, actor);
+        await this.logResetIfAdjusted(
+          tx,
+          row,
+          0,
+          null,
+          userId,
+          'Reset: fulfillment changed',
+        );
+        await tx.updateSale(saleId, {
+          deliveryMethod: input.method,
+          fulfillmentMode:
+            input.method === 'STORE_PICKUP' ? 'PICKUP' : 'DELIVERY',
+          pickupBy,
+          ...(address
+            ? { shippingAddress: { id: address.id, snapshot: address } }
+            : {}),
+          ...CLEARED_SELECTION,
+        });
+        return row.shippingAddressId;
+      },
+    );
+    if (address && address.id !== previousAddressId) {
+      this.events.emit(
+        'sale.shipping-address.set',
+        new SaleShippingAddressSetEvent(
+          saleId,
+          this.store.tenantId(),
+          userId,
+          previousAddressId,
+          address.id,
+        ),
       );
-      await tx.updateSale(saleId, {
-        deliveryMethod: input.method,
-        fulfillmentMode:
-          input.method === 'STORE_PICKUP' ? 'PICKUP' : 'DELIVERY',
-        pickupBy,
-        ...(address
-          ? { shippingAddress: { id: address.id, snapshot: address } }
-          : {}),
-        ...CLEARED_SELECTION,
-      });
-    });
+    }
     const after = (await this.store.findSale(saleId))!;
     return this.fulfillmentView(after, zoneStatus, methods);
   }
 
   // ── DELETE /sales/:id/fulfillment ─────────────────────────────────────
 
-  async clearFulfillment(saleId: string, userId: string): Promise<void> {
+  async clearFulfillment(saleId: string, actor: OrderActor): Promise<void> {
     await this.store.withLockedDraft(saleId, async (locked, tx) => {
-      const row = requireDraft(locked);
+      const row = requireEditableDraft(locked, actor);
       await this.logResetIfAdjusted(
         tx,
         row,
         0,
         null,
-        userId,
+        actor.userId,
         'Reset: fulfillment removed',
       );
       await tx.updateSale(saleId, {
@@ -304,11 +354,14 @@ export class PosOrderShippingService {
   // ── POST /sales/:id/shipping-quotes ───────────────────────────────────
 
   async quote(saleId: string, input: QuoteInput, context: QuoteContext) {
-    const row = requireDraft(await this.store.findSale(saleId));
+    const row = requireEditableDraft(
+      await this.store.findSale(saleId),
+      context,
+    );
     this.requireCarrierFulfillment(row);
     let overrideReason: string | null = null;
     if (input.packageOverride) {
-      if (!context.canOverridePackage) {
+      if (!context.canManageShippingCharge) {
         throw err(
           HttpStatus.FORBIDDEN,
           'FORBIDDEN',
@@ -416,8 +469,8 @@ export class PosOrderShippingService {
     const rateId = recommended?.providerRef.rateId;
 
     await this.store.withLockedDraft(saleId, async (locked, tx) => {
-      const current = requireDraft(locked);
-      await tx.insertQuote(saleId, {
+      const current = requireEditableDraft(locked, context);
+      const quoteRecordId = await tx.insertQuote(saleId, {
         tokenHash: hashQuoteToken(token),
         customerId: current.customerId,
         lines,
@@ -460,6 +513,15 @@ export class PosOrderShippingService {
           computedCents: null,
           reason: overrideReason,
           userId: context.userId,
+          details: {
+            packageOverride: {
+              lengthCm: storedPackage.lengthCm,
+              widthCm: storedPackage.widthCm,
+              heightCm: storedPackage.heightCm,
+              weightGrams: storedPackage.weightGrams,
+            },
+            shippingQuoteId: quoteRecordId,
+          },
         });
       }
       // A new quote resets a manual adjustment of the current selection.
@@ -495,9 +557,10 @@ export class PosOrderShippingService {
 
   // ── PUT /sales/:id/shipping-selection ─────────────────────────────────
 
-  async select(saleId: string, userId: string, input: SelectionInput) {
+  async select(saleId: string, actor: OrderActor, input: SelectionInput) {
+    const userId = actor.userId;
     return this.store.withLockedDraft(saleId, async (locked, tx) => {
-      const row = requireDraft(locked);
+      const row = requireEditableDraft(locked, actor);
       this.requireCarrierFulfillment(row);
       const sale = await this.requireSale(saleId);
       const quote = await this.verifiedQuote(row, sale, input.quoteId);

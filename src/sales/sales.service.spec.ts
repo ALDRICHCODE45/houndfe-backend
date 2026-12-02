@@ -3066,6 +3066,48 @@ describe('SalesService', () => {
       ).rejects.toThrow('SALE_ALREADY_CONFIRMED');
     });
 
+    // pos-orders-shipping / T2 fix D1 — order drafts wait for slice 3 (T3).
+    it('rejects an order draft (deliveryMethod set) with 422 ORDER_CHARGE_NOT_AVAILABLE before any save', async () => {
+      const sale = Sale.fromPersistence({
+        id: 'sale-charge-order',
+        userId: 'user-1',
+        status: 'DRAFT',
+        deliveryMethod: 'CARRIER',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        items: [
+          {
+            id: 'item-1',
+            saleId: 'sale-charge-order',
+            productId: 'prod-1',
+            variantId: null,
+            productName: 'Prod 1',
+            variantName: null,
+            quantity: 2,
+            unitPriceCents: 1000,
+            unitPriceCurrency: 'MXN',
+          },
+        ],
+      });
+      saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+
+      const error = (await service
+        .chargeDraft(
+          sale.id,
+          'user-1',
+          { method: 'cash', amountCents: 2000 },
+          'idem-order',
+        )
+        .catch((e: unknown) => e)) as HttpException;
+
+      expect(error.getStatus()).toBe(422);
+      expect(error.getResponse()).toMatchObject({
+        code: 'ORDER_CHARGE_NOT_AVAILABLE',
+        details: { deliveryMethod: 'CARRIER' },
+      });
+      expect(saleRepo.persistChargeConfirmation.mock.calls).toEqual([]);
+    });
+
     it('accepts custom-priced item even when current list price changed', async () => {
       const sale = Sale.create({
         id: 'sale-charge-custom-price',

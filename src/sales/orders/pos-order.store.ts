@@ -23,6 +23,8 @@ export type OrderDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
 export interface OrderRow {
   id: string;
   status: string;
+  /** Draft owner (the `/sales/drafts/*` owner rule). */
+  userId: string;
   customerId: string | null;
   shippingAddressId: string | null;
   deliveryMethod: OrderDeliveryMethod | null;
@@ -75,6 +77,8 @@ export interface NewAdjustment {
   computedCents: number | null;
   reason: string;
   userId: string;
+  /** PACKAGE_OVERRIDE: the override and the quote row it priced. */
+  details?: Record<string, unknown> | null;
 }
 
 export interface NewPosQuote {
@@ -146,6 +150,7 @@ export const POS_ORDER_STORE = Symbol('POS_ORDER_STORE');
 const ORDER_SELECT = {
   id: true,
   status: true,
+  userId: true,
   customerId: true,
   shippingAddressId: true,
   deliveryMethod: true,
@@ -168,6 +173,7 @@ function toOrderRow(row: SelectedOrder): OrderRow {
   return {
     id: row.id,
     status: row.status,
+    userId: row.userId,
     customerId: row.customerId,
     shippingAddressId: row.shippingAddressId,
     deliveryMethod: row.deliveryMethod,
@@ -335,8 +341,14 @@ export class PrismaPosOrderStore implements PosOrderStore {
         return row.id;
       },
       addAdjustment: async (saleId, adjustment) => {
+        const { details, ...columns } = adjustment;
         await client().saleShippingChargeAdjustment.create({
-          data: { tenantId, saleId, ...adjustment },
+          data: {
+            tenantId,
+            saleId,
+            ...columns,
+            ...(details ? { details: json(details) } : {}),
+          },
         });
       },
     };

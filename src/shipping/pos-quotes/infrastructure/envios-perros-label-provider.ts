@@ -11,7 +11,10 @@
  *   A1 `details.shippingTotal` is the shipping price without insurance; when
  *      absent, `total − insuranceTotal` (docs: total = shipping + insurance).
  *   A2 `details.insuranceTotal` prices the insurance for `contentValue`;
- *      contentValue is sent only inside the documented 20–300000 MXN range.
+ *      contentValue is sent only inside the documented 20–300000 MXN range;
+ *      when it was not sent, every option's insurance is null (an
+ *      `insuranceTotal` the provider returns anyway is not a quote for a
+ *      declared value the POS can select).
  *   A3 `deliveryCommitment` is free text ("2 a 5 días hábiles"); the ETA is
  *      its largest integer (the conservative end), null without digits.
  *   A4 Rates are not reserved (docs: «consultarlo con frecuencia»): no
@@ -67,13 +70,21 @@ export function matchNeighborhood(
   );
 }
 
+/** A2 — `contentValue` is sent only inside 20–300000 MXN. */
+export function isInsurableDeclaredValue(
+  declared: number | null,
+): declared is number {
+  return (
+    declared !== null &&
+    declared >= CONTENT_VALUE_MIN_CENTS &&
+    declared <= CONTENT_VALUE_MAX_CENTS
+  );
+}
+
 export function toEnviosPerrosRateRequest(request: ProviderQuoteRequest) {
   const cm = (value: number) => Math.max(1, Math.ceil(value));
   const declared = request.declaredValueCents;
-  const insurable =
-    declared !== null &&
-    declared >= CONTENT_VALUE_MIN_CENTS &&
-    declared <= CONTENT_VALUE_MAX_CENTS;
+  const insurable = isInsurableDeclaredValue(declared);
   return {
     package: {
       type: 'Box',
@@ -101,7 +112,11 @@ const label = (value: unknown): string | null =>
 const cents = (value: unknown): number | null =>
   value === null || value === undefined ? null : parseMxnToCents(value);
 
-function mapRate(raw: unknown, neighborhood: string): ProviderRate | null {
+function mapRate(
+  raw: unknown,
+  neighborhood: string,
+  insured: boolean,
+): ProviderRate | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const quote = raw as Record<string, unknown>;
   if (quote.available !== true) return null;
@@ -130,7 +145,7 @@ function mapRate(raw: unknown, neighborhood: string): ProviderRate | null {
     service,
     etaDays: parseDeliveryDays(d.deliveryCommitment),
     costCents: cost,
-    insuranceCostCents: insurance,
+    insuranceCostCents: insured ? insurance : null,
     validUntil: null,
     pickupAvailable: d.pickup === true,
     pickupRequiredAtPurchase:
@@ -139,10 +154,14 @@ function mapRate(raw: unknown, neighborhood: string): ProviderRate | null {
   };
 }
 
-/** Available, priced MXN rates only; anything malformed is dropped. */
+/**
+ * Available, priced MXN rates only; anything malformed is dropped.
+ * `insured` false (no `contentValue` sent) nulls every insurance price.
+ */
 export function mapEnviosPerrosRates(
   body: unknown,
   neighborhood: string,
+  insured = true,
 ): ProviderRate[] {
   if (!Array.isArray(body)) {
     throw new EnviosPerrosError(
@@ -151,7 +170,7 @@ export function mapEnviosPerrosRates(
     );
   }
   return (body as unknown[]).flatMap((raw) => {
-    const rate = mapRate(raw, neighborhood);
+    const rate = mapRate(raw, neighborhood, insured);
     return rate ? [rate] : [];
   });
 }
@@ -182,6 +201,10 @@ export class EnviosPerrosLabelProvider implements ShippingLabelProvider {
         suggestions: [...new Set(locations.map((l) => l.neighborhood))],
       });
     }
-    return mapEnviosPerrosRates(body, matched);
+    return mapEnviosPerrosRates(
+      body,
+      matched,
+      isInsurableDeclaredValue(request.declaredValueCents),
+    );
   }
 }
