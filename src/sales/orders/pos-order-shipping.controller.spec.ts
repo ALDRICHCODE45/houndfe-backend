@@ -87,7 +87,12 @@ describe('PosOrderShippingController', () => {
       orders as unknown as PosOrderShippingService,
     );
     const manager = { ability: { can: jest.fn().mockReturnValue(true) } };
-    const actor = { userId: 'u1', canManageShippingCharge: true };
+    // L18 — create:Shipment travels too (re-selection on confirmed orders).
+    const actor = {
+      userId: 'u1',
+      canManageShippingCharge: true,
+      canCreateShipment: true,
+    };
     await controller.setFulfillment(
       's1',
       { method: 'CARRIER' } as never,
@@ -102,9 +107,14 @@ describe('PosOrderShippingController', () => {
     expect(orders.clearFulfillment).toHaveBeenCalledWith('s1', actor);
     expect(orders.select).toHaveBeenCalledWith(
       's1',
-      { userId: 'u1', canManageShippingCharge: false },
+      {
+        userId: 'u1',
+        canManageShippingCharge: false,
+        canCreateShipment: false,
+      },
       {},
     );
+    expect(manager.ability.can).toHaveBeenCalledWith('create', 'Shipment');
   });
 
   it('aborts the running quote when the client disconnects', async () => {

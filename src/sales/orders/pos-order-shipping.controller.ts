@@ -11,7 +11,9 @@
  *
  * Fulfillment, quote and selection apply the draft-owner rule unless the
  * caller holds `update:ShippingCharge`; a non-UUID `:id` is `404
- * SALE_NOT_FOUND`. The quote aborts every provider call when the client
+ * SALE_NOT_FOUND`. L18: quote and selection also accept a CONFIRMED carrier
+ * order without an active shipment when the caller ALSO holds
+ * `create:Shipment` (checked in the service; the route keeps update:Sale). The quote aborts every provider call when the client
  * disconnects (S3b).
  */
 import {
@@ -60,6 +62,8 @@ function actorOf(user: AuthenticatedUser, req: RequestWithAbility): OrderActor {
     userId: user.userId,
     canManageShippingCharge:
       req.ability?.can('update', 'ShippingCharge') ?? false,
+    // L18 — re-quote / re-select a confirmed carrier order.
+    canCreateShipment: req.ability?.can('create', 'Shipment') ?? false,
   };
 }
 

@@ -187,7 +187,7 @@ export interface OrderDetailFacts {
     ownRoute: unknown;
   } | null;
   adjustments: Array<{
-    kind: 'CHARGE' | 'PACKAGE_OVERRIDE';
+    kind: 'CHARGE' | 'PACKAGE_OVERRIDE' | 'OPTION_CHANGE';
     previousCents: number | null;
     newCents: number | null;
     reason: string;
@@ -217,7 +217,7 @@ export interface OrderShippingView {
   computedChargeCents: number | null;
   chargeCents: number;
   adjustments: Array<{
-    kind: 'CHARGE' | 'PACKAGE_OVERRIDE';
+    kind: 'CHARGE' | 'PACKAGE_OVERRIDE' | 'OPTION_CHANGE';
     previousCents: number | null;
     newCents: number | null;
     reason: string;

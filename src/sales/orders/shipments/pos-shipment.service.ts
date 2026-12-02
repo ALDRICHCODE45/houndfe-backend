@@ -16,7 +16,10 @@
  *      data), pickup-at-purchase, the destination address.
  *   5. Price check (Q4): re-quote the selected option; any increase → `409
  *      SHIPPING_COST_CHANGED` unless `acceptCostCents === currentCostCents`;
- *      a decrease buys. The customer charge never changes.
+ *      a decrease buys. The customer charge never changes. L18: after an
+ *      option change on the confirmed order the reference is the ORIGINAL
+ *      quoted cost (selection at charge time); the locked re-check refuses a
+ *      selection changed meanwhile (`409 SHIPPING_SELECTION_CHANGED`).
  *   6. Never buy twice (§4.3): one transaction locks the sale, takes the
  *      `shipment_purchase` slot, re-checks and commits the PURCHASING row;
  *      the provider call runs OUTSIDE any transaction; definite rejection →
@@ -150,6 +153,22 @@ const normalize = (value: string): string =>
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+
+/**
+ * T4 verify D3 — provider strings (tracking, policy number) end up in a
+ * `Content-Disposition` header: only `[A-Za-z0-9_-]` survive (quotes,
+ * CR/LF, spaces, slashes are dropped); empty → `sin-numero`.
+ */
+export function safeNamePart(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'sin-numero';
+}
+
+/** Error name (+ the safe-download reason, D1) for logs; never a URL. */
+function failureName(error: unknown): string {
+  const name = (error as Error | null)?.name ?? 'error';
+  const reason = (error as { reason?: unknown } | null)?.reason;
+  return typeof reason === 'string' ? `${name}:${reason}` : name;
+}
 
 function saleNotFound() {
   return err(HttpStatus.NOT_FOUND, 'SALE_NOT_FOUND', 'Sale not found');
@@ -391,7 +410,11 @@ export class PosShipmentService {
       parcel,
       declaredValueCents: facts.quote!.declaredValueCents,
     });
+    // L18 — after an option change on the confirmed order, the reference is
+    // the ORIGINAL quoted cost (the selection at charge time), so any
+    // increase over what was quoted to the customer still needs consent.
     const quotedCostCents =
+      facts.originalQuotedCostCents ??
       option.costCents + (insured ? (option.insuranceCostCents ?? 0) : 0);
     if (insured && current.insuranceCostCents === null) {
       throw err(
@@ -420,7 +443,21 @@ export class PosShipmentService {
       idempotencyKey,
       requestHash,
       (state: LockedPurchaseState) => {
-        assertPurchasable(state.sale, state.active);
+        const locked = assertPurchasable(state.sale, state.active);
+        // L18 — the option may change on a confirmed order: never buy a
+        // selection other than the one priced above.
+        if (
+          locked.shippingQuoteRecordId !== sale.shippingQuoteRecordId ||
+          locked.selectedShippingOptionId !== sale.selectedShippingOptionId ||
+          locked.shippingInsuranceChargedToCustomer !==
+            sale.shippingInsuranceChargedToCustomer
+        ) {
+          throw err(
+            HttpStatus.CONFLICT,
+            'SHIPPING_SELECTION_CHANGED',
+            'The shipping option changed meanwhile; review it and buy again',
+          );
+        }
       },
       {
         provider: provider.provider,
@@ -468,29 +505,49 @@ export class PosShipmentService {
       return this.recordFailure(shipment, token, provider.provider, error);
     }
 
-    const purchased = await this.store.finishPurchase(
-      shipment.id,
-      token,
-      {
+    // T4 verify D2 — money was spent: the provider ids reach the log BEFORE
+    // any DB write, so a failing write can still be reconciled by hand.
+    this.logger.log(
+      `Label purchase ${shipment.id} bought (${provider.provider}): provider shipment ${label.providerShipmentId ?? '-'}, tracking ${label.trackingNumber}`,
+    );
+    let purchased: ShipmentRecord | null;
+    try {
+      purchased = await this.store.finishPurchase(
+        shipment.id,
+        token,
+        {
+          status: 'PURCHASED',
+          providerShipmentId: label.providerShipmentId,
+          trackingNumber: label.trackingNumber,
+          trackingUrl: label.trackingUrl,
+          costCents: label.costCents ?? current.costCents,
+          insuranceCostCents: insured
+            ? (label.insuranceCostCents ?? current.insuranceCostCents)
+            : null,
+          policyNumber: insured ? label.policyNumber : null,
+          purchasedAt: this.clock(),
+        },
+        {
+          status: 'PURCHASED',
+          description: 'Guía generada',
+          occurredAt: this.clock(),
+          source: 'SYSTEM',
+        },
+        'SUCCEEDED',
+      );
+    } catch (error) {
+      this.logger.error(
+        `Label purchase ${shipment.id} was BOUGHT (${provider.provider}: provider shipment ${label.providerShipmentId ?? '-'}, tracking ${label.trackingNumber}) but recording it failed (${(error as Error)?.name ?? 'error'}); reconcile it with this tracking number`,
+      );
+      throw error;
+    }
+    if (!purchased) {
+      return this.lateOutcome(shipment.id, provider.provider, {
         status: 'PURCHASED',
         providerShipmentId: label.providerShipmentId,
         trackingNumber: label.trackingNumber,
-        trackingUrl: label.trackingUrl,
-        costCents: label.costCents ?? current.costCents,
-        insuranceCostCents: insured
-          ? (label.insuranceCostCents ?? current.insuranceCostCents)
-          : null,
-        policyNumber: insured ? label.policyNumber : null,
-        purchasedAt: this.clock(),
-      },
-      {
-        status: 'PURCHASED',
-        description: 'Guía generada',
-        occurredAt: this.clock(),
-        source: 'SYSTEM',
-      },
-      'SUCCEEDED',
-    );
+      });
+    }
     await this.storeDocuments(purchased, provider);
     return {
       status: HttpStatus.CREATED,
@@ -642,7 +699,7 @@ export class PosShipmentService {
       throw this.labelNotAvailable();
     }
     const format = requested ?? (shipment.labelFormat as LabelFormat);
-    const filename = `guia-${shipment.trackingNumber}-${format}.pdf`;
+    const filename = `guia-${safeNamePart(shipment.trackingNumber)}-${format}.pdf`;
     const primary = format === shipment.labelFormat;
     if (primary && shipment.labelStorageKey) {
       const stored = await this.readStored(shipment.labelStorageKey);
@@ -660,7 +717,7 @@ export class PosShipmentService {
         throw this.labelNotAvailable();
       }
       this.logger.warn(
-        `Label download of shipment ${shipmentId} failed: ${(error as Error).name}`,
+        `Label download of shipment ${shipmentId} failed: ${failureName(error)}`,
       );
       throw err(
         HttpStatus.BAD_GATEWAY,
@@ -690,7 +747,7 @@ export class PosShipmentService {
     if (!shipment.policyNumber || !LABEL_STATUSES.has(shipment.status)) {
       throw notAvailable();
     }
-    const filename = `poliza-${shipment.policyNumber}.pdf`;
+    const filename = `poliza-${safeNamePart(shipment.policyNumber)}.pdf`;
     if (shipment.policyStorageKey) {
       const stored = await this.readStored(shipment.policyStorageKey);
       if (stored) return { bytes: stored, filename };
@@ -769,13 +826,20 @@ export class PosShipmentService {
         error instanceof ProviderPurchaseRejectedError
           ? (error.details.message ?? null)
           : null;
-      await this.store.finishPurchase(
+      const failed = await this.store.finishPurchase(
         shipment.id,
         token,
         { status: 'FAILED', failureCode: code, failureMessage: message },
         null,
         'FAILED',
       );
+      if (!failed) {
+        await this.lateOutcome(shipment.id, provider, {
+          status: 'FAILED',
+          providerShipmentId: null,
+          trackingNumber: null,
+        });
+      }
       this.logger.warn(`Label purchase ${shipment.id} rejected: ${code}`);
       throw error instanceof ProductionPurchaseBlockedError
         ? blockedHttp(error)
@@ -790,7 +854,7 @@ export class PosShipmentService {
     this.logger.error(
       `Label purchase ${shipment.id} outcome UNKNOWN (${(error as Error)?.name ?? 'error'})`,
     );
-    await this.store.finishPurchase(
+    const unknown = await this.store.finishPurchase(
       shipment.id,
       token,
       { status: 'PURCHASE_UNKNOWN', providerShipmentId },
@@ -802,9 +866,61 @@ export class PosShipmentService {
       },
       'SUCCEEDED',
     );
+    if (!unknown) {
+      return this.lateOutcome(shipment.id, provider, {
+        status: 'PURCHASE_UNKNOWN',
+        providerShipmentId,
+        trackingNumber: null,
+      });
+    }
     return {
       status: HttpStatus.ACCEPTED,
       body: await this.view(shipment.id, EMBEDDED_EVENTS_CAP),
+    };
+  }
+
+  /**
+   * T4 verify D2 — the provider answered after the shipment left PURCHASING
+   * (a manager reconciled it): the reconcile decision stands. The answer is
+   * logged at error level with the provider ids and kept as a SYSTEM event
+   * so a person can compare it with the provider panel. The response is the
+   * shipment as it is now.
+   */
+  private async lateOutcome(
+    shipmentId: string,
+    provider: ShippingProviderCode,
+    answer: {
+      status: 'PURCHASED' | 'FAILED' | 'PURCHASE_UNKNOWN';
+      providerShipmentId: string | null;
+      trackingNumber: string | null;
+    },
+  ): Promise<PurchaseResult> {
+    this.logger.error(
+      `Label purchase ${shipmentId}: late ${provider} answer ${answer.status} (provider shipment ${answer.providerShipmentId ?? '-'}, tracking ${answer.trackingNumber ?? '-'}) after the shipment was resolved; NOT applied, check the provider panel`,
+    );
+    const description =
+      answer.status === 'PURCHASED'
+        ? `Respuesta tardía del proveedor: guía ${answer.trackingNumber} generada (no aplicada; revisar)`
+        : answer.status === 'FAILED'
+          ? 'Respuesta tardía del proveedor: rechazada (no aplicada)'
+          : `Respuesta tardía del proveedor: sin confirmar${answer.providerShipmentId ? ` (envío ${answer.providerShipmentId})` : ''} (no aplicada)`;
+    try {
+      await this.store.addEvent(shipmentId, {
+        status: answer.status,
+        description,
+        occurredAt: this.clock(),
+        source: 'SYSTEM',
+      });
+    } catch (error) {
+      this.logger.error(
+        `Late answer event of shipment ${shipmentId} not stored: ${(error as Error)?.name ?? 'error'}`,
+      );
+    }
+    const body = await this.view(shipmentId, EMBEDDED_EVENTS_CAP);
+    return {
+      status:
+        body.status === 'PURCHASED' ? HttpStatus.CREATED : HttpStatus.ACCEPTED,
+      body,
     };
   }
 
@@ -1095,7 +1211,7 @@ export class PosShipmentService {
     } catch (error) {
       // Never fails the purchase: labelAvailable stays false.
       this.logger.warn(
-        `Label of shipment ${shipment.id} not stored yet: ${(error as Error)?.name ?? 'error'}`,
+        `Label of shipment ${shipment.id} not stored yet: ${failureName(error)}`,
       );
     }
     if (shipment.policyNumber && provider.downloadPolicy) {

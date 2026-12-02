@@ -43,6 +43,10 @@ import {
   type ShippingLabelPurchaser,
 } from './domain/shipping-label-provider.port';
 import { EnviosPerrosLabelProvider } from './infrastructure/envios-perros-label-provider';
+import {
+  LABEL_DOWNLOAD_TIMEOUT_MS,
+  parseHostAllowlist,
+} from './infrastructure/safe-download-pdf';
 import { SkydropxLabelProvider } from './infrastructure/skydropx-label-provider';
 import { InsuranceCommoditiesController } from './presentation/insurance-commodities.controller';
 
@@ -102,7 +106,11 @@ export function buildShippingLabelProviders(
           guard,
           pollIntervalMs: skydropx.pollIntervalMs,
           deadlineMs: skydropx.deadlineMs,
-          fileTimeoutMs: skydropx.requestTimeoutMs,
+          // T4 verify D1 — `label_url` is untrusted: 15 s, 10 MB, allowlist.
+          fileTimeoutMs: LABEL_DOWNLOAD_TIMEOUT_MS,
+          labelHosts: parseHostAllowlist(
+            env.get<string>('SKYDROPX_LABEL_HOSTS'),
+          ),
         },
       ),
     );

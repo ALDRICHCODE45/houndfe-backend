@@ -48,6 +48,12 @@ import {
 } from '../../quotes/infrastructure/skydropx/skydropx-http.client';
 import { parseMxnToCents } from '../../quotes/infrastructure/skydropx/skydropx-rates';
 import {
+  DEFAULT_SKYDROPX_LABEL_HOSTS,
+  safeDownloadPdf,
+  SafeDownloadError,
+  type HostLookup,
+} from './safe-download-pdf';
+import {
   SkydropxShippingCarrier,
   type SkydropxQuoteSettings,
 } from '../../quotes/infrastructure/skydropx/skydropx-shipping-carrier';
@@ -109,7 +115,11 @@ class QuotationIdRecorder implements SkydropxRequester {
 //   K2 `workflow_status` in {failed, error, cancelled} or an `error_detail`
 //      without a tracking number = nothing bought (definite).
 //   K3 `label_url` is downloadable without the API token (the token is never
-//      sent to that host).
+//      sent to that host). T4 verify D1: the URL is untrusted — `https:`
+//      only, host allowlist (`SKYDROPX_LABEL_HOSTS`, default
+//      `DEFAULT_SKYDROPX_LABEL_HOSTS`: skydropx.com + S3 / CloudFront, to
+//      confirm on the first sandbox purchase), public DNS answers only,
+//      re-validated redirects (max 3), 10 MB cap, 15 s (`safeDownloadPdf`).
 //   K4 POST path without trailing slash (as `/api/v1/quotations`).
 //   K5 street1 = street + exterior number (+ "Int. x"), ≤ 45 chars; the
 //      origin `reference` (required) falls back to «Sin referencias».
@@ -130,6 +140,10 @@ export interface SkydropxPurchaseOptions {
   /** Fetch for `label_url` (no credentials). */
   fetchFile?: FetchLike;
   fileTimeoutMs: number;
+  /** `label_url` host allowlist (`SKYDROPX_LABEL_HOSTS`); default when absent. */
+  labelHosts?: readonly string[] | null;
+  /** DNS resolution of the label host (tests replace it). */
+  lookupHost?: HostLookup;
 }
 
 /** Without explicit options only the sandbox host may buy (fail closed). */
@@ -412,32 +426,25 @@ export class SkydropxLabelProvider implements ShippingLabelPurchaser {
     if (!state?.labelUrl) {
       throw new ProviderDocumentNotAvailableError('Label not ready');
     }
-    const fetchFile =
-      this.purchaseOptions.fetchFile ??
-      ((url, init) => globalThis.fetch(url, init));
-    // K3 — plain GET, never the API token.
-    const response = await fetchFile(state.labelUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/pdf' },
-      signal: AbortSignal.timeout(this.purchaseOptions.fileTimeoutMs),
-    });
-    if (response.status === 404) {
-      throw new ProviderDocumentNotAvailableError('Label file not found');
+    // K3 — plain GET, never the API token; D1 — untrusted URL.
+    try {
+      return await safeDownloadPdf(state.labelUrl, {
+        allowedHosts:
+          this.purchaseOptions.labelHosts ?? DEFAULT_SKYDROPX_LABEL_HOSTS,
+        fetch: this.purchaseOptions.fetchFile,
+        lookup: this.purchaseOptions.lookupHost,
+        timeoutMs: this.purchaseOptions.fileTimeoutMs,
+      });
+    } catch (error) {
+      if (
+        error instanceof SafeDownloadError &&
+        error.reason === 'HTTP_STATUS' &&
+        error.status === 404
+      ) {
+        throw new ProviderDocumentNotAvailableError('Label file not found');
+      }
+      throw error;
     }
-    if (!response.ok) {
-      throw new SkydropxError(
-        `Skydropx label file answered ${response.status}`,
-        response.status,
-      );
-    }
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.subarray(0, 4).toString('latin1') !== '%PDF') {
-      throw new SkydropxError(
-        'Skydropx label file is not a PDF',
-        response.status,
-      );
-    }
-    return bytes;
   }
 
   private async readShipment(
@@ -464,14 +471,16 @@ export class SkydropxLabelProvider implements ShippingLabelPurchaser {
           'Skydropx refused the credentials',
         );
       }
-      if (status >= 400 && status < 500) {
+      // T4 verify D4 — 408: the provider gave up mid-request; it may have
+      // created the shipment, so it is uncertain, never a definite refusal.
+      if (status >= 400 && status < 500 && status !== 408) {
         return new ProviderPurchaseRejectedError(
           'PROVIDER_ERROR',
           `Skydropx refused the shipment (${status})`,
         );
       }
     }
-    // 5xx, deadline, network, unreadable success: may have been bought.
+    // 408, 5xx, deadline, network, unreadable success: may have been bought.
     return new ProviderPurchaseUnknownError('Skydropx shipment call failed');
   }
 

@@ -81,13 +81,17 @@ export interface OrderUpdate {
 }
 
 export interface NewAdjustment {
-  kind: 'CHARGE' | 'PACKAGE_OVERRIDE';
+  kind: 'CHARGE' | 'PACKAGE_OVERRIDE' | 'OPTION_CHANGE';
   previousCents: number | null;
   newCents: number | null;
   computedCents: number | null;
   reason: string;
   userId: string;
-  /** PACKAGE_OVERRIDE: the override and the quote row it priced. */
+  /**
+   * PACKAGE_OVERRIDE: the override and the quote row it priced.
+   * OPTION_CHANGE (L18): `{ previous, new }` option snapshots (quote id,
+   * option id, provider, carrier, service, costs, insured, quotedCostCents).
+   */
   details?: Record<string, unknown> | null;
 }
 
@@ -136,6 +140,14 @@ export interface PosOrderStore {
     addressId: string | null,
   ): Promise<AddressRow | null>;
   findOrigin(): Promise<OriginRow | null>;
+  /**
+   * L18 — the sale's active shipment (anything but CANCELLED / FAILED:
+   * PURCHASING and PURCHASE_UNKNOWN count); null when none. Inside
+   * `withLockedDraft` it reads in the same transaction.
+   */
+  findActiveShipment(
+    saleId: string,
+  ): Promise<{ id: string; status: string } | null>;
   findQuote(saleId: string, tokenHash: string): Promise<StoredPosQuote | null>;
   /** The POS quote of this sale by row id (the current selection). */
   findQuoteById(saleId: string, id: string): Promise<StoredPosQuote | null>;
@@ -252,6 +264,19 @@ export class PrismaPosOrderStore implements PosOrderStore {
         addressLine2: true,
         contactPhone: true,
       },
+    });
+  }
+
+  findActiveShipment(
+    saleId: string,
+  ): Promise<{ id: string; status: string } | null> {
+    return this.tenantPrisma.getClient().shipment.findFirst({
+      where: {
+        tenantId: this.tenantId(),
+        saleId,
+        status: { notIn: ['CANCELLED', 'FAILED'] },
+      },
+      select: { id: true, status: true },
     });
   }
 

@@ -359,6 +359,15 @@ describe('EnviosPerrosLabelProvider.purchase', () => {
       () => Promise.resolve(new Response('', { status: 503 })),
     ],
     ['network error', () => Promise.reject(new TypeError('fetch failed'))],
+    // T4 verify D4 — a request timeout / conflict may hide a created label.
+    [
+      '408 request timeout',
+      () => Promise.resolve(jsonResponse(408, { message: 'Request Timeout' })),
+    ],
+    [
+      '409 conflict',
+      () => Promise.resolve(jsonResponse(409, { message: 'Conflict' })),
+    ],
     [
       '201 without tracking number',
       () => Promise.resolve(jsonResponse(201, { total: 175 })),

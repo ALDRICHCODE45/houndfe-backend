@@ -554,8 +554,15 @@ export class EnviosPerrosLabelProvider implements ShippingLabelPurchaser {
     if (error instanceof EnviosPerrosError) {
       const status = error.status;
       // P4: no answer, a server error or an unreadable success may have
-      // spent the balance.
-      if (status === null || status >= 500 || (status >= 200 && status < 300)) {
+      // spent the balance. T4 verify D4: so may a 408 (the provider gave up
+      // mid-request) or a 409 (a concurrent / replayed request).
+      if (
+        status === null ||
+        status === 408 ||
+        status === 409 ||
+        status >= 500 ||
+        (status >= 200 && status < 300)
+      ) {
         return new ProviderPurchaseUnknownError(error.message);
       }
       return new ProviderPurchaseRejectedError(

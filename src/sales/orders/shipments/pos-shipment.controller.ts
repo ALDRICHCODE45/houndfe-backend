@@ -72,12 +72,21 @@ function requireIdempotencyKey(raw: string | undefined): string {
   return key;
 }
 
+/**
+ * T4 verify D3 — the filename carries provider strings: only
+ * `[A-Za-z0-9_.-]` reach the header (no quote, CR/LF or `;`).
+ */
+export function pdfDisposition(filename: string): string {
+  const safe = filename.replace(/[^A-Za-z0-9_.-]/g, '');
+  return `inline; filename="${/[A-Za-z0-9]/.test(safe) ? safe : 'documento.pdf'}"`;
+}
+
 function pdf(res: Response, file: ShipmentFile): StreamableFile {
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   return new StreamableFile(file.bytes, {
     type: 'application/pdf',
-    disposition: `inline; filename="${file.filename}"`,
+    disposition: pdfDisposition(file.filename),
     length: file.bytes.length,
   });
 }

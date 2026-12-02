@@ -3,7 +3,7 @@
  * pos-orders-shipping / T4 (S5, S10) — label purchase, reconcile and label
  * downloads against an in-memory store and a FAKE provider (no HTTP).
  */
-import { HttpException, HttpStatus } from '@nestjs/common';
+import { HttpException, HttpStatus, Logger } from '@nestjs/common';
 import { Readable } from 'node:stream';
 import type { ReceiptStoragePort } from '../../../receipts/domain/receipt-storage.port';
 import { ProductionPurchaseBlockedError } from '../../../shipping/pos-quotes/domain/purchase-guard';
@@ -114,6 +114,7 @@ function facts(partial: Partial<PurchaseFacts> = {}): PurchaseFacts {
     },
     tenantName: 'Croquetas del Centro',
     itemNames: ['Croquetas 2kg'],
+    originalQuotedCostCents: null,
     ...partial,
   };
 }
@@ -165,7 +166,12 @@ class MemoryStore implements ShipmentStore {
     const prior = await this.lookupIdempotency(key, hash);
     if (prior.kind !== 'none') return prior;
     check({ sale: this.facts!.sale, active: await this.findActiveShipment() });
-    this.slots.set(key, { hash, status: 'IN_FLIGHT' });
+    const slotShipmentId = `shp-${this.shipments.length + 1}`;
+    this.slots.set(key, {
+      hash,
+      status: 'IN_FLIGHT',
+      shipmentId: slotShipmentId,
+    });
     const record: ShipmentRecord & { events: NewShipmentEvent[] } = {
       id: `shp-${this.shipments.length + 1}`,
       saleId,
@@ -211,12 +217,20 @@ class MemoryStore implements ShipmentStore {
     idempotency: 'SUCCEEDED' | 'FAILED',
   ) {
     const record = this.shipments.find((s) => s.id === id)!;
+    // T4 verify D2 — compare-and-set on PURCHASING.
+    if (record.status !== 'PURCHASING') return null;
     Object.assign(record, update);
     if (event) record.events.unshift(event);
     const slot = this.slots.get(token)!;
     slot.status = idempotency;
     slot.shipmentId = id;
     return record;
+  }
+  async addEvent(id: string, event: NewShipmentEvent) {
+    const record = this.shipments.find((s) => s.id === id);
+    if (!record) return false;
+    record.events.unshift(event);
+    return true;
   }
   async findShipment(id: string) {
     return this.shipments.find((s) => s.id === id) ?? null;
@@ -248,6 +262,12 @@ class MemoryStore implements ShipmentStore {
     if (record.status !== expected) return null;
     Object.assign(record, update);
     if (event) record.events.unshift(event);
+    // T4 verify D2 — the IN_FLIGHT slot of this shipment is settled.
+    for (const slot of this.slots.values()) {
+      if (slot.shipmentId === id && slot.status === 'IN_FLIGHT') {
+        slot.status = record.status === 'PURCHASED' ? 'SUCCEEDED' : 'FAILED';
+      }
+    }
     return record;
   }
 }
@@ -773,6 +793,57 @@ describe('PosShipmentService.purchase — price check (Q4)', () => {
     expect(provider.purchase).toHaveBeenCalledTimes(1);
   });
 
+  it('L18: after an option change the check compares with the ORIGINAL quoted cost (selection at charge time)', async () => {
+    const store = new MemoryStore();
+    // Charged with a 12000 option; re-selected later to a 15000 one.
+    store.facts = facts({ originalQuotedCostCents: 12000 });
+    const { service, provider } = setup(fakeProvider(), store);
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 409,
+      body: {
+        code: 'SHIPPING_COST_CHANGED',
+        details: { quotedCostCents: 12000, currentCostCents: 15000 },
+      },
+    });
+    expect(provider.purchase).not.toHaveBeenCalled();
+    const ok = await service.purchase(
+      'sale-1',
+      'u1',
+      { ...BODY, acceptCostCents: 15000 },
+      'k2',
+    );
+    expect(ok.status).toBe(201);
+    expect(ok.body.quotedCostCents).toBe(12000);
+    // Without an option change the current selection is the original.
+    const plain = setup();
+    expect(
+      (await plain.service.purchase('sale-1', 'u1', BODY, 'k3')).status,
+    ).toBe(201);
+  });
+
+  it('L18: a selection changed between the price check and the lock → 409 SHIPPING_SELECTION_CHANGED, nothing bought', async () => {
+    const store = new MemoryStore();
+    const { service, provider } = setup(fakeProvider(), store);
+    const begin: ShipmentStore['beginPurchase'] = (...args) =>
+      MemoryStore.prototype.beginPurchase.call(
+        store,
+        ...args,
+      ) as Promise<BeginPurchaseOutcome>;
+    store.beginPurchase = (...args) => {
+      store.facts = facts({
+        sale: { ...facts().sale, selectedShippingOptionId: 'opt_2' },
+      });
+      return begin(...args);
+    };
+    const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
+    expect(result).toMatchObject({
+      status: 409,
+      body: { code: 'SHIPPING_SELECTION_CHANGED' },
+    });
+    expect(provider.purchase).not.toHaveBeenCalled();
+  });
+
   it('service no longer offered → 409 SHIPPING_OPTION_UNAVAILABLE', async () => {
     const provider = fakeProvider({
       quoteAll: jest.fn().mockResolvedValue([rate({ service: 'Express' })]),
@@ -930,6 +1001,114 @@ describe('PosShipmentService.purchase — never buy twice (§4.3)', () => {
     const result = await failure(service.purchase('sale-1', 'u1', BODY, 'k1'));
     expect(result.body.code).toBe('SHIPMENT_ALREADY_ACTIVE');
     expect(provider.purchase).not.toHaveBeenCalled();
+  });
+});
+
+describe('PosShipmentService.purchase — outcome write (T4 verify D2)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function stuckPurchase(provider = fakeProvider()) {
+    const answer = deferred<PurchasedLabel>();
+    provider.purchase.mockReturnValueOnce(answer.promise);
+    const ctx = setup(provider);
+    const pending = ctx.service.purchase('sale-1', 'u1', BODY, 'k1').then(
+      (r) => ({ ok: true as const, r }),
+      (e: unknown) => ({ ok: false as const, e }),
+    );
+    await new Promise((r) => setImmediate(r));
+    expect(provider.purchase).toHaveBeenCalledTimes(1);
+    // The request looks dead: a manager may reconcile it (> 10 min).
+    ctx.store.shipments[0].createdAt = new Date(NOW.getTime() - 11 * 60_000);
+    return { ...ctx, answer, pending };
+  }
+
+  it('a late provider answer after reconcile never overwrites it: error log with provider id + tracking, SYSTEM event', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    const { service, store, answer, pending } = await stuckPurchase();
+    await service.reconcile('shp-1', 'u-mgr', {
+      resolution: 'not_purchased',
+      reason: 'No aparece en el panel',
+    });
+    expect(store.slots.get('k1')?.status).toBe('FAILED');
+    answer.resolve({
+      ...LABEL,
+      providerShipmentId: 'EP-77',
+      trackingNumber: 'TN-LATE',
+    });
+    const outcome = await pending;
+    expect(outcome.ok).toBe(true);
+    expect(store.shipments[0]).toMatchObject({
+      status: 'FAILED',
+      reconcileResolution: 'not_purchased',
+      trackingNumber: null,
+    });
+    expect(store.shipments[0].events[0].source).toBe('SYSTEM');
+    expect(store.shipments[0].events[0].description).toContain('TN-LATE');
+    const logged = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(logged).toContain('EP-77');
+    expect(logged).toContain('TN-LATE');
+    // The reconcile decision stands; the slot stays as reconcile left it.
+    expect(store.slots.get('k1')?.status).toBe('FAILED');
+  });
+
+  it('a late UNKNOWN / rejection after reconcile does not overwrite it either', async () => {
+    jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const { service, store, answer, pending } = await stuckPurchase();
+    await service.reconcile('shp-1', 'u-mgr', {
+      resolution: 'purchased',
+      trackingNumber: 'TN-PANEL',
+      reason: 'Visto en el panel',
+    });
+    expect(store.slots.get('k1')).toMatchObject({ status: 'SUCCEEDED' });
+    answer.reject(new ProviderPurchaseUnknownError('timeout', 'sky-9'));
+    await pending;
+    expect(store.shipments[0]).toMatchObject({
+      status: 'PURCHASED',
+      trackingNumber: 'TN-PANEL',
+    });
+  });
+
+  it('logs provider shipment id + tracking BEFORE the DB write; a failing write logs them at error level', async () => {
+    const order: string[] = [];
+    const log = jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation((message: unknown) => {
+        order.push(`log:${String(message)}`);
+      });
+    const error = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation((message: unknown) => {
+        order.push(`error:${String(message)}`);
+      });
+    const store = new MemoryStore();
+    store.finishPurchase = jest.fn(async () => {
+      order.push('write');
+      throw new Error('connection lost');
+    });
+    const { service } = setup(fakeProvider(), store);
+    await expect(service.purchase('sale-1', 'u1', BODY, 'k1')).rejects.toThrow(
+      'connection lost',
+    );
+    const first = order.findIndex(
+      (e) => e.startsWith('log:') && e.includes('TN1'),
+    );
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(first).toBeLessThan(order.indexOf('write'));
+    const failed = error.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(failed).toContain('TN1');
+    expect(failed).toContain('shp-1');
+    expect(log).toHaveBeenCalled();
   });
 });
 
@@ -1154,6 +1333,40 @@ describe('PosShipmentService.label / policy', () => {
     expect((await failure(service.policy('shp-1'))).body.code).toBe(
       'POLICY_NOT_AVAILABLE',
     );
+  });
+});
+
+describe('PosShipmentService download filenames (T4 verify D3)', () => {
+  it('provider strings are reduced to [A-Za-z0-9_-] (quotes, CR/LF, spaces, slashes dropped)', async () => {
+    const store = new MemoryStore();
+    store.facts = facts({
+      sale: { ...facts().sale, shippingInsuranceChargedToCustomer: true },
+    });
+    const provider = fakeProvider({
+      purchase: jest.fn().mockResolvedValue({
+        ...LABEL,
+        trackingNumber: 'TN"1\r\nSet-Cookie: x=1',
+        policyNumber: 'POL/1"\r\n;x',
+      }),
+    });
+    const { service } = setup(provider, store);
+    await service.purchase(
+      'sale-1',
+      'u1',
+      {
+        ...BODY,
+        insurance: {
+          commodityId: 1,
+          commodityDescription: 'x',
+          beneficiary: 'sender',
+        },
+      },
+      'k1',
+    );
+    expect((await service.label('shp-1', null)).filename).toBe(
+      'guia-TN1Set-Cookiex1-thermal_4x6.pdf',
+    );
+    expect((await service.policy('shp-1')).filename).toBe('poliza-POL1x.pdf');
   });
 });
 

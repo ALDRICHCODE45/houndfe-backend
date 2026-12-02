@@ -518,6 +518,83 @@ describeDb('POS shipment routes (PostgreSQL)', () => {
     expect(purchase).toHaveBeenCalledTimes(2);
   });
 
+  it('T4 verify D2: a request dying mid-purchase is reconciled (slot settled), and the late provider answer never overwrites it', async () => {
+    const { saleId, manager, tenantId } = await seedOrder();
+    let answer!: (label: PurchasedLabel) => void;
+    purchase.mockImplementationOnce(
+      () =>
+        new Promise<PurchasedLabel>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const pending = buy(saleId, manager.auth, 'late').then((r) => r);
+    for (let i = 0; i < 100 && purchase.mock.calls.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(purchase).toHaveBeenCalledTimes(1);
+    const shipment = await db.shipment.findFirstOrThrow({ where: { saleId } });
+    expect(shipment.status).toBe('PURCHASING');
+    const slotWhere = {
+      tenantId_operation_key: {
+        tenantId,
+        operation: 'shipment_purchase',
+        key: 'late',
+      },
+    };
+    expect(
+      await db.saleIdempotency.findUniqueOrThrow({ where: slotWhere }),
+    ).toMatchObject({
+      status: 'IN_FLIGHT',
+      responseJson: { shipmentId: shipment.id },
+    });
+    // The request looks dead (> 10 min): the manager reconciles it.
+    await db.shipment.update({
+      where: { id: shipment.id },
+      data: { createdAt: new Date(Date.now() - 11 * 60_000) },
+    });
+    const manual = await request(server())
+      .post(`/shipments/${shipment.id}/reconcile`)
+      .set(manager.auth)
+      .send({ resolution: 'not_purchased', reason: 'No aparece en el panel' });
+    expect(manual.status).toBe(200);
+    expect(manual.body.status).toBe('FAILED');
+    // The key is not stuck IN_FLIGHT.
+    expect(
+      (await db.saleIdempotency.findUniqueOrThrow({ where: slotWhere })).status,
+    ).toBe('FAILED');
+
+    answer({
+      providerShipmentId: 'EP-LATE-1',
+      trackingNumber: 'TN-LATE-1',
+      trackingUrl: null,
+      costCents: 14800,
+      insuranceCostCents: null,
+      policyNumber: null,
+    });
+    const late = await pending;
+    expect(late.status).toBe(202);
+    expect(late.body).toMatchObject({ id: shipment.id, status: 'FAILED' });
+    const row = await db.shipment.findUniqueOrThrow({
+      where: { id: shipment.id },
+    });
+    expect(row).toMatchObject({
+      status: 'FAILED',
+      trackingNumber: null,
+      reconcileResolution: 'not_purchased',
+    });
+    const events = await db.shipmentTrackingEvent.findMany({
+      where: { shipmentId: shipment.id },
+    });
+    expect(events.map((e) => e.description)).toEqual(
+      expect.arrayContaining([expect.stringContaining('TN-LATE-1')]),
+    );
+    expect(
+      (await db.saleIdempotency.findUniqueOrThrow({ where: slotWhere })).status,
+    ).toBe('FAILED');
+    // Same key may buy again (FAILED slot re-armed).
+    expect((await buy(saleId, manager.auth, 'late')).status).toBe(201);
+  });
+
   it('reads: GET /sales/:id/shipments, GET /shipments/:id, label PDF; other tenant → 404', async () => {
     const { saleId, manager } = await seedOrder();
     const bought = await buy(saleId, manager.auth, 'read-1');

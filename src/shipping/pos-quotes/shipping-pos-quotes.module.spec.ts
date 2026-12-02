@@ -80,6 +80,31 @@ describe('buildShippingLabelProviders', () => {
     }
   });
 
+  it('T4 verify D1: SKYDROPX_LABEL_HOSTS reaches the Skydropx adapter (default when unset); label download bound 15 s', () => {
+    const options = (vars: Record<string, string | undefined>) =>
+      (
+        buildShippingLabelProviders(
+          env({ ...SKY, ...vars }),
+          null,
+        )[0] as unknown as {
+          purchaseOptions: {
+            labelHosts?: string[] | null;
+            fileTimeoutMs: number;
+          };
+        }
+      ).purchaseOptions;
+    expect(
+      options({ SKYDROPX_LABEL_HOSTS: 'files.skydropx.com, *.cloudfront.net' }),
+    ).toMatchObject({
+      labelHosts: ['files.skydropx.com', '*.cloudfront.net'],
+      fileTimeoutMs: 15_000,
+    });
+    expect(options({}).labelHosts ?? null).toBeNull();
+    expect(
+      options({ SKYDROPX_LABEL_HOSTS: '*' }).labelHosts ?? null,
+    ).toBeNull();
+  });
+
   it('skips Envíos Perros when its client is absent', () => {
     expect(
       buildShippingLabelProviders(env({ ...SKY }), null).map((p) => p.provider),

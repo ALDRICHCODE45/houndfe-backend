@@ -23,6 +23,7 @@ import {
   SkydropxLabelProvider,
   toSkydropxShipmentRequest,
 } from './skydropx-label-provider';
+import { SafeDownloadError } from './safe-download-pdf';
 
 const SANDBOX = 'https://sb-pro.skydropx.com';
 const PRODUCTION = 'https://api-pro.skydropx.com';
@@ -123,6 +124,7 @@ function setup(
     get?: Route;
     file?: Route;
     deadlineMs?: number;
+    labelHosts?: string[] | null;
   } = {},
 ) {
   const baseUrl = options.baseUrl ?? SANDBOX;
@@ -149,6 +151,13 @@ function setup(
       (options.file ?? (() => new Response(PDF, { status: 200 })))(url, init),
     ),
   );
+  const lookupHost = jest.fn((host: string) =>
+    Promise.resolve(
+      host === 'internal.example.test'
+        ? [{ address: '10.0.0.5', family: 4 }]
+        : [{ address: '93.184.216.34', family: 4 }],
+    ),
+  );
   const http = new SkydropxHttpClient({
     baseUrl,
     clientId: 'id',
@@ -168,9 +177,13 @@ function setup(
       deadlineMs: options.deadlineMs ?? 200,
       fetchFile: fileFetch,
       fileTimeoutMs: 1000,
+      ...(options.labelHosts === null
+        ? {}
+        : { labelHosts: options.labelHosts ?? ['labels.example.test'] }),
+      lookupHost: lookupHost,
     },
   );
-  return { fetch, fileFetch, provider };
+  return { fetch, fileFetch, lookupHost, provider };
 }
 
 describe('SkydropxLabelProvider — purchase guard (S10)', () => {
@@ -399,6 +412,7 @@ describe('SkydropxLabelProvider.purchase', () => {
   it.each([
     ['500', () => json(500, {})],
     ['409 (unique_shipment: previous request in process)', () => json(409, {})],
+    ['408 request timeout (T4 verify D4)', () => json(408, {})],
     ['network error', () => Promise.reject(new TypeError('fetch failed'))],
     ['202 without data.id', () => json(202, { data: null })],
   ])('%s → UNKNOWN', async (_name, create) => {
@@ -445,6 +459,73 @@ describe('SkydropxLabelProvider documents + reconcile', () => {
     const [url, init] = fileFetch.mock.calls[0];
     expect(url).toBe('https://labels.example.test/l.pdf');
     expect(JSON.stringify(init.headers ?? {})).not.toContain('tok');
+  });
+
+  const labelAt = (label_url: string) => () =>
+    json(200, shipmentBody({}, { tracking_number: '7712345678', label_url }));
+
+  it.each([
+    [
+      'a host outside the allowlist',
+      'https://evil.example.com/l.pdf',
+      'HOST_NOT_ALLOWED',
+    ],
+    ['plain http', 'http://labels.example.test/l.pdf', 'NOT_HTTPS'],
+    [
+      'the cloud metadata IP',
+      'https://169.254.169.254/latest',
+      'HOST_NOT_ALLOWED',
+    ],
+  ])(
+    'label_url on %s (%s) → SafeDownloadError %s, never fetched (T4 verify D1)',
+    async (_n, url, reason) => {
+      const { fileFetch, provider } = setup({ get: labelAt(url) });
+      const error = (await provider
+        .downloadLabel(lookup, 'thermal_4x6')
+        .catch((e: unknown) => e)) as SafeDownloadError;
+      expect(error).toBeInstanceOf(SafeDownloadError);
+      expect(error.reason).toBe(reason);
+      expect(fileFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('label host resolving to a private address → BLOCKED_ADDRESS (DNS checked)', async () => {
+    const { fileFetch, lookupHost, provider } = setup({
+      labelHosts: ['internal.example.test'],
+      get: labelAt('https://internal.example.test/l.pdf'),
+    });
+    await expect(
+      provider.downloadLabel(lookup, 'thermal_4x6'),
+    ).rejects.toMatchObject({ reason: 'BLOCKED_ADDRESS' });
+    expect(lookupHost).toHaveBeenCalledWith('internal.example.test');
+    expect(fileFetch).not.toHaveBeenCalled();
+  });
+
+  it('without SKYDROPX_LABEL_HOSTS the default allowlist applies (example host refused)', async () => {
+    const { fileFetch, provider } = setup({ labelHosts: null });
+    await expect(
+      provider.downloadLabel(lookup, 'thermal_4x6'),
+    ).rejects.toMatchObject({ reason: 'HOST_NOT_ALLOWED' });
+    expect(fileFetch).not.toHaveBeenCalled();
+  });
+
+  it('label file 404 → not available; redirects are not followed blindly', async () => {
+    const missing = setup({ file: () => new Response('x', { status: 404 }) });
+    await expect(
+      missing.provider.downloadLabel(lookup, 'thermal_4x6'),
+    ).rejects.toBeInstanceOf(ProviderDocumentNotAvailableError);
+    const redirected = setup({
+      file: () =>
+        new Response(null, {
+          status: 302,
+          headers: { Location: 'https://evil.example.com/x' },
+        }),
+    });
+    await expect(
+      redirected.provider.downloadLabel(lookup, 'thermal_4x6'),
+    ).rejects.toMatchObject({ reason: 'HOST_NOT_ALLOWED' });
+    expect(redirected.fileFetch).toHaveBeenCalledTimes(1);
+    expect(redirected.fileFetch.mock.calls[0][1].redirect).toBe('manual');
   });
 
   it('another format than the purchased one → LabelFormatNotSupported (no HTTP)', async () => {

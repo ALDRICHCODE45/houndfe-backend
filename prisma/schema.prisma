@@ -208,6 +208,9 @@ enum ShippingQuoteSource {
 enum SaleShippingAdjustmentKind {
   CHARGE
   PACKAGE_OVERRIDE
+  /// pos-orders-shipping L18 — carrier option changed on a confirmed order
+  /// (charge unchanged); `details: { previous, new }`.
+  OPTION_CHANGE
 }
 
 /// pos-orders-shipping / T4 (contract §4.4) — POS label providers.
@@ -3990,6 +3993,9 @@ model SaleShippingChargeAdjustment {
   userId        String
   /// PACKAGE_OVERRIDE: `{ packageOverride: {lengthCm, widthCm, heightCm,
   /// weightGrams}, shippingQuoteId }` (the quote row it priced); null for CHARGE.
+  /// OPTION_CHANGE (L18): `{ previous, new }`, each `{ shippingQuoteId,
+  /// optionId, provider, carrier, service, costCents, insuranceCostCents,
+  /// insured, quotedCostCents }` (previous may be null).
   details       Json?
   createdAt     DateTime                   @default(now())
 

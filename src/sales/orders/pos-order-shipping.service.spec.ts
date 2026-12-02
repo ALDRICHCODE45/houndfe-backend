@@ -4,6 +4,7 @@
  * with an in-memory store and fake providers (no database, no provider).
  */
 import type { HttpException } from '@nestjs/common';
+import { InsufficientPermissionsError } from '../../shared/domain/domain-error';
 import type { DeliveryZoneRecord } from '../../delivery-zones/domain/delivery-zone.repository';
 import { QuoteAbortedError } from '../../shipping/pos-quotes/application/quote-all-providers';
 import { EnviosPerrosLabelProvider } from '../../shipping/pos-quotes/infrastructure/envios-perros-label-provider';
@@ -96,6 +97,8 @@ class MemoryStore implements PosOrderStore {
   };
   quotes: Array<NewPosQuote & { id: string }> = [];
   adjustments: NewAdjustment[] = [];
+  /** L18 — the active (not CANCELLED / FAILED) shipment of the sale. */
+  activeShipment: { id: string; status: string } | null = null;
 
   tenantId() {
     return 'tenant-1';
@@ -112,6 +115,9 @@ class MemoryStore implements PosOrderStore {
   }
   findOrigin() {
     return Promise.resolve(this.origin);
+  }
+  findActiveShipment() {
+    return Promise.resolve(this.activeShipment);
   }
   private stored(q: NewPosQuote & { id: string }): StoredPosQuote {
     return JSON.parse(
@@ -1462,6 +1468,303 @@ describe('PosOrderShippingService', () => {
         'Cortesía',
         'Reset: new quote',
       ]);
+    });
+  });
+  describe('L18 — re-selection on a CONFIRMED carrier order without an active shipment', () => {
+    /** Another cashier holding create:Shipment (the draft-owner rule does not apply). */
+    const SHIPPER = {
+      userId: 'cashier-2',
+      canManageShippingCharge: false,
+      canCreateShipment: true,
+    };
+
+    /** Draft quote + selection of opt_1 (Estafeta 15000), then charged. */
+    async function confirmedOrder(
+      insurance: { enabled: boolean; chargeToCustomer: boolean } | null = null,
+    ) {
+      const ctxSetup = setup();
+      const { service, store, epQuote } = ctxSetup;
+      const q = await service.quote(
+        SALE_ID,
+        insurance ? { declaredValueCents: 120000 } : {},
+        ctx,
+      );
+      await service.select(SALE_ID, ctx, {
+        quoteId: q.quoteId,
+        optionId: 'opt_1',
+        ...(insurance ? { insurance } : {}),
+      });
+      store.row!.status = 'CONFIRMED';
+      const charge = store.row!.shippingChargeCents;
+      const computed = store.row!.shippingChargeComputedCents;
+      const firstQuoteId = store.row!.shippingQuoteRecordId;
+      store.adjustments = [];
+      // The chosen service is gone; DHL Express is offered (cost 25000).
+      epQuote.mockResolvedValue([
+        rate({
+          carrier: 'DHL',
+          service: 'Express',
+          costCents: 25000,
+          etaDays: 1,
+          insuranceCostCents: 3000,
+        }),
+      ]);
+      return { ...ctxSetup, charge, computed, firstQuoteId };
+    }
+
+    it('re-quotes with the address snapshot saved at charge (no refresh), binds the confirmed lines, never touches the charge', async () => {
+      const { service, store, epQuote, charge, computed } =
+        await confirmedOrder();
+      // The customer corrected the address after the charge: ignored.
+      store.addresses = [{ ...ADDRESS, zipCode: '06000', state: 'CDMX' }];
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      expect(epQuote.mock.calls.at(-1)![0]).toMatchObject({
+        destination: { postalCode: '44630', state: 'Jalisco' },
+      });
+      expect(q.ownRoute).toBeNull();
+      expect(q.options).toEqual([
+        expect.objectContaining({ optionId: 'opt_1', carrier: 'DHL' }),
+      ]);
+      expect(store.row!).toMatchObject({
+        status: 'CONFIRMED',
+        shippingChargeCents: charge,
+        shippingChargeComputedCents: computed,
+        destination: { zipCode: '44630' },
+      });
+      expect(store.adjustments).toEqual([]);
+    });
+
+    it('re-selects another option: charge and totals unchanged, OPTION_CHANGE audited with reason + previous/new option and quote ids', async () => {
+      const { service, store, charge, computed, firstQuoteId } =
+        await confirmedOrder();
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      const view = await service.select(SALE_ID, SHIPPER, {
+        quoteId: q.quoteId,
+        optionId: 'opt_1',
+        reason: 'Estafeta ya no ofrece el servicio',
+      });
+      const newQuoteId = store.quotes.at(-1)!.id;
+      expect(store.row!).toMatchObject({
+        status: 'CONFIRMED',
+        deliveryMethod: 'CARRIER',
+        shippingQuoteRecordId: newQuoteId,
+        selectedShippingOptionId: 'opt_1',
+        shippingChargeCents: charge,
+        shippingChargeComputedCents: computed,
+        shippingInsuranceChargedToCustomer: null,
+      });
+      expect(view).toMatchObject({
+        selectedOptionId: 'opt_1',
+        shippingChargeCents: charge,
+        shippingChargeComputedCents: computed,
+        totalCents: 120000 + charge,
+      });
+      expect(store.adjustments).toEqual([
+        {
+          kind: 'OPTION_CHANGE',
+          previousCents: charge,
+          newCents: charge,
+          computedCents: computed,
+          reason: 'Estafeta ya no ofrece el servicio',
+          userId: 'cashier-2',
+          details: {
+            previous: expect.objectContaining({
+              shippingQuoteId: firstQuoteId,
+              optionId: 'opt_1',
+              provider: 'ENVIOS_PERROS',
+              carrier: 'Estafeta',
+              service: 'Económica',
+              costCents: 15000,
+              insured: false,
+              quotedCostCents: 15000,
+            }),
+            new: expect.objectContaining({
+              shippingQuoteId: newQuoteId,
+              optionId: 'opt_1',
+              carrier: 'DHL',
+              service: 'Express',
+              costCents: 25000,
+              insured: false,
+              quotedCostCents: 25000,
+            }),
+          },
+        },
+      ]);
+    });
+
+    it('reason required (3–200) → 422 ADJUSTMENT_REASON_REQUIRED, nothing written', async () => {
+      const { service, store } = await confirmedOrder();
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      for (const reason of [undefined, 'no', 'x'.repeat(201)]) {
+        expect(
+          await failure(
+            service.select(SALE_ID, SHIPPER, {
+              quoteId: q.quoteId,
+              optionId: 'opt_1',
+              reason,
+            }),
+          ),
+        ).toMatchObject({
+          status: 422,
+          body: { code: 'ADJUSTMENT_REASON_REQUIRED' },
+        });
+      }
+      expect(store.adjustments).toEqual([]);
+    });
+
+    it('without create:Shipment → 403 INSUFFICIENT_PERMISSIONS (quote and selection)', async () => {
+      const { service, store } = await confirmedOrder();
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      const before = store.quotes.length;
+      await expect(
+        service.quote(SALE_ID, {}, { ...SHIPPER, canCreateShipment: false }),
+      ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+      await expect(
+        service.select(SALE_ID, ctx, {
+          quoteId: q.quoteId,
+          optionId: 'opt_1',
+          reason: 'Cambio de servicio',
+        }),
+      ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+      expect(store.quotes).toHaveLength(before);
+    });
+
+    it('an active shipment → 409 SHIPMENT_ALREADY_ACTIVE {shipmentId, status}', async () => {
+      const { service, store } = await confirmedOrder();
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      store.activeShipment = { id: 'shp-1', status: 'PURCHASE_UNKNOWN' };
+      for (const call of [
+        () => service.quote(SALE_ID, {}, SHIPPER),
+        () =>
+          service.select(SALE_ID, SHIPPER, {
+            quoteId: q.quoteId,
+            optionId: 'opt_1',
+            reason: 'Cambio de servicio',
+          }),
+      ]) {
+        expect(await failure(call())).toMatchObject({
+          status: 409,
+          body: {
+            code: 'SHIPMENT_ALREADY_ACTIVE',
+            details: { shipmentId: 'shp-1', status: 'PURCHASE_UNKNOWN' },
+          },
+        });
+      }
+    });
+
+    it('own route cannot be chosen on a confirmed order → 422 DELIVERY_METHOD_LOCKED', async () => {
+      const { service } = await confirmedOrder();
+      const q = await service.quote(SALE_ID, {}, SHIPPER);
+      expect(
+        await failure(
+          service.select(SALE_ID, SHIPPER, {
+            quoteId: q.quoteId,
+            ownRoute: true,
+            reason: 'Cambio de servicio',
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: {
+          code: 'DELIVERY_METHOD_LOCKED',
+          details: { deliveryMethod: 'CARRIER' },
+        },
+      });
+    });
+
+    it('insurance: absorbed by the store is allowed; charging it to the customer when it was not charged → 422 INSURANCE_CHARGE_LOCKED', async () => {
+      const { service, store, charge } = await confirmedOrder();
+      const q = await service.quote(
+        SALE_ID,
+        { declaredValueCents: 120000 },
+        SHIPPER,
+      );
+      expect(
+        await failure(
+          service.select(SALE_ID, SHIPPER, {
+            quoteId: q.quoteId,
+            optionId: 'opt_1',
+            insurance: { enabled: true, chargeToCustomer: true },
+            reason: 'Cambio de servicio',
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: {
+          code: 'INSURANCE_CHARGE_LOCKED',
+          details: { insuranceChargedToCustomer: null },
+        },
+      });
+      await service.select(SALE_ID, SHIPPER, {
+        quoteId: q.quoteId,
+        optionId: 'opt_1',
+        insurance: { enabled: true, chargeToCustomer: false },
+        reason: 'Cambio de servicio con seguro absorbido',
+      });
+      expect(store.row!).toMatchObject({
+        shippingInsuranceChargedToCustomer: false,
+        shippingChargeCents: charge,
+      });
+      expect(store.adjustments.at(-1)!.details).toMatchObject({
+        new: {
+          insured: true,
+          insuranceCostCents: 3000,
+          quotedCostCents: 28000,
+        },
+      });
+    });
+
+    it('insurance the customer already paid must stay charged to the customer', async () => {
+      const { service, store, charge } = await confirmedOrder({
+        enabled: true,
+        chargeToCustomer: true,
+      });
+      const q = await service.quote(
+        SALE_ID,
+        { declaredValueCents: 120000 },
+        SHIPPER,
+      );
+      for (const insurance of [
+        null,
+        { enabled: true, chargeToCustomer: false },
+      ]) {
+        expect(
+          await failure(
+            service.select(SALE_ID, SHIPPER, {
+              quoteId: q.quoteId,
+              optionId: 'opt_1',
+              insurance,
+              reason: 'Cambio de servicio',
+            }),
+          ),
+        ).toMatchObject({
+          status: 422,
+          body: { code: 'INSURANCE_CHARGE_LOCKED' },
+        });
+      }
+      await service.select(SALE_ID, SHIPPER, {
+        quoteId: q.quoteId,
+        optionId: 'opt_1',
+        insurance: { enabled: true, chargeToCustomer: true },
+        reason: 'Cambio de servicio',
+      });
+      expect(store.row!).toMatchObject({
+        shippingInsuranceChargedToCustomer: true,
+        shippingChargeCents: charge,
+      });
+      expect(store.adjustments.at(-1)!.details).toMatchObject({
+        previous: { insured: true, quotedCostCents: 17500 },
+      });
+    });
+
+    it('a confirmed order that is not CARRIER keeps 409 SALE_NOT_DRAFT', async () => {
+      const { service, store } = setup();
+      store.row!.status = 'CONFIRMED';
+      store.row!.deliveryMethod = 'OWN_ROUTE';
+      expect(await failure(service.quote(SALE_ID, {}, SHIPPER))).toMatchObject({
+        status: 409,
+        body: { code: 'SALE_NOT_DRAFT', details: { status: 'CONFIRMED' } },
+      });
     });
   });
 });

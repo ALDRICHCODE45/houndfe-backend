@@ -75,6 +75,12 @@ export interface PurchaseFacts {
   tenantName: string;
   /** Product names of the lines (label content description). */
   itemNames: string[];
+  /**
+   * L18 — the quoted cost of the selection that existed at charge time
+   * (`details.previous.quotedCostCents` of the FIRST OPTION_CHANGE row);
+   * null when the option never changed (the current selection is it).
+   */
+  originalQuotedCostCents: number | null;
 }
 
 export interface NewShipment {
@@ -159,14 +165,20 @@ export interface ShipmentStore {
     check: (state: LockedPurchaseState) => void,
     shipment: NewShipment,
   ): Promise<BeginPurchaseOutcome>;
-  /** Records the provider outcome and settles the idempotency slot. */
+  /**
+   * Records the provider outcome and settles the idempotency slot —
+   * compare-and-set on `PURCHASING` (T4 verify D2): null (nothing written,
+   * slot untouched) when the shipment moved meanwhile (reconciled).
+   */
   finishPurchase(
     shipmentId: string,
     token: string,
     update: ShipmentUpdate,
     event: NewShipmentEvent | null,
     idempotency: 'SUCCEEDED' | 'FAILED',
-  ): Promise<ShipmentRecord>;
+  ): Promise<ShipmentRecord | null>;
+  /** Adds one event when the shipment exists (false otherwise). */
+  addEvent(shipmentId: string, event: NewShipmentEvent): Promise<boolean>;
   findShipment(shipmentId: string): Promise<ShipmentRecord | null>;
   /** `eventsCap` null → every event. Newest first. */
   getShipment(
@@ -178,7 +190,12 @@ export interface ShipmentStore {
     eventsCap: number,
   ): Promise<ShipmentWithEvents[]>;
   updateShipment(shipmentId: string, update: ShipmentUpdate): Promise<void>;
-  /** Compare-and-set on the status; null when it moved meanwhile. */
+  /**
+   * Compare-and-set on the status; null when it moved meanwhile. Also
+   * settles the shipment's idempotency slot left IN_FLIGHT (a request that
+   * died mid-purchase): PURCHASED → SUCCEEDED (replays the shipment),
+   * FAILED → FAILED (the key may buy again), so the key is never stuck.
+   */
   resolveShipment(
     shipmentId: string,
     expected: ShipmentStatus,
@@ -260,7 +277,7 @@ export class PrismaShipmentStore implements ShipmentStore {
       },
     });
     if (!sale) return null;
-    const [quote, customer, origin, tenant] = await Promise.all([
+    const [quote, customer, origin, tenant, firstChange] = await Promise.all([
       sale.shippingQuoteRecordId
         ? prisma.shippingQuote.findFirst({
             where: {
@@ -311,8 +328,20 @@ export class PrismaShipmentStore implements ShipmentStore {
         where: { id: tenantId },
         select: { name: true },
       }),
+      prisma.saleShippingChargeAdjustment.findFirst({
+        where: { tenantId, saleId, kind: 'OPTION_CHANGE' },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        select: { details: true },
+      }),
     ]);
     const { items, ...saleRow } = sale;
+    // SAFETY: OPTION_CHANGE details are written only by
+    // `PosOrderShippingService.reselectConfirmed` as `{ previous, new }`.
+    const original = (
+      firstChange?.details as {
+        previous?: { quotedCostCents?: unknown } | null;
+      } | null
+    )?.previous?.quotedCostCents;
     return {
       sale: toSaleRow(saleRow),
       quote,
@@ -320,6 +349,10 @@ export class PrismaShipmentStore implements ShipmentStore {
       origin,
       tenantName: tenant?.name ?? '',
       itemNames: items.map((item) => item.productName),
+      originalQuotedCostCents:
+        typeof original === 'number' && Number.isSafeInteger(original)
+          ? original
+          : null,
     };
   }
 
@@ -431,6 +464,12 @@ export class PrismaShipmentStore implements ShipmentStore {
         },
         select: SHIPMENT_RECORD_SELECT,
       });
+      // T4 verify D2 — the slot names its shipment, so reconcile can settle
+      // it when this request dies mid-purchase.
+      await prisma.saleIdempotency.updateMany({
+        where: { id: token, tenantId },
+        data: { responseJson: json({ shipmentId: created.id }) },
+      });
       return { kind: 'started' as const, shipment: created, token };
     });
   }
@@ -489,15 +528,17 @@ export class PrismaShipmentStore implements ShipmentStore {
     update: ShipmentUpdate,
     event: NewShipmentEvent | null,
     idempotency: 'SUCCEEDED' | 'FAILED',
-  ): Promise<ShipmentRecord> {
+  ): Promise<ShipmentRecord | null> {
     return this.tenantPrisma.runInTransaction(async () => {
       const prisma = this.client();
       const tenantId = this.tenantId();
-      const record = await prisma.shipment.update({
-        where: { id: shipmentId, tenantId },
+      const moved = await prisma.shipment.updateMany({
+        where: { id: shipmentId, tenantId, status: 'PURCHASING' },
         data: update,
-        select: SHIPMENT_RECORD_SELECT,
       });
+      if (moved.count !== 1) return null;
+      const record = await this.findShipment(shipmentId);
+      if (!record) return null;
       if (event) await this.insertEvent(tenantId, shipmentId, event);
       await prisma.saleIdempotency.updateMany({
         where: { id: token, tenantId },
@@ -509,6 +550,20 @@ export class PrismaShipmentStore implements ShipmentStore {
       });
       return record;
     });
+  }
+
+  async addEvent(
+    shipmentId: string,
+    event: NewShipmentEvent,
+  ): Promise<boolean> {
+    const tenantId = this.tenantId();
+    const exists = await this.client().shipment.findFirst({
+      where: { id: shipmentId, tenantId },
+      select: { id: true },
+    });
+    if (!exists) return false;
+    await this.insertEvent(tenantId, shipmentId, event);
+    return true;
   }
 
   findShipment(shipmentId: string): Promise<ShipmentRecord | null> {
@@ -581,6 +636,26 @@ export class PrismaShipmentStore implements ShipmentStore {
       });
       if (moved.count !== 1) return null;
       if (event) await this.insertEvent(tenantId, shipmentId, event);
+      const settled =
+        update.status === 'PURCHASED'
+          ? {
+              status: 'SUCCEEDED' as const,
+              responseJson: json({ shipmentId }),
+            }
+          : update.status === 'FAILED'
+            ? { status: 'FAILED' as const }
+            : null;
+      if (settled) {
+        await this.client().saleIdempotency.updateMany({
+          where: {
+            tenantId,
+            operation: SHIPMENT_PURCHASE_OPERATION,
+            status: 'IN_FLIGHT',
+            responseJson: { path: ['shipmentId'], equals: shipmentId },
+          },
+          data: settled,
+        });
+      }
       return this.findShipment(shipmentId);
     });
   }

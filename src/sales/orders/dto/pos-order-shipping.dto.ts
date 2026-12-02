@@ -108,6 +108,13 @@ export class ShippingSelectionDto {
   @ValidateNested()
   @Type(() => InsuranceSelectionDto)
   insurance?: InsuranceSelectionDto | null;
+
+  /**
+   * L18 — confirmed carrier orders only: why the option changes, 3–200
+   * chars (422 ADJUSTMENT_REASON_REQUIRED otherwise). Ignored on drafts.
+   */
+  @Allow()
+  reason?: unknown;
 }
 
 export class ShippingChargeDto {

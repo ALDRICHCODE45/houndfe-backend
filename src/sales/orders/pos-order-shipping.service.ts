@@ -30,6 +30,18 @@
  *   - T3 verify D1: a quote first refreshes the draft address copy from the
  *     live CustomerAddress (`shippingAddressId`), as the charge does, so the
  *     L13 colonia correction reaches the quote and the charge binding.
+ *   - L18 (owner, 2026-12-02: «Re-cotizar y elegir otra tarifa sin cambiar
+ *     el cobro»): quote and selection also work on a CONFIRMED CARRIER
+ *     order with no active shipment (`409 SHIPMENT_ALREADY_ACTIVE`
+ *     otherwise; CANCELLED / FAILED do not count) for a caller holding
+ *     `create:Shipment` (403 otherwise; no draft-owner rule). The
+ *     destination is the address copy saved at charge (never refreshed),
+ *     the quote binds the confirmed lines, the charge and totals never
+ *     change, own route cannot be chosen (`422 DELIVERY_METHOD_LOCKED`),
+ *     insurance may change only if the customer charge would not (`422
+ *     INSURANCE_CHARGE_LOCKED`), and every change is audited as
+ *     `OPTION_CHANGE` with a reason (`details: { previous, new }`). The
+ *     label purchase compares the price against the ORIGINAL quoted cost.
  */
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -88,6 +100,7 @@ import {
   type ShippingQuotesConfig,
 } from '../../shipping/quotes/shipping-quotes.config';
 import { shippingHttpError } from '../../shipping/shipping-http-error';
+import { InsufficientPermissionsError } from '../../shared/domain/domain-error';
 import type { Sale } from '../domain/sale.entity';
 import { SaleShippingAddressSetEvent } from '../domain/events/sale.events';
 import {
@@ -145,6 +158,8 @@ export interface SelectionInput {
   optionId?: string | null;
   ownRoute?: boolean | null;
   insurance?: InsuranceSelection | null;
+  /** L18 — required (3–200) to change the option of a confirmed order. */
+  reason?: unknown;
 }
 
 export interface ChargeInput {
@@ -159,6 +174,11 @@ export interface OrderActor {
    * and edit another user's draft (bypasses the draft-owner rule).
    */
   canManageShippingCharge: boolean;
+  /**
+   * L18 — the caller holds `create:Shipment`: may re-quote / re-select a
+   * CONFIRMED carrier order without an active shipment.
+   */
+  canCreateShipment?: boolean;
 }
 
 export interface QuoteContext extends OrderActor {
@@ -214,6 +234,69 @@ function requireEditableDraft(
     );
   }
   return draft;
+}
+
+/**
+ * A draft (owner rule) or, L18, a CONFIRMED CARRIER order — the latter needs
+ * `create:Shipment`. Anything else keeps `409 SALE_NOT_DRAFT`.
+ */
+function requireQuotable(
+  row: OrderRow | null,
+  actor: OrderActor,
+): { row: OrderRow; confirmed: boolean } {
+  if (!row) throw saleNotFound();
+  if (row.status === 'CONFIRMED' && row.deliveryMethod === 'CARRIER') {
+    if (!actor.canCreateShipment) throw new InsufficientPermissionsError();
+    return { row, confirmed: true };
+  }
+  return { row: requireEditableDraft(row, actor), confirmed: false };
+}
+
+/** The draft became an order (or the reverse) while quoting. */
+function stateChanged(row: OrderRow) {
+  return err(
+    HttpStatus.CONFLICT,
+    'SALE_NOT_DRAFT',
+    'The sale changed meanwhile; reload it',
+    { status: row.status },
+  );
+}
+
+/** L18 — what an OPTION_CHANGE audit row keeps of one selection. */
+interface SelectionSnapshot {
+  shippingQuoteId: string;
+  optionId: string;
+  provider: string | null;
+  carrier: string | null;
+  service: string | null;
+  costCents: number | null;
+  insuranceCostCents: number | null;
+  insured: boolean;
+  /** Cost the label purchase compares with (shipping + insurance if insured). */
+  quotedCostCents: number | null;
+}
+
+function selectionSnapshot(
+  shippingQuoteId: string,
+  optionId: string,
+  option: StoredOption | undefined,
+  insured: boolean,
+): SelectionSnapshot {
+  const cost = option?.costCents ?? null;
+  return {
+    shippingQuoteId,
+    optionId,
+    provider: option?.provider ?? null,
+    carrier: option?.carrier ?? null,
+    service: option?.service ?? null,
+    costCents: cost,
+    insuranceCostCents: option?.insuranceCostCents ?? null,
+    insured,
+    quotedCostCents:
+      cost === null
+        ? null
+        : cost + (insured ? (option?.insuranceCostCents ?? 0) : 0),
+  };
 }
 
 function toPosZone(zone: DeliveryZoneRecord | null): PosZone | null {
@@ -406,10 +489,11 @@ export class PosOrderShippingService {
   // ── POST /sales/:id/shipping-quotes ───────────────────────────────────
 
   async quote(saleId: string, input: QuoteInput, context: QuoteContext) {
-    const row = requireEditableDraft(
+    const { row, confirmed } = requireQuotable(
       await this.store.findSale(saleId),
       context,
     );
+    if (confirmed) await this.assertNoActiveShipment(saleId);
     this.requireCarrierFulfillment(row);
     let overrideReason: string | null = null;
     if (input.packageOverride) {
@@ -430,7 +514,10 @@ export class PosOrderShippingService {
         'Add items to the sale before quoting its shipping',
       );
     }
-    const refreshed = await this.refreshAddressCopy(saleId, context);
+    // L18 — a confirmed order ships to the address copied at charge.
+    const refreshed = confirmed
+      ? row
+      : await this.refreshAddressCopy(saleId, context);
     const destination = this.requireCompleteDestination(refreshed);
     const lines = this.creditLines(sale);
     const pkg = input.packageOverride
@@ -448,7 +535,10 @@ export class PosOrderShippingService {
     const zone = toPosZone(zoneRecord);
     const { zoneStatus } = resolveZoneMethods(zone);
     const earnedCredit = computeShippingCredit(lines, this.config.credit);
-    const ownRoute = ownRouteCharge(zone, earnedCredit, this.config.credit);
+    // L18 — a confirmed carrier order cannot switch to own route.
+    const ownRoute = confirmed
+      ? null
+      : ownRouteCharge(zone, earnedCredit, this.config.credit);
     const declaredValueCents = input.declaredValueCents ?? null;
 
     let fanOut: Awaited<ReturnType<typeof quoteAllProviders>>;
@@ -522,7 +612,12 @@ export class PosOrderShippingService {
     const rateId = recommended?.providerRef.rateId;
 
     await this.store.withLockedDraft(saleId, async (locked, tx) => {
-      const current = requireEditableDraft(locked, context);
+      const { row: current, confirmed: stillConfirmed } = requireQuotable(
+        locked,
+        context,
+      );
+      if (stillConfirmed !== confirmed) throw stateChanged(current);
+      if (confirmed) await this.assertNoActiveShipment(saleId);
       const quoteRecordId = await tx.insertQuote(saleId, {
         tokenHash: hashQuoteToken(token),
         customerId: current.customerId,
@@ -577,8 +672,10 @@ export class PosOrderShippingService {
           },
         });
       }
-      // A new quote resets a manual adjustment of the current selection.
+      // A new quote resets a manual adjustment of the current selection
+      // (drafts only: a confirmed order's charge never changes, L18).
       if (
+        !confirmed &&
         current.shippingQuoteRecordId &&
         current.shippingChargeComputedCents !== null &&
         current.shippingChargeCents !== current.shippingChargeComputedCents
@@ -613,7 +710,11 @@ export class PosOrderShippingService {
   async select(saleId: string, actor: OrderActor, input: SelectionInput) {
     const userId = actor.userId;
     return this.store.withLockedDraft(saleId, async (locked, tx) => {
-      const row = requireEditableDraft(locked, actor);
+      const quotable = requireQuotable(locked, actor);
+      if (quotable.confirmed) {
+        return this.reselectConfirmed(quotable.row, actor, input, tx);
+      }
+      const row = quotable.row;
       this.requireCarrierFulfillment(row);
       const sale = await this.requireSale(saleId);
       const quote = await this.verifiedQuote(row, sale, input.quoteId);
@@ -760,6 +861,150 @@ export class PosOrderShippingService {
   }
 
   // ── helpers ───────────────────────────────────────────────────────────
+
+  /** L18 — `409 SHIPMENT_ALREADY_ACTIVE` while a label exists or is being bought. */
+  private async assertNoActiveShipment(saleId: string): Promise<void> {
+    const active = await this.store.findActiveShipment(saleId);
+    if (active) {
+      throw err(
+        HttpStatus.CONFLICT,
+        'SHIPMENT_ALREADY_ACTIVE',
+        'The order already has an active shipment',
+        { shipmentId: active.id, status: active.status },
+      );
+    }
+  }
+
+  /**
+   * L18 — another option of a fresh quote for a CONFIRMED carrier order
+   * (under the sale lock): the charge, computed charge and totals stay; the
+   * change is audited as OPTION_CHANGE with the previous and new option.
+   */
+  private async reselectConfirmed(
+    row: OrderRow,
+    actor: OrderActor,
+    input: SelectionInput,
+    tx: PosOrderWriter,
+  ) {
+    await this.assertNoActiveShipment(row.id);
+    if (input.ownRoute === true) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'DELIVERY_METHOD_LOCKED',
+        'A charged carrier order can only choose another carrier option',
+        { deliveryMethod: row.deliveryMethod },
+      );
+    }
+    const reason = this.requireReason(input.reason);
+    const sale = await this.requireSale(row.id);
+    const quote = await this.verifiedQuote(row, sale, input.quoteId);
+    const options = readJson<StoredOption[]>(quote.options);
+    const option = input.optionId
+      ? options.find((o) => o.optionId === input.optionId)
+      : undefined;
+    if (!option) throw optionNotFound();
+    const insurance = input.insurance?.enabled ? input.insurance : null;
+    const paidInsurance = row.shippingInsuranceChargedToCustomer === true;
+    if (
+      paidInsurance
+        ? !insurance?.chargeToCustomer
+        : insurance?.chargeToCustomer === true
+    ) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'INSURANCE_CHARGE_LOCKED',
+        paidInsurance
+          ? 'The customer paid the insurance: keep it charged to the customer'
+          : 'The order is charged: the store can only absorb the insurance',
+        { insuranceChargedToCustomer: row.shippingInsuranceChargedToCustomer },
+      );
+    }
+    if (insurance) {
+      if (quote.declaredValueCents === null) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'DECLARED_VALUE_REQUIRED',
+          'Quote again with declaredValueCents to insure the shipment',
+        );
+      }
+      if (option.insuranceCostCents === null) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'INSURANCE_NOT_AVAILABLE',
+          'This option cannot be insured',
+          { provider: option.provider },
+        );
+      }
+    }
+    const previous = await this.currentSelection(row);
+    const next = selectionSnapshot(
+      quote.id,
+      option.optionId,
+      option,
+      insurance !== null,
+    );
+    await tx.addAdjustment(row.id, {
+      kind: 'OPTION_CHANGE',
+      previousCents: row.shippingChargeCents,
+      newCents: row.shippingChargeCents,
+      computedCents: row.shippingChargeComputedCents,
+      reason,
+      userId: actor.userId,
+      details: { previous, new: next },
+    });
+    await tx.updateSale(row.id, {
+      shippingQuoteRecordId: quote.id,
+      selectedShippingOptionId: option.optionId,
+      shippingInsuranceChargedToCustomer: insurance
+        ? insurance.chargeToCustomer
+        : null,
+    });
+    this.logger.log(
+      `Order ${row.id}: carrier option changed by ${actor.userId} (${previous?.carrier ?? '-'} ${previous?.service ?? ''} → ${option.carrier} ${option.service}); charge unchanged`,
+    );
+    return this.chargeView(sale, input.quoteId, {
+      deliveryMethod: 'CARRIER',
+      selectedOptionId: option.optionId,
+      computed: row.shippingChargeComputedCents,
+      charged: row.shippingChargeCents,
+      insurance: insurance
+        ? {
+            enabled: true,
+            chargeToCustomer: insurance.chargeToCustomer,
+            costCents: option.insuranceCostCents,
+          }
+        : null,
+      adjustment: {
+        kind: 'OPTION_CHANGE',
+        reason,
+        userId: actor.userId,
+        previous,
+        new: next,
+      },
+    });
+  }
+
+  /** L18 — the selection being replaced (null when none). */
+  private async currentSelection(
+    row: OrderRow,
+  ): Promise<SelectionSnapshot | null> {
+    if (!row.shippingQuoteRecordId || !row.selectedShippingOptionId) {
+      return null;
+    }
+    const quote = await this.store.findQuoteById(
+      row.id,
+      row.shippingQuoteRecordId,
+    );
+    const option = readJson<StoredOption[]>(quote?.options ?? []).find(
+      (o) => o.optionId === row.selectedShippingOptionId,
+    );
+    return selectionSnapshot(
+      row.shippingQuoteRecordId,
+      row.selectedShippingOptionId,
+      option,
+      row.shippingInsuranceChargedToCustomer !== null,
+    );
+  }
 
   /**
    * T3 verify D1 — under the draft lock, re-copies the live CustomerAddress
