@@ -98,6 +98,10 @@ export type AppSubjects =
   // restock-backorder / T5a (contract v1 §9) — staff list/detail/cancel of the
   // restock backorders («pedidos por reposición»).
   | 'Backorder'
+  // pos-orders-shipping / T1 (S8, contract §10.7) — carrier shipments of POS
+  // orders and the cashier shipping-charge adjustment.
+  | 'Shipment'
+  | 'ShippingCharge'
   | 'all';
 
 /**
@@ -979,5 +983,47 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'Backorder',
     action: 'update',
     description: 'Cancel restock backorders (WAITING or RESERVED)',
+  },
+
+  // Shipment / ShippingCharge permissions (pos-orders-shipping / T1, contract
+  // §10.7).
+  //   read:Shipment         — provider status, Sepomex locations, insurance
+  //                           commodities, shipment reads, label/policy
+  //                           downloads, tracking refresh.
+  //   create:Shipment       — buy a label, request a carrier pickup.
+  //   delete:Shipment       — cancel a label (CASL has no `cancel` verb).
+  //   manage:Shipment       — reconcile a PURCHASE_UNKNOWN purchase; CASL's
+  //                           `manage` is a wildcard, so it implies the rest.
+  //   update:ShippingCharge — adjust the order shipping charge and override
+  //                           the package dimensions (owner Q8).
+  // Default grants (contract §10.7): Manager all; Cashier read + create
+  // Shipment. PermissionSeeder auto-upserts the rows on boot.
+  {
+    subject: 'Shipment',
+    action: 'read',
+    description:
+      'View shipping provider status, locations and order shipments; download labels',
+  },
+  {
+    subject: 'Shipment',
+    action: 'create',
+    description: 'Buy shipping labels and request carrier pickups',
+  },
+  {
+    subject: 'Shipment',
+    action: 'delete',
+    description: 'Cancel shipping labels (provider refund to balance)',
+  },
+  {
+    subject: 'Shipment',
+    action: 'manage',
+    description:
+      'Reconcile label purchases with an unknown outcome (implies every Shipment action)',
+  },
+  {
+    subject: 'ShippingCharge',
+    action: 'update',
+    description:
+      'Adjust the shipping charge of an order and override package dimensions',
   },
 ];

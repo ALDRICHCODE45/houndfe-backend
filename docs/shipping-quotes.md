@@ -285,6 +285,26 @@ Not included yet: buying the label with `rateId`, pickups, tracking, per-tenant 
 4. Call `POST /chatbot-api/shipping/quotes` (§1) with a credential that has `shipping:quote`. A `201` with `zoneStatus: "CARRIER_ONLY"` and `option.carrier` starting with `Skydropx/` means the integration works.
 5. A `503 SHIPPING_QUOTE_UNAVAILABLE` means no usable rate came back. The backend log gives the reason as `Skydropx quote failed: …` with the HTTP status or the deadline.
 
+### 6.3 POS order providers (pos-orders-shipping / T1)
+
+Provider status and Sepomex locations for POS orders (contract `docs/proposals/pos-orders-shipping-contract.md` §6.1, §10.1, §10.2, §11.2). Code: `src/shipping/providers/`. Credentials live only in the deployment environment (owner D4); the API only says whether each provider is connected.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ENVIOS_PERROS_API_TOKEN` | — | Envíos Perros v3 Bearer token (Integraciones › «Conexión vía API REST»). Each environment (staging / production) has its own token. Without it Envíos Perros is `not_configured`. |
+| `ENVIOS_PERROS_BASE_URL` | `https://app.enviosperros.com/api` | API root **without** `/v3` (the client appends `/v3/...`; a trailing `/v3` is dropped). Staging: `https://staging-app.enviosperros.com/api`. It must be `https`; otherwise Envíos Perros stays `not_configured` and a warning is logged. |
+| `SKYDROPX_WEBHOOK_SECRET` | — | HMAC secret of the Skydropx tracking webhook (the route arrives with tracking, T5). Today it only sets `webhookConfigured: true` in the provider status. |
+
+- These three keys are read by `src/shipping/providers/` and `skydropx.config.ts`; they are **not yet** in the boot schema (`src/shared/config/env.validation.ts`), so a malformed value does not fail boot: a non-https base URL leaves the provider not configured.
+- Every Envíos Perros call is bounded by 10 s, sends `Authorization: Bearer`, `Accept` and `Content-Type: application/json`, and its errors never carry the token or a response body.
+- **Envíos Perros is not a bot carrier yet.** It is not in `SHIPPING_CARRIERS`, so `POST /chatbot-api/shipping/quotes` is unchanged; it joins the bot's cheapest in a later slice (owner Q7).
+
+**`GET /shipping/providers[?withBalance=true]`** (`read:Shipment`, `Cache-Control: no-store`) reads configuration only. `status` is `connected` when the credentials are present (they are not probed); `environment` is `production` / `staging` for the documented hosts (`app.` / `staging-app.enviosperros.com`; `api-pro.` / `sb-pro.skydropx.com`), `custom` for any other host, `null` when not configured. With `withBalance=true` each connected provider is asked for its balance, 5 s at most: Envíos Perros `GET /v3/balance` (pesos → cents, MXN; the CLABE is never returned) and Skydropx `GET /api/v1/finance/credits`. A failure gives `balance: null` and `balanceError` `PROVIDER_TIMEOUT`, `PROVIDER_AUTH_FAILED` or `PROVIDER_ERROR`. `warnings` holds `ORIGIN_CONTACT_EMAIL_MISSING` while the tenant shipping origin has no `contactEmail`.
+
+**`GET /shipping/locations?zipCode=44630`** (`read:Shipment`) answers `{ zipCode, state, municipality, neighborhoods, source: "ENVIOS_PERROS" }` from Envíos Perros `GET /v3/locations?zipCode=` (only rows of the exact zip code; `city` is read as the municipality). An unknown zip code is `200` with `neighborhoods: []` (an Envíos Perros `404`/`422` for a valid 5-digit code is treated as «no match»). Errors: `400 ZIP_CODE_INVALID` (not exactly 5 digits), `503 LOCATIONS_UNAVAILABLE` (Envíos Perros not connected or failing). Body: `{ statusCode, error, code, message }`.
+
+**Shipping origin.** `PUT /tenants/:tenantId/shipping-origin` also accepts, all optional, `contactName` (≤ 120), `contactEmail` (email), `rfc` (12–13 uppercase letters/digits, `Ñ` and `&`), `defaultSatProductCode` (8 digits), `defaultSatUnitCode` (1–3 uppercase letters/digits) and `defaultSkydropxPackageType` (1–10 uppercase letters/digits). Texts are trimmed; omitted keeps the stored value, `null` or blank clears it. `GET` returns them (`null` until set).
+
 ## 7. Verification at checkout
 
 `ShippingQuoteVerifier.verify(quoteId, { tenantId, customer: { phoneCountryCode, phone }, lines, destination }, now?)` is exported by `ShippingQuotesModule` (re-exported by `ChatbotApiModule`). The rules are pure (`verifyShippingQuote`) and are checked in this order:

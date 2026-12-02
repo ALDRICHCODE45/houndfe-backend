@@ -34,6 +34,9 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'ChatbotSettingsAllBranches' &&
         // restock-backorder / T5a: additive backorder permissions.
         String(p.subject) !== 'Backorder' &&
+        // pos-orders-shipping / T1: additive shipment permissions.
+        String(p.subject) !== 'Shipment' &&
+        String(p.subject) !== 'ShippingCharge' &&
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(String(p.subject) === 'Customer' && String(p.action) === 'export'),
     );

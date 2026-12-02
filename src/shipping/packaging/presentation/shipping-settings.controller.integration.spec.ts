@@ -52,6 +52,23 @@ const ORIGIN = {
   postalCode: '06000',
   contactPhone: '5512345678',
 };
+/** pos-orders-shipping / T1 (contract §11.2) — origin contact + Carta Porte. */
+const NO_CONTACT = {
+  contactName: null,
+  contactEmail: null,
+  rfc: null,
+  defaultSatProductCode: null,
+  defaultSatUnitCode: null,
+  defaultSkydropxPackageType: null,
+};
+const CONTACT = {
+  contactName: 'Mascotas Centro',
+  contactEmail: 'tienda@example.com',
+  rfc: 'MCE010101AB1',
+  defaultSatProductCode: '10121800',
+  defaultSatUnitCode: 'H87',
+  defaultSkydropxPackageType: '4G',
+};
 
 describeDb('shipping settings routes (PostgreSQL)', () => {
   let db: PrismaClient;
@@ -357,6 +374,8 @@ describeDb('shipping settings routes (PostgreSQL)', () => {
           ...ORIGIN,
           latitude: null,
           longitude: null,
+          // pos-orders-shipping / T1 — additive keys, null until set.
+          ...NO_CONTACT,
           updatedAt: expect.any(String) as unknown,
         },
       });
@@ -467,6 +486,127 @@ describeDb('shipping settings routes (PostgreSQL)', () => {
         .set(reader.auth)
         .send(ORIGIN);
       expect(res.status).toBe(403);
+    });
+
+    describe('contact and Carta Porte defaults (pos-orders-shipping T1)', () => {
+      it('keeps the pre-existing body valid and the old keys unchanged', async () => {
+        const t = await seedTenant();
+        const put = await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send(ORIGIN);
+        expect(put.status).toBe(200);
+        expect(put.body).toEqual({
+          configured: true,
+          origin: {
+            ...ORIGIN,
+            latitude: null,
+            longitude: null,
+            ...NO_CONTACT,
+            updatedAt: expect.any(String) as unknown,
+          },
+        });
+        const read = await http().get(originUrl(t.tenantId)).set(t.auth);
+        expect(read.body).toEqual(put.body);
+      });
+
+      it('stores, returns and persists the six optional fields', async () => {
+        const t = await seedTenant();
+        const put = await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send({ ...ORIGIN, ...CONTACT });
+        expect(put.status).toBe(200);
+        expect(put.body).toMatchObject({ origin: { ...ORIGIN, ...CONTACT } });
+        const read = await http().get(originUrl(t.tenantId)).set(t.auth);
+        expect(read.body).toMatchObject({ origin: CONTACT });
+        const row = await db.shippingOrigin.findUnique({
+          where: { tenantId: t.tenantId },
+        });
+        expect(row).toMatchObject(CONTACT);
+      });
+
+      it('trims the texts and accepts a 13-char RFC with Ñ and &', async () => {
+        const t = await seedTenant();
+        const put = await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send({
+            ...ORIGIN,
+            contactName: '  Mascotas  ',
+            contactEmail: ' tienda@example.com ',
+            rfc: ' ÑA&B800101AB1 ',
+          });
+        expect(put.status).toBe(200);
+        expect(put.body).toMatchObject({
+          origin: {
+            contactName: 'Mascotas',
+            contactEmail: 'tienda@example.com',
+            rfc: 'ÑA&B800101AB1',
+          },
+        });
+      });
+
+      it('keeps stored values when a client omits them, clears them with null or blank', async () => {
+        const t = await seedTenant();
+        await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send({ ...ORIGIN, ...CONTACT })
+          .expect(200);
+
+        // A client that does not know the new fields never erases them.
+        const kept = await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send({ ...ORIGIN, postalCode: '44100' });
+        expect(kept.body).toMatchObject({
+          origin: { postalCode: '44100', ...CONTACT },
+        });
+
+        const cleared = await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send({
+            ...ORIGIN,
+            contactName: null,
+            contactEmail: '',
+            rfc: '   ',
+            defaultSatProductCode: null,
+            defaultSatUnitCode: null,
+            defaultSkydropxPackageType: null,
+          });
+        expect(cleared.status).toBe(200);
+        expect(cleared.body).toMatchObject({ origin: NO_CONTACT });
+      });
+
+      it.each([
+        ['email without @', { contactEmail: 'tienda.example.com' }],
+        ['email as a number', { contactEmail: 42 }],
+        ['RFC too short', { rfc: 'MCE010101AB' }],
+        ['RFC too long', { rfc: 'MCEX0101011AB1' }],
+        ['RFC in lowercase', { rfc: 'mce010101ab1' }],
+        ['RFC with a dash', { rfc: 'MCE-10101AB1' }],
+        ['contact name too long', { contactName: 'x'.repeat(121) }],
+        ['SAT product code of 7 digits', { defaultSatProductCode: '1012180' }],
+        [
+          'SAT product code with letters',
+          { defaultSatProductCode: '1012180A' },
+        ],
+        ['SAT unit code too long', { defaultSatUnitCode: 'H870' }],
+        ['SAT unit code lowercase', { defaultSatUnitCode: 'h87' }],
+        ['package type with spaces', { defaultSkydropxPackageType: '4 G' }],
+      ])('rejects %s with 400 and writes nothing', async (_label, extra) => {
+        const t = await seedTenant();
+        const res = await http()
+          .put(originUrl(t.tenantId))
+          .set(t.auth)
+          .send({ ...ORIGIN, ...extra });
+        expect(res.status).toBe(400);
+        expect(
+          await db.shippingOrigin.count({ where: { tenantId: t.tenantId } }),
+        ).toBe(0);
+      });
     });
 
     it.each([

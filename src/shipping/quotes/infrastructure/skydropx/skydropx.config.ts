@@ -97,6 +97,18 @@ export function readSkydropxConfig(
   };
 }
 
+/**
+ * pos-orders-shipping / T1 (contract §6.1) — optional HMAC secret of the
+ * Skydropx tracking webhook (route arrives with T5). Read on its own so the
+ * carrier config and `SHIPPING_CARRIERS` stay unchanged; `null` when absent
+ * (the provider status reports `webhookConfigured: false`). Never logged.
+ */
+export function readSkydropxWebhookSecret(
+  config: ConfigService,
+): string | null {
+  return text(config, 'SKYDROPX_WEBHOOK_SECRET');
+}
+
 export function createSkydropxCarrier(config: SkydropxConfig): ShippingCarrier {
   const http = new SkydropxHttpClient({
     baseUrl: config.baseUrl,

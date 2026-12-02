@@ -1,0 +1,274 @@
+/**
+ * pos-orders-shipping / T1 (S2) — Envíos Perros v3 HTTP client with a mocked
+ * fetch: Bearer + JSON headers, request timeout, typed errors and the
+ * locations / balance mappings (public docs, read 2026-12-01).
+ */
+import { ShippingProviderError } from '../../domain/shipping-provider';
+import {
+  EnviosPerrosAuthError,
+  EnviosPerrosClient,
+  EnviosPerrosError,
+  mapEnviosPerrosBalance,
+  mapEnviosPerrosLocations,
+} from './envios-perros.client';
+
+type Call = { url: string; init: RequestInit };
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(body === undefined ? '' : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function client(
+  respond: (call: Call) => Response | Promise<Response>,
+  calls: Call[] = [],
+  timeoutSignal?: (ms: number) => AbortSignal,
+) {
+  return new EnviosPerrosClient({
+    baseUrl: 'https://staging-app.enviosperros.com/api',
+    apiToken: 'secret-token',
+    requestTimeoutMs: 7000,
+    fetch: (url, init) => {
+      const call = { url, init };
+      calls.push(call);
+      return Promise.resolve(respond(call));
+    },
+    timeoutSignal,
+  });
+}
+
+const LOCATIONS = [
+  {
+    zipCode: '44630',
+    neighborhood: 'Providencia 1a Secc',
+    city: 'Guadalajara',
+    state: 'Jalisco',
+  },
+  {
+    zipCode: '44630',
+    neighborhood: 'Providencia 2a Secc',
+    city: 'Guadalajara',
+    state: 'Jalisco',
+  },
+];
+
+describe('EnviosPerrosClient', () => {
+  it('GETs /v3/locations with the zip code, Bearer token and JSON headers', async () => {
+    const calls: Call[] = [];
+    const result = await client(
+      () => jsonResponse(200, LOCATIONS),
+      calls,
+    ).locations('44630');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(
+      'https://staging-app.enviosperros.com/api/v3/locations?zipCode=44630',
+    );
+    expect(calls[0].init.method).toBe('GET');
+    expect(calls[0].init.headers).toEqual({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer secret-token',
+    });
+    expect(calls[0].init.signal).toBeInstanceOf(AbortSignal);
+    expect(result).toEqual([
+      {
+        zipCode: '44630',
+        neighborhood: 'Providencia 1a Secc',
+        municipality: 'Guadalajara',
+        state: 'Jalisco',
+      },
+      {
+        zipCode: '44630',
+        neighborhood: 'Providencia 2a Secc',
+        municipality: 'Guadalajara',
+        state: 'Jalisco',
+      },
+    ]);
+  });
+
+  it('GETs /v3/balance and converts pesos to cents without exposing the CLABE', async () => {
+    const calls: Call[] = [];
+    const balance = await client(
+      () => jsonResponse(200, { balance: 1250.5, clabe: '123456789012345678' }),
+      calls,
+    ).balance();
+    expect(calls[0].url).toBe(
+      'https://staging-app.enviosperros.com/api/v3/balance',
+    );
+    expect(balance).toEqual({ amountCents: 125050, currency: 'MXN' });
+  });
+
+  it('bounds every call with requestTimeoutMs', async () => {
+    const asked: number[] = [];
+    await client(
+      () => jsonResponse(200, []),
+      [],
+      (ms) => {
+        asked.push(ms);
+        return new AbortController().signal;
+      },
+    ).locations('44630');
+    expect(asked).toEqual([7000]);
+  });
+
+  it.each([401, 403])(
+    'answers %s as EnviosPerrosAuthError (PROVIDER_AUTH_FAILED)',
+    async (status) => {
+      const error = await client(() =>
+        jsonResponse(status, { message: 'Unauthenticated.' }),
+      )
+        .balance()
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(EnviosPerrosAuthError);
+      expect(error).toBeInstanceOf(ShippingProviderError);
+      expect((error as EnviosPerrosAuthError).code).toBe(
+        'PROVIDER_AUTH_FAILED',
+      );
+      expect((error as EnviosPerrosAuthError).status).toBe(status);
+    },
+  );
+
+  it('answers a 5xx as EnviosPerrosError (PROVIDER_ERROR) without the body or token', async () => {
+    const error = await client(() =>
+      jsonResponse(500, { message: 'secret-token boom' }),
+    )
+      .locations('44630')
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(EnviosPerrosError);
+    expect(error).not.toBeInstanceOf(EnviosPerrosAuthError);
+    expect((error as EnviosPerrosError).code).toBe('PROVIDER_ERROR');
+    expect((error as EnviosPerrosError).status).toBe(500);
+    expect((error as Error).message).not.toContain('secret-token');
+  });
+
+  it.each([404, 422])(
+    'treats %s on locations as an unknown zip code (empty list)',
+    async (status) => {
+      await expect(
+        client(() => jsonResponse(status, { message: 'x' })).locations('99999'),
+      ).resolves.toEqual([]);
+    },
+  );
+
+  it('answers a 422 on balance as a provider error', async () => {
+    await expect(
+      client(() => jsonResponse(422, { message: 'x' })).balance(),
+    ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', status: 422 });
+  });
+
+  it('answers malformed JSON on success as a provider error', async () => {
+    await expect(
+      client(() => new Response('<html>', { status: 200 })).balance(),
+    ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', status: 200 });
+  });
+
+  it('answers a request timeout as PROVIDER_TIMEOUT', async () => {
+    const timeout = new AbortController();
+    const error = await client(
+      ({ init }) =>
+        new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('timed out', 'TimeoutError')),
+          );
+          timeout.abort();
+        }),
+      [],
+      () => timeout.signal,
+    )
+      .locations('44630')
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(EnviosPerrosError);
+    expect((error as EnviosPerrosError).code).toBe('PROVIDER_TIMEOUT');
+  });
+
+  it('answers a network failure as PROVIDER_ERROR', async () => {
+    await expect(
+      client(() => Promise.reject(new TypeError('fetch failed'))).balance(),
+    ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', status: null });
+  });
+
+  it('honours a caller abort signal', async () => {
+    const caller = new AbortController();
+    const calls: Call[] = [];
+    const pending = client(
+      ({ init }) =>
+        new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError')),
+          );
+        }),
+      calls,
+    ).balance(caller.signal);
+    caller.abort();
+    await expect(pending).rejects.toBeInstanceOf(EnviosPerrosError);
+  });
+});
+
+describe('mapEnviosPerrosLocations', () => {
+  it('keeps only rows of the exact zip code (the API matches by prefix)', () => {
+    expect(
+      mapEnviosPerrosLocations(
+        [
+          ...LOCATIONS,
+          { zipCode: '44639', neighborhood: 'Otra', city: 'X', state: 'Y' },
+        ],
+        '44630',
+      ).map((l) => l.neighborhood),
+    ).toEqual(['Providencia 1a Secc', 'Providencia 2a Secc']);
+  });
+
+  it('skips rows without a neighborhood and trims texts', () => {
+    expect(
+      mapEnviosPerrosLocations(
+        [
+          {
+            zipCode: '44630',
+            neighborhood: '  Centro ',
+            city: ' GDL ',
+            state: 'Jal',
+          },
+          { zipCode: '44630', neighborhood: '', city: 'GDL', state: 'Jal' },
+          { zipCode: '44630', city: 'GDL', state: 'Jal' },
+          null,
+        ],
+        '44630',
+      ),
+    ).toEqual([
+      {
+        zipCode: '44630',
+        neighborhood: 'Centro',
+        municipality: 'GDL',
+        state: 'Jal',
+      },
+    ]);
+  });
+
+  it('rejects a body that is not an array', () => {
+    expect(() => mapEnviosPerrosLocations({ data: [] }, '44630')).toThrow(
+      EnviosPerrosError,
+    );
+  });
+});
+
+describe('mapEnviosPerrosBalance', () => {
+  it.each([
+    [{ balance: 0 }, 0],
+    [{ balance: -12.34 }, -1234],
+    [{ balance: 150.505 }, 15051],
+    [{ balance: '99.9' }, 9990],
+  ])('maps %j to %d cents', (body, cents) => {
+    expect(mapEnviosPerrosBalance(body)).toEqual({
+      amountCents: cents,
+      currency: 'MXN',
+    });
+  });
+
+  it.each([null, {}, { balance: 'abc' }, { balance: null }])(
+    'rejects %j',
+    (body) => {
+      expect(() => mapEnviosPerrosBalance(body)).toThrow(EnviosPerrosError);
+    },
+  );
+});

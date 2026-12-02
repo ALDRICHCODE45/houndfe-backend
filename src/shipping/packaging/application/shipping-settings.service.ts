@@ -52,6 +52,12 @@ const toOriginResponse = (
           contactPhone: row.contactPhone,
           latitude: row.latitude,
           longitude: row.longitude,
+          contactName: row.contactName,
+          contactEmail: row.contactEmail,
+          rfc: row.rfc,
+          defaultSatProductCode: row.defaultSatProductCode,
+          defaultSatUnitCode: row.defaultSatUnitCode,
+          defaultSkydropxPackageType: row.defaultSkydropxPackageType,
           updatedAt: row.updatedAt.toISOString(),
         },
       }
@@ -152,6 +158,8 @@ export class ShippingSettingsService {
   ): Promise<ShippingOriginResponse> {
     // branch-location: omitted coordinates stay `undefined`, which Prisma
     // leaves untouched on update (the DTO guarantees both-or-neither).
+    // pos-orders-shipping / T1: the contact / Carta Porte fields follow the
+    // same rule (omitted → untouched, null → cleared) through `...dto`.
     const data = {
       ...dto,
       addressLine2: dto.addressLine2 || null,

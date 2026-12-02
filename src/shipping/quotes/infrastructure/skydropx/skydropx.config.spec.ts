@@ -4,6 +4,7 @@ import { buildShippingCarriers } from '../shipping-carrier.registry';
 import { SkydropxShippingCarrier } from './skydropx-shipping-carrier';
 import {
   readSkydropxConfig,
+  readSkydropxWebhookSecret,
   SKYDROPX_DEFAULT_BASE_URL,
 } from './skydropx.config';
 
@@ -104,6 +105,32 @@ describe('readSkydropxConfig', () => {
         15000,
       ),
     ).toBeNull();
+  });
+});
+
+// pos-orders-shipping / T1 (contract §6.1) — read only; the webhook route that
+// uses it comes with tracking (T5).
+describe('readSkydropxWebhookSecret', () => {
+  it('is null when absent or blank', () => {
+    expect(readSkydropxWebhookSecret(env({}))).toBeNull();
+    expect(
+      readSkydropxWebhookSecret(env({ SKYDROPX_WEBHOOK_SECRET: '   ' })),
+    ).toBeNull();
+  });
+
+  it('returns the trimmed secret, independently of the OAuth credentials', () => {
+    expect(
+      readSkydropxWebhookSecret(env({ SKYDROPX_WEBHOOK_SECRET: ' whsec ' })),
+    ).toBe('whsec');
+  });
+
+  it('does not change the carrier config (no secret in SkydropxConfig)', () => {
+    const config = readSkydropxConfig(
+      env({ ...credentials, SKYDROPX_WEBHOOK_SECRET: 'whsec' }),
+      15000,
+    );
+    expect(config).not.toHaveProperty('webhookSecret');
+    expect(JSON.stringify(config)).not.toContain('whsec');
   });
 });
 

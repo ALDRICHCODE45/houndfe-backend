@@ -1367,6 +1367,14 @@ async function main() {
       // restock backorders; `read` also receives their staff notices.
       permissionKey('Backorder', 'read'),
       permissionKey('Backorder', 'update'),
+      // pos-orders-shipping / T1 (contract §10.7): carrier shipments of POS
+      // orders (manage reconciles PURCHASE_UNKNOWN) and the shipping-charge
+      // adjustment / package override.
+      permissionKey('Shipment', 'read'),
+      permissionKey('Shipment', 'create'),
+      permissionKey('Shipment', 'delete'),
+      permissionKey('Shipment', 'manage'),
+      permissionKey('ShippingCharge', 'update'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special
@@ -1388,6 +1396,11 @@ async function main() {
       // restock-backorder / T5a: see the backorders and their notices; cancel
       // stays with the Manager.
       permissionKey('Backorder', 'read'),
+      // pos-orders-shipping / T1 (contract §10.7): see provider status and
+      // shipments, buy labels and request pickups; cancel, reconcile and the
+      // charge adjustment stay with the Manager.
+      permissionKey('Shipment', 'read'),
+      permissionKey('Shipment', 'create'),
     ];
 
     for (const managerRole of managerRoleByTenant.values()) {

@@ -84,6 +84,7 @@ import { DeliveryThankYouInngestRegistrar } from './delivery-routes/inngest/deli
 import { CatalogSettingsModule } from './catalog-settings/catalog-settings.module';
 import { ShippingPackagingModule } from './shipping/packaging/shipping-packaging.module';
 import { ShippingPickupModule } from './shipping/pickup/shipping-pickup.module';
+import { ShippingProvidersModule } from './shipping/providers/shipping-providers.module';
 // pca-3b3b - dedicated promotion-capacity outbox poller + dispatcher.
 // Own module so the Inngest dep graph doesn't pollute transitive chains
 // (mirrors the low-stock / hr-time-off / delivery-routes wiring).
@@ -228,6 +229,8 @@ import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-ord
     CatalogSettingsModule,
     ShippingPackagingModule,
     ShippingPickupModule,
+    // pos-orders-shipping / T1 — GET /shipping/providers, /shipping/locations.
+    ShippingProvidersModule,
     // branch-analytics-summary / bas-3a — read-only branch sales summary
     // (GET /analytics/sales/summary behind read:Analytics).
     AnalyticsModule,

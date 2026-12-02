@@ -3825,9 +3825,18 @@ model ShippingOrigin {
   /// branch-location — map pin of the sucursal (WGS84); both or neither.
   latitude     Float?
   longitude    Float?
-  updatedById  String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  /// pos-orders-shipping / T1 — label sender data and Carta Porte defaults,
+  /// all optional (contract §11.2). `contactEmail` is also the recipient
+  /// email fallback when the customer has none (owner Q3).
+  contactName                String?
+  contactEmail               String?
+  rfc                        String?
+  defaultSatProductCode      String?
+  defaultSatUnitCode         String?
+  defaultSkydropxPackageType String?
+  updatedById                String?
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
