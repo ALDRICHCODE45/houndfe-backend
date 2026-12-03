@@ -205,3 +205,12 @@ Same as `DELIVERY_ZONE`: `expectedResolutionVersion`, `attemptId`, outcome `PROV
 | 5 | Bot escalation | `SHIPPING_CHARGE` human decision (create, read, resolve in the decisions UI → signed quote), approval window until `applyBefore`, same-pin re-quote returns the approved quote, ACK | 4 |
 
 Slices 1–3 change nothing in the bot contract and can ship right away. Slices 4–5 wait for the chatbot's confirmation of step 2; the owner activates escalation limits only after slice 5 (Q4).
+
+## 12. Frontend design review (2026-12-03) — wins over §2
+
+1. `POST /shipping/support-policy/preview`: `read:ShippingSupport` only; optional body `policy` (draft, PUT shape) previews an unpublished draft, else the active policy.
+2. `appliesTo` both false is accepted (= no support); PUT answers `warnings: ["NO_SUPPORT_APPLIES"]`.
+3. Canonical «Sin apoyo»: `rules: [{type: "NONE"}]`; `rules: []` → `400 SUPPORT_POLICY_INVALID {field: "rules", rule: "EMPTY"}`.
+4. `PUT` requires `expectedVersion`; mismatch → `409 POLICY_VERSION_CONFLICT {currentVersion, current}`.
+5. Report (slice 3): `groupBy=rule` adds the groups `MANUAL_ADJUSTMENT` (manager presets / chargeCents; amount = computed charge − charged) and `NO_SUPPORT` (orders with shipping cost and zero support), with order counts.
+6. Versions items: `{version, active, publishedAt, actor {id, name}|null, note, rules, appliesTo, maxPerOrderCents, botEscalation, changes: string[]}`; `changes` = short Spanish diff vs the previous version (v1 → «Versión inicial»).
