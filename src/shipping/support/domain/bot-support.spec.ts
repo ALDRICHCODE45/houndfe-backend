@@ -82,7 +82,7 @@ describe('botSupportFields — support block', () => {
     expect(fields(policy([{ type: 'PERCENT_OF_COST', percent: 50 }]))).toEqual({
       support: {
         policy: 'PERCENT_OF_SHIPPING',
-        label: '50 % de descuento en el envío',
+        label: '50% de descuento en el envío',
       },
     });
   });
@@ -113,7 +113,7 @@ describe('botSupportFields — support block', () => {
       ).support,
     ).toEqual({
       policy: 'PERCENT_OF_SHIPPING',
-      label: '50 % de descuento en el envío',
+      label: '50% de descuento en el envío',
     });
   });
 
@@ -152,6 +152,30 @@ describe('botSupportFields — support block', () => {
     expect(
       fields(policy([PER_PIECE], { maxPerOrderCents: 0 })).support,
     ).toBeNull();
+  });
+});
+
+describe('botSupportFields — WhatsApp-safe labels', () => {
+  it('never contain * or _ (WhatsApp formatting) nor a space before %', () => {
+    const rules: SupportRule[] = [
+      PER_PIECE,
+      FREE_1500,
+      { type: 'PERCENT_OF_COST', percent: 50 },
+      { type: 'FIXED_PER_ORDER', amountCents: 5050 },
+    ];
+    const labels = [
+      ...rules.map(
+        (rule) => fields(policy([rule]), { unitCents: 200000 }).support?.label,
+      ),
+      fields(policy([FREE_1500], { maxPerOrderCents: 10000 }), {
+        unitCents: 200000,
+      }).support?.label,
+    ];
+    for (const label of labels) {
+      expect(typeof label).toBe('string');
+      expect(label).not.toMatch(/[*_]/);
+      expect(label).not.toMatch(/\s%/);
+    }
   });
 });
 

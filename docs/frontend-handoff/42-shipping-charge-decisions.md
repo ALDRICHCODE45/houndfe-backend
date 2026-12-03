@@ -1,0 +1,156 @@
+# 42 — Shipping charge decisions («revisión de cobro de envío» del chatbot)
+
+Contract: `docs/proposals/shipping-support-policy.md` v1 (§10, §11.1 Q4). Slice 5 of the contract (§11.2). Builds on `40-shipping-support-policy-config.md` (the policy and its `botEscalation` limits). Bot side: `docs/chatbot-handoff/shipping-support-fields.md` §6–§7.
+
+> **Todavía no aparece en el inbox unificado.** A `SHIPPING_CHARGE` decision is **not** a chatbot-requests inbox item yet (no folio, no feed, no SLA, no notification). It has its own routes below; the inbox subtype is follow-up T5b. Until then the screen must list these decisions itself.
+
+## 1. What it is
+
+When the owner sets bot escalation limits in the support policy (`botEscalation.orderTotalAboveCents` / `supportAboveCents`, both empty today, so nothing happens until then), a bot quote that crosses one is not priced: the chatbot opens a `SHIPPING_CHARGE` decision and waits for a person. The staff sees the cart, the destination and what the policy would have given, and either:
+
+- **approves** a customer shipping charge (or, equivalently, the support amount the store absorbs) → the backend re-prices and signs a real quote the bot uses at checkout; or
+- **rejects** → the bot offers store pickup or a human.
+
+The customer is waiting in WhatsApp: the decision should be taken within 24 h of the customer's last message (`urgency`).
+
+## 2. Permission
+
+Same as the delivery-zone validation: `validate:DeliveryZone` (`manage:DeliveryZone` and `manage:all` also pass). Without it: `403`.
+
+## 3. Routes
+
+| Method | Path                                                                  | Purpose                                                                                                       |
+| ------ | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| GET    | `/shipping-charge-decisions?status=PENDING\|RESOLVED&page=1&limit=20` | List. `status` defaults to `PENDING` (oldest customer message first); `RESOLVED` newest first. `limit` ≤ 100. |
+| GET    | `/shipping-charge-decisions/:id`                                      | One decision.                                                                                                 |
+| POST   | `/shipping-charge-decisions/:id/resolve`                              | Approve or reject. `200` on first resolve and on an exact replay.                                             |
+
+List answer: `{ data: Decision[], pagination: { pageIndex, pageSize, totalCount, pageCount } }` (`pageIndex` 0-based, as `/delivery-zone-validations`).
+
+## 4. `Decision`
+
+```json
+{
+  "id": "uuid",
+  "type": "SHIPPING_CHARGE",
+  "status": "PENDING",
+  "version": 1,
+  "createdAt": "2026-12-03T17:31:00.000Z",
+  "branchName": "Sucursal Centro",
+  "reasonCode": "ORDER_OVER_LIMIT",
+  "expectedTotalCents": 600000,
+  "items": [
+    {
+      "productId": "uuid",
+      "variantId": null,
+      "quantity": 2,
+      "productName": "Croquetas 20 kg"
+    }
+  ],
+  "destination": {
+    "zipCode": "64000",
+    "state": "Nuevo León",
+    "municipality": "Monterrey",
+    "neighborhood": "Centro"
+  },
+  "zoneType": "CARRIER_ONLY",
+  "costCents": 30000,
+  "computedSupportCents": 24000,
+  "computedChargeCents": 6000,
+  "supportPolicyVersion": 3,
+  "lastCustomerMessageAt": "2026-12-03T17:30:00.000Z",
+  "urgency": { "deadlineAt": "2026-12-04T17:30:00.000Z", "hoursLeft": 23 },
+  "resolution": null
+}
+```
+
+| Field                                                        | Meaning                                                                                                                                                                                            |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reasonCode`                                                 | `ORDER_OVER_LIMIT` («Pedido mayor al límite»): merchandise total above `orderTotalAboveCents`. `SUPPORT_OVER_LIMIT` («Apoyo mayor al límite»): computed support above `supportAboveCents`.         |
+| `expectedTotalCents`                                         | Merchandise total of the cart (after discounts), not shipping.                                                                                                                                     |
+| `destination`                                                | As the bot sent it: the four place fields, or `{ "shippingAddressId": "uuid" }` (a saved address of the customer).                                                                                 |
+| `zoneType`                                                   | `FREE` \| `SURCHARGE` (own route) \| `CARRIER_ONLY` (paquetería).                                                                                                                                  |
+| `costCents` / `computedSupportCents` / `computedChargeCents` | At the moment the bot asked: shipping cost, what the active policy would give (`supportPolicyVersion`) and what the customer would pay (`cost − support`). Reference only: the approval re-prices. |
+| `urgency`                                                    | PENDING only: `lastCustomerMessageAt + 24 h` and whole hours left (≥ 0). `null` once resolved.                                                                                                     |
+
+The customer phone and the conversation are **not** in this payload.
+
+RESOLVED adds:
+
+```json
+"resolution": {
+  "outcome": "APPROVED",
+  "resolvedAt": "2026-12-03T18:02:00.000Z",
+  "resolvedBy": { "id": "uuid", "name": "Gerente Ana" },
+  "quote": {
+    "zoneStatus": "CARRIER_ONLY",
+    "costCents": 30000,
+    "creditCents": 25000,
+    "customerChargeCents": 5000,
+    "option": { "carrier": "Alpha", "service": "standard", "etaDays": 4 },
+    "expiresAt": "2026-12-03T18:32:00.000Z"
+  },
+  "applyBefore": "2026-12-04T18:02:00.000Z",
+  "botApplication": null
+}
+```
+
+- `quote` only when `APPROVED` (absent on `REJECTED`). `option` is `null` for own route.
+- `applyBefore` = `resolvedAt + 24 h`: while it lasts, the bot gets the approved charge again for the same cart and address (a fresh quote each time; with paquetería the cost may move, the customer charge stays, capped by the cost).
+- `botApplication`: what the bot reported after telling the customer (`PROVIDER_ACCEPTED`, `PROVIDER_ACCEPTED_LATE`, `DELIVERY_UNKNOWN`, `STALE`) or `null` while it has not.
+
+## 5. Resolve
+
+`POST /shipping-charge-decisions/:id/resolve`, exactly one of these bodies (unknown keys → 400):
+
+```json
+{
+  "expectedVersion": 1,
+  "resolutionRequestId": "uuid generated by the frontend per attempt",
+  "action": "APPROVE_SHIPPING_CHARGE",
+  "customerChargeCents": 5000
+}
+```
+
+```json
+{
+  "expectedVersion": 1,
+  "resolutionRequestId": "uuid",
+  "action": "APPROVE_SHIPPING_CHARGE",
+  "supportCents": 25000
+}
+```
+
+```json
+{
+  "expectedVersion": 1,
+  "resolutionRequestId": "uuid",
+  "action": "REJECT_SHIPPING_CHARGE"
+}
+```
+
+- APPROVE takes **either** `customerChargeCents` (what the customer pays for shipping) **or** `supportCents` (what the store absorbs); integers ≥ 0. Suggested UI: presets «Envío gratis» (`customerChargeCents: 0`), «Lo que diría la política» (`customerChargeCents: computedChargeCents`) and a free amount.
+- On APPROVE the backend re-prices the cart **now** (paquetería: the cheapest carrier at this instant), checks `0 ≤ charge ≤ current cost`, signs the quote and stores it. `supportCents` is turned into a charge with the current cost (`charge = cost − supportCents`).
+- Answer: the updated `Decision` (status `RESOLVED`, version 2).
+- Retrying the same request (same `resolutionRequestId` and action) returns the same result.
+
+### Errors
+
+Shipping envelope, like the POS shipping routes: `{ "statusCode", "error", "message", ...details }`.
+
+| Status                | `error`                                                                                                                                                                                         | When / UI                                                                                                           |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 400                   | `VALIDATION_ERROR`                                                                                                                                                                              | Body invalid (both or no amount, negative, unknown key, bad UUID).                                                  |
+| 403                   | —                                                                                                                                                                                               | No `validate:DeliveryZone`.                                                                                         |
+| 404                   | `NOT_FOUND`                                                                                                                                                                                     | Unknown id or another sucursal.                                                                                     |
+| 409                   | `ALREADY_RESOLVED`                                                                                                                                                                              | Someone else resolved it: reload.                                                                                   |
+| 409                   | `VERSION_CONFLICT`                                                                                                                                                                              | `expectedVersion` stale: reload.                                                                                    |
+| 422                   | `SHIPPING_CHARGE_OUT_OF_RANGE` `{costCents}`                                                                                                                                                    | Amount above the current shipping cost; show `costCents` as the maximum.                                            |
+| 422                   | `EXPECTED_TOTAL_MISMATCH` `{currentTotalCents}`                                                                                                                                                 | Cart prices changed since the bot asked; the approval cannot be bound to that cart. Reject; the bot will ask again. |
+| 422                   | `DELIVERY_ZONE_DENIED` / `DELIVERY_ZONE_PENDING`                                                                                                                                                | The destination zone changed; reject.                                                                               |
+| 404 / 409 / 422 / 503 | `PRODUCT_NOT_FOUND`, `CUSTOMER_PHONE_AMBIGUOUS`, `SHIPPING_ADDRESS_NOT_FOUND`, `SHIPPING_ORIGIN_NOT_CONFIGURED`, `PACKAGING_DATA_MISSING`, `NO_SHIPPING_BOX_FITS`, `SHIPPING_QUOTE_UNAVAILABLE` | Same meaning as the quote; usually fix the data or retry (503) or reject.                                           |
+
+## 6. Not in this slice (T5b)
+
+- No inbox item in `/chatbot-requests` (subtype, folio, claim, SLA, feed, notifications, «Resolver» actions `APPROVE_SHIPPING_CHARGE` / `REJECT_SHIPPING_CHARGE` there). When T5b lands, this payload and these actions will be reused inside the inbox; the dedicated routes stay.
+- No staff notification/email when a decision opens: poll the list (e.g. on screen focus or every minute while open).

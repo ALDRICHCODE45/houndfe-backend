@@ -43,6 +43,10 @@ import {
   type SupportRule,
   type SupportRuleType,
 } from '../domain/shipping-support';
+import {
+  botEscalationReason,
+  type ShippingChargeReasonCode,
+} from '../domain/shipping-charge-review';
 import { describePolicyChanges } from '../domain/support-policy-changes';
 import {
   parsePreviewInput,
@@ -80,7 +84,7 @@ export interface PublishedSupportPolicyView {
   warnings: SupportPolicyWarning[];
 }
 
-export type BotEscalationReason = 'ORDER_OVER_LIMIT' | 'SUPPORT_OVER_LIMIT';
+export type BotEscalationReason = ShippingChargeReasonCode;
 
 export interface SupportPreviewView {
   supportCents: number;
@@ -282,15 +286,12 @@ export class ShippingSupportPolicyService {
     const policy = parsed.policy ?? (await this.getActive(tenantId));
     const result = computeShippingSupport(policy, parsed.input);
     const cost = parsed.input.zoneType === 'FREE' ? 0 : parsed.input.costCents;
-    const { orderTotalAboveCents, supportAboveCents } = policy.botEscalation;
-    // §6.2 / §10: the order limit is checked first.
-    const reasonCode: BotEscalationReason | null =
-      orderTotalAboveCents !== null &&
-      parsed.input.merchandiseTotalCents > orderTotalAboveCents
-        ? 'ORDER_OVER_LIMIT'
-        : supportAboveCents !== null && result.supportCents > supportAboveCents
-          ? 'SUPPORT_OVER_LIMIT'
-          : null;
+    // §6.2 / §10: the order limit is checked first (same rule as the bot quote).
+    const reasonCode: BotEscalationReason | null = botEscalationReason(
+      policy.botEscalation,
+      parsed.input.merchandiseTotalCents,
+      result.supportCents,
+    );
     return {
       supportCents: result.supportCents,
       customerChargeCents: cost - result.supportCents,

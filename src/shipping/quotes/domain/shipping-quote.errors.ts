@@ -12,7 +12,13 @@ export type ShippingQuoteErrorCode =
   | 'SHIPPING_ADDRESS_NOT_FOUND'
   | 'SHIPPING_ADDRESS_INCOMPLETE'
   | 'CUSTOMER_PHONE_AMBIGUOUS'
-  | 'SHIPPING_ORIGIN_NOT_CONFIGURED';
+  | 'SHIPPING_ORIGIN_NOT_CONFIGURED'
+  // shipping-support-policy / T5 — SHIPPING_CHARGE intake and approval.
+  | 'DELIVERY_ZONE_DENIED'
+  | 'DELIVERY_ZONE_PENDING'
+  | 'EXPECTED_TOTAL_MISMATCH'
+  | 'SHIPPING_CHARGE_REVIEW_NOT_REQUIRED'
+  | 'SHIPPING_CHARGE_OUT_OF_RANGE';
 
 export class ShippingQuoteError extends DomainError {
   constructor(

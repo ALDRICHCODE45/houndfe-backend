@@ -95,3 +95,9 @@ describe('TENANT_SCOPED_MODELS — scheduled conversations (human-intervention u
     expect(TENANT_SCOPED_MODELS.has('ScheduledSlotCounter')).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — shipping charge decisions (support policy T5)', () => {
+  it('registers ShippingChargeRequest', () => {
+    expect(TENANT_SCOPED_MODELS.has('ShippingChargeRequest')).toBe(true);
+  });
+});

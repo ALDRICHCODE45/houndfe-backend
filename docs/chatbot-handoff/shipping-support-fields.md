@@ -1,8 +1,12 @@
-# Bot shipping quotes: `review`, `support`, `freeShippingRemainingCents`
+# Bot shipping quotes: `review`, `support`, `freeShippingRemainingCents` and the `SHIPPING_CHARGE` decision
 
-From: backend, shipping-support-policy T4 (slice 4). Contract `docs/proposals/shipping-support-policy.md` §9.2, §10.3, §11.1 Q8. Route details: `docs/shipping-quotes.md` §2.
+From: backend, shipping-support-policy T4 (slice 4) and T5 (slice 5, §6–§7). Contract `docs/proposals/shipping-support-policy.md` §9.2, §10, §11.1 Q4/Q8. Route details: `docs/shipping-quotes.md` §2.
 
-Precondition met: chatbot main 6212304 accepts these keys (contract §9.3 step 2). The backend must not reach an environment whose bot runs an older build: the old DTO rejects `review` / `support` even as `null`.
+Minimum chatbot builds (contract §9.3 step 2):
+
+- `review` and `support`: chatbot main **6212304** or later. Older builds reject them even as `null`.
+- The `SHIPPING_CHARGE` review variant and decision cycle (§6–§7): need the chatbot phase 2 (not in 6212304). The limits stay empty (owner Q4), so the backend never escalates until the owner sets them; set them only after the chatbot ships phase 2.
+- `freeShippingRemainingCents`: chatbot main **6655db7** or later. 6212304 rejects a quote carrying it next to `support: null`, so the backend must not reach an environment whose bot is older than 6655db7 while a `FREE_FROM_TOTAL` rule can leave a remainder.
 
 ## 1. What changes on `POST /chatbot-api/shipping/quotes`
 
@@ -10,7 +14,7 @@ Every response (FREE, SURCHARGE, CARRIER_ONLY, PENDING, DENIED) now carries two 
 
 | Key                          | Type                                                                                                               | When                                                                                                     |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `review`                     | `null`                                                                                                             | Always `null` in this slice. The `SHIPPING_CHARGE` review variant arrives with slice 5 (T5).             |
+| `review`                     | `{ type: "SHIPPING_CHARGE", reasonCode: "ORDER_OVER_LIMIT" \| "SUPPORT_OVER_LIMIT" } \| null`                      | Non-null only in the review variant (§6). `null` in every other response, PENDING / DENIED included.     |
 | `support`                    | `{ policy: "PER_UNIT" \| "FREE_OVER_TOTAL" \| "PERCENT_OF_SHIPPING" \| "FIXED_PER_ORDER", label: string } \| null` | Non-null only when `creditCents > 0`. `null` in PENDING / DENIED, FREE zones and quotes with no support. |
 | `freeShippingRemainingCents` | integer > 0                                                                                                        | **Optional**: present only per §3, otherwise the key is **omitted** (never `null`, never `0`).           |
 
@@ -27,13 +31,13 @@ Nothing else changes: the money fields, `option`, `eta`, `quoteId`, `expiresAt`,
 | `PERCENT_OF_COST` | `PERCENT_OF_SHIPPING` |
 | `FIXED_PER_ORDER` | `FIXED_PER_ORDER`     |
 
-`label` is short Spanish text for the customer; show it verbatim. Pesos as `$1,500` (thousands with `,`; centavos only when not whole, `$50.50`):
+`label` is short Spanish text for the customer; show it verbatim. Labels never contain `*` or `_` (WhatsApp formatting) and put no space before `%` (WhatsApp would break the line there). Pesos as `$1,500` (thousands with `,`; centavos only when not whole, `$50.50`):
 
 | Winning rule                                  | `label`                                              |
 | --------------------------------------------- | ---------------------------------------------------- |
 | `PER_PIECE` $120, unit price above $500       | `Apoyo de envío de $120 por pieza mayor a $500`      |
 | `FREE_FROM_TOTAL` from $1,500                 | `Envío gratis por compra desde $1,500`               |
-| `PERCENT_OF_COST` 50                          | `50 % de descuento en el envío`                      |
+| `PERCENT_OF_COST` 50                          | `50% de descuento en el envío`                       |
 | `FIXED_PER_ORDER` $50                         | `Apoyo de envío de $50`                              |
 | any rule cut by the per-order cap (e.g. $100) | `Apoyo de envío de $100` (the amount actually given) |
 
@@ -119,3 +123,140 @@ PENDING (DENIED identical with `"zoneStatus": "DENIED"`):
 - `src/shipping/support/domain/bot-support.ts` (`botSupportFields`, labels and rule 4), unit spec `bot-support.spec.ts`.
 - `src/chatbot-api/application/shipping-quote.service.ts` (response).
 - Exact sorted key lists per variant: `src/chatbot-api/presentation/shipping-quotes.controller.integration.spec.ts` («exact bot keys per variant»).
+- T5: `src/shipping/support/domain/shipping-charge-review.ts` (limits, pins, approved charge, window), `src/human-decisions/` (`shipping-charge-intake.request.ts`, `prisma-shipping-charge.repository.ts`, `dto/bot-shipping-charge.response.ts`, staff `shipping-charge-decisions.controller.ts`); integration `src/human-decisions/presentation/shipping-charge-cycle.integration.spec.ts`.
+
+## 6. Escalation: the review variant (T5, contract §10.3)
+
+When the sucursal's active support policy has `botEscalation` limits and the quote crosses one, `POST /chatbot-api/shipping/quotes` answers (HTTP 201, like every quote):
+
+```json
+{
+  "quoteId": null,
+  "expiresAt": null,
+  "zoneStatus": "CARRIER_ONLY",
+  "option": null,
+  "eta": { "days": null, "reason": null },
+  "costCents": 0,
+  "creditCents": 0,
+  "customerChargeCents": 0,
+  "currency": "MXN",
+  "review": { "type": "SHIPPING_CHARGE", "reasonCode": "ORDER_OVER_LIMIT" },
+  "support": null
+}
+```
+
+- `reasonCode`: `ORDER_OVER_LIMIT` when the merchandise total (bot repricing, the same total the checkout charges) is **above** `orderTotalAboveCents`; otherwise `SUPPORT_OVER_LIMIT` when the computed support is **above** `supportAboveCents`. The order limit is checked first.
+- `zoneStatus` is kept (`FREE` | `SURCHARGE` | `CARRIER_ONLY`); `option` is `null` also in CARRIER_ONLY; nothing is stored; `freeShippingRemainingCents` is never present.
+- PENDING / DENIED never carry a review (zone first). A null limit never escalates; both are null today (owner Q4).
+- **Approved pins**: while an APPROVED decision for the same pins is inside its `applyBefore`, the same request returns a **fresh signed quote** at the approved customer charge (`review: null`, `support: null`), never a new escalation. Pins = `phoneCountryCode` + `phone`, the lines (order ignored), the destination (the same `shippingAddressId`, or the same place compared like the checkout binding: accents, case and spaces ignored) and the merchandise total (equal to the decision's `expectedTotalCents`). Any change → normal rules (it may escalate again). After `applyBefore` the approval is void.
+- On the fresh quote the cost may differ (CARRIER_ONLY is re-quoted); the customer charge stays the approved one, capped by the cost; the store absorbs the rest (`creditCents = costCents − customerChargeCents`).
+
+## 7. The `SHIPPING_CHARGE` decision (T5, contract §10.1, §10.2, §10.4)
+
+Same routes, scopes, envelope and conventions as `DELIVERY_ZONE`.
+
+### 7.1 Create — `POST /chatbot-api/human-decisions` (`human-decisions:create`)
+
+`X-Idempotency-Key` must equal `sourceRequestId` (raw bytes). Body, exactly these keys:
+
+```json
+{
+  "sourceRequestId": "uuid",
+  "type": "SHIPPING_CHARGE",
+  "phoneCountryCode": "52",
+  "phone": "5512345678",
+  "conversationRef": "wa:…",
+  "lastCustomerMessageAt": "2026-12-03T17:30:00.000Z",
+  "items": [
+    { "productId": "uuid", "variantId": "uuid|null (optional)", "quantity": 2 }
+  ],
+  "destination": {
+    "zipCode": "64000",
+    "state": "Nuevo León",
+    "municipality": "Monterrey",
+    "neighborhood": "Centro"
+  },
+  "expectedTotalCents": 120000
+}
+```
+
+`destination` is `{shippingAddressId}` **or** the four place fields, as in the quote request. `items` as in the quote (one line per product/variant). `expectedTotalCents` = the merchandise total the bot saw (not the shipping).
+
+| Answer                                            | When                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `201` + decision (PENDING)                        | created                                                                                                                                                                                                                                                                                 |
+| `200` + the same decision                         | same `sourceRequestId` and same body                                                                                                                                                                                                                                                    |
+| `200` + **the existing** decision                 | another PENDING decision has the same phone and pins (no 409)                                                                                                                                                                                                                           |
+| `409 IDEMPOTENCY_CONFLICT`                        | same `sourceRequestId`, different body                                                                                                                                                                                                                                                  |
+| `400 VALIDATION_ERROR`                            | body or header invalid (also a repeated product/variant line or a mixed destination)                                                                                                                                                                                                    |
+| `422 SHIPPING_CHARGE_REVIEW_NOT_REQUIRED`         | the pins no longer cross a limit, an approval for them is live, or the zone is PENDING — quote normally                                                                                                                                                                                 |
+| `422 EXPECTED_TOTAL_MISMATCH {currentTotalCents}` | the cart total changed                                                                                                                                                                                                                                                                  |
+| `422 DELIVERY_ZONE_DENIED`                        | the zone is DENIED                                                                                                                                                                                                                                                                      |
+| quote codes, same meaning                         | `404 PRODUCT_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `404 SHIPPING_ADDRESS_NOT_FOUND`, `409 CUSTOMER_PHONE_AMBIGUOUS`, `422 SHIPPING_ADDRESS_INCOMPLETE`, `422 SHIPPING_ORIGIN_NOT_CONFIGURED`, `422 PACKAGING_DATA_MISSING`, `422 NO_SHIPPING_BOX_FITS`, `503 SHIPPING_QUOTE_UNAVAILABLE` |
+
+Errors use the **shipping envelope** of the quote route: `{statusCode, error, message, ...details}` (e.g. `{"statusCode":422,"error":"EXPECTED_TOTAL_MISMATCH","message":"…","currentTotalCents":118000}`). Auth errors before the body is read (401/403/429) keep the human-decision envelope.
+
+### 7.2 Read — `GET /chatbot-api/human-decisions/:id` (`human-decisions:read`)
+
+`Cache-Control: no-store`. Phone, conversation reference, reviewer and credentials never appear. The create answers the same body.
+
+```json
+{
+  "id": "uuid",
+  "sourceRequestId": "uuid",
+  "type": "SHIPPING_CHARGE",
+  "status": "PENDING",
+  "version": 1,
+  "createdAt": "…",
+  "decisionId": "uuid (= id)",
+  "snapshot": {
+    "branchName": "Sucursal Centro",
+    "reasonCode": "ORDER_OVER_LIMIT",
+    "expectedTotalCents": 120000,
+    "items": [{ "productId": "uuid", "variantId": null, "quantity": 2 }],
+    "destination": {
+      "zipCode": "64000",
+      "state": "Nuevo León",
+      "municipality": "Monterrey",
+      "neighborhood": "Centro"
+    }
+  },
+  "resolution": null,
+  "applyBefore": null
+}
+```
+
+RESOLVED (`version: 2`, `applyBefore = resolvedAt + 24 h`):
+
+```json
+{
+  "source": "REVIEW",
+  "outcome": "APPROVED",
+  "resolvedAt": "…",
+  "zoneStatus": "CARRIER_ONLY",
+  "quoteId": "shq_…",
+  "expiresAt": "…",
+  "costCents": 30000,
+  "creditCents": 25000,
+  "customerChargeCents": 5000,
+  "currency": "MXN",
+  "option": { "carrier": "Alpha", "service": "standard", "etaDays": 4 },
+  "eta": { "days": 4, "reason": null },
+  "support": null
+}
+```
+
+```json
+{ "source": "REVIEW", "outcome": "REJECTED", "resolvedAt": "…" }
+```
+
+- APPROVED: `quoteId` is a real bot quote bound to the phone and pins; use it at checkout like any quote (`shippingQuote.quoteId`). `option` is `null` in FREE / SURCHARGE and present in CARRIER_ONLY. `support` is `null` (a person decided the amount, no policy label applies). The quote may expire before `applyBefore` (carrier rate validity): re-quote with the same pins (§6) to get a fresh one.
+- REJECTED: money and quote keys are **omitted**. Offer store pickup or a human.
+
+### 7.3 ACK — `POST /chatbot-api/human-decisions/:id/application-outcome` (`human-decisions:ack`)
+
+Identical to `DELIVERY_ZONE`: `expectedResolutionVersion: 2`, `attemptId`, outcome `PROVIDER_ACCEPTED` | `PROVIDER_ACCEPTED_LATE` | `DELIVERY_UNKNOWN` | `STALE` (+ evidence), window `[resolvedAt, resolvedAt + 24 h)`, one terminal outcome per decision, exact replay 200, another attempt `409 OUTCOME_ALREADY_RECORDED`, changed evidence `409 IDEMPOTENCY_CONFLICT`. `STALE` covers a changed cart that could not resume.
+
+### 7.4 Not yet
+
+The decision is resolved by the staff in a dedicated screen (`/shipping-charge-decisions`, frontend handoff 42). It does **not** appear in the unified chatbot-requests inbox nor in the bot feed yet (follow-up T5b); the bot learns the outcome by polling §7.2.

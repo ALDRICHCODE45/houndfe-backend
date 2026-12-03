@@ -587,7 +587,7 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       review: null,
       support: {
         policy: 'PERCENT_OF_SHIPPING',
-        label: '50 % de descuento en el envío',
+        label: '50% de descuento en el envío',
       },
     });
     const rows = await prisma.shippingQuote.findMany({

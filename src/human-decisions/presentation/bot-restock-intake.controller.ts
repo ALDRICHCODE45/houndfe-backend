@@ -41,6 +41,13 @@
  * not wire delivery zones keep compiling, and a DELIVERY_ZONE body then fails
  * closed as a sanitized 500.
  *
+ * shipping-support-policy / T5 adds `type: "SHIPPING_CHARGE"` (contract
+ * §10.2): exact parser `parseShippingChargeIntakeRequest`, literal header
+ * match, then the optional `SHIPPING_CHARGE_REPOSITORY` port (201 created,
+ * 200 replay or existing PENDING for the same pins). Its errors leave in the
+ * SHIPPING envelope (`toShippingChargeHttpError`), passed through by the
+ * filter. RESTOCK / EXPIRATION / DELIVERY_ZONE dispatch is unchanged.
+ *
  * `@UseFilters(HumanDecisionHttpFilter)` is controller-scoped so every thrown
  * value — guard, pipe, parser or repository — is reduced to the sanitized
  * `{statusCode, code, message}` envelope, overriding the global filters.
@@ -77,6 +84,20 @@ import {
   type BotDeliveryZoneResponse,
 } from '../../delivery-zones/presentation/dto/bot-delivery-zone.response';
 import { createAppValidationPipe } from '../../shared/listing/app-validation.pipe';
+import { InvalidArgumentError } from '../../shared/domain/domain-error';
+import {
+  parseShippingChargeIntakeRequest,
+  SHIPPING_CHARGE_TYPE,
+} from '../domain/shipping-charge-intake.request';
+import {
+  SHIPPING_CHARGE_REPOSITORY,
+  type IShippingChargeRepository,
+} from '../domain/shipping-charge.repository';
+import {
+  toBotShippingChargeResponse,
+  type BotShippingChargeResponse,
+} from './dto/bot-shipping-charge.response';
+import { toShippingChargeHttpError } from './shipping-charge-http-error';
 import {
   EXPIRATION_INTAKE_REPOSITORY,
   type IExpirationIntakeRepository,
@@ -151,6 +172,9 @@ export class BotRestockIntakeController {
     @Optional()
     @Inject(DELIVERY_ZONE_BOT_REPOSITORY)
     private readonly deliveryZoneRepository?: IDeliveryZoneBotRepository,
+    @Optional()
+    @Inject(SHIPPING_CHARGE_REPOSITORY)
+    private readonly shippingChargeRepository?: IShippingChargeRepository,
   ) {}
 
   @Post()
@@ -164,6 +188,7 @@ export class BotRestockIntakeController {
     | BotRestockIntakeResponse
     | BotExpirationIntakeResponse
     | BotDeliveryZoneResponse
+    | BotShippingChargeResponse
   > {
     const submittedCredentialId = request.serviceCredential?.id;
     if (!submittedCredentialId) {
@@ -174,6 +199,14 @@ export class BotRestockIntakeController {
     }
 
     const intakeType = readIntakeType(rawBody);
+    if (intakeType === SHIPPING_CHARGE_TYPE) {
+      return this.createShippingCharge(
+        rawBody,
+        idempotencyKey,
+        submittedCredentialId,
+        response,
+      );
+    }
     if (intakeType === DELIVERY_ZONE_TYPE) {
       return this.createDeliveryZone(
         rawBody,
@@ -300,6 +333,45 @@ export class BotRestockIntakeController {
       result.status === 'created' ? HttpStatus.CREATED : HttpStatus.OK,
     );
     return toBotDeliveryZoneResponse(result.record);
+  }
+
+  /**
+   * SHIPPING_CHARGE path (shipping-support-policy / T5): exact parser,
+   * literal header match, then the requester port. Every failure leaves in
+   * the shipping envelope (contract §10.2).
+   */
+  private async createShippingCharge(
+    rawBody: unknown,
+    idempotencyKey: string | undefined,
+    submittedCredentialId: string,
+    response: Response,
+  ): Promise<BotShippingChargeResponse> {
+    try {
+      if (!this.shippingChargeRepository) {
+        throw new Error('Shipping-charge intake is not wired');
+      }
+      const parsed = parseShippingChargeIntakeRequest(rawBody, new Date());
+      if (
+        typeof idempotencyKey !== 'string' ||
+        !UUID_PATTERN.test(idempotencyKey) ||
+        idempotencyKey !== parsed.originalSourceRequestId
+      ) {
+        throw new InvalidArgumentError(
+          'X-Idempotency-Key must match sourceRequestId',
+          'VALIDATION_ERROR',
+        );
+      }
+      const result = await this.shippingChargeRepository.submit({
+        request: parsed,
+        submittedCredentialId,
+      });
+      response.status(
+        result.status === 'created' ? HttpStatus.CREATED : HttpStatus.OK,
+      );
+      return toBotShippingChargeResponse(result.record);
+    } catch (error) {
+      throw toShippingChargeHttpError(error);
+    }
   }
 
   /**

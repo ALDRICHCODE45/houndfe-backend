@@ -6,7 +6,7 @@
  *   the rule types), or null when no support is applied.
  * - `label` is short Spanish text the bot shows verbatim. When the
  *   `maxPerOrderCents` cap cut the support, the rule text would overstate it
- *   («Envío gratis…», «50 %…»), so the label states the amount actually given.
+ *   («Envío gratis…», «50%…»), so the label states the amount actually given.
  * - `freeShippingRemainingCents` (upsell) is present only when the engine
  *   reports a FREE_FROM_TOTAL rule not yet met (paid, in-scope shipment), the
  *   amount is an integer > 0, and `support` is null or FREE_OVER_TOTAL: the
@@ -56,7 +56,7 @@ function ruleLabel(rule: SupportRule, supportCents: number): string {
     case 'FREE_FROM_TOTAL':
       return `Envío gratis por compra desde ${formatPesos(rule.minOrderTotalCents)}`;
     case 'PERCENT_OF_COST':
-      return `${rule.percent} % de descuento en el envío`;
+      return `${rule.percent}% de descuento en el envío`;
     case 'FIXED_PER_ORDER':
       return amountLabel(rule.amountCents);
     case 'NONE':

@@ -565,6 +565,8 @@ model Tenant {
   shippingQuotes            ShippingQuote[]
   // shipping-support-policy / T1 — versioned shipping support policies.
   shippingSupportPolicies   ShippingSupportPolicy[]
+  // shipping-support-policy / T5 — bot SHIPPING_CHARGE human decisions.
+  shippingChargeRequests    ShippingChargeRequest[]
   // pos-orders-shipping / T2 — audited shipping charge / package changes.
   saleShippingChargeAdjustments SaleShippingChargeAdjustment[]
   // pos-orders-shipping / T4 — carrier labels and their tracking events.
@@ -4020,6 +4022,72 @@ model ShippingSupportPolicy {
   @@unique([tenantId, version])
   @@index([tenantId, createdAt])
   @@map("shipping_support_policies")
+}
+
+// shipping-support-policy / T5 (S6; contract §10) — bot `SHIPPING_CHARGE`
+// human decisions: a bot quote crossed the active policy's `botEscalation`
+// limits, the bot opened a review bound to the quote pins (phone, lines,
+// destination, expected merchandise total; `pinsHash`), and the staff
+// approves a customer charge (the backend signs a real `shipping_quotes` row
+// and keeps its opaque id in `approvedQuote` for the bot read) or rejects.
+// Same PENDING -> RESOLVED (v1 -> v2) -> ACK cycle and columns as
+// `delivery_zone_requests`; the human-decision status and bot-outcome enums
+// are reused. Migration-only: CHECKs (reason/outcome values, version/status
+// coupling, non-negative cents) and the partial unique index
+// "shipping_charge_requests_one_pending_per_pins" (one PENDING per tenant +
+// pins). Not in the TENANT_SCOPED_MODELS allowlist yet: the adapter always
+// filters `tenantId` explicitly.
+model ShippingChargeRequest {
+  id                         String                   @id @default(uuid())
+  tenantId                   String
+  source                     String
+  sourceRequestId            String
+  canonicalRequestHash       String
+  submittedCredentialId      String
+  branchName                 String?
+  reasonCode                 String
+  expectedTotalCents         Int
+  /// `[{productId, variantId|null, quantity}]`, normalized order.
+  items                      Json
+  /// `{shippingAddressId}` | `{zipCode, state, municipality, neighborhood}` as sent.
+  destination                Json
+  pinsHash                   String                   @db.Char(64)
+  customerPhoneCountryCode   String
+  customerPhone              String
+  conversationRef            String
+  lastCustomerMessageAt      DateTime
+  /// Intake-time pricing shown to the staff.
+  zoneType                   DeliveryZoneType
+  costCents                  Int
+  computedSupportCents       Int
+  supportPolicyVersion       Int?
+  status                     HumanDecisionStatus      @default(PENDING)
+  version                    Int                      @default(1)
+  /// APPROVED | REJECTED once resolved.
+  outcome                    String?
+  approvedChargeCents        Int?
+  /// Signed quote of an approval (opaque `quoteId` included); never shown to staff.
+  approvedQuote              Json?
+  resolutionRequestId        String?
+  resolvedAt                 DateTime?
+  resolvedByActorId          String?
+  resolvedByDisplayName      String?
+  applicationOutcome         HumanDecisionBotOutcome?
+  applicationAttemptId       String?
+  applicationEvidenceHash    String?
+  providerMessageId          String?
+  providerAcceptedObservedAt DateTime?
+  applicationAttemptedAt     DateTime?
+  ackReceivedAt              DateTime?
+  createdAt                  DateTime                 @default(now())
+  updatedAt                  DateTime                 @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([tenantId, source, sourceRequestId])
+  @@index([tenantId, pinsHash, status])
+  @@index([tenantId, status, lastCustomerMessageAt])
+  @@map("shipping_charge_requests")
 }
 
 // pos-orders-shipping / T2 (contract §2.5, §11.1 Q8) — append-only audit of

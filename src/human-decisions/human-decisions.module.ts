@@ -38,6 +38,10 @@
  * shipping-zones / T1 imports `DeliveryZonesModule` for its exported
  * `DELIVERY_ZONE_BOT_REPOSITORY`, so the same bot intake/poll/ACK routes also
  * serve DELIVERY_ZONE requesters (after the unchanged RESTOCK/EXPIRATION path).
+ *
+ * shipping-support-policy / T5 binds `SHIPPING_CHARGE_REPOSITORY` (bot
+ * SHIPPING_CHARGE requesters on the same intake/poll/ACK routes, after
+ * DELIVERY_ZONE) and registers the staff `ShippingChargeDecisionsController`.
  */
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -64,6 +68,9 @@ import { BotRestockPollController } from './presentation/bot-restock-poll.contro
 import { HumanDecisionHttpFilter } from './presentation/filters/human-decision-http.filter';
 import { HumanDecisionActiveReviewerGuard } from './presentation/guards/human-decision-active-reviewer.guard';
 import { HumanDecisionReviewController } from './presentation/human-decision-review.controller';
+import { SHIPPING_CHARGE_REPOSITORY } from './domain/shipping-charge.repository';
+import { PrismaShippingChargeRepository } from './infrastructure/prisma-shipping-charge.repository';
+import { ShippingChargeDecisionsController } from './presentation/shipping-charge-decisions.controller';
 
 @Module({
   imports: [
@@ -78,6 +85,8 @@ import { HumanDecisionReviewController } from './presentation/human-decision-rev
     BotRestockPollController,
     BotApplicationOutcomeController,
     HumanDecisionReviewController,
+    // shipping-support-policy / T5 — staff review of SHIPPING_CHARGE.
+    ShippingChargeDecisionsController,
   ],
   providers: [
     HumanDecisionHttpFilter,
@@ -108,6 +117,13 @@ import { HumanDecisionReviewController } from './presentation/human-decision-rev
     {
       provide: HUMAN_DECISION_REVIEW_RESOLVE_REPOSITORY,
       useClass: PrismaHumanDecisionReviewResolveRepository,
+    },
+    // shipping-support-policy / T5 — bot SHIPPING_CHARGE requesters (intake,
+    // poll, ACK on the shared bot routes) priced by ChatbotApiModule's
+    // exported ShippingQuoteService.
+    {
+      provide: SHIPPING_CHARGE_REPOSITORY,
+      useClass: PrismaShippingChargeRepository,
     },
   ],
   // The common `resolve` command (unit 3) calls the resolve use case. T4: the

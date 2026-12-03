@@ -76,6 +76,7 @@ function setup(
     } | null;
     finalPriceCents?: number;
     quantity?: number;
+    approval?: { approvedChargeCents: number } | null;
   } = {},
 ) {
   const client = {
@@ -89,6 +90,10 @@ function setup(
     variant: { findMany: jest.fn().mockResolvedValue([]) },
     customer: { findMany: jest.fn().mockResolvedValue([{ id: 'c1' }]) },
     lot: { findMany: jest.fn().mockResolvedValue([]) },
+    // shipping-support-policy / T5: live SHIPPING_CHARGE approval lookup.
+    shippingChargeRequest: {
+      findFirst: jest.fn().mockResolvedValue(extra.approval ?? null),
+    },
     shippingOrigin: {
       findFirst: jest.fn().mockResolvedValue({
         postalCode: '06000',
@@ -200,7 +205,7 @@ function setup(
         neighborhood: 'Centro',
       },
     });
-  return { quote, create, getActive };
+  return { quote, create, getActive, client, service };
 }
 
 describe('ShippingQuoteService — expiry never at or before creation', () => {
@@ -434,5 +439,154 @@ describe('ShippingQuoteService — support policy (shipping-support-policy T1)',
       creditCents: 0,
       customerChargeCents: 0,
     });
+  });
+});
+
+describe('ShippingQuoteService — SHIPPING_CHARGE escalation (shipping-support-policy T5)', () => {
+  const RESPONSE_KEYS = [
+    'costCents',
+    'creditCents',
+    'currency',
+    'customerChargeCents',
+    'eta',
+    'expiresAt',
+    'option',
+    'quoteId',
+    'review',
+    'support',
+    'zoneStatus',
+  ];
+  const valid = () => rate('std', 30000, new Date(Date.now() + 86_400_000));
+  const limits = (
+    orderTotalAboveCents: number | null,
+    supportAboveCents: number | null,
+  ): ShippingSupportPolicy => ({
+    ...seededV1,
+    rules: [{ type: 'FIXED_PER_ORDER', amountCents: 20000 }],
+    botEscalation: { orderTotalAboveCents, supportAboveCents },
+  });
+
+  it('order total above the limit → review variant, money 0, nothing stored', async () => {
+    const { quote, create } = setup([valid()], {
+      policy: limits(100000, null),
+      finalPriceCents: 120000,
+    });
+    const response = await quote();
+    expect(Object.keys(response).sort()).toEqual(RESPONSE_KEYS);
+    expect(response).toEqual({
+      quoteId: null,
+      expiresAt: null,
+      zoneStatus: 'CARRIER_ONLY',
+      option: null,
+      eta: { days: null, reason: null },
+      costCents: 0,
+      creditCents: 0,
+      customerChargeCents: 0,
+      currency: 'MXN',
+      review: { type: 'SHIPPING_CHARGE', reasonCode: 'ORDER_OVER_LIMIT' },
+      support: null,
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('computed support above the limit → SUPPORT_OVER_LIMIT, zoneStatus kept (SURCHARGE)', async () => {
+    const { quote, create } = setup([], {
+      zone: { type: 'SURCHARGE', surchargeCents: 30000 },
+      policy: limits(null, 19999),
+    });
+    expect(await quote()).toMatchObject({
+      quoteId: null,
+      zoneStatus: 'SURCHARGE',
+      option: null,
+      review: { type: 'SHIPPING_CHARGE', reasonCode: 'SUPPORT_OVER_LIMIT' },
+      support: null,
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('no freeShippingRemainingCents on the review variant', async () => {
+    const { quote } = setup([valid()], {
+      finalPriceCents: 120000,
+      policy: {
+        ...seededV1,
+        rules: [{ type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 }],
+        botEscalation: { orderTotalAboveCents: 1, supportAboveCents: null },
+      },
+    });
+    const response = await quote();
+    expect(response).not.toHaveProperty('freeShippingRemainingCents');
+    expect(response.review).toEqual({
+      type: 'SHIPPING_CHARGE',
+      reasonCode: 'ORDER_OVER_LIMIT',
+    });
+  });
+
+  it('limits null or not crossed → a normal quote', async () => {
+    for (const policy of [limits(null, null), limits(120000, 20000)]) {
+      const { quote, create } = setup([valid()], {
+        policy,
+        finalPriceCents: 120000,
+      });
+      expect(await quote()).toMatchObject({
+        quoteId: expect.any(String) as string,
+        creditCents: 20000,
+        review: null,
+      });
+      expect(create).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('PENDING / DENIED never escalate', async () => {
+    for (const zone of [
+      null,
+      { type: 'DENIED' as const, surchargeCents: null },
+    ]) {
+      const response = await setup([], {
+        zone,
+        policy: limits(0, 0),
+        finalPriceCents: 120000,
+      }).quote();
+      expect(response.review).toBeNull();
+    }
+  });
+
+  it('a live approval for the same pins → fresh approved quote instead of escalating', async () => {
+    const { quote, create, client } = setup([valid()], {
+      policy: limits(100000, null),
+      finalPriceCents: 120000,
+      approval: { approvedChargeCents: 5000 },
+    });
+    const response = await quote();
+    expect(Object.keys(response).sort()).toEqual(RESPONSE_KEYS);
+    expect(response).toMatchObject({
+      quoteId: expect.stringMatching(/^shq_/) as string,
+      zoneStatus: 'CARRIER_ONLY',
+      option: { carrier: 'Fake', service: 'std', etaDays: 3 },
+      costCents: 30000,
+      creditCents: 25000,
+      customerChargeCents: 5000,
+      review: null,
+      support: null,
+    });
+    expect(create.mock.calls[0][0]).toMatchObject({
+      costCents: 30000,
+      creditCents: 25000,
+      customerChargeCents: 5000,
+    });
+    const where = (
+      client.shippingChargeRequest.findFirst.mock.calls[0] as [
+        { where: Record<string, unknown> },
+      ]
+    )[0].where;
+    expect(where).toMatchObject({
+      tenantId: 'tenant-1',
+      status: 'RESOLVED',
+      outcome: 'APPROVED',
+      pinsHash: expect.stringMatching(/^[0-9a-f]{64}$/) as string,
+      resolvedAt: { gt: expect.any(Date) as Date },
+    });
+    const since = (where.resolvedAt as { gt: Date }).gt.getTime();
+    expect(Date.now() - since).toBeGreaterThanOrEqual(24 * 3_600_000 - 1000);
+    expect(Date.now() - since).toBeLessThanOrEqual(24 * 3_600_000 + 1000);
   });
 });

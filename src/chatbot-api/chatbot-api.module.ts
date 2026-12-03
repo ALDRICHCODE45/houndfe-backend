@@ -83,6 +83,9 @@ import { ReceiptsModule } from '../receipts/receipts.module';
     ChatbotApiService,
     BackorderCheckoutRegistry,
     ShippingQuotesModule,
+    // shipping-support-policy / T5 — SHIPPING_CHARGE intake and approval
+    // (human-decisions module) price through the same bot quote.
+    ShippingQuoteService,
   ],
 })
 export class ChatbotApiModule {}

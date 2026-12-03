@@ -142,6 +142,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   // fail-open allowlist semantics; the policy service also filters by
   // `tenantId` explicitly (it uses the base client, also outside a CLS scope).
   'ShippingSupportPolicy',
+  // shipping-support-policy / T5 — SHIPPING_CHARGE bot decisions. Same fail-open
+  // allowlist semantics; the repository also filters by `tenantId`.
+  'ShippingChargeRequest',
   // pos-orders-shipping / T2 — audited shipping charge and package override
   // adjustments of a POS order. Same fail-open allowlist semantics; the
   // service also filters by `tenantId`.

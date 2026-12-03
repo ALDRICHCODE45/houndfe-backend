@@ -24,6 +24,18 @@
  * ALWAYS present (null when not applicable, PENDING / DENIED included);
  * `freeShippingRemainingCents` is the only optional key
  * (`botSupportFields`, docs/chatbot-handoff/shipping-support-fields.md).
+ *
+ * shipping-support-policy / T5 (S6; contract §10.1, §10.3) — `SHIPPING_CHARGE`:
+ *   - a priced quote whose merchandise total or computed support crosses the
+ *     active policy's `botEscalation` limits answers the review variant
+ *     (zoneStatus kept, no quote, money 0, `option: null`, `review`,
+ *     `support: null`); PENDING / DENIED never escalate; null limits never
+ *     escalate;
+ *   - while an APPROVED review for the same pins (phone, lines, destination,
+ *     merchandise total) is inside its `applyBefore`, the quote is a fresh
+ *     signed quote at the approved customer charge instead (`review: null`);
+ *   - `assessShippingCharge` (bot intake) and `signApprovedShippingCharge`
+ *     (staff approval) reuse the same pricing.
  */
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -80,6 +92,19 @@ import {
   botSupportFields,
   type BotSupport,
 } from '../../shipping/support/domain/bot-support';
+import {
+  approvedShippingCharge,
+  botEscalationReason,
+  SHIPPING_CHARGE_APPROVAL_WINDOW_MS,
+  SHIPPING_CHARGE_TYPE,
+  shippingChargePinsHash,
+  type ShippingChargeDestination,
+  type ShippingChargeReasonCode,
+} from '../../shipping/support/domain/shipping-charge-review';
+import type {
+  ShippingSupportPolicy,
+  SupportResult,
+} from '../../shipping/support/domain/shipping-support';
 import { ChatbotApiService, sellableQuantity } from './chatbot-api.service';
 
 export interface ShippingQuoteInput {
@@ -116,12 +141,69 @@ export interface ShippingQuoteResponse {
   creditCents: number;
   customerChargeCents: number;
   currency: 'MXN';
-  /** Escalation review (shipping-support-policy T5); null until then. */
-  review: null;
+  /** SHIPPING_CHARGE escalation review (shipping-support-policy T5). */
+  review: ShippingChargeReview | null;
   support: BotSupport | null;
   /** Upsell; omitted (never null) when not applicable. */
   freeShippingRemainingCents?: number;
 }
+
+export interface ShippingChargeReview {
+  type: typeof SHIPPING_CHARGE_TYPE;
+  reasonCode: ShippingChargeReasonCode;
+}
+
+/** What the bot intake stores for the staff (contract §10.2). */
+export interface ShippingChargeAssessment {
+  reasonCode: ShippingChargeReasonCode;
+  zoneType: 'FREE' | 'SURCHARGE' | 'CARRIER_ONLY';
+  merchandiseTotalCents: number;
+  costCents: number;
+  computedSupportCents: number;
+  supportPolicyVersion: number;
+}
+
+/** A staff-approved quote, signed (contract §10.1 resolution APPROVED). */
+export interface SignedShippingChargeQuote {
+  quoteId: string;
+  expiresAt: string;
+  zoneStatus: 'FREE' | 'SURCHARGE' | 'CARRIER_ONLY';
+  option: { carrier: string; service: string; etaDays: number | null } | null;
+  eta: QuoteEta;
+  costCents: number;
+  creditCents: number;
+  customerChargeCents: number;
+  currency: 'MXN';
+  support: BotSupport | null;
+}
+
+/** The staff approval: a customer charge, or a support amount. */
+export type ShippingChargeApproval =
+  | { customerChargeCents: number }
+  | { supportCents: number };
+
+interface PricedQuote {
+  tenantId: string;
+  input: ShippingQuoteInput;
+  lines: QuoteLine[];
+  customerId: string | null;
+  destination: QuoteDestinationSnapshot;
+  zone: { type: 'FREE' | 'SURCHARGE' | 'CARRIER_ONLY' };
+  zoneSnapshot: QuoteZoneSnapshot;
+  pricing: Awaited<ReturnType<ChatbotApiService['evaluateCart']>>;
+  policy: ShippingSupportPolicy;
+  merchandiseTotalCents: number;
+  costCents: number;
+  option: QuoteCarrierOption | null;
+  box: QuoteBoxSnapshot | null;
+  eta: QuoteEta;
+  now: Date;
+  support: SupportResult;
+}
+
+type Assessment =
+  | { kind: 'NO_ZONE'; zoneStatus: 'DENIED' | 'PENDING' }
+  | { kind: 'PRICED'; priced: PricedQuote };
 
 interface ResolvedProduct {
   id: string;
@@ -150,6 +232,142 @@ export class ShippingQuoteService {
   ) {}
 
   async quote(input: ShippingQuoteInput): Promise<ShippingQuoteResponse> {
+    const assessment = await this.assess(input);
+    if (assessment.kind === 'NO_ZONE') return noQuote(assessment.zoneStatus);
+    const { priced } = assessment;
+
+    const approval = await this.findLiveApproval(priced);
+    if (approval !== null) {
+      const signed = await this.sign(
+        priced,
+        approvedShippingCharge(priced.costCents, approval.approvedChargeCents),
+      );
+      return { ...signed, review: null };
+    }
+
+    const reasonCode = botEscalationReason(
+      priced.policy.botEscalation,
+      priced.merchandiseTotalCents,
+      priced.support.supportCents,
+    );
+    if (reasonCode !== null) return reviewQuote(priced.zone.type, reasonCode);
+
+    const signed = await this.sign(
+      priced,
+      supportCharge(priced.costCents, priced.support),
+    );
+    return {
+      ...signed,
+      review: null,
+      ...botSupportFields(priced.policy, priced.support),
+    };
+  }
+
+  /**
+   * Bot `SHIPPING_CHARGE` intake (contract §10.2): the pins must still need a
+   * review. DENIED → `DELIVERY_ZONE_DENIED`; PENDING, limits not crossed or
+   * a live approval → `SHIPPING_CHARGE_REVIEW_NOT_REQUIRED` (quote
+   * normally); another merchandise total → `EXPECTED_TOTAL_MISMATCH`.
+   */
+  async assessShippingCharge(
+    input: ShippingQuoteInput,
+    expectedTotalCents: number,
+  ): Promise<ShippingChargeAssessment> {
+    const assessment = await this.assess(input);
+    if (assessment.kind === 'NO_ZONE') {
+      if (assessment.zoneStatus === 'DENIED') throw zoneDenied();
+      throw reviewNotRequired();
+    }
+    const { priced } = assessment;
+    assertExpectedTotal(priced, expectedTotalCents);
+    const reasonCode = botEscalationReason(
+      priced.policy.botEscalation,
+      priced.merchandiseTotalCents,
+      priced.support.supportCents,
+    );
+    if (reasonCode === null || (await this.findLiveApproval(priced)) !== null) {
+      throw reviewNotRequired();
+    }
+    return {
+      reasonCode,
+      zoneType: priced.zone.type,
+      merchandiseTotalCents: priced.merchandiseTotalCents,
+      costCents: priced.costCents,
+      computedSupportCents: priced.support.supportCents,
+      supportPolicyVersion: priced.policy.version,
+    };
+  }
+
+  /**
+   * Staff approval (contract §10.1): re-price the pins now (CARRIER_ONLY: the
+   * cheapest carrier at this instant), check the approved amount against the
+   * current cost (`SHIPPING_CHARGE_OUT_OF_RANGE {costCents}`) and sign a
+   * real bot quote bound to the phone and pins.
+   */
+  async signApprovedShippingCharge(
+    input: ShippingQuoteInput,
+    expectedTotalCents: number,
+    approval: ShippingChargeApproval,
+  ): Promise<{
+    quote: SignedShippingChargeQuote;
+    approvedChargeCents: number;
+  }> {
+    const assessment = await this.assess(input);
+    if (assessment.kind === 'NO_ZONE') {
+      throw new ShippingQuoteError(
+        assessment.zoneStatus === 'DENIED'
+          ? 'DELIVERY_ZONE_DENIED'
+          : 'DELIVERY_ZONE_PENDING',
+        'The destination zone no longer allows this shipment',
+      );
+    }
+    const { priced } = assessment;
+    assertExpectedTotal(priced, expectedTotalCents);
+    const amount =
+      'customerChargeCents' in approval
+        ? approval.customerChargeCents
+        : approval.supportCents;
+    if (
+      !Number.isSafeInteger(amount) ||
+      amount < 0 ||
+      amount > priced.costCents
+    ) {
+      throw new ShippingQuoteError(
+        'SHIPPING_CHARGE_OUT_OF_RANGE',
+        'The approved amount must be between 0 and the current shipping cost',
+        { costCents: priced.costCents },
+      );
+    }
+    const approvedChargeCents =
+      'customerChargeCents' in approval
+        ? approval.customerChargeCents
+        : priced.costCents - approval.supportCents;
+    const signed = await this.sign(
+      priced,
+      approvedShippingCharge(priced.costCents, approvedChargeCents),
+    );
+    if (signed.quoteId === null || signed.expiresAt === null) {
+      throw new Error('Signed shipping charge quote without id');
+    }
+    return {
+      approvedChargeCents,
+      quote: {
+        quoteId: signed.quoteId,
+        expiresAt: signed.expiresAt,
+        zoneStatus: priced.zone.type,
+        option: signed.option,
+        eta: signed.eta,
+        costCents: signed.costCents,
+        creditCents: signed.creditCents,
+        customerChargeCents: signed.customerChargeCents,
+        currency: 'MXN',
+        support: null,
+      },
+    };
+  }
+
+  /** Validation, zone, repricing, cost and support; nothing persisted. */
+  private async assess(input: ShippingQuoteInput): Promise<Assessment> {
     const tenantId = this.tenantPrisma.getTenantId();
     const lines = normalizeLines(input.items);
     assertOneLinePerItem(lines);
@@ -162,8 +380,11 @@ export class ShippingQuoteService {
     );
 
     const zone = await this.zones.findByZipCode(destination.zipCode);
-    if (!zone || !zone.isActive) return noQuote('PENDING');
-    if (zone.type === 'DENIED') return noQuote('DENIED');
+    if (!zone || !zone.isActive)
+      return { kind: 'NO_ZONE', zoneStatus: 'PENDING' };
+    if (zone.type === 'DENIED')
+      return { kind: 'NO_ZONE', zoneStatus: 'DENIED' };
+    const zoneType = zone.type;
 
     const pricing = await this.chatbotApi.evaluateCart({
       phoneCountryCode: input.phoneCountryCode,
@@ -179,7 +400,7 @@ export class ShippingQuoteService {
     const zoneSnapshot: QuoteZoneSnapshot = {
       zoneId: zone.id,
       zipCode: zone.zipCode,
-      type: zone.type,
+      type: zoneType,
       surchargeCents: zone.surchargeCents,
       etaDays: zone.etaDays,
     };
@@ -189,7 +410,7 @@ export class ShippingQuoteService {
     let option: QuoteCarrierOption | null = null;
     let box: QuoteBoxSnapshot | null = null;
     let now: Date | null = null;
-    if (zone.type === 'CARRIER_ONLY') {
+    if (zoneType === 'CARRIER_ONLY') {
       const carrierQuote = await this.quoteByCarrier(
         tenantId,
         lines,
@@ -201,21 +422,55 @@ export class ShippingQuoteService {
       costCents = carrierQuote.totalCents;
       baseEtaDays = option.etaDays;
     } else {
-      costCents = zone.type === 'FREE' ? 0 : (zone.surchargeCents ?? 0);
+      costCents = zoneType === 'FREE' ? 0 : (zone.surchargeCents ?? 0);
       baseEtaDays = zone.etaDays;
     }
 
+    const supportInput = supportInputFromCreditLines(pricing.items);
     const support = computeShippingSupport(policy, {
-      ...supportInputFromCreditLines(pricing.items),
+      ...supportInput,
       costCents,
-      zoneType: zone.type === 'CARRIER_ONLY' ? 'CARRIER' : zone.type,
+      zoneType: zoneType === 'CARRIER_ONLY' ? 'CARRIER' : zoneType,
     });
-    const charge = supportCharge(costCents, support);
-    const eta = resolveQuoteEta(baseEtaDays, stockPending);
     // A carrier quote is stamped with the instant its rate was chosen: the
     // engine kept only rates valid after it, so expiresAt > createdAt holds
     // (the table CHECK) however long the rest of this request takes.
     now ??= new Date();
+    return {
+      kind: 'PRICED',
+      priced: {
+        tenantId,
+        input,
+        lines,
+        customerId,
+        destination,
+        zone: { type: zoneType },
+        zoneSnapshot,
+        pricing,
+        policy,
+        merchandiseTotalCents: supportInput.merchandiseTotalCents,
+        costCents,
+        option,
+        box,
+        eta: resolveQuoteEta(baseEtaDays, stockPending),
+        now,
+        support,
+      },
+    };
+  }
+
+  /** Persists the quote with these money fields; the bot response body. */
+  private async sign(
+    priced: PricedQuote,
+    charge: {
+      costCents: number;
+      creditCents: number;
+      customerChargeCents: number;
+    },
+  ): Promise<
+    Omit<ShippingQuoteResponse, 'review' | 'support'> & { support: null }
+  > {
+    const { tenantId, input, lines, pricing, option, now } = priced;
     const expiresAt = computeQuoteExpiry(
       now,
       this.config.ttlMinutes,
@@ -225,7 +480,7 @@ export class ShippingQuoteService {
     await this.quotes.create({
       tenantId,
       tokenHash: hashQuoteToken(token),
-      customerId,
+      customerId: priced.customerId,
       phoneCountryCode: input.phoneCountryCode,
       phone: input.phone,
       lines: lines.map((line) => ({
@@ -237,33 +492,62 @@ export class ShippingQuoteService {
               (item.variantId ?? null) === line.variantId,
           )?.finalPriceCents ?? 0,
       })),
-      destination,
-      zone: zoneSnapshot,
+      destination: priced.destination,
+      zone: priced.zoneSnapshot,
       option,
-      box,
-      etaDays: eta.days,
-      etaReason: eta.reason,
+      box: priced.box,
+      etaDays: priced.eta.days,
+      etaReason: priced.eta.reason,
       ...charge,
-      ...supportSnapshot(policy, support),
+      ...supportSnapshot(priced.policy, priced.support),
       expiresAt,
       createdAt: now,
     });
-
     return {
       quoteId: token,
       expiresAt: expiresAt.toISOString(),
-      zoneStatus: zone.type,
+      zoneStatus: priced.zone.type,
       option: option && {
         carrier: option.carrier,
         service: option.service,
         etaDays: option.etaDays,
       },
-      eta,
+      eta: priced.eta,
       ...charge,
       currency: 'MXN',
-      review: null,
-      ...botSupportFields(policy, support),
+      support: null,
     };
+  }
+
+  /** The newest APPROVED review of these pins still inside `applyBefore`. */
+  private async findLiveApproval(
+    priced: PricedQuote,
+  ): Promise<{ approvedChargeCents: number } | null> {
+    const pinsHash = shippingChargePinsHash({
+      phoneCountryCode: priced.input.phoneCountryCode,
+      phone: priced.input.phone,
+      items: priced.lines,
+      destination: requestDestination(priced.input.destination),
+      expectedTotalCents: priced.merchandiseTotalCents,
+    });
+    const row = await this.tenantPrisma
+      .getClient()
+      .shippingChargeRequest.findFirst({
+        where: {
+          tenantId: priced.tenantId,
+          pinsHash,
+          status: 'RESOLVED',
+          outcome: 'APPROVED',
+          resolvedAt: {
+            gt: new Date(Date.now() - SHIPPING_CHARGE_APPROVAL_WINDOW_MS),
+          },
+        },
+        orderBy: { resolvedAt: 'desc' },
+        select: { approvedChargeCents: true },
+      });
+    return row?.approvedChargeCents == null
+      ? null
+      : { approvedChargeCents: row.approvedChargeCents };
   }
 
   private async quoteByCarrier(
@@ -527,6 +811,68 @@ function invalidDestination(): ShippingQuoteError {
     'INVALID_SHIPPING_DESTINATION',
     'destination must be either shippingAddressId or zipCode, state, municipality and neighborhood',
   );
+}
+
+/** The quote request destination as the bot sent it (the pin form). */
+export function requestDestination(
+  destination: ShippingQuoteInput['destination'],
+): ShippingChargeDestination {
+  if (destination.shippingAddressId !== undefined) {
+    return { shippingAddressId: destination.shippingAddressId };
+  }
+  return {
+    zipCode: destination.zipCode ?? '',
+    state: destination.state ?? '',
+    municipality: destination.municipality ?? '',
+    neighborhood: destination.neighborhood ?? '',
+  };
+}
+
+function assertExpectedTotal(
+  priced: PricedQuote,
+  expectedTotalCents: number,
+): void {
+  if (priced.merchandiseTotalCents !== expectedTotalCents) {
+    throw new ShippingQuoteError(
+      'EXPECTED_TOTAL_MISMATCH',
+      'The cart total changed; quote again',
+      { currentTotalCents: priced.merchandiseTotalCents },
+    );
+  }
+}
+
+function zoneDenied(): ShippingQuoteError {
+  return new ShippingQuoteError(
+    'DELIVERY_ZONE_DENIED',
+    'The destination zone does not allow delivery',
+  );
+}
+
+function reviewNotRequired(): ShippingQuoteError {
+  return new ShippingQuoteError(
+    'SHIPPING_CHARGE_REVIEW_NOT_REQUIRED',
+    'These pins do not need a shipping charge review; quote normally',
+  );
+}
+
+/** §10.3: zoneStatus kept, no quote, money 0, option null (as PENDING). */
+function reviewQuote(
+  zoneStatus: 'FREE' | 'SURCHARGE' | 'CARRIER_ONLY',
+  reasonCode: ShippingChargeReasonCode,
+): ShippingQuoteResponse {
+  return {
+    quoteId: null,
+    expiresAt: null,
+    zoneStatus,
+    option: null,
+    eta: { days: null, reason: null },
+    costCents: 0,
+    creditCents: 0,
+    customerChargeCents: 0,
+    currency: 'MXN',
+    review: { type: SHIPPING_CHARGE_TYPE, reasonCode },
+    support: null,
+  };
 }
 
 function noQuote(zoneStatus: 'DENIED' | 'PENDING'): ShippingQuoteResponse {

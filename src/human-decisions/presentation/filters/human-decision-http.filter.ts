@@ -43,6 +43,10 @@
  *   other HttpException 4xx                                   -> retained status, REQUEST_ERROR
  *   other HttpException 5xx                                   -> retained status, INTERNAL_ERROR
  *   anything else                                             -> 500 INTERNAL_ERROR
+ *
+ * shipping-support-policy / T5: a `ShippingEnvelopeHttpException` (the
+ * SHIPPING_CHARGE intake, contract §10.2) is passed through unchanged in the
+ * shipping envelope `{statusCode, error, message, ...details}`.
  */
 import {
   ArgumentsHost,
@@ -65,6 +69,7 @@ import { BotApplicationOutcomeError } from '../../domain/bot-application-outcome
 import { ExpirationIntakeError } from '../../domain/expiration-intake.repository';
 import { HumanDecisionReviewResolveError } from '../../domain/human-decision-review-resolve.repository';
 import { RestockIntakeError } from '../../domain/restock-intake.repository';
+import { ShippingEnvelopeHttpException } from '../shipping-charge-http-error';
 
 /** Sanitized machine codes the human-decision envelope can emit. */
 export type HumanDecisionErrorCode =
@@ -114,6 +119,14 @@ export class HumanDecisionHttpFilter implements ExceptionFilter {
 
   catch(exception: unknown, host: ArgumentsHost): void {
     const response = host.switchToHttp().getResponse<Response>();
+    // shipping-support-policy / T5 — the SHIPPING_CHARGE intake answers in
+    // the shipping envelope (contract §10.2); its body is already final and
+    // value-safe (`toShippingChargeHttpError`).
+    if (exception instanceof ShippingEnvelopeHttpException) {
+      this.logger.warn(`[SHIPPING_CHARGE] ${exception.getStatus()}`);
+      response.status(exception.getStatus()).json(exception.getResponse());
+      return;
+    }
     const body = this.toErrorBody(exception);
 
     this.log(exception, body);

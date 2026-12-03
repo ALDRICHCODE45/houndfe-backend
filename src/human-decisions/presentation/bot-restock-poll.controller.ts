@@ -49,6 +49,9 @@
  * `DELIVERY_ZONE_BOT_REPOSITORY` port. RESTOCK/EXPIRATION rows are always
  * served first and unchanged; a miss in both is the same sanitized 404.
  *
+ * shipping-support-policy / T5: a DELIVERY_ZONE miss is then looked up as a
+ * SHIPPING_CHARGE requester (optional `SHIPPING_CHARGE_REPOSITORY`).
+ *
  * `@UseFilters(HumanDecisionHttpFilter)` is controller-scoped so every thrown
  * value — guard, pipe, `NotFoundException` or repository — is reduced to the
  * sanitized `{statusCode, code, message}` envelope, overriding the global
@@ -95,6 +98,14 @@ import {
   type BotRestockPollResponse,
 } from './dto/bot-restock-poll.response';
 import { HumanDecisionHttpFilter } from './filters/human-decision-http.filter';
+import {
+  SHIPPING_CHARGE_REPOSITORY,
+  type IShippingChargeRepository,
+} from '../domain/shipping-charge.repository';
+import {
+  toBotShippingChargeResponse,
+  type BotShippingChargeResponse,
+} from './dto/bot-shipping-charge.response';
 
 /** Minimal trusted view of the request the guard decorated. */
 interface ServiceAuthenticatedRequest extends Request {
@@ -121,6 +132,9 @@ export class BotRestockPollController {
     @Optional()
     @Inject(DELIVERY_ZONE_BOT_REPOSITORY)
     private readonly deliveryZoneRepository?: IDeliveryZoneBotRepository,
+    @Optional()
+    @Inject(SHIPPING_CHARGE_REPOSITORY)
+    private readonly shippingChargeRepository?: IShippingChargeRepository,
   ) {}
 
   /**
@@ -139,7 +153,10 @@ export class BotRestockPollController {
     @Req() request: ServiceAuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<
-    BotRestockPollResponse | BotExpirationPollResponse | BotDeliveryZoneResponse
+    | BotRestockPollResponse
+    | BotExpirationPollResponse
+    | BotDeliveryZoneResponse
+    | BotShippingChargeResponse
   > {
     if (!request.serviceCredential) {
       // The guard always sets this; a missing value means the trusted
@@ -163,6 +180,10 @@ export class BotRestockPollController {
       const requester = await this.deliveryZoneRepository?.findRequestById(id);
       if (requester) {
         return toBotDeliveryZoneResponse(requester);
+      }
+      const charge = await this.shippingChargeRepository?.findById(id);
+      if (charge) {
+        return toBotShippingChargeResponse(charge);
       }
       throw new NotFoundException('Human decision not found');
     }

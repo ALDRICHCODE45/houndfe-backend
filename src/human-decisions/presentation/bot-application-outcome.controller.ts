@@ -99,6 +99,10 @@ import {
   type BotApplicationOutcomeResponse,
 } from './dto/bot-application-outcome.response';
 import { HumanDecisionHttpFilter } from './filters/human-decision-http.filter';
+import {
+  SHIPPING_CHARGE_REPOSITORY,
+  type IShippingChargeRepository,
+} from '../domain/shipping-charge.repository';
 
 /** Minimal trusted view of the request the guard decorated. */
 interface ServiceAuthenticatedRequest extends Request {
@@ -125,6 +129,9 @@ export class BotApplicationOutcomeController {
     @Optional()
     @Inject(DELIVERY_ZONE_BOT_REPOSITORY)
     private readonly deliveryZoneRepository?: IDeliveryZoneBotRepository,
+    @Optional()
+    @Inject(SHIPPING_CHARGE_REPOSITORY)
+    private readonly shippingChargeRepository?: IShippingChargeRepository,
   ) {}
 
   /**
@@ -171,8 +178,10 @@ export class BotApplicationOutcomeController {
 
   /**
    * RESTOCK/EXPIRATION first, unchanged. Only their sanitized `NOT_FOUND`
-   * falls through to a DELIVERY_ZONE requester (shipping-zones / T1), whose
-   * own miss raises the same `NOT_FOUND`.
+   * falls through to a DELIVERY_ZONE requester (shipping-zones / T1), and
+   * that `NOT_FOUND` to a SHIPPING_CHARGE requester
+   * (shipping-support-policy / T5), whose own miss raises the same
+   * `NOT_FOUND`.
    */
   private async record(
     command: RecordBotApplicationOutcomeCommand,
@@ -180,15 +189,22 @@ export class BotApplicationOutcomeController {
     try {
       return await this.outcomeRepository.record(command);
     } catch (error) {
-      if (
-        this.deliveryZoneRepository &&
-        error instanceof BotApplicationOutcomeError &&
-        error.code === 'NOT_FOUND'
-      ) {
-        return this.deliveryZoneRepository.recordOutcome(command);
-      }
-      throw error;
+      if (!isNotFound(error)) throw error;
     }
+    if (this.deliveryZoneRepository) {
+      try {
+        return await this.deliveryZoneRepository.recordOutcome(command);
+      } catch (error) {
+        if (!isNotFound(error) || !this.shippingChargeRepository) throw error;
+      }
+    }
+    if (this.shippingChargeRepository) {
+      return this.shippingChargeRepository.recordOutcome(command);
+    }
+    throw new BotApplicationOutcomeError(
+      'NOT_FOUND',
+      'Human decision not found',
+    );
   }
 
   /**
@@ -201,4 +217,10 @@ export class BotApplicationOutcomeController {
       throw new BadRequestException('Invalid human decision id');
     }
   }
+}
+
+function isNotFound(error: unknown): boolean {
+  return (
+    error instanceof BotApplicationOutcomeError && error.code === 'NOT_FOUND'
+  );
 }
