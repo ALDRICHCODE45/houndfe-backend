@@ -485,6 +485,129 @@ describe('QuotationsService — WU2', () => {
     });
   });
 
+  // pos-sale-ux-fixes / S3 — a line the new list cannot price (no row, or
+  // a 0 non-default price the resolver omits) is quoted from PUBLICO.
+  describe('setPriceList — default (PUBLICO) list fallback (S3)', () => {
+    const staleLine = (overrides: Record<string, unknown> = {}) => ({
+      id: 'item-1',
+      quotationId: 'q-s3',
+      productId: 'prod-1',
+      variantId: null,
+      productName: 'Croqueta',
+      variantName: null,
+      quantity: 5,
+      // Price left by an older list (e.g. "Especial").
+      unitPriceCents: 700,
+      unitPriceCurrency: 'MXN',
+      priceSource: 'PRICE_LIST',
+      appliedPriceListId: null,
+      customPriceCents: null,
+      discountType: null,
+      discountValue: null,
+      discountAmountCents: 0,
+      promotionId: null,
+      taxableBaseCents: null,
+      ivaRateClassification: null,
+      chargeProductTaxesSnapshot: null,
+      ...overrides,
+    });
+
+    const setup = (item: Record<string, unknown>) => {
+      const draft = makeQuotation({ id: 'q-s3', items: [item] });
+      const repo = makeRepo({
+        findById: jest.fn((id) =>
+          Promise.resolve(id === draft.id ? draft : null),
+        ),
+        save: jest.fn((q) => Promise.resolve(q)),
+      });
+      const prisma = makeTenantPrisma({
+        globalPriceList: {
+          findFirst: jest.fn(() => Promise.resolve({ id: 'gpl-publico' })),
+          findUnique: jest.fn(() => Promise.resolve({ id: 'gpl-mayoreo' })),
+        },
+      });
+      const productsService = makeProductsService();
+      const service = buildService(repo, prisma, productsService);
+      return { draft, service, productsService };
+    };
+
+    const priceMap = (key: string, quantity: number, cents: number) =>
+      new Map([[key, new Map([[quantity, cents]])]]) as never;
+
+    it('reprices a line Mayoreo cannot price from the tier-aware PUBLICO price', async () => {
+      const { draft, service, productsService } = setup(staleLine());
+      productsService.batchResolvePriceMap
+        .mockResolvedValueOnce(new Map() as never)
+        .mockResolvedValueOnce(priceMap('prod-1::::gpl-publico', 5, 800));
+
+      await service.setPriceList(draft.id, {
+        globalPriceListId: 'gpl-mayoreo',
+      });
+
+      expect(productsService.batchResolvePriceMap).toHaveBeenCalledTimes(2);
+      expect(productsService.batchResolvePriceMap).toHaveBeenLastCalledWith([
+        {
+          productId: 'prod-1',
+          variantId: null,
+          priceListId: 'gpl-publico',
+          globalPriceListId: 'gpl-publico',
+          quantity: 5,
+        },
+      ]);
+      expect(draft.items[0]).toMatchObject({
+        unitPriceCents: 800,
+        priceSource: 'PRICE_LIST',
+      });
+    });
+
+    it('keeps the Mayoreo price when Mayoreo prices the line (no fallback call)', async () => {
+      const { draft, service, productsService } = setup(staleLine());
+      productsService.batchResolvePriceMap.mockResolvedValueOnce(
+        priceMap('prod-1::::gpl-mayoreo', 5, 600),
+      );
+
+      await service.setPriceList(draft.id, {
+        globalPriceListId: 'gpl-mayoreo',
+      });
+
+      expect(productsService.batchResolvePriceMap).toHaveBeenCalledTimes(1);
+      expect(draft.items[0].unitPriceCents).toBe(600);
+    });
+
+    it('keeps the current price when PUBLICO cannot price the line either', async () => {
+      const { draft, service, productsService } = setup(staleLine());
+      productsService.batchResolvePriceMap.mockResolvedValue(
+        new Map() as never,
+      );
+
+      await service.setPriceList(draft.id, {
+        globalPriceListId: 'gpl-mayoreo',
+      });
+
+      expect(productsService.batchResolvePriceMap).toHaveBeenCalledTimes(2);
+      expect(draft.items[0].unitPriceCents).toBe(700);
+    });
+
+    it('never reprices a CUSTOM line', async () => {
+      const { draft, service, productsService } = setup(
+        staleLine({
+          priceSource: 'CUSTOM',
+          customPriceCents: 700,
+        }),
+      );
+
+      await service.setPriceList(draft.id, {
+        globalPriceListId: 'gpl-mayoreo',
+      });
+
+      expect(productsService.batchResolvePriceMap).not.toHaveBeenCalled();
+      expect(draft.items[0]).toMatchObject({
+        unitPriceCents: 700,
+        priceSource: 'CUSTOM',
+      });
+    });
+  });
+
   describe('findOne (T013)', () => {
     it('returns the full quotation with lazy EXPIRED transition on read', async () => {
       const sent = makeQuotation({

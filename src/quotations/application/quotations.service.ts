@@ -1130,8 +1130,10 @@ export class QuotationsService {
    *      by the `removeDiscount()` skip — same rule Sale uses.
    *   2. Reprice non-sticky lines tier-aware via
    *      `ProductsService.batchResolvePriceMap`. Lines with
-   *      `priceSource === 'CUSTOM'` are SKIPPED (sticky). Lines without
-   *      a resolvable price list fallback to the default PUBLICO list.
+   *      `priceSource === 'CUSTOM'` are SKIPPED (sticky). Lines whose
+   *      effective list has no usable price (no row, or a price ≤ 0 in
+   *      a non-default list) are quoted from the default (PUBLICO)
+   *      list, tier-aware (`repriceFromDefaultList`).
    *   3. Build `PosEvalInput` from the REPRICED item state. Pass
    *      `context: 'QUOTATION'` so the engine sees the new forward-
    *      looking discriminant.
@@ -1283,6 +1285,7 @@ export class QuotationsService {
     // resnapshot step (recompute 2b) runs the metadata refresh only
     // for these.
     const repricedItems: QuotationItem[] = [];
+    const unpriced: QuotationItem[] = [];
     for (const item of draft.items) {
       if (item.priceSource === 'CUSTOM') continue;
       const effectiveListId = item.appliedPriceListId ?? effectiveGlobalListId;
@@ -1290,10 +1293,11 @@ export class QuotationsService {
       const key = `${item.productId}::${
         item.variantId ?? ''
       }::${effectiveListId}`;
-      const inner = tierMap.get(key);
-      if (!inner) continue;
-      const resolvedCents = inner.get(item.quantity);
-      if (resolvedCents === undefined) continue;
+      const resolvedCents = tierMap.get(key)?.get(item.quantity);
+      if (resolvedCents === undefined) {
+        unpriced.push(item);
+        continue;
+      }
       item.reprice({
         priceCents: resolvedCents,
         priceSource: 'PRICE_LIST',
@@ -1301,7 +1305,69 @@ export class QuotationsService {
       });
       repricedItems.push(item);
     }
+    repricedItems.push(
+      ...(await this.repriceFromDefaultList(
+        draft,
+        unpriced,
+        effectiveGlobalListId,
+      )),
+    );
     return repricedItems;
+  }
+
+  /**
+   * pos-sale-ux-fixes / S3 — mirrors `SalesService.repriceFromDefaultList`.
+   * Lines whose effective list has no usable price (no row, or a price ≤ 0
+   * in a non-default list, which `batchResolvePriceMap` omits) are quoted
+   * from the default (PUBLICO) list, tier-aware, instead of keeping the
+   * price an older list left on them (conversion to a sale would freeze
+   * that stale price as a custom price). One extra batch call, and only
+   * when such a line exists. A line the default list cannot price either
+   * keeps its current price (previous behaviour). Returns the repriced
+   * lines so the caller re-snapshots their tax classification.
+   */
+  private async repriceFromDefaultList(
+    draft: Quotation,
+    unpriced: QuotationItem[],
+    effectiveGlobalListId: string | null,
+  ): Promise<QuotationItem[]> {
+    if (unpriced.length === 0) return [];
+    // With no quotation list the effective list already IS the default one.
+    const defaultListId =
+      draft.globalPriceListId === null
+        ? effectiveGlobalListId
+        : await this.resolveDefaultGlobalPriceListId();
+    if (defaultListId === null) return [];
+    // A line already resolved against the default list has nothing to fall
+    // back to.
+    const items = unpriced.filter(
+      (item) =>
+        (item.appliedPriceListId ?? effectiveGlobalListId) !== defaultListId,
+    );
+    if (items.length === 0) return [];
+    const prices = await this.productsService.batchResolvePriceMap(
+      items.map((item) => ({
+        productId: item.productId,
+        variantId: item.variantId,
+        priceListId: defaultListId,
+        globalPriceListId: defaultListId,
+        quantity: item.quantity,
+      })),
+    );
+    const repriced: QuotationItem[] = [];
+    for (const item of items) {
+      const cents = prices
+        .get(`${item.productId}::${item.variantId ?? ''}::${defaultListId}`)
+        ?.get(item.quantity);
+      if (cents === undefined) continue;
+      item.reprice({
+        priceCents: cents,
+        priceSource: 'PRICE_LIST',
+        appliedPriceListId: item.appliedPriceListId,
+      });
+      repriced.push(item);
+    }
+    return repriced;
   }
 
   /**
