@@ -18,8 +18,8 @@ function row(overrides: Partial<SupportReportRow> = {}): SupportReportRow {
     supportCents: 24000,
     customerChargeCents: 6000,
     saleChargeCents: 6000,
-    computedChargeCents: 6000,
-    hasChargeAdjustment: false,
+    insuranceChargedToCustomer: null,
+    insuranceCostCents: null,
     policyVersion: 1,
     winningRule: 'PER_PIECE',
     ...overrides,
@@ -150,14 +150,15 @@ describe('buildSupportReport', () => {
     ]);
   });
 
-  it('charged excludes the insurance the customer pays; the adjustment is computed − charged', () => {
+  it('charged = the sale charge minus the insurance the customer pays; the adjustment is option charge − charged', () => {
     // Option: cost 30000, support 24000, charge 6000; insurance 1500 paid by
-    // the customer → computed 7500. The manager charged 5500 (store absorbs 2000).
+    // the customer. The manager charged 5500 in total (4000 shipping + 1500
+    // insurance): the store absorbed 2000 more.
     const report = buildSupportReport(query('channel'), [
       row({
-        computedChargeCents: 7500,
+        insuranceChargedToCustomer: true,
+        insuranceCostCents: 1500,
         saleChargeCents: 5500,
-        hasChargeAdjustment: true,
       }),
     ]);
     expect(report.totals).toEqual({
@@ -175,9 +176,73 @@ describe('buildSupportReport', () => {
     );
   });
 
-  it('a manager charging MORE than computed gives a negative adjustment', () => {
+  it('insurance absorbed by the store (or no insurance) is not subtracted', () => {
+    const report = buildSupportReport(query('channel'), [
+      row({ insuranceChargedToCustomer: false, insuranceCostCents: 1500 }),
+      row({ insuranceChargedToCustomer: null, insuranceCostCents: 1500 }),
+    ]);
+    expect(report.totals).toMatchObject({
+      chargedCents: 12000,
+      manualAdjustmentCents: 0,
+    });
+  });
+
+  it('FREE preset with the insurance charged: charged shipping is 0, never negative', () => {
     const report = buildSupportReport(query('rule'), [
-      row({ saleChargeCents: 9000, hasChargeAdjustment: true }),
+      // FREE (L8 «B»): the sale keeps only the 2500 insurance.
+      row({
+        insuranceChargedToCustomer: true,
+        insuranceCostCents: 2500,
+        saleChargeCents: 2500,
+      }),
+      // A sale charge below the option's insurance (e.g. after an option
+      // change to a dearer insurance) clamps to 0.
+      row({
+        insuranceChargedToCustomer: true,
+        insuranceCostCents: 2500,
+        saleChargeCents: 1000,
+      }),
+    ]);
+    expect(report.totals).toEqual({
+      orders: 2,
+      costCents: 60000,
+      supportCents: 48000,
+      chargedCents: 0,
+      manualAdjustmentCents: 12000,
+    });
+    expect(
+      report.groups.find((g) => g.key === 'MANUAL_ADJUSTMENT')!.orders,
+    ).toBe(2);
+  });
+
+  it('an option change keeps the sale charge: charged comes from the sale, not the new option', () => {
+    // Charged 15000 for the first option; changed to an option whose
+    // customer charge is 6000 (charge unchanged, OPTION_CHANGE).
+    const report = buildSupportReport(query('rule'), [
+      row({ saleChargeCents: 15000 }),
+    ]);
+    expect(report.totals).toEqual({
+      orders: 1,
+      costCents: 30000,
+      supportCents: 24000,
+      chargedCents: 15000,
+      manualAdjustmentCents: -9000,
+    });
+  });
+
+  it('bot sales: charged is the sale charge (no insurance)', () => {
+    const report = buildSupportReport(query('channel'), [
+      row({ channel: 'ONLINE', saleChargeCents: 4000 }),
+    ]);
+    expect(report.groups.find((g) => g.key === 'CHATBOT')).toMatchObject({
+      chargedCents: 4000,
+      manualAdjustmentCents: 2000,
+    });
+  });
+
+  it('a manager charging MORE than the option gives a negative adjustment', () => {
+    const report = buildSupportReport(query('rule'), [
+      row({ saleChargeCents: 9000 }),
     ]);
     const manual = report.groups.find((g) => g.key === 'MANUAL_ADJUSTMENT');
     expect(manual).toEqual({
@@ -190,20 +255,28 @@ describe('buildSupportReport', () => {
     });
   });
 
-  it('no CHARGE audit row, or charge equal to computed → not adjusted', () => {
-    const report = buildSupportReport(query('rule'), [
-      // Differs but no audited CHARGE row (cannot come from a manager).
-      row({ saleChargeCents: 0, hasChargeAdjustment: false }),
-      // Audited then reset to the computed charge (DEFAULT / re-select).
-      row({ hasChargeAdjustment: true }),
-    ]);
+  it('charged equal to the option charge (never adjusted, or reset by DEFAULT / re-select) → not adjusted', () => {
+    const report = buildSupportReport(query('rule'), [row(), row()]);
     expect(report.groups.find((g) => g.key === 'MANUAL_ADJUSTMENT')).toEqual({
       key: 'MANUAL_ADJUSTMENT',
       ...zero,
     });
     expect(report.totals.manualAdjustmentCents).toBe(0);
-    // Without an adjustment the charge is the quoted one.
     expect(report.totals.chargedCents).toBe(12000);
+  });
+
+  it('a charge that differs without an audit row still counts as an adjustment (the sale is the truth)', () => {
+    const report = buildSupportReport(query('rule'), [
+      row({ saleChargeCents: 0 }),
+    ]);
+    expect(report.groups.find((g) => g.key === 'MANUAL_ADJUSTMENT')).toEqual({
+      key: 'MANUAL_ADJUSTMENT',
+      orders: 1,
+      costCents: 30000,
+      supportCents: 24000,
+      chargedCents: 0,
+      manualAdjustmentCents: 6000,
+    });
   });
 
   it('rule: winning rules, NO_SUPPORT and LEGACY partition the orders; MANUAL_ADJUSTMENT overlaps', () => {
@@ -214,22 +287,18 @@ describe('buildSupportReport', () => {
         supportCents: 30000,
         customerChargeCents: 0,
         saleChargeCents: 0,
-        computedChargeCents: 0,
       }),
       row({
         winningRule: 'PERCENT_OF_COST',
         supportCents: 15000,
         customerChargeCents: 15000,
         saleChargeCents: 0,
-        computedChargeCents: 15000,
-        hasChargeAdjustment: true,
       }),
       row({
         winningRule: 'FIXED_PER_ORDER',
         supportCents: 10000,
         customerChargeCents: 20000,
         saleChargeCents: 20000,
-        computedChargeCents: 20000,
       }),
       // Policy priced, support 0 (no rule met / scope excluded).
       row({
@@ -237,14 +306,12 @@ describe('buildSupportReport', () => {
         supportCents: 0,
         customerChargeCents: 30000,
         saleChargeCents: 30000,
-        computedChargeCents: 30000,
       }),
       // Priced before the policy existed (no snapshot), even with support.
       row({
         policyVersion: null,
         winningRule: null,
         channel: 'ONLINE',
-        computedChargeCents: null,
       }),
     ];
     const report = buildSupportReport(query('rule'), rows);

@@ -6,9 +6,9 @@ Contract: `docs/proposals/shipping-support-policy.md` v1 (§1, §2, §4, §8, §
 
 ## 1. Permissions (owner D4 «nada por rol, todo por permiso»)
 
-| Permission               | Grants                                                    |
-| ------------------------ | --------------------------------------------------------- |
-| `read:ShippingSupport`   | `GET` policy / versions / report, `POST` preview          |
+| Permission               | Grants                                                     |
+| ------------------------ | ---------------------------------------------------------- |
+| `read:ShippingSupport`   | `GET` policy / versions / report, `POST` preview           |
 | `manage:ShippingSupport` | `PUT` (publish a version); CASL `manage` also implies read |
 
 No role gets them by default: only Admin (`manage:all`). The owner assigns them in the roles screen. Without the permission: `403`.
@@ -37,13 +37,13 @@ No role gets them by default: only Admin (`manage:all`). The owner assigns them 
 - `actor` is `null` for the seeded version 1 (no person published it) or when the user no longer exists. `note` may be `null`.
 - `rules` items, exactly one of:
 
-| `type`            | Fields                             | Support                                                                                   | Suggested label                        |
-| ----------------- | ---------------------------------- | ----------------------------------------------------------------------------------------- | -------------------------------------- |
-| `PER_PIECE`       | `amountCents`, `minUnitPriceCents` | `amountCents ×` units whose **net** unit price (after discounts) is **strictly above** the threshold | «$120 por pieza mayor a $500»          |
-| `FREE_FROM_TOTAL` | `minOrderTotalCents`               | the whole shipping cost when the merchandise net total is **≥** the threshold             | «Envío gratis desde $1,500»            |
-| `PERCENT_OF_COST` | `percent` (1–100)                  | `round(cost × percent / 100)`                                                             | «50 % del envío»                       |
-| `FIXED_PER_ORDER` | `amountCents`                      | `amountCents`                                                                             | «$100 por pedido»                      |
-| `NONE`            | —                                  | 0 — the canonical «Sin apoyo»; only valid alone                                           | «Sin apoyo»                            |
+| `type`            | Fields                             | Support                                                                                              | Suggested label               |
+| ----------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------- |
+| `PER_PIECE`       | `amountCents`, `minUnitPriceCents` | `amountCents ×` units whose **net** unit price (after discounts) is **strictly above** the threshold | «$120 por pieza mayor a $500» |
+| `FREE_FROM_TOTAL` | `minOrderTotalCents`               | the whole shipping cost when the merchandise net total is **≥** the threshold                        | «Envío gratis desde $1,500»   |
+| `PERCENT_OF_COST` | `percent` (1–100)                  | `round(cost × percent / 100)`                                                                        | «50 % del envío»              |
+| `FIXED_PER_ORDER` | `amountCents`                      | `amountCents`                                                                                        | «$100 por pedido»             |
+| `NONE`            | —                                  | 0 — the canonical «Sin apoyo»; only valid alone                                                      | «Sin apoyo»                   |
 
 - `combine` is always `"MAX"` (owner Q1): with several rules the customer gets the **largest** support, they never add up.
 - Caps, in this order: support ≤ shipping cost (never pay the customer to ship), then ≤ `maxPerOrderCents` when set (owner Q3: empty at start).
@@ -88,13 +88,13 @@ Publishes a **new** version (versions are immutable; an edit is a new version an
 
 `field` is a path: `body`, `expectedVersion`, `rules`, `rules[1].type`, `rules[0].amountCents`, `rules[0].minUnitPriceCents`, `rules[0].minOrderTotalCents`, `rules[0].percent`, `combine`, `appliesTo`, `appliesTo.carrier`, `appliesTo.ownRouteSurcharge`, `maxPerOrderCents`, `botEscalation`, `botEscalation.orderTotalAboveCents`, `botEscalation.supportAboveCents`, `note` (preview adds `lines`, `lines[i].netUnitPriceCents`, `lines[i].quantity`, `shippingCostCents`, `zoneType` and the same policy paths prefixed with `policy.`; versions uses `limit`).
 
-| `rule`           | When                                                                                                                                                                    |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `REQUIRED`       | missing, `null` where not allowed, or the wrong JSON type (e.g. `"100"` instead of `100`, `appliesTo.carrier: "yes"`)                                                  |
-| `EMPTY`          | `rules: []` — use `[{ "type": "NONE" }]` for «Sin apoyo»                                                                                                                |
-| `NONE_NOT_ALONE` | `NONE` together with another rule                                                                                                                                       |
-| `DUPLICATE_TYPE` | the same rule type twice (`field` = the second one)                                                                                                                     |
-| `NEGATIVE`       | a negative number                                                                                                                                                       |
+| `rule`           | When                                                                                                                                                                     |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `REQUIRED`       | missing, `null` where not allowed, or the wrong JSON type (e.g. `"100"` instead of `100`, `appliesTo.carrier: "yes"`)                                                    |
+| `EMPTY`          | `rules: []` — use `[{ "type": "NONE" }]` for «Sin apoyo»                                                                                                                 |
+| `NONE_NOT_ALONE` | `NONE` together with another rule                                                                                                                                        |
+| `DUPLICATE_TYPE` | the same rule type twice (`field` = the second one)                                                                                                                      |
+| `NEGATIVE`       | a negative number                                                                                                                                                        |
 | `OUT_OF_RANGE`   | not an integer, above 100,000,000, `percent` outside 1–100, `expectedVersion` < 1, unknown rule `type`, `combine` ≠ `"MAX"`, more than 10 rules, `note` > 500 characters |
 
 **`409 POLICY_VERSION_CONFLICT`** — someone published since the editor loaded: `details: { currentVersion: 4, current: PolicyView }`. Nothing is published. Show «Alguien cambió el apoyo de envío mientras editabas» with `current`, and let the user re-apply on top of it (send `expectedVersion: currentVersion`). Checked inside the publish transaction (serialized per sucursal); two simultaneous saves from the same version → one `200`, the other `409`.
@@ -273,13 +273,13 @@ A sale belongs to the local date it was **charged** (`confirmedAt`). At most 366
 
 **Per group / totals** (integer cents):
 
-| Field                   | Meaning                                                                                                                                                                                                                                          |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `orders`                | number of orders                                                                                                                                                                                                                                 |
-| `costCents`             | shipping cost of the selected option (insurance never included)                                                                                                                                                                                  |
-| `supportCents`          | support of the policy («apoyo»), from the quote snapshot                                                                                                                                                                                         |
-| `manualAdjustmentCents` | extra support a manager gave with `PUT /sales/:id/shipping-charge` (presets or `chargeCents`): computed charge − charged. **Negative** when the manager charged more than computed. 0 without an adjustment (a reset / `DEFAULT` counts as none) |
-| `chargedCents`          | shipping actually charged to the customer, without insurance                                                                                                                                                                                     |
+| Field                   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `orders`                | number of orders                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `costCents`             | shipping cost of the selected option (insurance never included)                                                                                                                                                                                                                                                                                                                                                                                              |
+| `supportCents`          | support of the policy («apoyo»), from the quote snapshot                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `manualAdjustmentCents` | extra support beyond the policy: the selected option's customer charge − `chargedCents` (shipping only). Comes from a manager adjustment with `PUT /sales/:id/shipping-charge` (presets or `chargeCents`) or from an option change on a charged order (`OPTION_CHANGE`: the charge is kept, the option changes); counted whenever the two differ. **Negative** when more was charged than the option. 0 when they match (a reset / `DEFAULT` counts as none) |
+| `chargedCents`          | lo cobrado por envío sin seguro, tomado de la venta: the sale's shipping charge minus the option's insurance when the customer pays it, never below 0 (e.g. `FREE` with charged insurance → 0). Chatbot: the sale's shipping charge                                                                                                                                                                                                                          |
 
 Always `chargedCents = costCents − supportCents − manualAdjustmentCents` (per group and in `totals`). «Apoyo total otorgado» = `supportCents + manualAdjustmentCents`.
 
@@ -291,7 +291,7 @@ Always `chargedCents = costCents − supportCents − manualAdjustmentCents` (pe
   - `PER_PIECE`, `FREE_FROM_TOTAL`, `PERCENT_OF_COST`, `FIXED_PER_ORDER` — the rule that won the support (MAX) when the order was quoted;
   - `NO_SUPPORT` — quoted with a policy, support 0 (no rule met, or the policy does not cover that kind of delivery);
   - `LEGACY` — quoted before the policy existed (no rule stored); still counted in `day` / `channel`;
-  - `MANUAL_ADJUSTMENT` — the orders with a manager adjustment, **repeated**: each of them is also in its rule group above.
+  - `MANUAL_ADJUSTMENT` — the orders with `manualAdjustmentCents ≠ 0` (manager adjustment or option change on a charged order), **repeated**: each of them is also in its rule group above.
 
   The first six groups split the orders (each order in exactly one; they add up to `totals`). **Do not add `MANUAL_ADJUSTMENT` to them** — show it apart («de esos, N con ajuste manual»). `totals` counts every order once.
 

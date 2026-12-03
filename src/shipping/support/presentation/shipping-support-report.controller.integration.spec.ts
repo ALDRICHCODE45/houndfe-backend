@@ -229,7 +229,7 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
       ownRoute?: boolean;
       chargedCents?: number;
       insuranceToCustomer?: boolean;
-      adjustment?: boolean;
+      adjustment?: boolean | 'CHARGE' | 'OPTION_CHANGE';
       confirmedAt?: Date;
       status?: 'CONFIRMED' | 'DRAFT';
     } = {},
@@ -316,8 +316,10 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
         data: {
           tenantId: t.tenantId,
           saleId: sale.id,
-          kind: 'CHARGE',
-          previousCents: computed,
+          kind:
+            opts.adjustment === 'OPTION_CHANGE' ? 'OPTION_CHANGE' : 'CHARGE',
+          previousCents:
+            opts.adjustment === 'OPTION_CHANGE' ? charged : computed,
           newCents: charged,
           computedCents: computed,
           reason: 'Cliente frecuente',
@@ -446,7 +448,8 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
         },
         { ownRoute: true, chargedCents: 8500, adjustment: true },
       );
-      // POS, charge differs without an audited CHARGE row: not adjusted.
+      // POS, the sale charge (4000) differs from the option (5000) without an
+      // audit row: the report takes the sale → charged 4000, manual 1000.
       await posOrder(
         t,
         {
@@ -502,9 +505,9 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
       orders: 6,
       costCents: 30000 + 20000 + 25000 + 20000 + 8000 + 10000,
       supportCents: 24000 + 12000 + 25000 + 10000 + 0 + 5000,
-      // 6000 + 8000 + 0 + (10000 − 10000) + (8000 + 500) + 5000
-      chargedCents: 6000 + 8000 + 0 + 0 + 8500 + 5000,
-      manualAdjustmentCents: 10000 - 500,
+      // 6000 + 8000 + (1500 − 1500 insurance) + 0 + 8500 + 4000
+      chargedCents: 6000 + 8000 + 0 + 0 + 8500 + 4000,
+      manualAdjustmentCents: 10000 - 500 + 1000,
     };
 
     it('rule: every group, the selected POS option (not the headline), totals once', async () => {
@@ -546,8 +549,8 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
           orders: 1,
           costCents: 10000,
           supportCents: 5000,
-          chargedCents: 5000,
-          manualAdjustmentCents: 0,
+          chargedCents: 4000,
+          manualAdjustmentCents: 1000,
         },
         {
           key: 'NO_SUPPORT',
@@ -567,11 +570,11 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
         },
         {
           key: 'MANUAL_ADJUSTMENT',
-          orders: 2,
-          costCents: 28000,
-          supportCents: 10000,
-          chargedCents: 8500,
-          manualAdjustmentCents: 9500,
+          orders: 3,
+          costCents: 38000,
+          supportCents: 15000,
+          chargedCents: 12500,
+          manualAdjustmentCents: 10500,
         },
       ]);
       expect(res.body.totals).toEqual(expectedTotals);
@@ -591,7 +594,8 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
         orders: 4,
         costCents: 63000,
         supportCents: 40000,
-        manualAdjustmentCents: 9500,
+        chargedCents: 12500,
+        manualAdjustmentCents: 10500,
       });
       expect(res.body.totals).toEqual(expectedTotals);
     });
@@ -610,8 +614,8 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
         orders: 1,
         costCents: 10000,
         supportCents: 5000,
-        chargedCents: 5000,
-        manualAdjustmentCents: 0,
+        chargedCents: 4000,
+        manualAdjustmentCents: 1000,
       });
       expect(res.body.totals).toEqual(expectedTotals);
     });
@@ -636,6 +640,72 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
       const mine = await report(t, `${all}&groupBy=channel`);
       expect(mine.body.totals).toEqual(expectedTotals);
     });
+  });
+
+  it('T2/T3 verify D1: a charged order changed to another option (OPTION_CHANGE, charge kept) reports the real charged shipping', async () => {
+    const t = await reader();
+    // Charged 15000 shipping + 2000 insurance for the first option; then
+    // changed to opt_2 (cost 30000, support 24000, customer charge 6000):
+    // the sale keeps 17000.
+    await posOrder(
+      t,
+      {
+        costCents: 30000,
+        creditCents: 24000,
+        customerChargeCents: 6000,
+        winningRule: 'PER_PIECE',
+        insuranceCostCents: 2000,
+      },
+      {
+        insuranceToCustomer: true,
+        chargedCents: 17000,
+        adjustment: 'OPTION_CHANGE',
+      },
+    );
+    const res = await report(t, 'from=2026-12-01&to=2026-12-02&groupBy=rule');
+    expect(res.status).toBe(200);
+    const changed = {
+      orders: 1,
+      costCents: 30000,
+      supportCents: 24000,
+      chargedCents: 15000,
+      manualAdjustmentCents: -9000,
+    };
+    expect(res.body.totals).toEqual(changed);
+    expect(groupOf(res.body, 'PER_PIECE')).toEqual({
+      key: 'PER_PIECE',
+      ...changed,
+    });
+    expect(groupOf(res.body, 'MANUAL_ADJUSTMENT')).toEqual({
+      key: 'MANUAL_ADJUSTMENT',
+      ...changed,
+    });
+  });
+
+  it('L8 «B»: FREE preset with the insurance charged → charged shipping 0 (not negative)', async () => {
+    const t = await reader();
+    // FREE keeps only the insurance the customer pays (2500).
+    await posOrder(
+      t,
+      {
+        costCents: 20000,
+        creditCents: 10000,
+        customerChargeCents: 10000,
+        winningRule: 'PERCENT_OF_COST',
+        insuranceCostCents: 2500,
+      },
+      { insuranceToCustomer: true, chargedCents: 2500, adjustment: 'CHARGE' },
+    );
+    const res = await report(t, 'from=2026-12-01&to=2026-12-02&groupBy=rule');
+    expect(res.status).toBe(200);
+    expect(res.body.totals).toEqual({
+      orders: 1,
+      costCents: 20000,
+      supportCents: 10000,
+      chargedCents: 0,
+      manualAdjustmentCents: 10000,
+    });
+    expect(groupOf(res.body, 'MANUAL_ADJUSTMENT')!.orders).toBe(1);
   });
 
   it('business-timezone boundary: 23:30 local stays on its day, 00:00 local opens the next', async () => {

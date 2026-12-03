@@ -696,6 +696,33 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     );
     expect(audit.every((a) => a.userId === s.manager.userId)).toBe(true);
     expect(audit.every((a) => a.computedCents === 6000)).toBe(true);
+
+    // Owner L8 «B: solo sobre el envío»: presets apply to the shipping cost
+    // only; the insurance charged to the customer is kept on top.
+    const insured = await quote(s, s.cashier.auth, {
+      declaredValueCents: 120000,
+    }).expect(201);
+    await select(s, s.cashier.auth, {
+      quoteId: insured.body.quoteId,
+      optionId: 'opt_1',
+      insurance: { enabled: true, chargeToCustomer: true },
+    }).expect(200);
+    // Estafeta 15000 shipping fully supported → computed = insurance 2500.
+    for (const [body, expected] of [
+      [{ preset: 'FREE' }, 2500],
+      [{ preset: 'PERCENT', value: 50 }, 7500 + 2500],
+      [{ preset: 'AMOUNT', value: 20000 }, 2500],
+      [{ preset: 'DEFAULT' }, 2500],
+    ] as Array<[Record<string, unknown>, number]>) {
+      const res = await charge(s, s.manager.auth, {
+        ...body,
+        reason: 'Apoyo del gerente',
+      }).expect(200);
+      expect(res.body).toMatchObject({
+        shippingChargeComputedCents: 2500,
+        shippingChargeCents: expected,
+      });
+    }
   });
 
   it('403 without update:Sale; packageOverride without update:ShippingCharge is 403', async () => {

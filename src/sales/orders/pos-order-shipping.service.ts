@@ -839,13 +839,14 @@ export class PosOrderShippingService {
   // ── PUT /sales/:id/shipping-charge ────────────────────────────────────
 
   /**
-   * shipping-support-policy / T2 — presets (contract §5.2). The preset
-   * «cost» is the charge basis of `computedChargeCents` before support: the
-   * selected option's provider `costCents` plus its `insuranceCostCents`
-   * when the insurance is charged to the customer (own route: the own-route
-   * `costCents`, i.e. the zone surcharge). FREE → 0; PERCENT (1–100) →
-   * `round(cost × (100 − value) / 100)`; AMOUNT (cents ≥ 0) →
-   * `max(0, cost − value)`; DEFAULT → `computedChargeCents`. Audited as a
+   * shipping-support-policy / T2 — presets (contract §5.2; owner L8 «B:
+   * solo sobre el envío»). The preset applies to the SHIPPING only: `cost`
+   * is the selected option's provider `costCents` (own route: the own-route
+   * `costCents`, i.e. the zone surcharge) and `insurance` is the option's
+   * `insuranceCostCents` when the insurance is charged to the customer, else
+   * 0. FREE → insurance; PERCENT (1–100) →
+   * `round(cost × (100 − value) / 100) + insurance`; AMOUNT (cents ≥ 0) →
+   * `max(0, cost − value) + insurance`; DEFAULT → `computedChargeCents`. Audited as a
    * CHARGE row with `details: { preset, value }` (value null for FREE /
    * DEFAULT).
    */
@@ -1484,7 +1485,6 @@ function presetChargeCents(
   row: OrderRow,
   quote: StoredPosQuote,
 ): number {
-  if (request.preset === 'FREE') return 0;
   if (request.preset === 'DEFAULT') {
     if (row.shippingChargeComputedCents === null) {
       throw err(
@@ -1495,32 +1495,42 @@ function presetChargeCents(
     }
     return row.shippingChargeComputedCents;
   }
-  const cost = presetCostCents(row, quote);
-  const value = request.value!;
-  return request.preset === 'PERCENT'
-    ? Math.round((cost * (100 - value)) / 100)
-    : Math.max(0, cost - value);
+  const { costCents, insuranceCents } = presetBasis(row, quote);
+  const value = request.value;
+  const shipping =
+    request.preset === 'FREE'
+      ? 0
+      : request.preset === 'PERCENT'
+        ? Math.round((costCents * (100 - value!)) / 100)
+        : Math.max(0, costCents - value!);
+  return shipping + insuranceCents;
 }
 
 /**
- * The selected option's provider cost + its insurance when charged to the
- * customer (the `computedChargeCents` basis before support); own route: the
- * own-route cost.
+ * Owner L8 «B: solo sobre el envío» — the preset basis is the selected
+ * option's provider `costCents` (shipping only); the insurance charged to
+ * the customer is kept on top of the preset result. Own route: the own-route
+ * cost, no insurance.
  */
-function presetCostCents(row: OrderRow, quote: StoredPosQuote): number {
+function presetBasis(
+  row: OrderRow,
+  quote: StoredPosQuote,
+): { costCents: number; insuranceCents: number } {
   const option = readJson<StoredOption[]>(quote.options).find(
     (o) => o.optionId === row.selectedShippingOptionId,
   );
   if (option) {
-    const insurance =
-      row.shippingInsuranceChargedToCustomer === true
-        ? (option.insuranceCostCents ?? 0)
-        : 0;
-    return option.costCents + insurance;
+    return {
+      costCents: option.costCents,
+      insuranceCents:
+        row.shippingInsuranceChargedToCustomer === true
+          ? (option.insuranceCostCents ?? 0)
+          : 0,
+    };
   }
   const ownRoute = readJson<ShippingCharge | null>(quote.ownRoute);
   if (row.selectedShippingOptionId === OWN_ROUTE_OPTION_ID && ownRoute) {
-    return ownRoute.costCents;
+    return { costCents: ownRoute.costCents, insuranceCents: 0 };
   }
   throw optionNotFound();
 }

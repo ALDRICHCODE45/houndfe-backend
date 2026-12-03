@@ -1859,10 +1859,18 @@ describe('PosOrderShippingService', () => {
       ).toBe(330);
     });
 
-    it('the cost includes the insurance only when the customer pays it (the computed-charge basis)', async () => {
-      for (const [chargeToCustomer, computed, half, minus1000] of [
-        [true, 2500, 8750, 16500],
-        [false, 0, 7500, 14000],
+    it('owner L8 «B: solo sobre el envío»: presets apply to the shipping cost only; insurance charged to the customer is kept on top', async () => {
+      for (const [
+        chargeToCustomer,
+        computed,
+        half,
+        minus1000,
+        free,
+        minusAll,
+      ] of [
+        // Estafeta 15000 shipping; + 2500 insurance only when charged to the customer.
+        [true, 2500, 10000, 16500, 2500, 2500],
+        [false, 0, 7500, 14000, 0, 0],
       ] as const) {
         const env = setup();
         const quote = await env.service.quote(
@@ -1876,7 +1884,13 @@ describe('PosOrderShippingService', () => {
           insurance: { enabled: true, chargeToCustomer },
         });
         expect(env.store.row!.shippingChargeComputedCents).toBe(computed);
-        // Estafeta 15000 (+ 2500 insurance when charged to the customer).
+        expect(
+          (await preset(env.service, { preset: 'FREE' })).shippingChargeCents,
+        ).toBe(free);
+        expect(
+          (await preset(env.service, { preset: 'AMOUNT', value: 20000 }))
+            .shippingChargeCents,
+        ).toBe(minusAll);
         expect(
           (await preset(env.service, { preset: 'PERCENT', value: 50 }))
             .shippingChargeCents,

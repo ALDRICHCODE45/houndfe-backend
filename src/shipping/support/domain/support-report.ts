@@ -14,16 +14,23 @@
  *
  *   costCents             option cost (insurance never included)
  *   supportCents          option support (`creditCents`) from the snapshot
- *   manualAdjustmentCents computed charge − charged, only when an audited
- *                         `CHARGE` adjustment left the charge different from
- *                         the computed one (manager presets / chargeCents);
- *                         negative when the manager charged more; else 0
- *   chargedCents          option customer charge − manualAdjustmentCents
- *                         (= the shipping actually charged, without the
- *                         insurance the customer pays)
+ *   chargedCents          the SHIPPING actually charged, taken from the
+ *                         sale (shipping-support-policy T2/T3 verify D1):
+ *                         `sales.shippingChargeCents` minus the option's
+ *                         `insuranceCostCents` when the insurance is charged
+ *                         to the customer, never below 0. Bot sales: the sale
+ *                         charge (bot quotes carry no insurance).
+ *   manualAdjustmentCents option customer charge − chargedCents (shipping
+ *                         only; negative when more was charged). Whatever
+ *                         made them differ counts: a manager `CHARGE`
+ *                         (presets / chargeCents), an `OPTION_CHANGE` on a
+ *                         charged order (charge kept, option changed) or any
+ *                         other drift between the sale and the option. 0 when
+ *                         they match (also after a DEFAULT / re-select).
  *
  * so `chargedCents = costCents − supportCents − manualAdjustmentCents` holds
- * per order, per group and in the totals.
+ * per order, per group and in the totals (the option's
+ * `customerChargeCents = costCents − creditCents`).
  *
  * `groupBy=rule` keys, in this order:
  *   PER_PIECE | FREE_FROM_TOTAL | PERCENT_OF_COST | FIXED_PER_ORDER — the
@@ -31,7 +38,8 @@
  *   NO_SUPPORT — policy snapshot present, support 0 (winning rule null);
  *   LEGACY — no policy snapshot (priced before the policy existed) or an
  *       unreadable one;
- *   MANUAL_ADJUSTMENT — the adjusted orders AGAIN (overlay).
+ *   MANUAL_ADJUSTMENT — the orders with `manualAdjustmentCents ≠ 0` AGAIN
+ *       (overlay).
  * The first six partition the orders (each order in exactly one, they sum to
  * `totals`); MANUAL_ADJUSTMENT is a subset view that overlaps them and must
  * not be added to them. `totals` always counts each order once.
@@ -158,10 +166,10 @@ export interface SupportReportRow {
   customerChargeCents: number;
   /** `sales.shippingChargeCents` (POS: insurance included when charged). */
   saleChargeCents: number;
-  /** `sales.shippingChargeComputedCents`; null on bot sales. */
-  computedChargeCents: number | null;
-  /** An audited `CHARGE` row exists in `sale_shipping_charge_adjustments`. */
-  hasChargeAdjustment: boolean;
+  /** `sales.shippingInsuranceChargedToCustomer`; null on bot sales. */
+  insuranceChargedToCustomer: boolean | null;
+  /** The selected option's `insuranceCostCents`; null on bot sales. */
+  insuranceCostCents: number | null;
   /** Snapshot version of the priced option; null = priced before the policy. */
   policyVersion: number | null;
   /** Snapshot `winningRule` (raw). */
@@ -219,19 +227,16 @@ interface OrderMoney {
 }
 
 function orderMoney(row: SupportReportRow): OrderMoney {
-  const adjusted =
-    row.hasChargeAdjustment &&
-    row.computedChargeCents !== null &&
-    row.saleChargeCents !== row.computedChargeCents;
-  const manualAdjustmentCents = adjusted
-    ? row.computedChargeCents! - row.saleChargeCents
-    : 0;
+  const insuranceCents =
+    row.insuranceChargedToCustomer === true ? (row.insuranceCostCents ?? 0) : 0;
+  const chargedCents = Math.max(0, row.saleChargeCents - insuranceCents);
+  const manualAdjustmentCents = row.customerChargeCents - chargedCents;
   return {
     costCents: row.costCents,
     supportCents: row.supportCents,
-    chargedCents: row.customerChargeCents - manualAdjustmentCents,
+    chargedCents,
     manualAdjustmentCents,
-    adjusted,
+    adjusted: manualAdjustmentCents !== 0,
   };
 }
 

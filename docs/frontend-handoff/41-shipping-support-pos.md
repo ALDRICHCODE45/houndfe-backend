@@ -101,16 +101,21 @@ Same route, permission (`update:ShippingCharge`, manager), draft-only rule and a
 { "preset": "PERCENT", "value": 50, "reason": "Apoyo del 50 %" }
 ```
 
-`cost` below = the selected option's provider `costCents` **plus** its `insuranceCostCents` when the insurance is charged to the customer (`insurance.chargeToCustomer: true`) — the same basis `computedChargeCents` is computed from before support. Own route: the own-route `costCents` (the zone surcharge; FREE zone 0).
+Owner decision «B: solo sobre el envío»: presets apply to the **shipping only**; the insurance the customer pays is kept on top.
 
-| `preset`  | `value`                                      | New `shippingChargeCents`                            |
-| --------- | -------------------------------------------- | ---------------------------------------------------- |
-| `FREE`    | absent / `null`                              | `0` («Envío gratis»)                                 |
-| `PERCENT` | integer 1–100 (% the store absorbs)          | `round(cost × (100 − value) / 100)` (half rounds up) |
-| `AMOUNT`  | integer cents 0–100,000,000 (support amount) | `max(0, cost − value)`                               |
-| `DEFAULT` | absent / `null`                              | `computedChargeCents` (back to the policy support)   |
+- `cost` = the selected option's provider `costCents` (shipping only, **without** insurance). Own route: the own-route `costCents` (the zone surcharge; FREE zone 0).
+- `insurance` = the option's `insuranceCostCents` when the insurance is charged to the customer (`insurance.chargeToCustomer: true`), else `0` (no insurance, or absorbed by the store; always `0` on own route).
+
+| `preset`  | `value`                                      | New `shippingChargeCents`                                        |
+| --------- | -------------------------------------------- | ---------------------------------------------------------------- |
+| `FREE`    | absent / `null`                              | `insurance` («Envío gratis»; `0` without charged insurance)      |
+| `PERCENT` | integer 1–100 (% the store absorbs)          | `round(cost × (100 − value) / 100) + insurance` (half rounds up) |
+| `AMOUNT`  | integer cents 0–100,000,000 (support amount) | `max(0, cost − value) + insurance`                               |
+| `DEFAULT` | absent / `null`                              | `computedChargeCents` (back to the policy support)               |
 
 Example: FedEx `costCents` 30000, no insurance, `computedChargeCents` 6000 → `PERCENT 50` → 15000; `AMOUNT 10000` → 20000; `FREE` → 0; `DEFAULT` → 6000.
+
+Example with insurance charged to the customer: Estafeta `costCents` 15000, `insuranceCostCents` 2500 → `PERCENT 50` → 7500 + 2500 = 10000; `AMOUNT 20000` → 0 + 2500 = 2500; `FREE` → 2500 (the customer still pays the insurance). Suggested text: «Envío gratis · seguro $25 a cargo del cliente».
 
 - `reason` 3–200 chars (trimmed) as today.
 - `200`: same shape as before; `adjustment` additionally carries `preset` and `value` (`null` for FREE / DEFAULT) when a preset was sent: `adjustment: { previousCents, newCents, computedCents, reason, userId, preset, value }`. A `chargeCents` request answers exactly as before.

@@ -14,8 +14,9 @@
  *                                columns are only the headline (recommended)
  *                                option and are NOT used for POS.
  *
- * plus whether an audited `CHARGE` adjustment exists. Grouping happens in
- * the pure domain (`buildSupportReport`); no per-row queries. Cancelled sales
+ * plus the sale's shipping charge and insurance flag (the charged shipping
+ * is derived from the sale, not the option: T2/T3 verify D1). Grouping
+ * happens in the pure domain (`buildSupportReport`); no per-row queries. Cancelled sales
  * (status CANCELED), drafts, pickups and counter sales (no quote) and FREE
  * deliveries (cost 0, nothing to support) are not part of the report.
  */
@@ -77,13 +78,10 @@ export class ShippingSupportReportService {
             'YYYY-MM-DD'
           ) AS "localDate",
           s."shippingChargeCents" AS "saleChargeCents",
-          s."shippingChargeComputedCents" AS "computedChargeCents",
-          EXISTS (
-            SELECT 1 FROM sale_shipping_charge_adjustments a
-            WHERE a."tenantId" = s."tenantId"
-              AND a."saleId" = s.id
-              AND a.kind = 'CHARGE'
-          ) AS "hasChargeAdjustment",
+          -- Bot quotes carry no insurance: never subtract one.
+          CASE WHEN q.source = 'BOT' THEN NULL
+            ELSE s."shippingInsuranceChargedToCustomer"
+          END AS "insuranceChargedToCustomer",
           CASE
             WHEN q.source = 'BOT' THEN jsonb_build_object(
               'costCents', q."costCents",
@@ -117,8 +115,9 @@ export class ShippingSupportReportService {
         channel,
         "localDate",
         "saleChargeCents",
-        "computedChargeCents",
-        "hasChargeAdjustment",
+        "insuranceChargedToCustomer",
+        CASE WHEN jsonb_typeof(charge->'insuranceCostCents') = 'number'
+          THEN (charge->>'insuranceCostCents')::int END AS "insuranceCostCents",
         (charge->>'costCents')::int AS "costCents",
         (charge->>'creditCents')::int AS "supportCents",
         (charge->>'customerChargeCents')::int AS "customerChargeCents",
