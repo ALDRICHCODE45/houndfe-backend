@@ -250,6 +250,16 @@ interface TrackingShipmentFacts {
   fallback: NormalizedTrackingEvent | null;
 }
 
+/**
+ * Title of the fallback event (no carrier events yet): the sandbox never
+ * simulates movements, so this is often the only row the POS shows.
+ */
+function fallbackDescription(raw: string): string {
+  return raw === 'created'
+    ? 'Guía creada en Skydropx (sin eventos de la paquetería todavía)'
+    : `Estado en Skydropx: ${raw} (sin eventos de la paquetería)`;
+}
+
 function readTrackingShipment(body: unknown): TrackingShipmentFacts {
   const data = obj(obj(body)?.data);
   const attributes = obj(data?.attributes) ?? {};
@@ -266,7 +276,7 @@ function readTrackingShipment(body: unknown): TrackingShipmentFacts {
           occurredAt: parseProviderTimestamp(attributes.updated_at),
           status: mapProviderTrackingStatus('SKYDROPX', raw),
           rawStatus: raw,
-          description: null,
+          description: fallbackDescription(raw),
           location: null,
         }
       : null,

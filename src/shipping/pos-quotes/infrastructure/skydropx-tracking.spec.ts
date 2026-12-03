@@ -188,9 +188,34 @@ describe('SkydropxLabelProvider.track', () => {
         occurredAt: new Date('2026-12-02T16:00:00.000Z'),
         status: 'IN_TRANSIT',
         rawStatus: 'in_transit',
-        description: null,
+        description:
+          'Estado en Skydropx: in_transit (sin eventos de la paquetería)',
         location: null,
       },
+    ]);
+  });
+
+  it('404 with package tracking_status created → «Guía creada en Skydropx»', async () => {
+    const { provider } = setup({
+      tracking: () => json(404, { error: 'sin eventos' }),
+      shipment: () =>
+        json(200, {
+          ...SHIPMENT,
+          included: [
+            {
+              id: 'pkg-1',
+              type: 'package',
+              attributes: {
+                tracking_number: '7712345678',
+                tracking_status: 'created',
+              },
+            },
+          ],
+        }),
+    });
+    const result = await provider.track(LOOKUP, new AbortController().signal);
+    expect(result.events.map((e) => e.description)).toEqual([
+      'Guía creada en Skydropx (sin eventos de la paquetería todavía)',
     ]);
   });
 
