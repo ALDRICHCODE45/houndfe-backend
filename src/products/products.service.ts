@@ -105,6 +105,20 @@ type PosCatalogVariant = PosCatalogProduct['variants'][number];
 type PosCatalogPriceList = PosCatalogProduct['priceLists'][number];
 type PosCatalogVariantPrice = PosCatalogVariant['variantPrices'][number];
 
+/**
+ * pos-sale-ux-fixes / S3 — non-PUBLICO list rows are created at 0 when the
+ * product has no price in that list yet, so a resolved price ≤ 0 from a
+ * NON-default list means "no price in this list": the resolver omits it and
+ * the caller applies its default (PUBLICO) fallback. The default list itself
+ * is the fallback, so its value is returned as-is (even 0).
+ */
+function isMissingListPrice(
+  resolvedCents: number,
+  isDefaultList: boolean | undefined,
+): boolean {
+  return resolvedCents <= 0 && isDefaultList !== true;
+}
+
 @Injectable()
 export class ProductsService {
   constructor(
@@ -3043,6 +3057,10 @@ export class ProductsService {
    *   - No matching row at all → the input is omitted from the map; the
    *     caller falls back to the default list (spec scenario "Missing
    *     list price falls back to default list").
+   *   - pos-sale-ux-fixes / S3 — a resolved price ≤ 0 from a NON-default
+   *     list is treated exactly like a missing row (omitted); see
+   *     `isMissingListPrice`. Default-list (PUBLICO) values are returned
+   *     as-is.
    *
    * Output structure: a `Map<key, Map<quantity, priceCents>>`. The outer
    * key is `${productId}::${variantId ?? ''}::${priceListId ??
@@ -3103,7 +3121,10 @@ export class ProductsService {
       variantId: string;
       priceListId: string;
       priceCents: number;
-      priceList: { globalPriceListId: string | null } | null;
+      priceList: {
+        globalPriceListId: string | null;
+        globalPriceList?: { isDefault: boolean } | null;
+      } | null;
       tierPrices: Array<{ minQuantity: number; priceCents: number }>;
     };
 
@@ -3123,7 +3144,12 @@ export class ProductsService {
             variantId: true,
             priceListId: true,
             priceCents: true,
-            priceList: { select: { globalPriceListId: true } },
+            priceList: {
+              select: {
+                globalPriceListId: true,
+                globalPriceList: { select: { isDefault: true } },
+              },
+            },
             tierPrices: {
               orderBy: { minQuantity: 'asc' },
               select: { minQuantity: true, priceCents: true },
@@ -3151,6 +3177,11 @@ export class ProductsService {
         row.tierPrices,
         inp.quantity,
       );
+      if (
+        isMissingListPrice(tierCents, row.priceList?.globalPriceList?.isDefault)
+      ) {
+        continue;
+      }
       const key = `${inp.productId}::${inp.variantId as string}::${
         inp.priceListId as string
       }`;
@@ -3180,6 +3211,7 @@ export class ProductsService {
       id: string;
       globalPriceListId: string | null;
       priceCents: number;
+      globalPriceList?: { isDefault: boolean } | null;
       tierPrices: Array<{ minQuantity: number; priceCents: number }>;
     };
 
@@ -3197,6 +3229,7 @@ export class ProductsService {
             id: true,
             globalPriceListId: true,
             priceCents: true,
+            globalPriceList: { select: { isDefault: true } },
             tierPrices: {
               orderBy: { minQuantity: 'asc' },
               select: { minQuantity: true, priceCents: true },
@@ -3223,6 +3256,9 @@ export class ProductsService {
         row.tierPrices,
         inp.quantity,
       );
+      if (isMissingListPrice(tierCents, row.globalPriceList?.isDefault)) {
+        continue;
+      }
       const key = `${inp.productId}::::${inp.priceListId as string}`;
       const inner = outer.get(key) ?? new Map<number, number>();
       inner.set(inp.quantity, tierCents);

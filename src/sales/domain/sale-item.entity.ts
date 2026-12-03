@@ -148,6 +148,13 @@ export interface RepriceSaleItemInput {
   appliedPriceListId: string | null;
 }
 
+/** pos-sale-ux-fixes / S1 — see `SaleItem.appliedPromotionView`. */
+export interface SaleItemAppliedPromotion {
+  promotionId: string | null;
+  title: string | null;
+  discountCents: number;
+}
+
 /**
  * SaleItem Entity - represents a line item in a POS sale
  *
@@ -597,6 +604,35 @@ export class SaleItem {
       this._prePriceCentsBeforeDiscount !== null &&
       this._unitPriceCents === this._prePriceCentsBeforeDiscount
     );
+  }
+
+  /**
+   * pos-sale-ux-fixes / S1 — the discount that affected this line, for the
+   * POS draft attribution view. `discountCents` is the WHOLE-LINE saving:
+   *   - BUY_X_GET_Y / ADVANCED reward → `discountAmountCents` (whole-line R);
+   *   - per-unit discount (promotion or manual) →
+   *     (prePriceCentsBeforeDiscount − unitPriceCents) × quantity.
+   * `promotionId` null = the seller's manual free-form discount (or a
+   * promotion that was deleted after it applied — FK SetNull). `title` is the
+   * `discountTitle` snapshot (the promotion's title, refreshed on every
+   * recompute; the cashier's label for a manual discount, possibly null).
+   * Null when the line carries no discount record.
+   */
+  appliedPromotionView(): SaleItemAppliedPromotion | null {
+    if (this._discountType === null && this._discountAmountCents === null) {
+      return null;
+    }
+    const discountCents = this.isBuyXGetYReward()
+      ? this._discountAmountCents!
+      : ((this._prePriceCentsBeforeDiscount ?? this._unitPriceCents) -
+          this._unitPriceCents) *
+        this._quantity;
+    if (discountCents <= 0) return null;
+    return {
+      promotionId: this._promotionId,
+      title: this._discountTitle,
+      discountCents,
+    };
   }
 
   private computeDiscountAmountCents(

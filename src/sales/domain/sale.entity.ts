@@ -7,6 +7,7 @@ import {
   SaleItemProps,
   OverrideSaleItemPriceInput,
   ApplySaleItemDiscountInput,
+  SaleItemAppliedPromotion,
 } from './sale-item.entity';
 import {
   InvalidDueDateError,
@@ -1099,13 +1100,33 @@ export class Sale {
     canceledAt: Date | null;
     cancelReason: SaleCancelReason | null;
     canceledByUserId: string | null;
-    items: ReturnType<SaleItem['toResponse']>[];
+    items: Array<
+      ReturnType<SaleItem['toResponse']> & {
+        /**
+         * pos-sale-ux-fixes / S1 — the discount that affected the line
+         * (see `SaleItem.appliedPromotionView`). Only present for DRAFT sales.
+         */
+        appliedPromotion?: SaleItemAppliedPromotion | null;
+      }
+    >;
     createdAt?: Date;
     updatedAt?: Date;
     /** Live subtotal (Σ prePrice·qty). Only present for DRAFT sales. */
     subtotalCents?: number;
     /** Live discount (subtotalCents − totalCents). Only present for DRAFT sales. */
     discountCents?: number;
+    /**
+     * pos-sale-ux-fixes / S1 — the applied ORDER_DISCOUNT snapshot (null when
+     * none applies). Only present for DRAFT sales.
+     */
+    appliedOrderPromotion?: AppliedOrderPromotionSnapshot | null;
+    /**
+     * pos-sale-ux-fixes / S1 — `discountCents` − order promotion amount −
+     * Σ items[].appliedPromotion.discountCents, clamped at 0. Normally 0; a
+     * positive value is a saving the backend holds no discount record for.
+     * Only present for DRAFT sales.
+     */
+    unattributedDiscountCents?: number;
     /**
      * WU1 — Sale-level price list binding. Null on drafts with no
      * cashier-chosen list and no seeded customer list. Surfaced
@@ -1177,8 +1198,40 @@ export class Sale {
     // subtotalCents / discountCents keys on a confirmed sale. The DRAFT
     // guard below preserves the confirmed-sale shape byte-for-byte.
     if (this.status === 'DRAFT') {
-      return { ...base, ...this.previewTotals() };
+      return {
+        ...base,
+        ...this.previewTotals(),
+        ...this.discountAttribution(),
+      };
     }
     return base;
+  }
+
+  /**
+   * pos-sale-ux-fixes / S1 — DRAFT discount attribution: which promotion
+   * produced each part of `previewTotals().discountCents`. Per line it is the
+   * line's discount (`SaleItem.appliedPromotionView`); at sale level the
+   * applied ORDER_DISCOUNT snapshot; the remainder (clamped ≥ 0) is the
+   * saving no discount record explains.
+   */
+  private discountAttribution() {
+    const items = this._items.map((item) => ({
+      ...item.toResponse(),
+      appliedPromotion: item.appliedPromotionView(),
+    }));
+    const appliedOrderPromotion = this._appliedOrderPromotion
+      ? { ...this._appliedOrderPromotion }
+      : null;
+    const attributedCents =
+      (appliedOrderPromotion?.discountAmountCents ?? 0) +
+      items.reduce(
+        (sum, item) => sum + (item.appliedPromotion?.discountCents ?? 0),
+        0,
+      );
+    const unattributedDiscountCents = Math.max(
+      0,
+      this.previewTotals().discountCents - attributedCents,
+    );
+    return { items, appliedOrderPromotion, unattributedDiscountCents };
   }
 }

@@ -896,5 +896,119 @@ describe('ProductsService — POS Helpers', () => {
 
       expect(result.get('p1::::list-a')).toBeUndefined();
     });
+
+    // pos-sale-ux-fixes / S3 — a price ≤ 0 in a NON-default list counts as
+    // missing, so every caller applies its PUBLICO fallback.
+    describe('zero price in a non-default list (S3)', () => {
+      const productRow = (
+        priceCents: number,
+        isDefault: boolean,
+        tierPrices: Array<{ minQuantity: number; priceCents: number }> = [],
+      ) => ({
+        id: 'pl-row',
+        productId: 'p1',
+        globalPriceListId: 'gpl-a',
+        priceCents,
+        globalPriceList: { isDefault },
+        tierPrices,
+      });
+      const productInput: BatchInput = {
+        productId: 'p1',
+        variantId: null,
+        priceListId: 'gpl-a',
+        globalPriceListId: 'gpl-a',
+        quantity: 2,
+      };
+
+      it('omits a product line whose non-default base price is 0', async () => {
+        prisma.variantPrice.findMany = jest.fn().mockResolvedValue([]);
+        prisma.priceList.findMany = jest
+          .fn()
+          .mockResolvedValue([productRow(0, false)]);
+
+        const result = await service.batchResolvePriceMap([productInput]);
+
+        expect(result.get('p1::::gpl-a')).toBeUndefined();
+      });
+
+      it('omits a variant line whose non-default base price is 0', async () => {
+        prisma.variantPrice.findMany = jest.fn().mockResolvedValue([
+          {
+            variantId: 'v1',
+            priceListId: 'pl-row',
+            priceCents: 0,
+            priceList: {
+              globalPriceListId: 'gpl-a',
+              globalPriceList: { isDefault: false },
+            },
+            tierPrices: [],
+          },
+        ]);
+        prisma.priceList.findMany = jest.fn().mockResolvedValue([]);
+
+        const result = await service.batchResolvePriceMap([
+          { ...productInput, variantId: 'v1' },
+        ]);
+
+        expect(result.get('p1::v1::gpl-a')).toBeUndefined();
+      });
+
+      it('keeps a positive tier that applies even when the non-default base is 0 (tiers unchanged)', async () => {
+        prisma.variantPrice.findMany = jest.fn().mockResolvedValue([]);
+        prisma.priceList.findMany = jest
+          .fn()
+          .mockResolvedValue([
+            productRow(0, false, [{ minQuantity: 2, priceCents: 700 }]),
+          ]);
+
+        const result = await service.batchResolvePriceMap([productInput]);
+
+        expect(result.get('p1::::gpl-a')?.get(2)).toBe(700);
+      });
+
+      it('still returns a 0 price from the DEFAULT list (PUBLICO is the fallback itself)', async () => {
+        prisma.variantPrice.findMany = jest.fn().mockResolvedValue([]);
+        prisma.priceList.findMany = jest
+          .fn()
+          .mockResolvedValue([productRow(0, true)]);
+
+        const result = await service.batchResolvePriceMap([productInput]);
+
+        expect(result.get('p1::::gpl-a')?.get(2)).toBe(0);
+      });
+
+      it('returns a real non-default price unchanged (regression)', async () => {
+        prisma.variantPrice.findMany = jest.fn().mockResolvedValue([]);
+        prisma.priceList.findMany = jest
+          .fn()
+          .mockResolvedValue([productRow(800, false)]);
+
+        const result = await service.batchResolvePriceMap([productInput]);
+
+        expect(result.get('p1::::gpl-a')?.get(2)).toBe(800);
+      });
+
+      it('selects the default-list flag on both queries', async () => {
+        const variantQuery = jest.fn().mockResolvedValue([]);
+        const productQuery = jest.fn().mockResolvedValue([]);
+        prisma.variantPrice.findMany = variantQuery;
+        prisma.priceList.findMany = productQuery;
+
+        await service.batchResolvePriceMap([
+          productInput,
+          { ...productInput, variantId: 'v1' },
+        ]);
+
+        expect(variantQuery.mock.calls[0][0].select.priceList).toEqual({
+          select: {
+            globalPriceListId: true,
+            globalPriceList: { select: { isDefault: true } },
+          },
+        });
+        expect(productQuery.mock.calls[0][0].select.globalPriceList).toEqual({
+          select: { isDefault: true },
+        });
+      });
+    });
   });
 });

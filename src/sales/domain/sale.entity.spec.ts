@@ -1316,6 +1316,176 @@ describe('Sale Entity', () => {
     });
   });
 
+  // pos-sale-ux-fixes / S1 — draft discount attribution.
+  describe('toResponse — DRAFT discount attribution (S1)', () => {
+    const line = (id: string, quantity: number, unitPriceCents: number) => ({
+      id,
+      saleId: BASE_SALE_ID,
+      productId: `prod-${id}`,
+      variantId: null,
+      productName: `Product ${id}`,
+      variantName: null,
+      quantity,
+      unitPriceCents,
+      unitPriceCurrency: 'MXN',
+    });
+
+    it('attributes a per-unit line promotion, a BXGY reward, a manual discount and the order promotion; nothing is left unattributed', () => {
+      const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
+      sale.addItem(line('pd', 2, 1000));
+      sale.addItem(line('bxgy', 3, 1000));
+      sale.addItem(line('manual', 1, 2000));
+      sale.addItem(line('plain', 1, 700));
+      // 10% per unit → 100c × 2 = 200c
+      sale.items[0].applyDiscount({
+        type: 'percentage',
+        percent: 10,
+        discountTitle: '10% croquetas',
+        promotionId: 'promo-pd',
+      });
+      // Buy 2 get 1 free → whole-line reward 1000c
+      sale.items[1].applyBuyXGetYReward({
+        lineDiscountCents: 1000,
+        perUnitRewardCents: 1000,
+        discountedUnitCount: 1,
+        discountTitle: '2x1 juguetes',
+        promotionId: 'promo-bxgy',
+        getDiscountPercent: 100,
+      });
+      // Cashier manual free-form discount (no promotion) → 300c
+      sale.items[2].applyDiscount({
+        type: 'amount',
+        amountCents: 300,
+        discountTitle: 'Cortesía',
+      });
+      sale.setAppliedOrderPromotion({
+        promotionId: 'promo-order',
+        discountType: 'percentage',
+        discountValue: 5,
+        discountAmountCents: 285,
+        discountTitle: 'Regalo de bienvenida',
+      });
+
+      const response = sale.toResponse();
+
+      expect(response.items.map((i) => i.appliedPromotion)).toEqual([
+        { promotionId: 'promo-pd', title: '10% croquetas', discountCents: 200 },
+        {
+          promotionId: 'promo-bxgy',
+          title: '2x1 juguetes',
+          discountCents: 1000,
+        },
+        { promotionId: null, title: 'Cortesía', discountCents: 300 },
+        null,
+      ]);
+      expect(response.appliedOrderPromotion).toEqual({
+        promotionId: 'promo-order',
+        discountType: 'percentage',
+        discountValue: 5,
+        discountAmountCents: 285,
+        discountTitle: 'Regalo de bienvenida',
+      });
+      // 200 + 1000 + 300 + 285 = 1785 = discountCents
+      expect(response.discountCents).toBe(1785);
+      expect(response.unattributedDiscountCents).toBe(0);
+    });
+
+    it('a draft without discounts carries appliedOrderPromotion null, per-item null and 0 unattributed', () => {
+      const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
+      sale.addItem(line('plain', 2, 500));
+
+      const response = sale.toResponse();
+
+      expect(response.appliedOrderPromotion).toBeNull();
+      expect(response.items[0].appliedPromotion).toBeNull();
+      expect(response.unattributedDiscountCents).toBe(0);
+    });
+
+    it('a price reduction without any discount record is reported as unattributed', () => {
+      // Legacy/inconsistent row: a pre-discount base above the unit price but
+      // no discount metadata — the backend cannot say which discount it was.
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'DRAFT',
+        items: [
+          { ...line('legacy', 2, 1000), prePriceCentsBeforeDiscount: 1050 },
+          line('plain', 1, 400),
+        ],
+        appliedOrderPromotion: {
+          promotionId: null,
+          discountType: 'amount',
+          discountValue: 100,
+          discountAmountCents: 100,
+          discountTitle: 'Promo borrada',
+        },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const response = sale.toResponse();
+
+      expect(response.items.map((i) => i.appliedPromotion)).toEqual([
+        null,
+        null,
+      ]);
+      expect(response.appliedOrderPromotion?.promotionId).toBeNull();
+      // discountCents = 100 (base 2500 − post-line 2400) + 100 order = 200
+      expect(response.discountCents).toBe(200);
+      expect(response.unattributedDiscountCents).toBe(100);
+    });
+
+    it('never reports a negative remainder when the order discount exceeds the post-line sum (clamped total)', () => {
+      const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
+      sale.addItem(line('plain', 1, 1000));
+      sale.setAppliedOrderPromotion({
+        promotionId: 'promo-order',
+        discountType: 'amount',
+        discountValue: 5000,
+        discountAmountCents: 5000,
+        discountTitle: '$50 off',
+      });
+
+      const response = sale.toResponse();
+
+      expect(response.discountCents).toBe(1000);
+      expect(response.unattributedDiscountCents).toBe(0);
+    });
+
+    it('does not add the attribution keys to a CONFIRMED sale response', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'CONFIRMED',
+        items: [line('plain', 1, 1000)],
+        confirmedAt: new Date('2026-05-06T12:00:00.000Z'),
+        folio: 'A-2605-000001',
+        totalCents: 1000,
+        paidCents: 1000,
+        debtCents: 0,
+        changeDueCents: 0,
+        paymentStatus: 'PAID',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const response = sale.toResponse();
+
+      for (const key of [
+        'appliedOrderPromotion',
+        'unattributedDiscountCents',
+      ]) {
+        expect(Object.prototype.hasOwnProperty.call(response, key)).toBe(false);
+      }
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          response.items[0],
+          'appliedPromotion',
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe('overrideItemPrice', () => {
     it('should delegate override to selected item', () => {
       const sale = Sale.create({

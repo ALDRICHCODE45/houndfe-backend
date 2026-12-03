@@ -1733,6 +1733,104 @@ describe('SalesService', () => {
       );
     });
 
+    // pos-sale-ux-fixes / S2 — clearCustomer recomputes like assignCustomer.
+    describe('clearCustomer recomputes pricing + promotions (S2)', () => {
+      const CUSTOMER = 'f9d2f368-10be-4f4b-a3cc-0e67735f7f26';
+      const customerDraft = (
+        list: { id: string; explicit: boolean } | null = null,
+      ) =>
+        Sale.fromPersistence({
+          id: '68f2f172-bfe8-48de-8d58-5e564f94c574',
+          userId: 'bf464f5b-267b-43c5-87c8-2b655bf7ffbc',
+          status: 'DRAFT',
+          customerId: CUSTOMER,
+          shippingAddressId: null,
+          globalPriceListId: list?.id ?? null,
+          priceListExplicitlySet: list?.explicit ?? false,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          items: [
+            {
+              id: 'item-1',
+              saleId: '68f2f172-bfe8-48de-8d58-5e564f94c574',
+              productId: 'prod-1',
+              variantId: null,
+              productName: 'Croqueta',
+              variantName: null,
+              quantity: 1,
+              unitPriceCents: 10000,
+              unitPriceCurrency: 'MXN',
+              priceSource: 'price_list',
+            },
+          ],
+          appliedOrderPromotion: {
+            promotionId: 'promo-registered',
+            discountType: 'percentage',
+            discountValue: 5,
+            discountAmountCents: 500,
+            discountTitle: 'Regalo de bienvenida',
+          },
+        });
+
+      it('drops a REGISTERED_ONLY order promotion: the engine runs without the customer BEFORE the save', async () => {
+        const sale = customerDraft();
+        saleRepo.findById.mockResolvedValue(sale);
+        let customerSeenByEngine: string | null | undefined;
+        posEvaluateUseCase.evaluate.mockImplementation(
+          (input: { customerId: string | null }) => {
+            customerSeenByEngine = input.customerId;
+            return Promise.resolve({
+              lines: [],
+              order: null,
+              availableManualPromotions: [],
+              targetableManualPromotionIds: [],
+              promotionCapacityDemands: [],
+              capacityExcludedPromotionIds: [],
+            });
+          },
+        );
+        saleRepo.save.mockImplementation((saved: Sale) => {
+          expect(saved.appliedOrderPromotion).toBeNull();
+          return Promise.resolve(saved);
+        });
+
+        await service.clearCustomer(sale.id, sale.userId);
+
+        expect(posEvaluateUseCase.evaluate).toHaveBeenCalledTimes(1);
+        expect(customerSeenByEngine).toBeNull();
+        expect(sale.appliedOrderPromotion).toBeNull();
+        expect(saleRepo.save).toHaveBeenCalledWith(sale);
+      });
+
+      it('resets a customer-seeded price list to the default list and reprices from it', async () => {
+        const sale = customerDraft({ id: 'gpl-mayoreo', explicit: false });
+        saleRepo.findById.mockResolvedValue(sale);
+        (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
+          new Map([['prod-1::::gpl-publico', new Map([[1, 12000]])]]),
+        );
+
+        await service.clearCustomer(sale.id, sale.userId);
+
+        expect(sale.globalPriceListId).toBeNull();
+        expect(sale.priceListExplicitlySet).toBe(false);
+        const inputs = (productsService.batchResolvePriceMap as jest.Mock).mock
+          .calls[0][0] as Array<{ priceListId: string }>;
+        expect(inputs.map((i) => i.priceListId)).toEqual(['gpl-publico']);
+        expect(sale.items[0].unitPriceCents).toBe(12000);
+      });
+
+      it('keeps a price list the cashier chose explicitly', async () => {
+        const sale = customerDraft({ id: 'gpl-mayoreo', explicit: true });
+        saleRepo.findById.mockResolvedValue(sale);
+
+        await service.clearCustomer(sale.id, sale.userId);
+
+        expect(sale.globalPriceListId).toBe('gpl-mayoreo');
+        expect(sale.priceListExplicitlySet).toBe(true);
+        expect(posEvaluateUseCase.evaluate).toHaveBeenCalledTimes(1);
+      });
+    });
+
     describe('removeItem / clearItems lock order (customer-pets / T3)', () => {
       const draftWith = (pet: boolean) => {
         const sale = makeDraftSale({
@@ -12614,6 +12712,11 @@ describe('SalesService', () => {
         priceListExplicitlySet: true,
       });
       saleRepo.findById.mockResolvedValue(draftNoItems);
+      // The sale list prices the line. (S3: a line the list cannot price
+      // triggers one more batch call for the PUBLICO fallback.)
+      (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
+        new Map([['prod-1::::gpl-mayoreo', new Map([[1, 1000]])]]),
+      );
 
       await service.addItem(saleId, 'user-1', {
         productId: 'prod-1',
@@ -13114,6 +13217,164 @@ describe('SalesService', () => {
             amountCents: 2000,
           } as any,
           'idem-wu2-charge-drift',
+        ),
+      ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+    });
+  });
+
+  // ==========================================================================
+  // pos-sale-ux-fixes / S3 — a list without a real price falls back to
+  // PUBLICO. `batchResolvePriceMap` omits a non-default list price ≤ 0 (it
+  // counts as missing); repricing then quotes the default list and charge
+  // validation expects that same fallback price.
+  // ==========================================================================
+  describe('S3 — non-default list without a price falls back to PUBLICO', () => {
+    const SALE_ID = 'sale-s3';
+    const line = (
+      id: string,
+      unitPriceCents: number,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      id,
+      saleId: SALE_ID,
+      productId: `prod-${id}`,
+      variantId: null,
+      productName: id,
+      variantName: null,
+      quantity: 1,
+      unitPriceCents,
+      unitPriceCurrency: 'MXN',
+      priceSource: 'price_list' as const,
+      ...extra,
+    });
+    const draft = (items: unknown[], globalPriceListId = 'gpl-mayoreo') =>
+      Sale.fromPersistence({
+        id: SALE_ID,
+        userId: 'user-1',
+        status: 'DRAFT',
+        items,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        globalPriceListId,
+        priceListExplicitlySet: true,
+      } as never);
+    /** Catalog: Mayoreo prices only `prod-real`; PUBLICO prices everything. */
+    const catalog = (
+      inputs: Array<{ productId: string; priceListId: string }>,
+    ) => {
+      const prices: Record<string, number> = {
+        'prod-real::gpl-mayoreo': 900,
+        'prod-zero::gpl-publico': 1500,
+        'prod-real::gpl-publico': 1200,
+        'prod-custom::gpl-publico': 1100,
+      };
+      const out = new Map<string, Map<number, number>>();
+      for (const i of inputs) {
+        const cents = prices[`${i.productId}::${i.priceListId}`];
+        if (cents !== undefined) {
+          out.set(`${i.productId}::::${i.priceListId}`, new Map([[1, cents]]));
+        }
+      }
+      return Promise.resolve(out);
+    };
+
+    beforeEach(() => {
+      (productsService.batchResolvePriceMap as jest.Mock).mockImplementation(
+        catalog,
+      );
+      (tenantPrisma.getClient as jest.Mock).mockReturnValue({
+        globalPriceList: {
+          findUnique: jest.fn().mockResolvedValue({ id: 'gpl-mayoreo' }),
+          findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+        },
+      });
+      saleRepo.findDraftResponseById.mockResolvedValue({} as never);
+    });
+
+    it('switching to a list whose price is missing/0 prices the line at PUBLICO (not the previous list price); a real list price is kept; a custom line is untouched', async () => {
+      // `prod-zero` currently carries another list's 2000c.
+      const sale = draft(
+        [
+          line('zero', 2000),
+          line('real', 1200),
+          line('custom', 4321, {
+            priceSource: 'custom',
+            customPriceCents: 4321,
+          }),
+        ],
+        'gpl-especial',
+      );
+      saleRepo.findById.mockResolvedValue(sale);
+
+      await service.setSalePriceList(SALE_ID, 'user-1', {
+        globalPriceListId: 'gpl-mayoreo',
+      });
+
+      const byId = (id: string) => sale.items.find((i) => i.id === id)!;
+      expect(byId('zero').unitPriceCents).toBe(1500);
+      expect(byId('real').unitPriceCents).toBe(900);
+      expect(byId('custom').unitPriceCents).toBe(4321);
+      expect(byId('custom').priceSource).toBe('custom');
+      expect(saleRepo.save).toHaveBeenCalledWith(sale);
+    });
+
+    it('a per-item override list without a price also falls back to PUBLICO', async () => {
+      const sale = draft([
+        line('zero', 0, { appliedPriceListId: 'pl-row-especial' }),
+      ]);
+      saleRepo.findById.mockResolvedValue(sale);
+
+      await service.setSalePriceList(SALE_ID, 'user-1', {
+        globalPriceListId: 'gpl-mayoreo',
+      });
+
+      expect(sale.items[0].unitPriceCents).toBe(1500);
+      expect(sale.items[0].appliedPriceListId).toBe('pl-row-especial');
+    });
+
+    it('charge validation expects the PUBLICO fallback price for a sale-list line', async () => {
+      const validate = (
+        service as unknown as {
+          resolveChargeValidationPrice: (
+            item: unknown,
+            sale: unknown,
+          ) => Promise<number>;
+        }
+      ).resolveChargeValidationPrice.bind(service);
+      const sale = draft([line('zero', 1500), line('real', 900)]);
+
+      await expect(validate(sale.items[0], sale)).resolves.toBe(1500);
+      // Real list price: unchanged behaviour.
+      await expect(validate(sale.items[1], sale)).resolves.toBe(900);
+    });
+
+    it('charge validation falls back to PUBLICO when a per-item override list resolves 0', async () => {
+      const validate = (
+        service as unknown as {
+          resolveChargeValidationPrice: (
+            item: unknown,
+            sale: unknown,
+          ) => Promise<number>;
+        }
+      ).resolveChargeValidationPrice.bind(service);
+      productsService.resolveListPrice.mockResolvedValue(0);
+      const sale = draft([
+        line('zero', 1500, { appliedPriceListId: 'pl-row-especial' }),
+      ]);
+
+      await expect(validate(sale.items[0], sale)).resolves.toBe(1500);
+    });
+
+    it('a line left at $0 by a 0 list price cannot be charged (PRICE_OUT_OF_DATE)', async () => {
+      const sale = draft([line('zero', 0)]);
+      saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+
+      await expect(
+        service.chargeDraft(
+          SALE_ID,
+          'user-1',
+          { method: 'cash', amountCents: 0 } as never,
+          'idem-s3-zero',
         ),
       ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
     });

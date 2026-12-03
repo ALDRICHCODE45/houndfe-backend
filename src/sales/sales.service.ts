@@ -1153,6 +1153,7 @@ export class SalesService {
     // where the resolver returned a hit at the line's current quantity,
     // call `SaleItem.reprice` (does NOT snapshot _originalPriceCents
     // and does NOT clear discount fields).
+    const unpriced: SaleItem[] = [];
     for (const item of sale.items) {
       const isManualDiscount =
         item.discountType !== null && item.promotionId === null;
@@ -1166,16 +1167,102 @@ export class SalesService {
       const key = `${item.productId}::${
         item.variantId ?? ''
       }::${effectiveListId}`;
-      const inner = tierMap.get(key);
-      if (!inner) continue;
-      const resolvedCents = inner.get(item.quantity);
-      if (resolvedCents === undefined) continue;
+      const resolvedCents = tierMap.get(key)?.get(item.quantity);
+      if (resolvedCents === undefined) {
+        unpriced.push(item);
+        continue;
+      }
       item.reprice({
         priceCents: resolvedCents,
         priceSource: 'price_list',
         appliedPriceListId: item.appliedPriceListId, // preserve per-item override id
       });
     }
+
+    await this.repriceFromDefaultList(sale, unpriced, effectiveGlobalListId);
+  }
+
+  /**
+   * pos-sale-ux-fixes / S3 — lines whose effective list has no usable price
+   * (no row, or a price ≤ 0 in a non-default list, which
+   * `batchResolvePriceMap` omits) are quoted from the default (PUBLICO) list,
+   * tier-aware, instead of keeping whatever price they carried before. One
+   * extra batch call, and only when such a line exists. A line the default
+   * list cannot price either keeps its current price (previous behaviour).
+   */
+  private async repriceFromDefaultList(
+    sale: Sale,
+    unpriced: SaleItem[],
+    effectiveGlobalListId: string | null,
+  ): Promise<void> {
+    if (unpriced.length === 0) return;
+    // With no sale list the effective sale list already IS the default one.
+    const defaultListId =
+      sale.globalPriceListId === null
+        ? effectiveGlobalListId
+        : await this.resolveDefaultGlobalPriceListId();
+    if (defaultListId === null) return;
+    // A line already resolved against the default list has nothing to fall
+    // back to.
+    const items = unpriced.filter(
+      (item) =>
+        (item.appliedPriceListId ?? effectiveGlobalListId) !== defaultListId,
+    );
+    if (items.length === 0) return;
+    const prices = await this.productsService.batchResolvePriceMap(
+      items.map((item) => ({
+        productId: item.productId,
+        variantId: item.variantId,
+        priceListId: defaultListId,
+        globalPriceListId: defaultListId,
+        quantity: item.quantity,
+      })),
+    );
+    for (const item of items) {
+      const cents = prices
+        .get(`${item.productId}::${item.variantId ?? ''}::${defaultListId}`)
+        ?.get(item.quantity);
+      if (cents === undefined) continue;
+      item.reprice({
+        priceCents: cents,
+        priceSource: 'price_list',
+        appliedPriceListId: item.appliedPriceListId,
+      });
+    }
+  }
+
+  /**
+   * pos-sale-ux-fixes / S3 — the charge-validation twin of
+   * `repriceFromDefaultList`: the tier-aware default-list price, or the
+   * PUBLICO base price when the default list has no tier-resolvable row.
+   */
+  private async resolveDefaultListValidationPrice(item: {
+    productId: string;
+    variantId: string | null;
+    quantity: number;
+  }): Promise<number> {
+    const defaultListId = await this.resolveDefaultGlobalPriceListId();
+    if (defaultListId !== null) {
+      const prices = await this.productsService.batchResolvePriceMap([
+        {
+          productId: item.productId,
+          variantId: item.variantId,
+          priceListId: defaultListId,
+          globalPriceListId: defaultListId,
+          quantity: item.quantity,
+        },
+      ]);
+      const cents = prices
+        .get(`${item.productId}::${item.variantId ?? ''}::${defaultListId}`)
+        ?.get(item.quantity);
+      if (cents !== undefined) return cents;
+    }
+    return (
+      await this.productsService.getProductInfoForSale(
+        item.productId,
+        item.variantId,
+      )
+    ).unitPriceCents;
   }
 
   /**
@@ -3228,6 +3315,16 @@ export class SalesService {
     const previousCustomerId = sale.customerId;
     const previousShippingAddressId = sale.shippingAddressId;
     sale.clearCustomer();
+    // pos-sale-ux-fixes / S2 — undo what assignCustomer did. A list that
+    // was NOT chosen by the cashier (`priceListExplicitlySet=false`) can only
+    // have been seeded from the customer, so it goes back to the default
+    // (null = PUBLICO); an explicit `setSalePriceList` choice is kept. Then the
+    // same recompute assignCustomer runs, so REGISTERED_ONLY / SPECIFIC
+    // promotions disappear before the save.
+    if (!sale.priceListExplicitlySet && sale.globalPriceListId !== null) {
+      sale.setGlobalPriceList(null, false);
+    }
+    await this.recomputePricingAndPromotions(sale);
     await this.saleRepo.save(sale);
 
     this.eventEmitter.emit(
@@ -3348,12 +3445,16 @@ export class SalesService {
     sale: { globalPriceListId: string | null },
   ): Promise<number> {
     if (item.priceSource === 'price_list' && item.appliedPriceListId) {
-      return this.productsService.resolveListPrice(
+      const listCents = await this.productsService.resolveListPrice(
         item.appliedPriceListId,
         item.productId,
         item.variantId,
         item.quantity,
       );
+      // S3 — a 0 list price is "no price": reprice quoted PUBLICO instead.
+      return listCents > 0
+        ? listCents
+        : this.resolveDefaultListValidationPrice(item);
     }
     if (item.priceSource === 'price_list' && sale.globalPriceListId) {
       const tierMap = await this.productsService.batchResolvePriceMap([
@@ -3371,10 +3472,9 @@ export class SalesService {
       const inner = tierMap.get(key);
       const cents = inner?.get(item.quantity);
       if (cents !== undefined) return cents;
-      throw new BusinessRuleViolationError(
-        'PRICE_OUT_OF_DATE',
-        'PRICE_OUT_OF_DATE',
-      );
+      // S3 — no usable price in the sale list (missing row or a non-default
+      // price ≤ 0, omitted by the resolver): reprice quoted the default list.
+      return this.resolveDefaultListValidationPrice(item);
     }
     return (
       await this.productsService.getProductInfoForSale(

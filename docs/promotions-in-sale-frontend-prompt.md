@@ -158,6 +158,27 @@ Use `prePriceCentsBeforeDiscount` to show the struck-through original price and
 `unitPriceCents` (post-discount) as the effective price, with `discountAmountCents`
 as the savings.
 
+**Draft attribution (`appliedPromotion`, POS drafts only).** Every item of a POS
+**draft** response (all draft routes: `GET /sales/drafts`, `GET /sales/drafts/:id`,
+add-item / quantity / customer / price-list / promotion mutations) also carries the
+discount that affected the line, already resolved to a **whole-line** amount:
+
+```ts
+appliedPromotion: {
+  promotionId: string | null;   // null = seller's manual discount (or a promotion
+                                // deleted after it applied)
+  title: string | null;         // the promotion title (snapshot refreshed on every
+                                // recompute); the cashier's label for a manual one
+  discountCents: number;        // whole-line saving, always > 0
+} | null;                       // null = the line has no discount
+```
+
+`discountCents` = `(prePriceCentsBeforeDiscount − unitPriceCents) × quantity` for a
+per-unit discount, or the whole-line reward (`discountAmountCents`) for a
+BUY_X_GET_Y / ADVANCED line. Render this amount for the line's saving instead of
+deriving it from `discountAmountCents` (which is per-unit on percentage/amount lines
+and whole-line on reward lines). Confirmed-sale responses do not carry this key.
+
 ### 4.2 Sale-level fields — for `ORDER_DISCOUNT` and the totals
 
 The draft/sale response carries an applied order-level promotion (when one is active)
@@ -166,13 +187,27 @@ snapshot:
 
 ```ts
 appliedOrderPromotion: {
-  promotionId: string;
-  discountType: 'amount' | 'percentage';
-  discountValue: number;
+  promotionId: string | null;      // null only if the promotion row was deleted
+  discountType: 'amount' | 'percentage' | null;
+  discountValue: number | null;
   discountAmountCents: number;     // the order discount in cents
-  discountTitle: string;           // show this in the summary
+  discountTitle: string | null;    // show this in the summary
 } | null;                          // null when no order promo applies
 ```
+
+`appliedOrderPromotion` is present on every POS **draft** response (key always
+present, `null` when none applies).
+
+**Unattributed discount.** Draft responses also carry
+`unattributedDiscountCents: number` =
+`discountCents − (appliedOrderPromotion?.discountAmountCents ?? 0) −
+Σ items[].appliedPromotion.discountCents`, clamped at 0. It is **normally 0**: every
+saving the backend computes comes from a line discount (promotion or manual) or the
+order promotion. A positive value means the backend has a lower price on a line with
+no discount record behind it (e.g. a legacy row); show it as a generic
+"Otros descuentos" line so the summary still adds up to `discountCents`. When the
+order discount exceeds the post-line sum the total clamps at 0 and the remainder
+stays 0 (never negative).
 
 ### 4.3 Totals — THE CONTRACT (do not recompute on the client; read these)
 
@@ -202,7 +237,9 @@ Invariants you can rely on: `subtotalCents ≥ totalCents`, `discountCents ≥ 0
    small **remove** control that calls §3.4 (`DELETE .../promotions/:promotionId`).
 2. **Order-level promo indicator**: when `appliedOrderPromotion != null`, show it in
    the totals summary as a line with its `discountTitle` and `discountAmountCents`,
-   plus a remove control (§3.4 with that `promotionId`).
+   plus a remove control (§3.4 with that `promotionId`). Per-line savings come from
+   `items[].appliedPromotion`; anything left is `unattributedDiscountCents` (§4.2).
+   Detailed contract + example: `docs/frontend-handoff/43-pos-sale-pricing-transparency.md`.
 3. **"Promociones disponibles" (manual) section**: call §3.1 to list applicable
    MANUAL promos; render each with title + an **Apply** button (§3.2). For an
    already-opted-in manual promo, show it as applied with a remove (§3.3).
@@ -219,7 +256,9 @@ Invariants you can rely on: `subtotalCents ≥ totalCents`, `discountCents ≥ 0
 
 - **No customer + customer-scoped promo**: the promo just won't appear/apply. When the
   seller assigns a customer, re-read — it may now apply. No special "locked" state from
-  the backend.
+  the backend. Removing the customer (`DELETE .../customer`) recomputes too: a
+  REGISTERED_ONLY / SPECIFIC promotion disappears and a customer-seeded price list
+  goes back to PUBLICO — re-read the draft after it.
 - **Vetoed auto-promo**: once removed (§3.4), it won't reappear on cart changes for this
   draft. If you want to let the seller bring it back, there is currently **no
   "un-veto an auto-promo" endpoint** — only manual promos have a re-apply path (§3.2,
