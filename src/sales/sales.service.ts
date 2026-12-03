@@ -1233,8 +1233,12 @@ export class SalesService {
 
   /**
    * pos-sale-ux-fixes / S3 — the charge-validation twin of
-   * `repriceFromDefaultList`: the tier-aware default-list price, or the
-   * PUBLICO base price when the default list has no tier-resolvable row.
+   * `repriceFromDefaultList`: the tier-aware default-list price. When the
+   * default list has no row for the product the resolver omits it and the
+   * PUBLICO base price (`getProductInfoForSale`) is consulted; that reports
+   * 0 for a missing row, so a result ≤ 0 there means nothing prices the
+   * product and the non-custom line cannot be charged (PRICE_OUT_OF_DATE).
+   * A PUBLICO row that really holds 0 is resolved by the first step and kept.
    */
   private async resolveDefaultListValidationPrice(item: {
     productId: string;
@@ -1257,12 +1261,19 @@ export class SalesService {
         ?.get(item.quantity);
       if (cents !== undefined) return cents;
     }
-    return (
+    const publicBaseCents = (
       await this.productsService.getProductInfoForSale(
         item.productId,
         item.variantId,
       )
     ).unitPriceCents;
+    if (publicBaseCents <= 0) {
+      throw new BusinessRuleViolationError(
+        'PRICE_OUT_OF_DATE',
+        'PRICE_OUT_OF_DATE',
+      );
+    }
+    return publicBaseCents;
   }
 
   /**
@@ -3306,7 +3317,13 @@ export class SalesService {
       if (hadAddressCopy) {
         sale.setShippingAddress(null);
       }
-      if (clearedPets || hadAddressCopy) {
+      // pos-sale-ux-fixes / S2 — the deleted customer's seeded list goes too
+      // (same rule as below); repricing + promotions follow it.
+      const droppedSeededList = this.dropCustomerSeededPriceList(sale);
+      if (droppedSeededList) {
+        await this.recomputePricingAndPromotions(sale);
+      }
+      if (clearedPets || hadAddressCopy || droppedSeededList) {
         await this.saleRepo.save(sale);
       }
       return;
@@ -3321,9 +3338,7 @@ export class SalesService {
     // (null = PUBLICO); an explicit `setSalePriceList` choice is kept. Then the
     // same recompute assignCustomer runs, so REGISTERED_ONLY / SPECIFIC
     // promotions disappear before the save.
-    if (!sale.priceListExplicitlySet && sale.globalPriceListId !== null) {
-      sale.setGlobalPriceList(null, false);
-    }
+    this.dropCustomerSeededPriceList(sale);
     await this.recomputePricingAndPromotions(sale);
     await this.saleRepo.save(sale);
 
@@ -3349,6 +3364,19 @@ export class SalesService {
         ),
       );
     }
+  }
+
+  /**
+   * pos-sale-ux-fixes / S2 — a sale list the cashier did NOT choose
+   * (`priceListExplicitlySet=false`) can only have been seeded from the
+   * customer: reset it to the default (null = PUBLICO). True when it changed.
+   */
+  private dropCustomerSeededPriceList(sale: Sale): boolean {
+    if (sale.priceListExplicitlySet || sale.globalPriceListId === null) {
+      return false;
+    }
+    sale.setGlobalPriceList(null, false);
+    return true;
   }
 
   async setShippingAddress(
@@ -3476,12 +3504,10 @@ export class SalesService {
       // price ≤ 0, omitted by the resolver): reprice quoted the default list.
       return this.resolveDefaultListValidationPrice(item);
     }
-    return (
-      await this.productsService.getProductInfoForSale(
-        item.productId,
-        item.variantId,
-      )
-    ).unitPriceCents;
+    // No list on the line nor on the sale: repricing quoted the default list
+    // tier-aware, so validation must expect that same price (not the PUBLICO
+    // base price, which ignores quantity tiers).
+    return this.resolveDefaultListValidationPrice(item);
   }
 
   /**

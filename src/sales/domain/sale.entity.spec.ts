@@ -1435,6 +1435,34 @@ describe('Sale Entity', () => {
       expect(response.unattributedDiscountCents).toBe(100);
     });
 
+    it('a reward line whose promotion was deleted (promotionId null) carries no attribution and its reward is not in the totals', () => {
+      // BXGY shape (unit === prePrice, whole-line R) after FK SetNull.
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'DRAFT',
+        items: [
+          {
+            ...line('reward', 2, 500),
+            prePriceCentsBeforeDiscount: 500,
+            discountType: 'amount',
+            discountValue: 500,
+            discountAmountCents: 500,
+            discountTitle: '2x1 borrado',
+            promotionId: null,
+          },
+        ],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const response = sale.toResponse();
+
+      expect(response.items[0].appliedPromotion).toBeNull();
+      expect(response.discountCents).toBe(0);
+      expect(response.unattributedDiscountCents).toBe(0);
+    });
+
     it('never reports a negative remainder when the order discount exceeds the post-line sum (clamped total)', () => {
       const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
       sale.addItem(line('plain', 1, 1000));

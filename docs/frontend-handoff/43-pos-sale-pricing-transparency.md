@@ -47,7 +47,7 @@ Per item (new):
 ```ts
 appliedPromotion: {
   promotionId: string | null;   // null = the seller's manual discount
-                                //        (or a promotion deleted after it applied)
+                                //        (or a per-unit promotion deleted after it applied)
   title: string | null;         // promotion title; cashier's label for a manual discount
   discountCents: number;        // WHOLE-LINE saving in cents, always > 0
 } | null;                       // null = the line has no discount
@@ -56,6 +56,7 @@ appliedPromotion: {
 - `discountCents` is already the whole line: `(prePriceCentsBeforeDiscount − unitPriceCents) × quantity` for a per-unit discount (PRODUCT_DISCOUNT or manual), or the reward amount for a «compra X lleva Y» line (BUY_X_GET_Y / ADVANCED — there `unitPriceCents` stays full and the reward rides `discountAmountCents`). Use it; do not derive the line saving from `discountAmountCents` yourself.
 - `title` comes from the promotion's title at the last recompute (every draft mutation recomputes), so a renamed promotion shows its new title on the next mutation. No extra request is needed.
 - The existing per-item fields (`promotionId`, `discountTitle`, `discountAmountCents`, `rewardKind`, …) are unchanged.
+- Deleted promotions: deleting a promotion nulls the line's `promotionId`. A **per-unit** line (PRODUCT_DISCOUNT) then reads like a manual discount: `appliedPromotion.promotionId: null` with the old title and amount. A **reward** line (BUY_X_GET_Y / ADVANCED) cannot be recognised as a reward without its promotion: `appliedPromotion` is `null` and its reward is no longer counted in `discountCents` / `totalCents` (the line shows at full price). `unattributedDiscountCents` stays 0 in both cases.
 
 ### How the numbers add up
 
@@ -141,7 +142,7 @@ A manual discount the cashier typed («Cortesía», $3.00 off one unit) looks li
 
 **Frontend:** re-read the draft (`GET /sales/drafts/:id`) after the `204`, as after any mutation. Totals, `appliedOrderPromotion` and the line prices may all change.
 
-Not changed: a draft whose customer was deleted (customer already `null`) only drops the leftover address/pet copies on `DELETE …/customer`; its prices are refreshed on the next mutation.
+A draft whose customer was deleted (customer already `null`): `DELETE …/customer` drops the leftover address/pet copies and, if the list had been seeded from that customer, resets it to PUBLICO and recomputes (prices + promotions) exactly as above. An explicit list is kept; with nothing to change the call writes nothing.
 
 ## 3. S3 — $0 list prices fall back to PUBLICO (behaviour change)
 
@@ -151,6 +152,8 @@ Now, when a line is priced from a non-PUBLICO list (sale list from `PUT …/pric
 
 - The line keeps `priceSource: "price_list"` (and its `appliedPriceListId` if it had a per-item override); only `unitPriceCents` shows the PUBLICO amount. There is no separate flag for «fell back to PUBLICO».
 - Charging validates against the same fallback price, so the draft charges normally. A line still stored at $0 from before this change answers `PRICE_OUT_OF_DATE` at charge; any mutation (or re-selecting the list) reprices it.
+- Charge validation also uses the PUBLICO **tier** price on drafts without a list (before it compared against the PUBLICO base price, so a line priced by a PUBLICO quantity tier answered `PRICE_OUT_OF_DATE`).
+- A product with **no PUBLICO price row** and no usable list price cannot be charged: the non-custom line answers `PRICE_OUT_OF_DATE` (set a custom price or give the product a price).
 - The chatbot price preview, bot checkout and the backorder reference list use the same rule (already documented as «falls back to PUBLICO» in `docs/chatbot-customer-pricing.md`).
 - PUBLICO itself is the fallback: a product whose PUBLICO price is 0 is still priced 0.
 - Quotations share the price resolver but not the POS fallback step: a quotation line whose list price is 0 is no longer repriced to $0 — it keeps the price it already had (the PUBLICO price it was added with, unless it was repriced from another list before).

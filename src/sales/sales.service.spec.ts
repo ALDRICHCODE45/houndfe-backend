@@ -1738,12 +1738,13 @@ describe('SalesService', () => {
       const CUSTOMER = 'f9d2f368-10be-4f4b-a3cc-0e67735f7f26';
       const customerDraft = (
         list: { id: string; explicit: boolean } | null = null,
+        customerId: string | null = CUSTOMER,
       ) =>
         Sale.fromPersistence({
           id: '68f2f172-bfe8-48de-8d58-5e564f94c574',
           userId: 'bf464f5b-267b-43c5-87c8-2b655bf7ffbc',
           status: 'DRAFT',
-          customerId: CUSTOMER,
+          customerId,
           shippingAddressId: null,
           globalPriceListId: list?.id ?? null,
           priceListExplicitlySet: list?.explicit ?? false,
@@ -1828,6 +1829,34 @@ describe('SalesService', () => {
         expect(sale.globalPriceListId).toBe('gpl-mayoreo');
         expect(sale.priceListExplicitlySet).toBe(true);
         expect(posEvaluateUseCase.evaluate).toHaveBeenCalledTimes(1);
+      });
+
+      it('a draft whose customer was deleted also drops the list seeded from it and recomputes', async () => {
+        // The customer row was deleted: customerId is already null (FK
+        // SetNull) but the seeded list and its promotions stayed.
+        const sale = customerDraft(
+          { id: 'gpl-mayoreo', explicit: false },
+          null,
+        );
+        saleRepo.findById.mockResolvedValue(sale);
+
+        await service.clearCustomer(sale.id, sale.userId);
+
+        expect(sale.globalPriceListId).toBeNull();
+        expect(posEvaluateUseCase.evaluate).toHaveBeenCalledTimes(1);
+        expect(sale.appliedOrderPromotion).toBeNull();
+        expect(saleRepo.save).toHaveBeenCalledWith(sale);
+      });
+
+      it('a draft whose customer was deleted keeps an explicit list and saves nothing when nothing else changed', async () => {
+        const sale = customerDraft({ id: 'gpl-mayoreo', explicit: true }, null);
+        saleRepo.findById.mockResolvedValue(sale);
+
+        await service.clearCustomer(sale.id, sale.userId);
+
+        expect(sale.globalPriceListId).toBe('gpl-mayoreo');
+        expect(posEvaluateUseCase.evaluate).not.toHaveBeenCalled();
+        expect(saleRepo.save).not.toHaveBeenCalled();
       });
     });
 
@@ -13377,6 +13406,74 @@ describe('SalesService', () => {
           'idem-s3-zero',
         ),
       ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+    });
+
+    // Verifier follow-up — charge validation must use the same PUBLICO price
+    // repricing uses (tier-aware) and never accept a 0 line nothing prices.
+    describe('charge validation agrees with repricing (verifier follow-up)', () => {
+      const validateWith = (s: SalesService) => {
+        const internals = s as unknown as {
+          resolveChargeValidationPrice(
+            item: unknown,
+            sale: unknown,
+          ): Promise<number>;
+        };
+        return (item: unknown, sale: unknown): Promise<number> =>
+          internals.resolveChargeValidationPrice(item, sale);
+      };
+
+      it('without a sale list, expects the tier-aware PUBLICO price (not the PUBLICO base)', async () => {
+        // PUBLICO base 1000, tier from 5 units 800; repricing put 800.
+        (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
+          new Map([['prod-tier::::gpl-publico', new Map([[5, 800]])]]),
+        );
+        productsService.getProductInfoForSale.mockResolvedValue({
+          unitPriceCents: 1000,
+        });
+        const sale = draft([line('tier', 800, { quantity: 5 })], null as never);
+
+        await expect(validateWith(service)(sale.items[0], sale)).resolves.toBe(
+          800,
+        );
+      });
+
+      it.each([
+        ['without a sale list', null],
+        ['under a sale list without a price', 'gpl-mayoreo'],
+      ])(
+        'a product with no PUBLICO row answers PRICE_OUT_OF_DATE (%s)',
+        async (_label, list) => {
+          (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
+            new Map(),
+          );
+          // getProductInfoForSale reports 0 when the PUBLICO row is missing.
+          productsService.getProductInfoForSale.mockResolvedValue({
+            unitPriceCents: 0,
+          });
+          const sale = draft([line('nopublic', 0)], list as never);
+
+          await expect(
+            validateWith(service)(sale.items[0], sale),
+          ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+        },
+      );
+
+      it('a per-item override list at 0 with no PUBLICO row answers PRICE_OUT_OF_DATE', async () => {
+        productsService.resolveListPrice.mockResolvedValue(0);
+        (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
+          new Map(),
+        );
+        productsService.getProductInfoForSale.mockResolvedValue({
+          unitPriceCents: 0,
+        });
+        const sale = draft([
+          line('nopublic', 0, { appliedPriceListId: 'pl-row-especial' }),
+        ]);
+
+        await expect(
+          validateWith(service)(sale.items[0], sale),
+        ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+      });
     });
   });
 

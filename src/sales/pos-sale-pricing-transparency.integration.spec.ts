@@ -455,5 +455,74 @@ describeDb(
 
       expect(preview.items.map((i) => i.unitPriceCents)).toEqual([800, 1_000]);
     });
+
+    // Verifier follow-up — charge validation vs. repricing.
+    const chargeValidation = () => {
+      const internals = sales as unknown as {
+        resolveChargeValidationPrice(
+          item: unknown,
+          sale: unknown,
+        ): Promise<number>;
+      };
+      return (item: unknown, sale: unknown): Promise<number> =>
+        internals.resolveChargeValidationPrice(item, sale);
+    };
+
+    it('S3 follow-up — without a sale list, a PUBLICO quantity tier priced by repricing is what charge validation expects', async () => {
+      const f = await fixture();
+      const croqueta = await f.product('Croqueta', 1_000);
+      const publicRow = await db.priceList.findFirstOrThrow({
+        where: { productId: croqueta, globalPriceListId: publicListId },
+      });
+      await db.tierPrice.create({
+        data: {
+          tenantId: f.tenantId,
+          priceListId: publicRow.id,
+          minQuantity: 5,
+          priceCents: 800,
+        },
+      });
+      const saleId = await f.draft();
+      const added = await f.addItem(saleId, croqueta, 5);
+      expect(added.items[0].unitPriceCents).toBe(800);
+
+      const reloaded = await f.run(() => saleRepo.findById(saleId));
+      await expect(
+        f.run(() => chargeValidation()(reloaded!.items[0], reloaded)),
+      ).resolves.toBe(800);
+    });
+
+    it('S3 follow-up — a product with no PUBLICO row (only a 0 Mayoreo row) is not chargeable at $0', async () => {
+      const f = await fixture();
+      const product = await db.product.create({
+        data: {
+          tenantId: f.tenantId,
+          name: 'Sin PUBLICO',
+          sellInPos: true,
+          useStock: false,
+        },
+      });
+      await db.priceList.create({
+        data: {
+          tenantId: f.tenantId,
+          productId: product.id,
+          globalPriceListId: f.mayoreoId,
+          priceCents: 0,
+        },
+      });
+      const saleId = await f.draft();
+      await f.addItem(saleId, product.id);
+      await f.run(() =>
+        sales.setSalePriceList(saleId, f.cashierId, {
+          globalPriceListId: f.mayoreoId,
+        }),
+      );
+
+      const reloaded = await f.run(() => saleRepo.findById(saleId));
+      expect(reloaded!.items[0].unitPriceCents).toBe(0);
+      await expect(
+        f.run(() => chargeValidation()(reloaded!.items[0], reloaded)),
+      ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+    });
   },
 );

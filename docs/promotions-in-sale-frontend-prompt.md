@@ -165,8 +165,8 @@ discount that affected the line, already resolved to a **whole-line** amount:
 
 ```ts
 appliedPromotion: {
-  promotionId: string | null;   // null = seller's manual discount (or a promotion
-                                // deleted after it applied)
+  promotionId: string | null;   // null = seller's manual discount (or a per-unit
+                                // promotion deleted after it applied)
   title: string | null;         // the promotion title (snapshot refreshed on every
                                 // recompute); the cashier's label for a manual one
   discountCents: number;        // whole-line saving, always > 0
@@ -178,6 +178,8 @@ per-unit discount, or the whole-line reward (`discountAmountCents`) for a
 BUY_X_GET_Y / ADVANCED line. Render this amount for the line's saving instead of
 deriving it from `discountAmountCents` (which is per-unit on percentage/amount lines
 and whole-line on reward lines). Confirmed-sale responses do not carry this key.
+A BUY_X_GET_Y / ADVANCED line whose promotion was deleted is no longer recognised as
+a reward: `appliedPromotion` is `null` and its reward is not counted in the totals.
 
 ### 4.2 Sale-level fields — for `ORDER_DISCOUNT` and the totals
 
