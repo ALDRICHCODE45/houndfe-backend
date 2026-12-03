@@ -394,3 +394,24 @@ describe('seedPolicyFromCreditRule (contract §8.2, owner Q2/Q3/Q4)', () => {
     ).toEqual({ carrier: true, ownRouteSurcharge: false });
   });
 });
+
+describe('computeShippingSupport — winningRule with zero support (verify D1)', () => {
+  it('FREE zone: support 0 → winningRule null even though a rule was evaluated', () => {
+    const result = computeShippingSupport(
+      policy([{ type: 'FIXED_PER_ORDER', amountCents: 5000 }]),
+      input({ zoneType: 'FREE', costCents: 0 }),
+    );
+    expect(result.supportCents).toBe(0);
+    expect(result.winningRule).toBeNull();
+  });
+
+  it('maxPerOrderCents 0 caps support to 0 → winningRule null', () => {
+    const result = computeShippingSupport(
+      policy([PER_PIECE], { maxPerOrderCents: 0 }),
+      input(),
+    );
+    expect(result.supportCents).toBe(0);
+    expect(result.cappedBy).toBe('MAX_PER_ORDER');
+    expect(result.winningRule).toBeNull();
+  });
+});

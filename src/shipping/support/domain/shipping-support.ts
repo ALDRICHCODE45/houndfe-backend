@@ -244,7 +244,9 @@ export function computeShippingSupport(
   return {
     supportCents,
     breakdown,
-    winningRule: winner?.type ?? null,
+    // A cap can bring the support to 0 after a winner was picked; no support
+    // means no winning rule (the report groups those orders as NO_SUPPORT).
+    winningRule: supportCents > 0 ? (winner?.type ?? null) : null,
     cappedBy,
     freeShippingRemainingCents,
   };

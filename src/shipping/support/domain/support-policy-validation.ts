@@ -141,6 +141,7 @@ function parseRule(value: unknown, field: string): SupportRule {
 export function parseSupportPolicyDraft(
   body: unknown,
   prefix = '',
+  options: { ignoreNote?: boolean } = {},
 ): SupportPolicyDraft {
   const raw = object(body, prefix ? prefix.slice(0, -1) : 'body');
 
@@ -189,7 +190,7 @@ export function parseSupportPolicyDraft(
   }
 
   let note: string | null = null;
-  if (raw.note !== undefined && raw.note !== null) {
+  if (!options.ignoreNote && raw.note !== undefined && raw.note !== null) {
     if (typeof raw.note !== 'string') fail(`${prefix}note`, 'REQUIRED');
     const trimmed = (raw.note as string).trim();
     if (trimmed.length > MAX_SUPPORT_NOTE_LENGTH) {
@@ -274,12 +275,15 @@ export function parsePreviewInput(body: unknown): PreviewRequest {
     fail('zoneType', 'REQUIRED');
   }
   const zoneType =
-    typeof raw.zoneType === 'string' ? PREVIEW_ZONES[raw.zoneType] : undefined;
+    typeof raw.zoneType === 'string' &&
+    Object.prototype.hasOwnProperty.call(PREVIEW_ZONES, raw.zoneType)
+      ? PREVIEW_ZONES[raw.zoneType]
+      : undefined;
   if (!zoneType) fail('zoneType', 'OUT_OF_RANGE');
   const policy =
     raw.policy === undefined || raw.policy === null
       ? null
-      : parseSupportPolicyDraft(raw.policy, 'policy.');
+      : parseSupportPolicyDraft(raw.policy, 'policy.', { ignoreNote: true });
   return {
     input: {
       lines,

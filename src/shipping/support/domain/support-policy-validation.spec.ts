@@ -387,3 +387,31 @@ describe('parsePreviewInput', () => {
     expect(failure(() => parsePreviewInput(input))).toEqual({ field, rule });
   });
 });
+
+describe('parsePreviewInput — hardening (verify D2, D3)', () => {
+  const body = () => ({
+    lines: [{ netUnitPriceCents: 60000, quantity: 2 }],
+    shippingCostCents: 30000,
+    zoneType: 'CARRIER_ONLY',
+  });
+
+  it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+    'rejects the built-in key %s as zoneType',
+    (zoneType) => {
+      expect(() => parsePreviewInput({ ...body(), zoneType })).toThrow();
+    },
+  );
+
+  it('ignores policy.note in a preview draft (even invalid)', () => {
+    expect(() =>
+      parsePreviewInput({
+        ...body(),
+        policy: {
+          rules: [{ type: 'NONE' }],
+          appliesTo: { carrier: true, ownRouteSurcharge: true },
+          note: 123,
+        },
+      }),
+    ).not.toThrow();
+  });
+});
