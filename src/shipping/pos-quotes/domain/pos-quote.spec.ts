@@ -8,6 +8,11 @@ import {
   DEFAULT_SHIPPING_CREDIT_RULE,
 } from '../../quotes/domain/shipping-credit';
 import {
+  seedPolicyFromCreditRule,
+  type ShippingSupportPolicy,
+  type SupportRule,
+} from '../../support/domain/shipping-support';
+import {
   buildPosOptions,
   computeSelectionCharge,
   enviosPerrosPickupRules,
@@ -16,10 +21,42 @@ import {
   posCreditLines,
   resolveZoneMethods,
   type PosQuoteBinding,
+  type PosSupport,
 } from './pos-quote';
 import type { ProviderRate } from './shipping-label-provider.port';
 
 const NOW = new Date('2026-12-01T18:00:00.000Z'); // Tuesday, 12:00 in CDMX
+
+/** shipping-support-policy / T1 — the seeded v1 (former env rule). */
+const SEEDED_V1: ShippingSupportPolicy = {
+  ...seedPolicyFromCreditRule(DEFAULT_SHIPPING_CREDIT_RULE),
+  id: 'policy-1',
+  version: 1,
+  active: true,
+  createdByUserId: null,
+  createdAt: NOW,
+};
+
+/** A policy whose only rule gives `amountCents` on any order. */
+function support(
+  amountCents: number,
+  overrides: Partial<ShippingSupportPolicy> = {},
+): PosSupport {
+  const rules: SupportRule[] =
+    amountCents > 0
+      ? [{ type: 'FIXED_PER_ORDER', amountCents }]
+      : [{ type: 'NONE' }];
+  return {
+    policy: { ...SEEDED_V1, id: 'policy-x', version: 4, rules, ...overrides },
+    lines: [],
+  };
+}
+
+/** Seeded v1 with one unit at $600 (earns 12000). */
+const seededOneUnit = (overrides: Partial<ShippingSupportPolicy> = {}) => ({
+  policy: { ...SEEDED_V1, ...overrides },
+  lines: [{ quantity: 1, finalPriceCents: 60000 }],
+});
 const EP_WINDOWS = [
   { from: '11:00', to: '16:00' },
   { from: '12:00', to: '17:00' },
@@ -72,42 +109,68 @@ describe('resolveZoneMethods (owner Q1, contract §11.1)', () => {
   });
 });
 
-describe('ownRouteCharge (same credit engine as the bot, Q6)', () => {
-  const rule = DEFAULT_SHIPPING_CREDIT_RULE;
-
+describe('ownRouteCharge (same support engine as the bot, Q6)', () => {
   it('FREE costs 0', () => {
     expect(
       ownRouteCharge(
         { type: 'FREE', isActive: true, surchargeCents: null },
-        12000,
-        rule,
+        seededOneUnit(),
       ),
-    ).toEqual({ costCents: 0, creditCents: 0, customerChargeCents: 0 });
+    ).toMatchObject({ costCents: 0, creditCents: 0, customerChargeCents: 0 });
   });
 
-  it('SURCHARGE equals the bot formula (credit when appliesToSurcharge)', () => {
+  it('SURCHARGE equals the former bot formula with the seeded v1 (credit when it covers surcharges)', () => {
     const zone = {
       type: 'SURCHARGE' as const,
       isActive: true,
       surchargeCents: 9000,
     };
-    expect(ownRouteCharge(zone, 12000, rule)).toEqual(
+    expect(ownRouteCharge(zone, seededOneUnit())).toMatchObject(
       applyShippingCredit({ costCents: 9000, creditCents: 12000 }, true),
     );
     expect(
-      ownRouteCharge(zone, 12000, { ...rule, appliesToSurcharge: false }),
-    ).toEqual({ costCents: 9000, creditCents: 0, customerChargeCents: 9000 });
+      ownRouteCharge(
+        zone,
+        seededOneUnit({
+          appliesTo: { carrier: true, ownRouteSurcharge: false },
+        }),
+      ),
+    ).toMatchObject({
+      costCents: 9000,
+      creditCents: 0,
+      customerChargeCents: 9000,
+    });
+  });
+
+  it('snapshots the policy that priced it (contract §4.1)', () => {
+    expect(
+      ownRouteCharge(
+        { type: 'SURCHARGE', isActive: true, surchargeCents: 9000 },
+        seededOneUnit(),
+      ),
+    ).toEqual({
+      costCents: 9000,
+      creditCents: 9000,
+      customerChargeCents: 0,
+      supportPolicyId: 'policy-1',
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        breakdown: [{ type: 'PER_PIECE', amountCents: 12000, applies: true }],
+        winningRule: 'PER_PIECE',
+        cappedBy: 'COST',
+        freeShippingRemainingCents: null,
+      },
+    });
   });
 
   it('is null where own route is not allowed', () => {
     expect(
       ownRouteCharge(
         { type: 'CARRIER_ONLY', isActive: true, surchargeCents: null },
-        0,
-        rule,
+        support(0),
       ),
     ).toBeNull();
-    expect(ownRouteCharge(null, 0, rule)).toBeNull();
+    expect(ownRouteCharge(null, support(0))).toBeNull();
   });
 });
 
@@ -173,7 +236,7 @@ describe('buildPosOptions (D1: all rates, cheapest recommended)', () => {
           rate: rate({ carrier: 'UPS', costCents: 15000, etaDays: null }),
         },
       ],
-      12000,
+      support(12000),
       NOW,
     );
     expect(
@@ -189,13 +252,39 @@ describe('buildPosOptions (D1: all rates, cheapest recommended)', () => {
       ['opt_3', 'UPS', 3000, false],
       ['opt_4', 'FedEx', 8000, false],
     ]);
-    expect(options[0]).toMatchObject({ costCents: 15000, creditCents: 12000 });
+    expect(options[0]).toMatchObject({
+      costCents: 15000,
+      creditCents: 12000,
+      supportPolicyId: 'policy-x',
+      supportPolicyVersion: 4,
+      supportBreakdown: {
+        breakdown: [
+          { type: 'FIXED_PER_ORDER', amountCents: 12000, applies: true },
+        ],
+        winningRule: 'FIXED_PER_ORDER',
+        cappedBy: null,
+      },
+    });
+  });
+
+  it('carrier options follow appliesTo.carrier', () => {
+    const [option] = buildPosOptions(
+      [{ provider: 'SKYDROPX', rate: rate({ costCents: 15000 }) }],
+      support(12000, {
+        appliesTo: { carrier: false, ownRouteSurcharge: true },
+      }),
+      NOW,
+    );
+    expect(option).toMatchObject({
+      creditCents: 0,
+      customerChargeCents: 15000,
+    });
   });
 
   it('credit never exceeds the cost', () => {
     const [option] = buildPosOptions(
       [{ provider: 'SKYDROPX', rate: rate({ costCents: 5000 }) }],
-      12000,
+      support(12000),
       NOW,
     );
     expect(option).toMatchObject({ creditCents: 5000, customerChargeCents: 0 });
@@ -211,7 +300,7 @@ describe('buildPosOptions (D1: all rates, cheapest recommended)', () => {
         { provider: 'SKYDROPX', rate: rate({ costCents: -1 }) },
         { provider: 'SKYDROPX', rate: rate({ costCents: 10.5 }) },
       ],
-      0,
+      support(0),
       NOW,
     );
     expect(options).toEqual([]);
@@ -229,7 +318,7 @@ describe('buildPosOptions (D1: all rates, cheapest recommended)', () => {
           rate: rate({ carrier: 'FedEx', costCents: 200 }),
         },
       ],
-      0,
+      support(0),
       NOW,
     );
     expect(ep.pickup).toEqual({

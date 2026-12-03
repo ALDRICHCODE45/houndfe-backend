@@ -138,6 +138,10 @@ export const TENANT_SCOPED_MODELS = new Set([
   // semantics; the repository also filters by `tenantId` explicitly, so a
   // quote id from another sucursal resolves to NOT_FOUND.
   'ShippingQuote',
+  // shipping-support-policy / T1 — versioned shipping support policies. Same
+  // fail-open allowlist semantics; the policy service also filters by
+  // `tenantId` explicitly (it uses the base client, also outside a CLS scope).
+  'ShippingSupportPolicy',
   // pos-orders-shipping / T2 — audited shipping charge and package override
   // adjustments of a POS order. Same fail-open allowlist semantics; the
   // service also filters by `tenantId`.

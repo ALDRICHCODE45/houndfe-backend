@@ -18,6 +18,11 @@ import type {
   IShippingQuoteRepository,
 } from '../../shipping/quotes/domain/shipping-quote.repository';
 import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import type { ShippingSupportPolicyService } from '../../shipping/support/application/shipping-support-policy.service';
+import {
+  seedPolicyFromCreditRule,
+  type ShippingSupportPolicy,
+} from '../../shipping/support/domain/shipping-support';
 import type { ChatbotApiService } from './chatbot-api.service';
 import { ShippingQuoteService } from './shipping-quote.service';
 
@@ -52,7 +57,27 @@ const rate = (
   validUntil,
 });
 
-function setup(options: CarrierRateOption[]) {
+const seededV1: ShippingSupportPolicy = {
+  ...seedPolicyFromCreditRule(DEFAULT_SHIPPING_CREDIT_RULE),
+  id: 'policy-1',
+  version: 1,
+  active: true,
+  createdByUserId: null,
+  createdAt: new Date(T0),
+};
+
+function setup(
+  options: CarrierRateOption[],
+  extra: {
+    policy?: ShippingSupportPolicy;
+    zone?: {
+      type: 'CARRIER_ONLY' | 'SURCHARGE' | 'FREE';
+      surchargeCents: number | null;
+    };
+    finalPriceCents?: number;
+    quantity?: number;
+  } = {},
+) {
   const client = {
     product: {
       findMany: jest
@@ -83,7 +108,12 @@ function setup(options: CarrierRateOption[]) {
   const chatbotApi = {
     evaluateCart: jest.fn().mockResolvedValue({
       items: [
-        { productId: 'p1', variantId: null, quantity: 1, finalPriceCents: 1 },
+        {
+          productId: 'p1',
+          variantId: null,
+          quantity: extra.quantity ?? 1,
+          finalPriceCents: extra.finalPriceCents ?? 1,
+        },
       ],
     }),
   } as unknown as ChatbotApiService;
@@ -91,8 +121,8 @@ function setup(options: CarrierRateOption[]) {
     findByZipCode: jest.fn().mockResolvedValue({
       id: 'zone-1',
       zipCode: '64000',
-      type: 'CARRIER_ONLY',
-      surchargeCents: null,
+      type: extra.zone?.type ?? 'CARRIER_ONLY',
+      surchargeCents: extra.zone?.surchargeCents ?? null,
       etaDays: null,
       isActive: true,
     }),
@@ -129,6 +159,13 @@ function setup(options: CarrierRateOption[]) {
     Promise.resolve('quote-row-1'),
   );
   const quotes = { create } as unknown as IShippingQuoteRepository;
+  const getActive = jest.fn((tenantId: string) => {
+    void tenantId;
+    return Promise.resolve(extra.policy ?? seededV1);
+  });
+  const supportPolicies = {
+    getActive,
+  } as unknown as ShippingSupportPolicyService;
   const service = new ShippingQuoteService(
     chatbotApi,
     tenantPrisma,
@@ -145,12 +182,13 @@ function setup(options: CarrierRateOption[]) {
       fakeCarrierEnabled: false,
       isProduction: false,
     },
+    supportPolicies,
   );
   const quote = () =>
     service.quote({
       phoneCountryCode: '52',
       phone: '5512345678',
-      items: [{ productId: 'p1', quantity: 1 }],
+      items: [{ productId: 'p1', quantity: extra.quantity ?? 1 }],
       destination: {
         zipCode: '64000',
         state: 'Nuevo León',
@@ -158,7 +196,7 @@ function setup(options: CarrierRateOption[]) {
         neighborhood: 'Centro',
       },
     });
-  return { quote, create };
+  return { quote, create, getActive };
 }
 
 describe('ShippingQuoteService — expiry never at or before creation', () => {
@@ -223,5 +261,127 @@ describe('ShippingQuoteService — expiry never at or before creation', () => {
       code: 'SHIPPING_QUOTE_UNAVAILABLE',
     });
     expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe('ShippingQuoteService — support policy (shipping-support-policy T1)', () => {
+  const RESPONSE_KEYS = [
+    'costCents',
+    'creditCents',
+    'currency',
+    'customerChargeCents',
+    'eta',
+    'expiresAt',
+    'option',
+    'quoteId',
+    'zoneStatus',
+  ];
+  const valid = () => rate('std', 30000, new Date(Date.now() + 86_400_000));
+
+  it('prices the credit with the active policy of the tenant and snapshots it', async () => {
+    const policy: ShippingSupportPolicy = {
+      ...seededV1,
+      id: 'policy-7',
+      version: 7,
+      rules: [{ type: 'FIXED_PER_ORDER', amountCents: 5000 }],
+    };
+    const { quote, create, getActive } = setup([valid()], { policy });
+
+    const response = await quote();
+
+    expect(getActive).toHaveBeenCalledWith('tenant-1');
+    expect(response).toMatchObject({
+      costCents: 30000,
+      creditCents: 5000,
+      customerChargeCents: 25000,
+    });
+    expect(create.mock.calls[0][0]).toMatchObject({
+      costCents: 30000,
+      creditCents: 5000,
+      customerChargeCents: 25000,
+      supportPolicyId: 'policy-7',
+      supportPolicyVersion: 7,
+      supportBreakdown: {
+        breakdown: [
+          { type: 'FIXED_PER_ORDER', amountCents: 5000, applies: true },
+        ],
+        winningRule: 'FIXED_PER_ORDER',
+        cappedBy: null,
+        freeShippingRemainingCents: null,
+      },
+    });
+  });
+
+  it('keeps the bot response shape EXACTLY (no review / support / new keys, L3)', async () => {
+    const { quote } = setup([valid()], {
+      policy: {
+        ...seededV1,
+        rules: [{ type: 'FREE_FROM_TOTAL', minOrderTotalCents: 999999 }],
+      },
+    });
+    expect(Object.keys(await quote()).sort()).toEqual(RESPONSE_KEYS);
+  });
+
+  it('seeded v1 on a carrier quote: 2 units above $500 → 24000 credit, capped by cost', async () => {
+    const { quote } = setup(
+      [rate('std', 9000, new Date(Date.now() + 86_400_000))],
+      {
+        quantity: 2,
+        finalPriceCents: 120000,
+      },
+    );
+    expect(await quote()).toMatchObject({
+      costCents: 9000,
+      creditCents: 9000,
+      customerChargeCents: 0,
+    });
+  });
+
+  it('own-route SURCHARGE follows appliesTo.ownRouteSurcharge', async () => {
+    const on = setup([], {
+      zone: { type: 'SURCHARGE', surchargeCents: 9000 },
+      quantity: 1,
+      finalPriceCents: 60000,
+    });
+    expect(await on.quote()).toMatchObject({
+      costCents: 9000,
+      creditCents: 9000,
+      customerChargeCents: 0,
+    });
+    const off = setup([], {
+      zone: { type: 'SURCHARGE', surchargeCents: 9000 },
+      quantity: 1,
+      finalPriceCents: 60000,
+      policy: {
+        ...seededV1,
+        appliesTo: { carrier: true, ownRouteSurcharge: false },
+      },
+    });
+    expect(await off.quote()).toMatchObject({
+      costCents: 9000,
+      creditCents: 0,
+      customerChargeCents: 9000,
+    });
+    expect(off.create.mock.calls[0][0]).toMatchObject({
+      supportPolicyId: 'policy-1',
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        breakdown: [{ type: 'PER_PIECE', amountCents: 12000, applies: false }],
+        winningRule: null,
+      },
+    });
+  });
+
+  it('a FREE zone stays free', async () => {
+    const { quote } = setup([], {
+      zone: { type: 'FREE', surchargeCents: null },
+      quantity: 3,
+      finalPriceCents: 300000,
+    });
+    expect(await quote()).toMatchObject({
+      costCents: 0,
+      creditCents: 0,
+      customerChargeCents: 0,
+    });
   });
 });

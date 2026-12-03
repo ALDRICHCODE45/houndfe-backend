@@ -114,6 +114,10 @@ export interface NewPosQuote {
   costCents: number;
   creditCents: number;
   customerChargeCents: number;
+  /** shipping-support-policy / T1 (§4.1) — the headline's policy snapshot. */
+  supportPolicyId: string;
+  supportPolicyVersion: number;
+  supportBreakdown: unknown;
   expiresAt: Date;
   createdAt: Date;
 }
@@ -378,6 +382,9 @@ export class PrismaPosOrderStore implements PosOrderStore {
             costCents: quote.costCents,
             creditCents: quote.creditCents,
             customerChargeCents: quote.customerChargeCents,
+            supportPolicyId: quote.supportPolicyId,
+            supportPolicyVersion: quote.supportPolicyVersion,
+            supportBreakdown: json(quote.supportBreakdown),
             currency: 'MXN',
             expiresAt: quote.expiresAt,
             createdAt: quote.createdAt,

@@ -39,6 +39,7 @@ import {
 import { POS_QUOTE_OPTIONS } from '../../shipping/pos-quotes/shipping-pos-quotes.module';
 import { DEFAULT_SHIPPING_CREDIT_RULE } from '../../shipping/quotes/domain/shipping-credit';
 import { SHIPPING_QUOTES_CONFIG } from '../../shipping/quotes/shipping-quotes.config';
+import { ShippingSupportPolicyService } from '../../shipping/support/application/shipping-support-policy.service';
 import { SALE_REPOSITORY } from '../domain/sale.repository';
 import { PrismaSaleRepository } from '../infrastructure/prisma-sale.repository';
 import { PosOrderShippingController } from './pos-order-shipping.controller';
@@ -125,6 +126,8 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
       controllers: [PosOrderShippingController],
       providers: [
         PosOrderShippingService,
+        // shipping-support-policy / T1 — the support policy of the quotes.
+        ShippingSupportPolicyService,
         { provide: POS_ORDER_STORE, useClass: PrismaPosOrderStore },
         { provide: POS_ORDER_CLOCK, useValue: () => new Date() },
         { provide: SALE_REPOSITORY, useClass: PrismaSaleRepository },
@@ -439,6 +442,42 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
       phone: null,
       declaredValueCents: 120000,
     });
+    // shipping-support-policy / T1 (§4.1) — the seeded v1 priced the quote
+    // (identical credits to the former env rule) and is snapshotted on the
+    // row (headline = recommended option) and inside every stored option.
+    const policy = await db.shippingSupportPolicy.findFirstOrThrow({
+      where: { tenantId: s.tenantId, active: true },
+    });
+    expect(policy).toMatchObject({
+      version: 1,
+      note: 'Migrado de la regla fija',
+    });
+    expect(stored).toMatchObject({
+      supportPolicyId: policy.id,
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+        winningRule: 'PER_PIECE',
+        cappedBy: 'COST',
+        freeShippingRemainingCents: null,
+      },
+    });
+    expect(stored.options).toEqual([
+      expect.objectContaining({
+        optionId: 'opt_1',
+        supportPolicyId: policy.id,
+        supportPolicyVersion: 1,
+      }),
+      expect.objectContaining({
+        optionId: 'opt_2',
+        supportPolicyId: policy.id,
+        supportPolicyVersion: 1,
+        supportBreakdown: expect.objectContaining({ cappedBy: null }),
+      }),
+    ]);
+    for (const option of q.body.options as object[]) {
+      expect(option).not.toHaveProperty('supportPolicyId');
+    }
 
     const sel = await select(s, s.cashier.auth, {
       quoteId: q.body.quoteId,

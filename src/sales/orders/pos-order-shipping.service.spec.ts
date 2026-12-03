@@ -18,6 +18,10 @@ import {
   DEFAULT_SHIPPING_CREDIT_RULE,
 } from '../../shipping/quotes/domain/shipping-credit';
 import type { ShippingQuotesConfig } from '../../shipping/quotes/shipping-quotes.config';
+import {
+  seedPolicyFromCreditRule,
+  type ShippingSupportPolicy,
+} from '../../shipping/support/domain/shipping-support';
 import type { Sale } from '../domain/sale.entity';
 import {
   copyShippingAddress,
@@ -250,8 +254,19 @@ const CONFIG: ShippingQuotesConfig = {
   isProduction: false,
 };
 
+/** shipping-support-policy / T1 — the seeded v1 (former env rule). */
+const SEEDED_V1: ShippingSupportPolicy = {
+  ...seedPolicyFromCreditRule(DEFAULT_SHIPPING_CREDIT_RULE),
+  id: 'policy-1',
+  version: 1,
+  active: true,
+  createdByUserId: null,
+  createdAt: new Date('2026-12-01T00:00:00.000Z'),
+};
+
 function setup(
   opts: {
+    policy?: ShippingSupportPolicy;
     providers?: ShippingLabelProvider[];
     zone?: DeliveryZoneRecord | null;
     lines?: FakeLine[];
@@ -323,6 +338,12 @@ function setup(
     },
   ];
   const events = { emit: jest.fn() };
+  const supportPolicies = {
+    getActive: jest.fn((tenantId: string) => {
+      void tenantId;
+      return Promise.resolve(opts.policy ?? SEEDED_V1);
+    }),
+  };
   const service = new PosOrderShippingService(
     store,
     sales as never,
@@ -338,9 +359,11 @@ function setup(
     },
     () => NOW,
     events as never,
+    supportPolicies as never,
   );
   return {
     service,
+    supportPolicies,
     events,
     store,
     zones,
@@ -948,6 +971,72 @@ describe('PosOrderShippingService', () => {
         creditCents: 0,
         customerChargeCents: 0,
       });
+    });
+
+    it('shipping-support-policy T1: prices with the active policy and snapshots it on the row and every stored option', async () => {
+      const policy: ShippingSupportPolicy = {
+        ...SEEDED_V1,
+        id: 'policy-9',
+        version: 9,
+        rules: [{ type: 'FIXED_PER_ORDER', amountCents: 5000 }],
+      };
+      const { service, store, supportPolicies } = setup({
+        policy,
+        zone: zone('SURCHARGE', 9000),
+      });
+      const result = await service.quote(SALE_ID, {}, ctx);
+      expect(supportPolicies.getActive).toHaveBeenCalledWith(store.tenantId());
+      expect(result.options.map((o) => o.creditCents)).toEqual([5000, 5000]);
+      // The public shapes are unchanged in this slice (support block: T2).
+      expect(result.ownRoute).toEqual({
+        costCents: 9000,
+        creditCents: 5000,
+        customerChargeCents: 4000,
+      });
+      for (const option of result.options) {
+        expect(option).not.toHaveProperty('supportPolicyId');
+        expect(option).not.toHaveProperty('supportBreakdown');
+      }
+      const breakdown = {
+        breakdown: [
+          { type: 'FIXED_PER_ORDER', amountCents: 5000, applies: true },
+        ],
+        winningRule: 'FIXED_PER_ORDER',
+        cappedBy: null,
+        freeShippingRemainingCents: null,
+      };
+      expect(store.quotes[0]).toMatchObject({
+        creditCents: 5000,
+        supportPolicyId: 'policy-9',
+        supportPolicyVersion: 9,
+        supportBreakdown: breakdown,
+      });
+      for (const option of store.quotes[0].options as unknown[]) {
+        expect(option).toMatchObject({
+          supportPolicyId: 'policy-9',
+          supportPolicyVersion: 9,
+          supportBreakdown: breakdown,
+        });
+      }
+      expect(store.quotes[0].ownRoute).toMatchObject({
+        creditCents: 5000,
+        supportPolicyId: 'policy-9',
+        supportPolicyVersion: 9,
+      });
+    });
+
+    it('shipping-support-policy T1: carrier options follow appliesTo.carrier', async () => {
+      const { service } = setup({
+        policy: {
+          ...SEEDED_V1,
+          appliesTo: { carrier: false, ownRouteSurcharge: true },
+        },
+      });
+      const result = await service.quote(SALE_ID, {}, ctx);
+      for (const option of result.options) {
+        expect(option.creditCents).toBe(0);
+        expect(option.customerChargeCents).toBe(option.costCents);
+      }
     });
 
     it('production guard: a production provider is skipped in non-production (S10)', async () => {

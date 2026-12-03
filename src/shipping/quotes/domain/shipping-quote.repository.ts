@@ -6,6 +6,7 @@
  * missing one. Quotes are written once and never updated.
  */
 import type { StandardBox } from '../../packaging/domain/order-package';
+import type { SupportBreakdownSnapshot } from '../../support/domain/shipping-support';
 import type {
   QuoteDestination,
   QuoteLine,
@@ -62,6 +63,10 @@ export interface NewShippingQuote {
   costCents: number;
   creditCents: number;
   customerChargeCents: number;
+  /** shipping-support-policy / T1 (§4.1) — the policy that priced the credit. */
+  supportPolicyId: string;
+  supportPolicyVersion: number;
+  supportBreakdown: SupportBreakdownSnapshot;
   expiresAt: Date;
   createdAt: Date;
 }

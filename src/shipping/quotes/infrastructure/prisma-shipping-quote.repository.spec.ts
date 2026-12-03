@@ -59,6 +59,14 @@ describe('PrismaShippingQuoteRepository (bot quotes)', () => {
       costCents: 0,
       creditCents: 0,
       customerChargeCents: 0,
+      supportPolicyId: 'policy-1',
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        breakdown: [{ type: 'PER_PIECE', amountCents: 0, applies: true }],
+        winningRule: null,
+        cappedBy: null,
+        freeShippingRemainingCents: null,
+      },
       expiresAt: new Date('2026-12-01T10:30:00Z'),
       createdAt: new Date('2026-12-01T10:00:00Z'),
     });
@@ -69,6 +77,15 @@ describe('PrismaShippingQuoteRepository (bot quotes)', () => {
       source: 'BOT',
       phoneCountryCode: '52',
       phone: '5512345678',
+      // shipping-support-policy / T1 (§4.1) — the policy snapshot.
+      supportPolicyId: 'policy-1',
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        breakdown: [{ type: 'PER_PIECE', amountCents: 0, applies: true }],
+        winningRule: null,
+        cappedBy: null,
+        freeShippingRemainingCents: null,
+      },
     });
     expect(data.saleId).toBeUndefined();
   });

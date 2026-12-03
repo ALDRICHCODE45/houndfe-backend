@@ -73,6 +73,7 @@ import {
   type PosDeliveryMethod,
   type PosQuoteOption,
   type PosQuotePackage,
+  type PosSupportedCharge,
   type PosZone,
   type PosZoneStatus,
 } from '../../shipping/pos-quotes/domain/pos-quote';
@@ -91,10 +92,8 @@ import {
   hashQuoteToken,
   type QuoteDestination,
 } from '../../shipping/quotes/domain/shipping-quote-binding';
-import {
-  computeShippingCredit,
-  type ShippingCharge,
-} from '../../shipping/quotes/domain/shipping-credit';
+import type { ShippingCharge } from '../../shipping/quotes/domain/shipping-credit';
+import { ShippingSupportPolicyService } from '../../shipping/support/application/shipping-support-policy.service';
 import {
   SHIPPING_QUOTES_CONFIG,
   type ShippingQuotesConfig,
@@ -351,6 +350,7 @@ export class PosOrderShippingService {
     @Inject(POS_QUOTE_OPTIONS) private readonly options: PosQuoteOptions,
     @Inject(POS_ORDER_CLOCK) private readonly clock: () => Date,
     private readonly events: EventEmitter2,
+    private readonly supportPolicies: ShippingSupportPolicyService,
   ) {}
 
   // ── PUT /sales/:id/fulfillment ────────────────────────────────────────
@@ -534,11 +534,14 @@ export class PosOrderShippingService {
     const zoneRecord = await this.zones.findByZipCode(destination.zipCode);
     const zone = toPosZone(zoneRecord);
     const { zoneStatus } = resolveZoneMethods(zone);
-    const earnedCredit = computeShippingCredit(lines, this.config.credit);
+    // shipping-support-policy / T1 — the tenant's active support policy
+    // prices every option (same engine as the bot) and is snapshotted.
+    const support = {
+      policy: await this.supportPolicies.getActive(this.store.tenantId()),
+      lines,
+    };
     // L18 — a confirmed carrier order cannot switch to own route.
-    const ownRoute = confirmed
-      ? null
-      : ownRouteCharge(zone, earnedCredit, this.config.credit);
+    const ownRoute = confirmed ? null : ownRouteCharge(zone, support);
     // T6 (L21) — on a confirmed order an absent declared value reuses the
     // order quote's (the charge-time quote, or the one a later option
     // change selected, itself defaulted the same way); an explicit value or
@@ -585,7 +588,7 @@ export class PosOrderShippingService {
       throw error;
     }
     const now = this.clock();
-    const options = buildPosOptions(fanOut.rates, earnedCredit, now);
+    const options = buildPosOptions(fanOut.rates, support, now);
     if (options.length === 0 && !ownRoute) {
       throw err(
         HttpStatus.SERVICE_UNAVAILABLE,
@@ -595,7 +598,7 @@ export class PosOrderShippingService {
       );
     }
     const recommended = options[0] ?? null;
-    const headline: ShippingCharge = recommended ?? ownRoute!;
+    const headline: PosSupportedCharge = recommended ?? ownRoute!;
     const validities = options.flatMap((o) =>
       o.validUntil ? [o.validUntil.getTime()] : [],
     );
@@ -659,6 +662,9 @@ export class PosOrderShippingService {
         costCents: headline.costCents,
         creditCents: headline.creditCents,
         customerChargeCents: headline.customerChargeCents,
+        supportPolicyId: headline.supportPolicyId,
+        supportPolicyVersion: headline.supportPolicyVersion,
+        supportBreakdown: headline.supportBreakdown,
         expiresAt,
         createdAt: now,
       });
@@ -708,7 +714,7 @@ export class PosOrderShippingService {
       expiresAt: expiresAt.toISOString(),
       zoneStatus,
       package: storedPackage,
-      ownRoute,
+      ownRoute: ownRoute && publicCharge(ownRoute),
       options: options.map(publicOption),
       unavailableProviders: fanOut.unavailable,
     };
@@ -1405,6 +1411,15 @@ function overridePackage(
     weightGrams: input.weightGrams,
     contentWeightG: null,
     boxSnapshot: null,
+  };
+}
+
+/** The own-route block as the POS sees it (the snapshot stays stored). */
+function publicCharge(charge: ShippingCharge): ShippingCharge {
+  return {
+    costCents: charge.costCents,
+    creditCents: charge.creditCents,
+    customerChargeCents: charge.customerChargeCents,
   };
 }
 

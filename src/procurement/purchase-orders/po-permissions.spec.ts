@@ -38,6 +38,8 @@ describe('purchase-order permission registry', () => {
           // pos-orders-shipping / T1: additive shipment permissions.
           'Shipment',
           'ShippingCharge',
+          // shipping-support-policy / T1: additive support-policy permissions.
+          'ShippingSupport',
         ].includes(p.subject) &&
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(p.subject === 'Customer' && p.action === 'export'),

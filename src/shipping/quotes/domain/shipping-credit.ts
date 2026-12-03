@@ -10,6 +10,12 @@
  *
  * Whether the credit also covers an own-zone SURCHARGE is POR CONFIRMAR by
  * the owner (provisionally yes), so it is the `appliesToSurcharge` switch.
+ *
+ * shipping-support-policy / T1 — no longer used by any quote path: both use
+ * the policy engine (`shipping/support/domain/shipping-support.ts`). The rule
+ * shape and defaults still seed version 1 of each tenant's policy, and
+ * `computeShippingCredit` / `applyShippingCredit` stay ONLY as the reference
+ * of the seeded-v1 differential test (`shipping-support-parity.spec.ts`).
  */
 
 export interface ShippingCreditRule {
@@ -31,6 +37,7 @@ export interface CreditLine {
   finalPriceCents: number;
 }
 
+/** @deprecated Reference of the seeded-v1 differential test only. */
 export function computeShippingCredit(
   lines: readonly CreditLine[],
   rule: ShippingCreditRule,
@@ -52,6 +59,7 @@ export interface ShippingCharge {
   customerChargeCents: number;
 }
 
+/** @deprecated Reference of the seeded-v1 differential test only. */
 export function applyShippingCredit(
   input: { costCents: number; creditCents: number },
   applies: boolean,

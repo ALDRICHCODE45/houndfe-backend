@@ -102,6 +102,9 @@ export type AppSubjects =
   // orders and the cashier shipping-charge adjustment.
   | 'Shipment'
   | 'ShippingCharge'
+  // shipping-support-policy / T1 (S2, contract §2) — the versioned shipping
+  // support policy («apoyo de envío») of the sucursal.
+  | 'ShippingSupport'
   | 'all';
 
 /**
@@ -1025,5 +1028,23 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'update',
     description:
       'Adjust the shipping charge of an order and override package dimensions',
+  },
+
+  // ShippingSupport permissions (shipping-support-policy / T1, contract §2).
+  //   read:ShippingSupport   — active policy, version history, preview.
+  //   manage:ShippingSupport — publish a new policy version; CASL's `manage`
+  //                            is a wildcard, so it implies read.
+  // No role default (owner D4 «nada por rol, todo por permiso»): Admin via
+  // manage:all only. PermissionSeeder auto-upserts the rows on boot.
+  {
+    subject: 'ShippingSupport',
+    action: 'read',
+    description:
+      'View the shipping support policy, its version history and previews',
+  },
+  {
+    subject: 'ShippingSupport',
+    action: 'manage',
+    description: 'Publish new shipping support policy versions (implies read)',
   },
 ];

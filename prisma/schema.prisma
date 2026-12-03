@@ -563,6 +563,8 @@ model Tenant {
   shippingOrigin            ShippingOrigin?
   // shipping-zones / T3 — persisted shipping quotes.
   shippingQuotes            ShippingQuote[]
+  // shipping-support-policy / T1 — versioned shipping support policies.
+  shippingSupportPolicies   ShippingSupportPolicy[]
   // pos-orders-shipping / T2 — audited shipping charge / package changes.
   saleShippingChargeAdjustments SaleShippingChargeAdjustment[]
   // pos-orders-shipping / T4 — carrier labels and their tracking events.
@@ -3967,6 +3969,16 @@ model ShippingQuote {
   currency            String           @default("MXN") @db.Char(3)
   expiresAt           DateTime
   createdAt           DateTime         @default(now())
+  /// shipping-support-policy / T1 (contract §4.1) — the support policy
+  /// version that priced `creditCents` (the headline option for POS rows;
+  /// each POS option repeats the three keys inside `options`). Null on rows
+  /// written before the policy existed. Snapshot only: no FK, a published
+  /// version is immutable.
+  supportPolicyId      String?
+  supportPolicyVersion Int?
+  /// `{ breakdown: [{type, amountCents}], winningRule, cappedBy,
+  /// freeShippingRemainingCents }`.
+  supportBreakdown     Json?
 
   tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   sale    Sale?  @relation("SaleShippingQuoteRecord")
@@ -3975,6 +3987,39 @@ model ShippingQuote {
   @@index([tenantId, createdAt])
   @@index([tenantId, saleId])
   @@map("shipping_quotes")
+}
+
+// shipping-support-policy / T1 (S1; contract §1, §4.2, §8) — versioned,
+// immutable shipping support («apoyo de envío») policies per tenant. A `PUT`
+// publishes a new version (deactivate the old + insert the new in one
+// transaction); rows are never updated otherwise nor deleted by the app.
+// Migration-only (authoritative): the partial unique index
+// "shipping_support_policies_one_active_per_tenant" (at most one `active` row
+// per tenant) and CHECKs (version ≥ 1, combine = 'MAX', non-negative cents).
+// `rules` is the validated JSON array of `{type, …}` (domain
+// `shipping/support/domain/shipping-support.ts`). Version 1 is seeded lazily
+// from the former SHIPPING_CREDIT_* env rule.
+model ShippingSupportPolicy {
+  id                                String   @id @default(uuid())
+  tenantId                          String
+  version                           Int
+  active                            Boolean
+  rules                             Json
+  combine                           String   @default("MAX")
+  appliesToCarrier                  Boolean
+  appliesToOwnRouteSurcharge        Boolean
+  maxPerOrderCents                  Int?
+  botEscalationOrderTotalAboveCents Int?
+  botEscalationSupportAboveCents    Int?
+  note                              String?
+  createdByUserId                   String?
+  createdAt                         DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, version])
+  @@index([tenantId, createdAt])
+  @@map("shipping_support_policies")
 }
 
 // pos-orders-shipping / T2 (contract §2.5, §11.1 Q8) — append-only audit of

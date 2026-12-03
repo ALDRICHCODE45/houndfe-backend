@@ -160,15 +160,16 @@ The carrier port (`src/shipping/quotes/domain/shipping-carrier.port.ts`) is shap
 - `quote(request, signal)` may take several round trips (create a quotation, poll until it is complete) and must stop when `signal` aborts.
 - Each option carries `rateId` (to buy the label later) and `validUntil` (Skydropx: 24 h).
 
-### 3.3 Credit (S7)
+### 3.3 Credit (S7) — the shipping support policy
 
-$120 MXN per **unit** whose unit price after discounts is above $500:
+Since shipping-support-policy / T1 the credit («apoyo de envío») is **policy-driven**: each sucursal has one active, versioned, immutable policy (`shipping_support_policies`, contract `docs/proposals/shipping-support-policy.md`; settings routes and shapes in `docs/frontend-handoff/40-shipping-support-policy-config.md`). The bot quote and the POS quote both call the same pure engine, `computeShippingSupport` (`src/shipping/support/domain/shipping-support.ts`), with the active policy:
 
-- A line's unit price after discounts = repriced line total (`finalPriceCents`, including promotions and the order discount share) ÷ quantity. If that is **strictly** above the threshold, every unit of the line earns the credit. A unit at exactly $500 earns nothing.
-- Credits from all lines add up.
-- `creditCents` in the response is the credit **applied**: `min(earned credit, cost)`. It is `0` when the credit does not apply.
-- `customerChargeCents = costCents − creditCents`, never below 0.
-- The credit always applies to carrier cost. Whether it also applies to the own-zone surcharge is **TO BE CONFIRMED by the owner**; it is the switch `SHIPPING_CREDIT_APPLIES_TO_SURCHARGE`, `true` for now. A FREE zone always stays at 0.
+- Rule types: `PER_PIECE` (`amountCents` per unit whose net unit price is **strictly** above `minUnitPriceCents` — the former rule), `FREE_FROM_TOTAL` (the whole cost when the merchandise net total ≥ `minOrderTotalCents`), `PERCENT_OF_COST` (`round(cost × percent / 100)`), `FIXED_PER_ORDER`, `NONE`.
+- A line's net unit price = repriced line total (`finalPriceCents`, including promotions and the order discount share) ÷ quantity; the engine compares `lineTotal > threshold × quantity` in integers, exactly as before. The merchandise total is the sum of the repriced line totals.
+- Several rules → the **largest** wins (`combine: MAX`, owner Q1). Then capped by the cost, then by `maxPerOrderCents` when set.
+- Scope: `appliesTo.carrier` (CARRIER_ONLY) and `appliesTo.ownRouteSurcharge` (SURCHARGE). A FREE zone always stays at 0.
+- `creditCents` in the response is the support **applied**; `customerChargeCents = costCents − creditCents`, never below 0. The bot response shape is unchanged (contract §6.1, §9.3).
+- **Version 1** of each sucursal is seeded lazily on its first read (quote or settings screen) from the former env rule — `SHIPPING_CREDIT_PER_UNIT_CENTS` / `SHIPPING_CREDIT_UNIT_PRICE_THRESHOLD_CENTS` as `PER_PIECE`, carrier always and own-route surcharge per `SHIPPING_CREDIT_APPLIES_TO_SURCHARGE`, no cap, no bot escalation, note «Migrado de la regla fija» — with `INSERT … ON CONFLICT DO NOTHING` (idempotent, race-free; the partial unique index allows one active version per sucursal). With version 1 every quote gives the same `creditCents` / `customerChargeCents` as the former fixed engine (differential test `src/shipping/support/domain/shipping-support-parity.spec.ts`; `computeShippingCredit` survives only as that test's reference).
 
 ### 3.4 ETA (S9)
 
@@ -208,6 +209,7 @@ Table `shipping_quotes`, migration `20261106040000_shipping_quotes`. It is tenan
 | `box`                                                         | `{ box, contentWeightG, totalWeightG }` (CARRIER_ONLY only).                                                                         |
 | `etaDays`, `etaReason`                                        | The `eta` returned.                                                                                                                  |
 | `costCents`, `creditCents`, `customerChargeCents`, `currency` | The money. CHECK: `customerChargeCents = costCents − creditCents`, credit ≤ cost, `currency = 'MXN'`.                                |
+| `supportPolicyId`, `supportPolicyVersion`, `supportBreakdown` | shipping-support-policy / T1: the support policy that priced `creditCents` and `{ breakdown: [{type, amountCents, applies}], winningRule, cappedBy, freeShippingRemainingCents }` (POS rows: the headline option; every stored POS option and the own-route block repeat the three keys). `null` on rows written before migration `20261203100000_shipping_support_policies`. |
 | `expiresAt`, `createdAt`                                      |                                                                                                                                      |
 | `source`                                                      | `BOT` (every row of this route; default for pre-existing rows) or `POS` (§6.4). The bot repository reads and writes `BOT` rows only. |
 
@@ -241,12 +243,12 @@ An absent key takes its default. A present but malformed or out-of-range value f
 | -------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SHIPPING_QUOTE_TTL_MINUTES`                 | `30`    | Quote lifetime (1–1440).                                                                                                                                |
 | `SHIPPING_CARRIER_TIMEOUT_MS`                | `15000` | Per-carrier timeout of the bot engine (100–120000). The POS quote uses `POS_SHIPPING_PROVIDER_TIMEOUT_MS` instead (§6.3).                               |
-| `SHIPPING_CREDIT_PER_UNIT_CENTS`             | `12000` | Credit per qualifying unit.                                                                                                                             |
-| `SHIPPING_CREDIT_UNIT_PRICE_THRESHOLD_CENTS` | `50000` | A unit qualifies when its price is strictly above this.                                                                                                 |
-| `SHIPPING_CREDIT_APPLIES_TO_SURCHARGE`       | `true`  | POR CONFIRMAR. `false` = credit on carrier cost only.                                                                                                   |
+| `SHIPPING_CREDIT_PER_UNIT_CENTS`             | `12000` | **Seed of version 1 only** (§3.3): `PER_PIECE` amount per qualifying unit.                                                                              |
+| `SHIPPING_CREDIT_UNIT_PRICE_THRESHOLD_CENTS` | `50000` | **Seed of version 1 only**: a unit qualifies when its net price is strictly above this.                                                                 |
+| `SHIPPING_CREDIT_APPLIES_TO_SURCHARGE`       | `true`  | **Seed of version 1 only**: `appliesTo.ownRouteSurcharge` of version 1 (owner Q2: configurable, seeded as today).                                       |
 | `SHIPPING_FAKE_CARRIER_ENABLED`              | `false` | Registers the fake carrier `Fake/standard`: $99 for the first kg, $20 per extra started kg, 3 days, valid 24 h. **Ignored when `NODE_ENV=production`.** |
 
-The credit rule is global configuration, not per tenant, for now.
+The credit is the per-sucursal shipping support policy (§3.3). The `SHIPPING_CREDIT_*` values are read only to seed a sucursal's version 1 on its first read; once a sucursal has a policy they are ignored (changing them later affects only sucursales that never read their policy). They will be removed in a later change.
 
 With no carrier configured (no Skydropx credentials and the fake carrier off), a CARRIER_ONLY zone answers `503 SHIPPING_QUOTE_UNAVAILABLE`.
 
@@ -384,7 +386,7 @@ Behaviour: secret missing → `404`; missing / bad signature → `401 { statusCo
 
 ### 6.4 POS quote vs bot quote (pos-orders-shipping / T2)
 
-The POS quotes a draft sale with `POST /sales/:id/shipping-quotes` (contract §2, frontend handoff `docs/frontend-handoff/35-pos-orders-slice2-quote.md`). It shares the zone table, the packaging rule, the credit engine (`computeShippingCredit` with the same `SHIPPING_CREDIT_*` config) and the TTL with this route, and differs in:
+The POS quotes a draft sale with `POST /sales/:id/shipping-quotes` (contract §2, frontend handoff `docs/frontend-handoff/35-pos-orders-slice2-quote.md`). It shares the zone table, the packaging rule, the support engine (`computeShippingSupport` with the sucursal's active support policy, §3.3) and the TTL with this route, and differs in:
 
 |                       | Bot (`POST /chatbot-api/shipping/quotes`)                                  | POS (`POST /sales/:id/shipping-quotes`)                                                                                                                                                                                                                                                                                                                                                                                               |
 | --------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -496,3 +498,4 @@ The old `{ chargeCents, approvalId, quoteId? }` shape is deprecated but still ac
 | `src/shipping/pos-quotes/`                                             | pos-orders-shipping T2: `ShippingLabelProvider` port, POS quote rules, provider fan-out, Skydropx / Envíos Perros quote adapters, insurable goods catalog; T4 (Log L44): Carta Porte selector catalogs (§6.6). |
 | `src/shipping/quotes/infrastructure/envios-perros-shipping-carrier.ts` | pos-orders-shipping T6 (Q7): Envíos Perros behind the bot `ShippingCarrier` port.                                                                                                                              |
 | `src/sales/orders/`                                                    | pos-orders-shipping T2: fulfillment, POS quote, selection and charge adjustment routes on a draft sale.                                                                                                        |
+| `src/shipping/support/`                                                | shipping-support-policy T1: support engine, policy validation and `changes` summary (domain), policy service (lazy seed, atomic publish), `/shipping/support-policy` routes.                                   |

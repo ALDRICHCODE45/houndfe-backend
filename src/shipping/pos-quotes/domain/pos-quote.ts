@@ -4,20 +4,31 @@
  *
  *   resolveZoneMethods  — which methods a destination allows (owner Q1).
  *   ownRouteCharge      — own-route price, the bot's FREE/SURCHARGE formula.
- *   posCreditLines      — POS draft lines → the bot credit engine input (Q6).
- *   buildPosOptions     — every provider rate, credit applied, sorted, the
+ *   posCreditLines      — POS draft lines → the support engine input (Q6).
+ *   buildPosOptions     — every provider rate, support applied, sorted, the
  *                         cheapest `recommended` (owner D1), §10.6 pickup.
+ *
+ * shipping-support-policy / T1 — the credit is the support of the tenant's
+ * active policy (`computeShippingSupport`, same engine as the bot); every
+ * option and the own-route block carry the policy snapshot (§4.1).
  *   computeSelectionCharge — option charge + insurance when charged (Q5).
  *   findQuoteStaleness  — what changed since the quote (409 STALE).
  */
 import { destinationKey } from '../../quotes/domain/shipping-quote-binding';
 import type { QuoteDestination } from '../../quotes/domain/shipping-quote-binding';
-import {
-  applyShippingCredit,
-  type CreditLine,
-  type ShippingCharge,
-  type ShippingCreditRule,
+import type {
+  CreditLine,
+  ShippingCharge,
 } from '../../quotes/domain/shipping-credit';
+import {
+  computeShippingSupport,
+  supportCharge,
+  supportInputFromCreditLines,
+  supportSnapshot,
+  type ShippingSupportPolicy,
+  type SupportSnapshot,
+  type SupportZoneType,
+} from '../../support/domain/shipping-support';
 import type { ShippingProviderCode } from '../../providers/domain/shipping-provider';
 import type { ProviderRate } from './shipping-label-provider.port';
 
@@ -56,21 +67,47 @@ export function resolveZoneMethods(zone: PosZone | null): {
   };
 }
 
+/** The active support policy and the draft's repriced lines. */
+export interface PosSupport {
+  policy: ShippingSupportPolicy;
+  lines: readonly CreditLine[];
+}
+
+/** A charge priced by the support engine, with its policy snapshot. */
+export type PosSupportedCharge = ShippingCharge & SupportSnapshot;
+
+function supportedCharge(
+  support: PosSupport,
+  costCents: number,
+  zoneType: SupportZoneType,
+): PosSupportedCharge {
+  const result = computeShippingSupport(support.policy, {
+    ...supportInputFromCreditLines(support.lines),
+    costCents,
+    zoneType,
+  });
+  return {
+    ...supportCharge(costCents, result),
+    ...supportSnapshot(support.policy, result),
+  };
+}
+
 /**
- * Own route at the zone price: FREE 0, SURCHARGE `surchargeCents`, the credit
- * applied only when the rule covers surcharges — exactly the bot quote for
- * FREE / SURCHARGE (`chatbot-api/application/shipping-quote.service.ts`).
+ * Own route at the zone price: FREE 0, SURCHARGE `surchargeCents`, the
+ * support applied only when the policy covers the own-route surcharge —
+ * exactly the bot quote for FREE / SURCHARGE
+ * (`chatbot-api/application/shipping-quote.service.ts`).
  */
 export function ownRouteCharge(
   zone: PosZone | null,
-  earnedCreditCents: number,
-  rule: ShippingCreditRule,
-): ShippingCharge | null {
+  support: PosSupport,
+): PosSupportedCharge | null {
   if (!resolveZoneMethods(zone).methods.includes('OWN_ROUTE')) return null;
-  const costCents = zone!.type === 'FREE' ? 0 : (zone!.surchargeCents ?? 0);
-  return applyShippingCredit(
-    { costCents, creditCents: earnedCreditCents },
-    rule.appliesToSurcharge,
+  const free = zone!.type === 'FREE';
+  return supportedCharge(
+    support,
+    free ? 0 : (zone!.surchargeCents ?? 0),
+    free ? 'FREE' : 'SURCHARGE',
   );
 }
 
@@ -237,7 +274,7 @@ function skydropxPickupRules(rate: ProviderRate): PickupInfo {
   };
 }
 
-export interface PosQuoteOption {
+export interface PosQuoteOption extends SupportSnapshot {
   optionId: string;
   provider: ShippingProviderCode;
   carrier: string;
@@ -274,22 +311,20 @@ const etaRank = (etaDays: number | null): number =>
   etaDays ?? Number.POSITIVE_INFINITY;
 
 /**
- * Carrier credit always applies (as the bot's CARRIER_ONLY quote). Sorted by
+ * Carrier support per the policy's `appliesTo.carrier` (as the bot's
+ * CARRIER_ONLY quote). Sorted by
  * customer charge, then ETA (unknown last), then carrier, service and
  * provider names, so the order never depends on answer timing.
  */
 export function buildPosOptions(
   rates: ReadonlyArray<{ provider: ShippingProviderCode; rate: ProviderRate }>,
-  earnedCreditCents: number,
+  support: PosSupport,
   now: Date,
 ): PosQuoteOption[] {
   const priced = rates
     .filter(({ rate }) => usable(rate, now))
     .map(({ provider, rate }) => {
-      const charge = applyShippingCredit(
-        { costCents: rate.costCents, creditCents: earnedCreditCents },
-        true,
-      );
+      const charge = supportedCharge(support, rate.costCents, 'CARRIER');
       return {
         provider,
         carrier: rate.carrier,
@@ -305,6 +340,9 @@ export function buildPosOptions(
             : skydropxPickupRules(rate),
         providerRef: rate.providerRef,
         validUntil: rate.validUntil,
+        supportPolicyId: charge.supportPolicyId,
+        supportPolicyVersion: charge.supportPolicyVersion,
+        supportBreakdown: charge.supportBreakdown,
       };
     });
   priced.sort(

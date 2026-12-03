@@ -14,6 +14,11 @@
  *    no packaging. CARRIER_ONLY: one package (T2), the sucursal origin, every
  *    configured carrier, cheapest wins.
  * 5. Credit (S7), ETA (S9) and a persisted quote with an opaque id (S8).
+ *
+ * shipping-support-policy / T1 (contract §3, §4.1, §6.1) — the credit is the
+ * support of the tenant's ACTIVE policy (`computeShippingSupport`); the row
+ * stores the policy id/version and breakdown. The response shape is exactly
+ * the same as before (no new keys until the chatbot accepts them, §9.3).
  */
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -35,10 +40,6 @@ import {
   SHIPPING_CARRIERS,
   type ShippingCarrier,
 } from '../../shipping/quotes/domain/shipping-carrier.port';
-import {
-  applyShippingCredit,
-  computeShippingCredit,
-} from '../../shipping/quotes/domain/shipping-credit';
 import {
   resolveQuoteEta,
   type QuoteEta,
@@ -63,6 +64,13 @@ import {
   SHIPPING_QUOTES_CONFIG,
   type ShippingQuotesConfig,
 } from '../../shipping/quotes/shipping-quotes.config';
+import { ShippingSupportPolicyService } from '../../shipping/support/application/shipping-support-policy.service';
+import {
+  computeShippingSupport,
+  supportCharge,
+  supportInputFromCreditLines,
+  supportSnapshot,
+} from '../../shipping/support/domain/shipping-support';
 import { ChatbotApiService, sellableQuantity } from './chatbot-api.service';
 
 export interface ShippingQuoteInput {
@@ -124,6 +132,7 @@ export class ShippingQuoteService {
     private readonly quotes: IShippingQuoteRepository,
     @Inject(SHIPPING_QUOTES_CONFIG)
     private readonly config: ShippingQuotesConfig,
+    private readonly supportPolicies: ShippingSupportPolicyService,
   ) {}
 
   async quote(input: ShippingQuoteInput): Promise<ShippingQuoteResponse> {
@@ -147,10 +156,7 @@ export class ShippingQuoteService {
       phone: input.phone,
       items: lines.map((line) => ({ ...line, unitPriceCents: 0 })),
     });
-    const earnedCredit = computeShippingCredit(
-      pricing.items,
-      this.config.credit,
-    );
+    const policy = await this.supportPolicies.getActive(tenantId);
     const stockPending = await this.lacksSellableStock(
       tenantId,
       lines,
@@ -165,7 +171,6 @@ export class ShippingQuoteService {
     };
 
     let costCents: number;
-    let creditApplies: boolean;
     let baseEtaDays: number | null;
     let option: QuoteCarrierOption | null = null;
     let box: QuoteBoxSnapshot | null = null;
@@ -180,18 +185,18 @@ export class ShippingQuoteService {
       box = carrierQuote.box;
       now = carrierQuote.chosenAt;
       costCents = carrierQuote.totalCents;
-      creditApplies = true;
       baseEtaDays = option.etaDays;
     } else {
       costCents = zone.type === 'FREE' ? 0 : (zone.surchargeCents ?? 0);
-      creditApplies = this.config.credit.appliesToSurcharge;
       baseEtaDays = zone.etaDays;
     }
 
-    const charge = applyShippingCredit(
-      { costCents, creditCents: earnedCredit },
-      creditApplies,
-    );
+    const support = computeShippingSupport(policy, {
+      ...supportInputFromCreditLines(pricing.items),
+      costCents,
+      zoneType: zone.type === 'CARRIER_ONLY' ? 'CARRIER' : zone.type,
+    });
+    const charge = supportCharge(costCents, support);
     const eta = resolveQuoteEta(baseEtaDays, stockPending);
     // A carrier quote is stamped with the instant its rate was chosen: the
     // engine kept only rates valid after it, so expiresAt > createdAt holds
@@ -225,6 +230,7 @@ export class ShippingQuoteService {
       etaDays: eta.days,
       etaReason: eta.reason,
       ...charge,
+      ...supportSnapshot(policy, support),
       expiresAt,
       createdAt: now,
     });

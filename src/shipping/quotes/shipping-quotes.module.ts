@@ -5,6 +5,10 @@
  * the packaging services and the zone port the bot quote flow
  * (`chatbot-api/application/shipping-quote.service.ts`) composes with the
  * sale repricing. Contract: docs/shipping-quotes.md.
+ *
+ * shipping-support-policy / T1 — also provides the support policy service
+ * (`ShippingSupportPolicyService`) both quote paths price the credit with;
+ * its routes live in `ShippingSupportModule`.
  */
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -20,6 +24,7 @@ import { EnviosPerrosShippingCarrier } from './infrastructure/envios-perros-ship
 import { EnviosPerrosClient } from '../providers/infrastructure/envios-perros/envios-perros.client';
 import { readEnviosPerrosConfig } from '../providers/infrastructure/envios-perros/envios-perros.config';
 import { readSkydropxConfig } from './infrastructure/skydropx/skydropx.config';
+import { ShippingSupportPolicyService } from '../support/application/shipping-support-policy.service';
 import {
   readShippingQuotesConfig,
   SHIPPING_QUOTES_CONFIG,
@@ -71,12 +76,14 @@ export function buildEnviosPerrosCarrier(
       useClass: PrismaShippingQuoteRepository,
     },
     ShippingQuoteVerifier,
+    ShippingSupportPolicyService,
   ],
   exports: [
     SHIPPING_QUOTES_CONFIG,
     SHIPPING_CARRIERS,
     SHIPPING_QUOTE_REPOSITORY,
     ShippingQuoteVerifier,
+    ShippingSupportPolicyService,
     ShippingPackagingModule,
     DeliveryZonesModule,
   ],

@@ -6,6 +6,12 @@ describe('TENANT_SCOPED_MODELS — shipping quotes registration (shipping T3)', 
   });
 });
 
+describe('TENANT_SCOPED_MODELS — shipping support policies (shipping-support-policy T1)', () => {
+  it('scopes ShippingSupportPolicy by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('ShippingSupportPolicy')).toBe(true);
+  });
+});
+
 describe('TENANT_SCOPED_MODELS — POS order shipments (pos-orders-shipping T4)', () => {
   it('scopes Shipment and ShipmentTrackingEvent by tenant', () => {
     expect(TENANT_SCOPED_MODELS.has('Shipment')).toBe(true);

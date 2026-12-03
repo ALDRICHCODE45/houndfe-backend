@@ -43,6 +43,7 @@ import {
 import { POS_QUOTE_OPTIONS } from '../../shipping/pos-quotes/shipping-pos-quotes.module';
 import { DEFAULT_SHIPPING_CREDIT_RULE } from '../../shipping/quotes/domain/shipping-credit';
 import { SHIPPING_QUOTES_CONFIG } from '../../shipping/quotes/shipping-quotes.config';
+import { ShippingSupportPolicyService } from '../../shipping/support/application/shipping-support-policy.service';
 import { SALE_REPOSITORY } from '../domain/sale.repository';
 import { PrismaSaleRepository } from '../infrastructure/prisma-sale.repository';
 import { PosOrderShippingController } from './pos-order-shipping.controller';
@@ -162,6 +163,8 @@ describeDb(
         ],
         providers: [
           PosOrderShippingService,
+          // shipping-support-policy / T1 — the support policy of the quotes.
+          ShippingSupportPolicyService,
           { provide: POS_ORDER_STORE, useClass: PrismaPosOrderStore },
           { provide: POS_ORDER_CLOCK, useValue: () => new Date() },
           { provide: SALE_REPOSITORY, useClass: PrismaSaleRepository },

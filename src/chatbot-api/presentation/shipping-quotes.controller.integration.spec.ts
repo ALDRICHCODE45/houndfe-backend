@@ -506,6 +506,82 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       box: { name: 'Caja mediana' },
       totalWeightG: 750,
     });
+    // shipping-support-policy / T1 (§4.1, §6.1) — the seeded v1 (former env
+    // rule) priced the credit and is snapshotted; the bot response keys are
+    // exactly the pre-policy ones (no review / support, L3).
+    const policy = await prisma.shippingSupportPolicy.findFirstOrThrow({
+      where: { tenantId: s.tenantId, active: true },
+    });
+    expect(policy).toMatchObject({
+      version: 1,
+      appliesToCarrier: true,
+      appliesToOwnRouteSurcharge: true,
+      note: 'Migrado de la regla fija',
+    });
+    expect(stored).toMatchObject({
+      supportPolicyId: policy.id,
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        breakdown: [{ type: 'PER_PIECE', amountCents: 12000, applies: true }],
+        winningRule: 'PER_PIECE',
+        cappedBy: null,
+        freeShippingRemainingCents: null,
+      },
+    });
+    expect(Object.keys(res.body).sort()).toEqual([
+      'costCents',
+      'creditCents',
+      'currency',
+      'customerChargeCents',
+      'eta',
+      'expiresAt',
+      'option',
+      'quoteId',
+      'zoneStatus',
+    ]);
+  });
+
+  it('shipping-support-policy / T1: a published policy changes only the values', async () => {
+    const s = await sucursal({ priceCents: 60000 });
+    await zone(s.tenantId, 'SURCHARGE', { surchargeCents: 30000, etaDays: 2 });
+    // Seed v1 through a first quote, then publish v2 directly (the PUT route
+    // is covered by the support-policy integration spec).
+    await post(s.token, body(s.productId, 2)).expect(201);
+    await prisma.$transaction([
+      prisma.shippingSupportPolicy.updateMany({
+        where: { tenantId: s.tenantId, active: true },
+        data: { active: false },
+      }),
+      prisma.shippingSupportPolicy.create({
+        data: {
+          tenantId: s.tenantId,
+          version: 2,
+          active: true,
+          rules: [{ type: 'PERCENT_OF_COST', percent: 50 }],
+          appliesToCarrier: true,
+          appliesToOwnRouteSurcharge: true,
+        },
+      }),
+    ]);
+    const res = await post(s.token, body(s.productId, 2)).expect(201);
+    expect(res.body).toMatchObject({
+      zoneStatus: 'SURCHARGE',
+      costCents: 30000,
+      creditCents: 15000,
+      customerChargeCents: 15000,
+    });
+    expect(res.body).not.toHaveProperty('review');
+    expect(res.body).not.toHaveProperty('support');
+    const rows = await prisma.shippingQuote.findMany({
+      where: { tenantId: s.tenantId },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(
+      rows.map((row) => [row.supportPolicyVersion, row.creditCents]),
+    ).toEqual([
+      [1, 24000],
+      [2, 15000],
+    ]);
   });
 
   it('CARRIER_ONLY: one carrier failing uses the other; all failing is SHIPPING_QUOTE_UNAVAILABLE', async () => {
