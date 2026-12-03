@@ -1025,6 +1025,9 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
               createdAt: expect.any(String),
             },
           ],
+          // shipping-support-policy / T2 — a quote without a snapshot.
+          support: null,
+          freeShippingRemainingCents: null,
         },
         shipments: [],
         actions: ['collect_balance'],
@@ -1799,6 +1802,57 @@ describeIfDb('POS order charge (PostgreSQL)', () => {
         shippingChargeCents: 3000,
         totalCents: 4000,
         order: one.body.order,
+      });
+    });
+
+    it('shipping-support-policy T2: order.shipping.support and freeShippingRemainingCents from the selected option snapshot (draft and detail reads)', async () => {
+      const o = await draft();
+      const quote = await selectOrder(o, 'CARRIER');
+      const supportSnapshot = {
+        supportPolicyId: randomUUID(),
+        supportPolicyVersion: 2,
+        supportBreakdown: {
+          breakdown: [
+            { type: 'PER_PIECE', amountCents: 0, applies: true },
+            { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+          ],
+          winningRule: null,
+          cappedBy: null,
+          freeShippingRemainingCents: 149000,
+        },
+      };
+      const options = quote.options as Array<Record<string, unknown>>;
+      await prisma.shippingQuote.update({
+        where: { id: quote.id },
+        data: { options: [{ ...options[0], ...supportSnapshot }] },
+      });
+      const support = {
+        policyVersion: 2,
+        breakdown: supportSnapshot.supportBreakdown.breakdown,
+        winningRule: null,
+        cappedBy: null,
+        freeShippingRemainingCents: 149000,
+      };
+
+      const one = await getDraft(o);
+      expect(one.status).toBe(200);
+      expect(one.body.order.shipping).toMatchObject({
+        selectedOptionId: 'opt_1',
+        support,
+        freeShippingRemainingCents: 149000,
+      });
+      // GET /sales/:id reads charged sales: charge the order first.
+      expect(
+        (await charge(o, { payments: [{ method: 'cash', amountCents: 1000 }] }))
+          .status,
+      ).toBe(201);
+      const res = await request(server())
+        .get(`/sales/${o.saleId}`)
+        .set('Authorization', `Bearer ${o.member.token}`);
+      expect(res.status).toBe(200);
+      expect(res.body.order.shipping).toMatchObject({
+        support,
+        freeShippingRemainingCents: 149000,
       });
     });
 

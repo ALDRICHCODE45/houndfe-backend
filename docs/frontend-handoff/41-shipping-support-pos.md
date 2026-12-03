@@ -1,0 +1,136 @@
+# 41 — Shipping support («apoyo de envío») in the POS
+
+Contract: `docs/proposals/shipping-support-policy.md` v1 (§5, §11.1 Q6 / Q8). Slice 2 of the contract (§11.2). Builds on `40-shipping-support-policy-config.md` (policy, rule types, engine) and `35-pos-orders-slice2-quote.md` (quote, selection, charge routes).
+
+Everything here is **additive**: every existing key keeps its name, type and meaning. The chatbot quote response does **not** change in this slice.
+
+## 1. `support` block
+
+Shape used by every quote option, the own-route block and `order.shipping`:
+
+```json
+{
+  "policyVersion": 3,
+  "breakdown": [
+    { "type": "PER_PIECE", "amountCents": 24000, "applies": true },
+    { "type": "FREE_FROM_TOTAL", "amountCents": 0, "applies": true }
+  ],
+  "winningRule": "PER_PIECE",
+  "cappedBy": null,
+  "freeShippingRemainingCents": 30000
+}
+```
+
+- `policyVersion`: the support policy version that priced this option (a published version only applies to new quotes; an existing quote keeps its snapshot).
+- `breakdown`: every rule of that version in policy order with what it gives **before** MAX and caps. `applies: false` when the policy does not cover this delivery (carrier with `appliesTo.carrier: false`, own-route surcharge with `appliesTo.ownRouteSurcharge: false`); then `amountCents` is informative and `creditCents` is 0.
+- `winningRule`: the rule that won the MAX (first on ties); `null` when the applied support (`creditCents`) is 0.
+- `cappedBy`: `null` | `"COST"` (support limited to the shipping cost) | `"MAX_PER_ORDER"` (limited by the policy's cap).
+- `freeShippingRemainingCents` (owner Q8 upsell): merchandise still missing to reach an unmet `FREE_FROM_TOTAL` rule (the smallest if there are several); `null` otherwise — also when support does not apply or the shipment costs 0 (FREE zone). Suggested text: «Le faltan $300 para envío gratis».
+- The money is still in the option's `creditCents` (support applied) and `customerChargeCents` (= `costCents − creditCents`); `support` explains it («Apoyo $120 × 2 piezas», «Tope: costo del envío»).
+- The block is `null` only for a quote stored before the support policy existed (re-quote to get it).
+
+## 2. `POST /sales/:id/shipping-quotes`
+
+Each item of `options[]` and the `ownRoute` block (when not `null`) gain `support`:
+
+```json
+{
+  "ownRoute": {
+    "costCents": 9000,
+    "creditCents": 9000,
+    "customerChargeCents": 0,
+    "support": {
+      "policyVersion": 1,
+      "breakdown": [
+        { "type": "PER_PIECE", "amountCents": 24000, "applies": true }
+      ],
+      "winningRule": "PER_PIECE",
+      "cappedBy": "COST",
+      "freeShippingRemainingCents": null
+    }
+  },
+  "options": [
+    {
+      "optionId": "opt_1",
+      "provider": "ENVIOS_PERROS",
+      "carrier": "Estafeta",
+      "service": "Económica",
+      "etaDays": 3,
+      "costCents": 15000,
+      "insuranceCostCents": 2500,
+      "creditCents": 15000,
+      "customerChargeCents": 0,
+      "pickup": { "…": "unchanged" },
+      "recommended": true,
+      "support": {
+        "policyVersion": 1,
+        "breakdown": [
+          { "type": "PER_PIECE", "amountCents": 24000, "applies": true }
+        ],
+        "winningRule": "PER_PIECE",
+        "cappedBy": "COST",
+        "freeShippingRemainingCents": null
+      }
+    }
+  ]
+}
+```
+
+Each option has its own block (the cost differs per option, so caps and amounts may differ). Insurance is never covered by the policy support.
+
+## 3. Draft and detail reads: `order.shipping`
+
+`GET /sales/drafts`, `GET /sales/drafts/:id`, `GET /sales/:id` and the kept selection of `PUT /sales/:id/fulfillment` — `order.shipping` gains:
+
+| Key                          | Type                      | Meaning                                                                                                                       |
+| ---------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `support`                    | `support` block \| `null` | The **selected** option's snapshot (own route: the own-route snapshot). `null` without a selection or for a pre-policy quote. |
+| `freeShippingRemainingCents` | integer \| `null`         | Same value as `support.freeShippingRemainingCents`; `null` when not applicable.                                               |
+
+## 4. `PUT /sales/:id/shipping-charge` — presets (owner / frontend Q6)
+
+Same route, permission (`update:ShippingCharge`, manager), draft-only rule and audit as today. The body is now **either**:
+
+```json
+{ "chargeCents": 1000, "reason": "Cliente frecuente" }
+```
+
+(unchanged) **or**:
+
+```json
+{ "preset": "PERCENT", "value": 50, "reason": "Apoyo del 50 %" }
+```
+
+`cost` below = the selected option's provider `costCents` **plus** its `insuranceCostCents` when the insurance is charged to the customer (`insurance.chargeToCustomer: true`) — the same basis `computedChargeCents` is computed from before support. Own route: the own-route `costCents` (the zone surcharge; FREE zone 0).
+
+| `preset`  | `value`                                      | New `shippingChargeCents`                            |
+| --------- | -------------------------------------------- | ---------------------------------------------------- |
+| `FREE`    | absent / `null`                              | `0` («Envío gratis»)                                 |
+| `PERCENT` | integer 1–100 (% the store absorbs)          | `round(cost × (100 − value) / 100)` (half rounds up) |
+| `AMOUNT`  | integer cents 0–100,000,000 (support amount) | `max(0, cost − value)`                               |
+| `DEFAULT` | absent / `null`                              | `computedChargeCents` (back to the policy support)   |
+
+Example: FedEx `costCents` 30000, no insurance, `computedChargeCents` 6000 → `PERCENT 50` → 15000; `AMOUNT 10000` → 20000; `FREE` → 0; `DEFAULT` → 6000.
+
+- `reason` 3–200 chars (trimmed) as today.
+- `200`: same shape as before; `adjustment` additionally carries `preset` and `value` (`null` for FREE / DEFAULT) when a preset was sent: `adjustment: { previousCents, newCents, computedCents, reason, userId, preset, value }`. A `chargeCents` request answers exactly as before.
+- Audit: a `CHARGE` row as today with `details: { preset, value }`.
+- «Volver al predeterminado» can be `DEFAULT` (audited) or re-selecting the option (resets the adjustment, as today).
+- A new quote or selection still resets any adjustment (preset or not) to the computed charge.
+
+### 4.1 Errors
+
+**`400 SHIPPING_CHARGE_PRESET_INVALID`** — `{ statusCode: 400, error: "SHIPPING_CHARGE_PRESET_INVALID", code: "SHIPPING_CHARGE_PRESET_INVALID", message, details: { field, rule } }`. Nothing is written.
+
+| `field`  | `rule`         | When                                                                   |
+| -------- | -------------- | ---------------------------------------------------------------------- |
+| `body`   | `REQUIRED`     | neither `chargeCents` nor `preset` (`preset: null` counts as absent)   |
+| `body`   | `EXCLUSIVE`    | both `chargeCents` (even `null`) and `preset`                          |
+| `preset` | `REQUIRED`     | `preset` is not a string                                               |
+| `preset` | `OUT_OF_RANGE` | not one of `FREE`, `PERCENT`, `AMOUNT`, `DEFAULT` (case-sensitive)     |
+| `value`  | `REQUIRED`     | missing, `null` or not a number for `PERCENT` / `AMOUNT` (e.g. `"50"`) |
+| `value`  | `NEGATIVE`     | negative                                                               |
+| `value`  | `OUT_OF_RANGE` | not an integer; `PERCENT` outside 1–100; `AMOUNT` above 100,000,000    |
+| `value`  | `NOT_ALLOWED`  | a non-null `value` with `FREE` / `DEFAULT`                             |
+
+Order of checks: `403` without `update:ShippingCharge` (route guard) → `404 SALE_NOT_FOUND` → `409 SALE_NOT_DRAFT {status}` → `400 SHIPPING_CHARGE_PRESET_INVALID` / `422 SHIPPING_CHARGE_INVALID {min}` (`chargeCents` only, unchanged) → `422 ADJUSTMENT_REASON_REQUIRED` → `422 SHIPPING_SELECTION_REQUIRED` → `404 SHIPPING_QUOTE_NOT_FOUND` → `409 SHIPPING_QUOTE_EXPIRED` → `409 SHIPPING_QUOTE_STALE {changed}`. Unknown body keys are still the standard `400` of the validation pipe. Presets, like `chargeCents`, apply to drafts only.

@@ -47,6 +47,7 @@ import {
   selectPickupOption,
   storedPickupInfo,
 } from './shipments/shipment-pickup-rules';
+import { posSupportView, type PosSupportView } from './pos-support-view';
 
 /** T6 (§4.5) — statuses a label cancel may be asked in. */
 export const CANCELLABLE_SHIPMENT_STATUSES: readonly ShipmentStatus[] = [
@@ -299,6 +300,14 @@ export interface OrderShippingView {
     userName: string | null;
     createdAt: string;
   }>;
+  /**
+   * shipping-support-policy / T2 (§5.1) — the selected option's (or own
+   * route's) support snapshot as quoted; null without a selection or for a
+   * quote stored before the support policy.
+   */
+  support: PosSupportView | null;
+  /** T2 (Q8) — `support.freeShippingRemainingCents`; null when not applicable. */
+  freeShippingRemainingCents: number | null;
 }
 
 export interface OrderContactView {
@@ -519,6 +528,11 @@ export function orderShippingView(
   );
   const isOwnRoute =
     !option && facts.deliveryMethod === 'OWN_ROUTE' && ownRoute !== null;
+  const support = option
+    ? posSupportView(option)
+    : isOwnRoute && facts.selectedShippingOptionId !== null
+      ? posSupportView(ownRoute)
+      : null;
   return {
     quoteId: facts.quote.id,
     quoteExpiresAt: facts.quote.expiresAt.toISOString(),
@@ -548,5 +562,7 @@ export function orderShippingView(
       userName: a.userName,
       createdAt: a.createdAt.toISOString(),
     })),
+    support,
+    freeShippingRemainingCents: support?.freeShippingRemainingCents ?? null,
   };
 }

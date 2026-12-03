@@ -118,9 +118,23 @@ export class ShippingSelectionDto {
 }
 
 export class ShippingChargeDto {
-  /** Whole cents ≥ 0 (422 SHIPPING_CHARGE_INVALID otherwise). */
+  /**
+   * Whole cents ≥ 0 (422 SHIPPING_CHARGE_INVALID otherwise). Exclusive with
+   * `preset` (400 SHIPPING_CHARGE_PRESET_INVALID when both or neither).
+   */
   @Allow()
-  chargeCents!: unknown;
+  chargeCents?: unknown;
+
+  /**
+   * shipping-support-policy / T2 (contract §5.2): FREE | PERCENT | AMOUNT |
+   * DEFAULT, validated by the service (400 SHIPPING_CHARGE_PRESET_INVALID).
+   */
+  @Allow()
+  preset?: unknown;
+
+  /** T2 — PERCENT 1–100, AMOUNT cents ≥ 0; absent for FREE / DEFAULT. */
+  @Allow()
+  value?: unknown;
 
   /** 3–200 chars (422 ADJUSTMENT_REASON_REQUIRED otherwise). */
   @Allow()

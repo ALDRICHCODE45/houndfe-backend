@@ -337,9 +337,92 @@ describe('toOrderDetailView (contract §10.4)', () => {
         chargeCents: 1000,
         adjustments: [],
         pickup: null,
+        // shipping-support-policy / T2 — a quote without a policy snapshot.
+        support: null,
+        freeShippingRemainingCents: null,
       },
       shipments: [],
       actions: [],
+    });
+  });
+
+  describe('shipping-support-policy T2: order.shipping.support = the selected option snapshot', () => {
+    const snapshot = (freeShippingRemainingCents: number | null) => ({
+      supportPolicyId: 'policy-1',
+      supportPolicyVersion: 3,
+      supportBreakdown: {
+        breakdown: [
+          { type: 'PER_PIECE', amountCents: 24000, applies: true },
+          { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+        ],
+        winningRule: 'PER_PIECE',
+        cappedBy: null,
+        freeShippingRemainingCents,
+      },
+    });
+    const support = (freeShippingRemainingCents: number | null) => ({
+      policyVersion: 3,
+      breakdown: [
+        { type: 'PER_PIECE', amountCents: 24000, applies: true },
+        { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+      ],
+      winningRule: 'PER_PIECE',
+      cappedBy: null,
+      freeShippingRemainingCents,
+    });
+    const shippingOf = (facts: OrderDetailFacts) =>
+      toOrderDetailView(facts, state, null).shipping;
+
+    it('carrier selection → that option snapshot, freeShippingRemainingCents mirrored', () => {
+      const options = base.quote!.options as Array<Record<string, unknown>>;
+      const facts: OrderDetailFacts = {
+        ...base,
+        quote: {
+          ...base.quote!,
+          options: [
+            { ...options[0], ...snapshot(99) },
+            { ...options[1], ...snapshot(30000) },
+          ],
+        },
+      };
+      expect(shippingOf(facts)).toMatchObject({
+        support: support(30000),
+        freeShippingRemainingCents: 30000,
+      });
+    });
+
+    it('own-route selection → the own-route snapshot; no selection → null', () => {
+      const ownRoute: OrderDetailFacts = {
+        ...base,
+        deliveryMethod: 'OWN_ROUTE',
+        selectedShippingOptionId: 'own_route',
+        quote: {
+          ...base.quote!,
+          ownRoute: {
+            costCents: 9000,
+            creditCents: 9000,
+            customerChargeCents: 0,
+            ...snapshot(null),
+          },
+        },
+      };
+      expect(shippingOf(ownRoute)).toMatchObject({
+        support: support(null),
+        freeShippingRemainingCents: null,
+      });
+      const options = base.quote!.options as Array<Record<string, unknown>>;
+      const unselected: OrderDetailFacts = {
+        ...base,
+        selectedShippingOptionId: null,
+        quote: {
+          ...base.quote!,
+          options: options.map((o) => ({ ...o, ...snapshot(500) })),
+        },
+      };
+      expect(shippingOf(unselected)).toMatchObject({
+        support: null,
+        freeShippingRemainingCents: null,
+      });
     });
   });
 

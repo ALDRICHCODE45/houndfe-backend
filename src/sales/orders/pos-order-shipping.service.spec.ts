@@ -970,6 +970,14 @@ describe('PosOrderShippingService', () => {
         costCents: 0,
         creditCents: 0,
         customerChargeCents: 0,
+        // shipping-support-policy / T2 — FREE zone: cost 0 caps any support.
+        support: {
+          policyVersion: 1,
+          breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+          winningRule: null,
+          cappedBy: 'COST',
+          freeShippingRemainingCents: null,
+        },
       });
     });
 
@@ -987,15 +995,27 @@ describe('PosOrderShippingService', () => {
       const result = await service.quote(SALE_ID, {}, ctx);
       expect(supportPolicies.getActive).toHaveBeenCalledWith(store.tenantId());
       expect(result.options.map((o) => o.creditCents)).toEqual([5000, 5000]);
-      // The public shapes are unchanged in this slice (support block: T2).
+      // T2 — the public shapes only gain the `support` block.
+      const publicSupport = {
+        policyVersion: 9,
+        breakdown: [
+          { type: 'FIXED_PER_ORDER', amountCents: 5000, applies: true },
+        ],
+        winningRule: 'FIXED_PER_ORDER',
+        cappedBy: null,
+        freeShippingRemainingCents: null,
+      };
       expect(result.ownRoute).toEqual({
         costCents: 9000,
         creditCents: 5000,
         customerChargeCents: 4000,
+        support: publicSupport,
       });
       for (const option of result.options) {
         expect(option).not.toHaveProperty('supportPolicyId');
+        expect(option).not.toHaveProperty('supportPolicyVersion');
         expect(option).not.toHaveProperty('supportBreakdown');
+        expect(option.support).toEqual(publicSupport);
       }
       const breakdown = {
         breakdown: [
@@ -1022,6 +1042,91 @@ describe('PosOrderShippingService', () => {
         creditCents: 5000,
         supportPolicyId: 'policy-9',
         supportPolicyVersion: 9,
+      });
+    });
+
+    it('shipping-support-policy T2: every option carries its own support block; existing keys unchanged', async () => {
+      const { service } = setup();
+      const result = await service.quote(SALE_ID, {}, ctx);
+      expect(result.options.map((o) => Object.keys(o))).toEqual([
+        [
+          'optionId',
+          'provider',
+          'carrier',
+          'service',
+          'etaDays',
+          'costCents',
+          'insuranceCostCents',
+          'creditCents',
+          'customerChargeCents',
+          'pickup',
+          'recommended',
+          'support',
+        ],
+        expect.any(Array),
+      ]);
+      // opt_1 Estafeta 15000: 2 × 12000 = 24000 capped by the cost.
+      expect(result.options[0]).toMatchObject({
+        costCents: 15000,
+        creditCents: 15000,
+        support: {
+          policyVersion: 1,
+          breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+          winningRule: 'PER_PIECE',
+          cappedBy: 'COST',
+          freeShippingRemainingCents: null,
+        },
+      });
+      // opt_2 DHL 25000: 24000, no cap.
+      expect(result.options[1]).toMatchObject({
+        costCents: 25000,
+        creditCents: 24000,
+        support: {
+          policyVersion: 1,
+          breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+          winningRule: 'PER_PIECE',
+          cappedBy: null,
+          freeShippingRemainingCents: null,
+        },
+      });
+      expect(result.ownRoute).toBeNull();
+    });
+
+    it('shipping-support-policy T2: freeShippingRemainingCents for an unmet FREE_FROM_TOTAL rule; applies false out of scope', async () => {
+      const { service } = setup({
+        zone: zone('SURCHARGE', 9000),
+        policy: {
+          ...SEEDED_V1,
+          version: 4,
+          rules: [{ type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 }],
+          appliesTo: { carrier: true, ownRouteSurcharge: false },
+        },
+      });
+      const result = await service.quote(SALE_ID, {}, ctx);
+      for (const option of result.options) {
+        expect(option.support).toEqual({
+          policyVersion: 4,
+          breakdown: [
+            { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+          ],
+          winningRule: null,
+          cappedBy: null,
+          freeShippingRemainingCents: 30000,
+        });
+      }
+      expect(result.ownRoute).toEqual({
+        costCents: 9000,
+        creditCents: 0,
+        customerChargeCents: 9000,
+        support: {
+          policyVersion: 4,
+          breakdown: [
+            { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: false },
+          ],
+          winningRule: null,
+          cappedBy: null,
+          freeShippingRemainingCents: null,
+        },
       });
     });
 
@@ -1657,6 +1762,234 @@ describe('PosOrderShippingService', () => {
       ]);
     });
   });
+  describe('shipping-support-policy T2 — charge presets (contract §5.2, Q6)', () => {
+    async function selected() {
+      const env = setup();
+      const quote = await env.service.quote(SALE_ID, {}, ctx);
+      await env.service.select(SALE_ID, CASHIER, {
+        quoteId: quote.quoteId,
+        optionId: 'opt_2',
+      });
+      return env;
+    }
+    const preset = (
+      service: PosOrderShippingService,
+      body: Record<string, unknown>,
+    ) =>
+      service.adjustCharge(SALE_ID, 'mgr', {
+        reason: 'Apoyo del gerente',
+        ...body,
+      } as never);
+
+    it('FREE → 0; PERCENT absorbs value % of the cost; AMOUNT subtracts value cents (floor 0); DEFAULT → computed', async () => {
+      // opt_2 DHL: cost 25000, computed 1000, no insurance.
+      const { service, store } = await selected();
+      const cases: Array<[Record<string, unknown>, number]> = [
+        [{ preset: 'FREE' }, 0],
+        [{ preset: 'PERCENT', value: 50 }, 12500],
+        [{ preset: 'PERCENT', value: 100 }, 0],
+        [{ preset: 'PERCENT', value: 1 }, 24750],
+        [{ preset: 'AMOUNT', value: 10000 }, 15000],
+        [{ preset: 'AMOUNT', value: 0 }, 25000],
+        [{ preset: 'AMOUNT', value: 30000 }, 0],
+        [{ preset: 'DEFAULT' }, 1000],
+      ];
+      for (const [body, expected] of cases) {
+        const view = await preset(service, body);
+        expect(view).toMatchObject({
+          shippingChargeComputedCents: 1000,
+          shippingChargeCents: expected,
+          totalCents: 120000 + expected,
+          adjustment: {
+            newCents: expected,
+            computedCents: 1000,
+            preset: body.preset,
+            value: body.value ?? null,
+          },
+        });
+        expect(store.row!.shippingChargeCents).toBe(expected);
+      }
+      expect(store.adjustments).toHaveLength(cases.length);
+      expect(store.adjustments[1]).toEqual({
+        kind: 'CHARGE',
+        previousCents: 0,
+        newCents: 12500,
+        computedCents: 1000,
+        reason: 'Apoyo del gerente',
+        userId: 'mgr',
+        details: { preset: 'PERCENT', value: 50 },
+      });
+      expect(store.adjustments[0].details).toEqual({
+        preset: 'FREE',
+        value: null,
+      });
+      expect(store.adjustments.at(-1)).toMatchObject({
+        previousCents: 0,
+        newCents: 1000,
+        details: { preset: 'DEFAULT', value: null },
+      });
+    });
+
+    it('PERCENT rounds half up on odd costs', async () => {
+      const env = setup({
+        providers: [
+          {
+            provider: 'ENVIOS_PERROS',
+            baseUrl: 'https://staging-app.enviosperros.com/api',
+            quoteAll: () =>
+              Promise.resolve([
+                rate({ costCents: 333, insuranceCostCents: null }),
+              ]),
+          },
+        ],
+      });
+      const quote = await env.service.quote(SALE_ID, {}, ctx);
+      await env.service.select(SALE_ID, CASHIER, {
+        quoteId: quote.quoteId,
+        optionId: 'opt_1',
+      });
+      // 333 × 50 / 100 = 166.5 → 167; 333 × 99 / 100 = 329.67 → 330.
+      expect(
+        (await preset(env.service, { preset: 'PERCENT', value: 50 }))
+          .shippingChargeCents,
+      ).toBe(167);
+      expect(
+        (await preset(env.service, { preset: 'PERCENT', value: 1 }))
+          .shippingChargeCents,
+      ).toBe(330);
+    });
+
+    it('the cost includes the insurance only when the customer pays it (the computed-charge basis)', async () => {
+      for (const [chargeToCustomer, computed, half, minus1000] of [
+        [true, 2500, 8750, 16500],
+        [false, 0, 7500, 14000],
+      ] as const) {
+        const env = setup();
+        const quote = await env.service.quote(
+          SALE_ID,
+          { declaredValueCents: 120000 },
+          ctx,
+        );
+        await env.service.select(SALE_ID, CASHIER, {
+          quoteId: quote.quoteId,
+          optionId: 'opt_1',
+          insurance: { enabled: true, chargeToCustomer },
+        });
+        expect(env.store.row!.shippingChargeComputedCents).toBe(computed);
+        // Estafeta 15000 (+ 2500 insurance when charged to the customer).
+        expect(
+          (await preset(env.service, { preset: 'PERCENT', value: 50 }))
+            .shippingChargeCents,
+        ).toBe(half);
+        expect(
+          (await preset(env.service, { preset: 'AMOUNT', value: 1000 }))
+            .shippingChargeCents,
+        ).toBe(minus1000);
+        expect(
+          (await preset(env.service, { preset: 'DEFAULT' }))
+            .shippingChargeCents,
+        ).toBe(computed);
+      }
+    });
+
+    it('own route: the cost is the zone surcharge', async () => {
+      const env = setup({ zone: zone('SURCHARGE', 9000) });
+      const quote = await env.service.quote(SALE_ID, {}, ctx);
+      await env.service.select(SALE_ID, CASHIER, {
+        quoteId: quote.quoteId,
+        ownRoute: true,
+      });
+      expect(env.store.row!.shippingChargeComputedCents).toBe(0);
+      expect(
+        (await preset(env.service, { preset: 'PERCENT', value: 50 }))
+          .shippingChargeCents,
+      ).toBe(4500);
+      expect(
+        (await preset(env.service, { preset: 'AMOUNT', value: 2000 }))
+          .shippingChargeCents,
+      ).toBe(7000);
+    });
+
+    it('400 SHIPPING_CHARGE_PRESET_INVALID {field, rule}: exclusivity, unknown preset and value bounds; nothing written', async () => {
+      const { service, store } = await selected();
+      const before = store.row!.shippingChargeCents;
+      const cases: Array<[Record<string, unknown>, string, string]> = [
+        [{}, 'body', 'REQUIRED'],
+        [{ preset: null }, 'body', 'REQUIRED'],
+        [{ chargeCents: 0, preset: 'FREE' }, 'body', 'EXCLUSIVE'],
+        [{ chargeCents: null, preset: 'FREE' }, 'body', 'EXCLUSIVE'],
+        [{ preset: 'HALF' }, 'preset', 'OUT_OF_RANGE'],
+        [{ preset: 'free' }, 'preset', 'OUT_OF_RANGE'],
+        [{ preset: 7 }, 'preset', 'REQUIRED'],
+        [{ preset: 'PERCENT' }, 'value', 'REQUIRED'],
+        [{ preset: 'PERCENT', value: null }, 'value', 'REQUIRED'],
+        [{ preset: 'PERCENT', value: '50' }, 'value', 'REQUIRED'],
+        [{ preset: 'PERCENT', value: 0 }, 'value', 'OUT_OF_RANGE'],
+        [{ preset: 'PERCENT', value: 101 }, 'value', 'OUT_OF_RANGE'],
+        [{ preset: 'PERCENT', value: 50.5 }, 'value', 'OUT_OF_RANGE'],
+        [{ preset: 'PERCENT', value: -5 }, 'value', 'NEGATIVE'],
+        [{ preset: 'AMOUNT' }, 'value', 'REQUIRED'],
+        [{ preset: 'AMOUNT', value: -1 }, 'value', 'NEGATIVE'],
+        [{ preset: 'AMOUNT', value: 1.5 }, 'value', 'OUT_OF_RANGE'],
+        [{ preset: 'AMOUNT', value: 100_000_001 }, 'value', 'OUT_OF_RANGE'],
+        [{ preset: 'FREE', value: 10 }, 'value', 'NOT_ALLOWED'],
+        [{ preset: 'DEFAULT', value: 0 }, 'value', 'NOT_ALLOWED'],
+      ];
+      for (const [body, field, rule] of cases) {
+        expect(await failure(preset(service, body))).toMatchObject({
+          status: 400,
+          body: {
+            statusCode: 400,
+            code: 'SHIPPING_CHARGE_PRESET_INVALID',
+            details: { field, rule },
+          },
+        });
+      }
+      expect(store.adjustments).toEqual([]);
+      expect(store.row!.shippingChargeCents).toBe(before);
+    });
+
+    it('reason, selection and draft rules are those of chargeCents', async () => {
+      const { service } = await selected();
+      expect(
+        await failure(
+          service.adjustCharge(SALE_ID, 'mgr', {
+            preset: 'FREE',
+            reason: 'ab',
+          } as never),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'ADJUSTMENT_REASON_REQUIRED' },
+      });
+      const none = setup();
+      expect(
+        await failure(preset(none.service, { preset: 'DEFAULT' })),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'SHIPPING_SELECTION_REQUIRED' },
+      });
+      const confirmed = await selected();
+      confirmed.store.row!.status = 'CONFIRMED';
+      expect(
+        await failure(preset(confirmed.service, { preset: 'FREE' })),
+      ).toMatchObject({
+        status: 409,
+        body: { code: 'SALE_NOT_DRAFT' },
+      });
+    });
+
+    it('chargeCents keeps its exact behaviour (no details, no preset keys)', async () => {
+      const { service, store } = await selected();
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      expect(view.adjustment).not.toHaveProperty('preset');
+      expect(store.adjustments[0]).not.toHaveProperty('details');
+    });
+  });
+
   describe('L18 — re-selection on a CONFIRMED carrier order without an active shipment', () => {
     /** Another cashier holding create:Shipment (the draft-owner rule does not apply). */
     const SHIPPER = {

@@ -112,6 +112,7 @@ import {
   type ISaleRepository,
 } from '../domain/sale.repository';
 import { orderShippingView, type OrderShippingView } from './pos-order-read';
+import { posSupportView, type PosSupportView } from './pos-support-view';
 import {
   assertQuoteFresh,
   assertQuoteNotExpired,
@@ -161,10 +162,31 @@ export interface SelectionInput {
   reason?: unknown;
 }
 
+/**
+ * `PUT /sales/:id/shipping-charge` body: either `chargeCents` (unchanged) or,
+ * shipping-support-policy / T2 (contract §5.2, Q6), a `preset` with its
+ * `value` — exclusive.
+ */
 export interface ChargeInput {
-  chargeCents: unknown;
+  chargeCents?: unknown;
   reason: unknown;
+  preset?: unknown;
+  value?: unknown;
 }
+
+export type ChargePreset = 'FREE' | 'PERCENT' | 'AMOUNT' | 'DEFAULT';
+const CHARGE_PRESETS: readonly ChargePreset[] = [
+  'FREE',
+  'PERCENT',
+  'AMOUNT',
+  'DEFAULT',
+];
+/** Same money ceiling as the support policy amounts ($1,000,000). */
+const PRESET_AMOUNT_MAX = 100_000_000;
+
+type ChargeRequest =
+  | { kind: 'CENTS'; chargeCents: number }
+  | { kind: 'PRESET'; preset: ChargePreset; value: number | null };
 
 export interface OrderActor {
   userId: string;
@@ -816,22 +838,21 @@ export class PosOrderShippingService {
 
   // ── PUT /sales/:id/shipping-charge ────────────────────────────────────
 
+  /**
+   * shipping-support-policy / T2 — presets (contract §5.2). The preset
+   * «cost» is the charge basis of `computedChargeCents` before support: the
+   * selected option's provider `costCents` plus its `insuranceCostCents`
+   * when the insurance is charged to the customer (own route: the own-route
+   * `costCents`, i.e. the zone surcharge). FREE → 0; PERCENT (1–100) →
+   * `round(cost × (100 − value) / 100)`; AMOUNT (cents ≥ 0) →
+   * `max(0, cost − value)`; DEFAULT → `computedChargeCents`. Audited as a
+   * CHARGE row with `details: { preset, value }` (value null for FREE /
+   * DEFAULT).
+   */
   async adjustCharge(saleId: string, userId: string, input: ChargeInput) {
     return this.store.withLockedDraft(saleId, async (locked, tx) => {
       const row = requireDraft(locked);
-      const chargeCents = input.chargeCents;
-      if (
-        typeof chargeCents !== 'number' ||
-        !Number.isSafeInteger(chargeCents) ||
-        chargeCents < 0
-      ) {
-        throw err(
-          HttpStatus.UNPROCESSABLE_ENTITY,
-          'SHIPPING_CHARGE_INVALID',
-          'chargeCents must be a whole number of cents ≥ 0',
-          { min: 0 },
-        );
-      }
+      const request = parseChargeRequest(input);
       const reason = this.requireReason(input.reason);
       if (!row.shippingQuoteRecordId || !row.selectedShippingOptionId) {
         throw err(
@@ -841,7 +862,15 @@ export class PosOrderShippingService {
         );
       }
       const sale = await this.requireSale(saleId);
-      await this.verifiedQuote(row, sale, null);
+      const quote = await this.verifiedQuote(row, sale, null);
+      const chargeCents =
+        request.kind === 'CENTS'
+          ? request.chargeCents
+          : presetChargeCents(request, row, quote);
+      const presetDetails =
+        request.kind === 'PRESET'
+          ? { preset: request.preset, value: request.value }
+          : null;
       await tx.addAdjustment(saleId, {
         kind: 'CHARGE',
         previousCents: row.shippingChargeCents,
@@ -849,6 +878,7 @@ export class PosOrderShippingService {
         computedCents: row.shippingChargeComputedCents,
         reason,
         userId,
+        ...(presetDetails ? { details: presetDetails } : {}),
       });
       await tx.updateSale(saleId, { shippingChargeCents: chargeCents });
       return this.chargeView(sale, null, {
@@ -870,6 +900,7 @@ export class PosOrderShippingService {
           computedCents: row.shippingChargeComputedCents,
           reason,
           userId,
+          ...(presetDetails ?? {}),
         },
       });
     });
@@ -1390,6 +1421,110 @@ const CLEARED_SELECTION = {
   shippingInsuranceChargedToCustomer: null,
 } as const;
 
+function presetInvalid(field: string, rule: string) {
+  return err(
+    HttpStatus.BAD_REQUEST,
+    'SHIPPING_CHARGE_PRESET_INVALID',
+    'Send either chargeCents or a valid preset (FREE, PERCENT, AMOUNT, DEFAULT) with its value',
+    { field, rule },
+  );
+}
+
+/**
+ * T2 — `chargeCents` XOR `preset` (`preset: null` counts as absent;
+ * `chargeCents: null` keeps today's 422 SHIPPING_CHARGE_INVALID).
+ */
+function parseChargeRequest(input: ChargeInput): ChargeRequest {
+  const hasPreset = input.preset !== undefined && input.preset !== null;
+  const hasCents = input.chargeCents !== undefined;
+  if (hasPreset && hasCents) throw presetInvalid('body', 'EXCLUSIVE');
+  if (!hasPreset && !hasCents) throw presetInvalid('body', 'REQUIRED');
+  if (hasCents) {
+    const chargeCents = input.chargeCents;
+    if (
+      typeof chargeCents !== 'number' ||
+      !Number.isSafeInteger(chargeCents) ||
+      chargeCents < 0
+    ) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'SHIPPING_CHARGE_INVALID',
+        'chargeCents must be a whole number of cents ≥ 0',
+        { min: 0 },
+      );
+    }
+    return { kind: 'CENTS', chargeCents };
+  }
+  const preset = input.preset;
+  if (typeof preset !== 'string') throw presetInvalid('preset', 'REQUIRED');
+  if (!(CHARGE_PRESETS as readonly string[]).includes(preset)) {
+    throw presetInvalid('preset', 'OUT_OF_RANGE');
+  }
+  const value = input.value;
+  if (preset === 'FREE' || preset === 'DEFAULT') {
+    if (value !== undefined && value !== null) {
+      throw presetInvalid('value', 'NOT_ALLOWED');
+    }
+    return { kind: 'PRESET', preset, value: null };
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw presetInvalid('value', 'REQUIRED');
+  }
+  if (value < 0) throw presetInvalid('value', 'NEGATIVE');
+  const [min, max] = preset === 'PERCENT' ? [1, 100] : [0, PRESET_AMOUNT_MAX];
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw presetInvalid('value', 'OUT_OF_RANGE');
+  }
+  return { kind: 'PRESET', preset: preset as ChargePreset, value };
+}
+
+/** T2 — the charge a preset sets on the current selection (see adjustCharge). */
+function presetChargeCents(
+  request: Extract<ChargeRequest, { kind: 'PRESET' }>,
+  row: OrderRow,
+  quote: StoredPosQuote,
+): number {
+  if (request.preset === 'FREE') return 0;
+  if (request.preset === 'DEFAULT') {
+    if (row.shippingChargeComputedCents === null) {
+      throw err(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'SHIPPING_SELECTION_REQUIRED',
+        'Select a shipping option before adjusting its charge',
+      );
+    }
+    return row.shippingChargeComputedCents;
+  }
+  const cost = presetCostCents(row, quote);
+  const value = request.value!;
+  return request.preset === 'PERCENT'
+    ? Math.round((cost * (100 - value)) / 100)
+    : Math.max(0, cost - value);
+}
+
+/**
+ * The selected option's provider cost + its insurance when charged to the
+ * customer (the `computedChargeCents` basis before support); own route: the
+ * own-route cost.
+ */
+function presetCostCents(row: OrderRow, quote: StoredPosQuote): number {
+  const option = readJson<StoredOption[]>(quote.options).find(
+    (o) => o.optionId === row.selectedShippingOptionId,
+  );
+  if (option) {
+    const insurance =
+      row.shippingInsuranceChargedToCustomer === true
+        ? (option.insuranceCostCents ?? 0)
+        : 0;
+    return option.costCents + insurance;
+  }
+  const ownRoute = readJson<ShippingCharge | null>(quote.ownRoute);
+  if (row.selectedShippingOptionId === OWN_ROUTE_OPTION_ID && ownRoute) {
+    return ownRoute.costCents;
+  }
+  throw optionNotFound();
+}
+
 function optionNotFound() {
   return err(
     HttpStatus.UNPROCESSABLE_ENTITY,
@@ -1414,12 +1549,18 @@ function overridePackage(
   };
 }
 
-/** The own-route block as the POS sees it (the snapshot stays stored). */
-function publicCharge(charge: ShippingCharge): ShippingCharge {
+/**
+ * The own-route block as the POS sees it: the money fields plus, T2, the
+ * public `support` block (ids and raw snapshot stay stored).
+ */
+function publicCharge(
+  charge: PosSupportedCharge,
+): ShippingCharge & { support: PosSupportView | null } {
   return {
     costCents: charge.costCents,
     creditCents: charge.creditCents,
     customerChargeCents: charge.customerChargeCents,
+    support: posSupportView(charge),
   };
 }
 
@@ -1435,6 +1576,7 @@ function publicOption(option: PosQuoteOption): {
   customerChargeCents: number;
   pickup: PickupInfo;
   recommended: boolean;
+  support: PosSupportView | null;
 } {
   return {
     optionId: option.optionId,
@@ -1448,6 +1590,7 @@ function publicOption(option: PosQuoteOption): {
     customerChargeCents: option.customerChargeCents,
     pickup: option.pickup,
     recommended: option.recommended,
+    support: posSupportView(option),
   };
 }
 

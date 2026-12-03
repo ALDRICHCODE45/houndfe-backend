@@ -542,6 +542,162 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     });
   });
 
+  it('shipping-support-policy T2: support block on every option, the own route and the kept selection; charge presets on a draft, audited', async () => {
+    const s = await seed({ zone: 'SURCHARGE' });
+    // Active v1: today's per-piece rule + free shipping from $2,000.
+    await db.shippingSupportPolicy.create({
+      data: {
+        tenantId: s.tenantId,
+        version: 1,
+        active: true,
+        rules: [
+          { type: 'PER_PIECE', amountCents: 12000, minUnitPriceCents: 50000 },
+          { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 200000 },
+        ],
+        appliesToCarrier: true,
+        appliesToOwnRouteSurcharge: true,
+      },
+    });
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    const q = await quote(s, s.cashier.auth).expect(201);
+    const breakdown = [
+      { type: 'PER_PIECE', amountCents: 24000, applies: true },
+      { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+    ];
+    // Merchandise 2 × 60000 = 120000 → 80000 missing for free shipping.
+    expect(q.body.ownRoute).toEqual({
+      costCents: 9000,
+      creditCents: 9000,
+      customerChargeCents: 0,
+      support: {
+        policyVersion: 1,
+        breakdown,
+        winningRule: 'PER_PIECE',
+        cappedBy: 'COST',
+        freeShippingRemainingCents: 80000,
+      },
+    });
+    expect(q.body.options).toEqual([
+      expect.objectContaining({
+        optionId: 'opt_1',
+        carrier: 'Estafeta',
+        costCents: 15000,
+        creditCents: 15000,
+        customerChargeCents: 0,
+        support: {
+          policyVersion: 1,
+          breakdown,
+          winningRule: 'PER_PIECE',
+          cappedBy: 'COST',
+          freeShippingRemainingCents: 80000,
+        },
+      }),
+      expect.objectContaining({
+        optionId: 'opt_2',
+        carrier: 'FedEx',
+        costCents: 30000,
+        creditCents: 24000,
+        customerChargeCents: 6000,
+        support: {
+          policyVersion: 1,
+          breakdown,
+          winningRule: 'PER_PIECE',
+          cappedBy: null,
+          freeShippingRemainingCents: 80000,
+        },
+      }),
+    ]);
+
+    await select(s, s.cashier.auth, {
+      quoteId: q.body.quoteId,
+      optionId: 'opt_2',
+    }).expect(200);
+    // The kept selection (no-op fulfillment) reads order.shipping from the DB.
+    const kept = await fulfillment(s, s.cashier.auth, {
+      method: 'CARRIER',
+    }).expect(200);
+    expect(kept.body.shipping).toMatchObject({
+      selectedOptionId: 'opt_2',
+      computedChargeCents: 6000,
+      support: {
+        policyVersion: 1,
+        breakdown,
+        winningRule: 'PER_PIECE',
+        cappedBy: null,
+        freeShippingRemainingCents: 80000,
+      },
+      freeShippingRemainingCents: 80000,
+    });
+
+    // Presets: cost = FedEx 30000 (no insurance), computed 6000.
+    await charge(s, s.cashier.auth, {
+      preset: 'FREE',
+      reason: 'Cortesía',
+    }).expect(403);
+    const steps: Array<[Record<string, unknown>, number]> = [
+      [{ preset: 'PERCENT', value: 50 }, 15000],
+      [{ preset: 'AMOUNT', value: 10000 }, 20000],
+      [{ preset: 'FREE' }, 0],
+      [{ preset: 'DEFAULT' }, 6000],
+    ];
+    for (const [body, expected] of steps) {
+      const res = await charge(s, s.manager.auth, {
+        ...body,
+        reason: 'Apoyo del gerente',
+      }).expect(200);
+      expect(res.body).toMatchObject({
+        shippingChargeComputedCents: 6000,
+        shippingChargeCents: expected,
+        totalCents: 120000 + expected,
+        adjustment: { preset: body.preset, value: body.value ?? null },
+      });
+    }
+    for (const [body, field, rule] of [
+      [{ chargeCents: 0, preset: 'FREE' }, 'body', 'EXCLUSIVE'],
+      [{}, 'body', 'REQUIRED'],
+      [{ preset: 'PERCENT', value: 0 }, 'value', 'OUT_OF_RANGE'],
+      [{ preset: 'AMOUNT', value: -1 }, 'value', 'NEGATIVE'],
+      [{ preset: 'GRATIS' }, 'preset', 'OUT_OF_RANGE'],
+    ] as const) {
+      const res = await charge(s, s.manager.auth, {
+        ...body,
+        reason: 'Apoyo del gerente',
+      }).expect(400);
+      expect(res.body).toEqual({
+        statusCode: 400,
+        error: 'SHIPPING_CHARGE_PRESET_INVALID',
+        code: 'SHIPPING_CHARGE_PRESET_INVALID',
+        message: expect.any(String),
+        details: { field, rule },
+      });
+    }
+    expect(
+      await db.sale.findUniqueOrThrow({ where: { id: s.saleId } }),
+    ).toMatchObject({
+      shippingChargeComputedCents: 6000,
+      shippingChargeCents: 6000,
+      totalCents: 0,
+    });
+    const audit = await db.saleShippingChargeAdjustment.findMany({
+      where: { tenantId: s.tenantId, saleId: s.saleId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    // Same-millisecond rows may tie on createdAt: compare as a set.
+    expect(audit).toHaveLength(4);
+    expect(
+      audit.map((a) => [a.kind, a.previousCents, a.newCents, a.details]),
+    ).toEqual(
+      expect.arrayContaining([
+        ['CHARGE', 6000, 15000, { preset: 'PERCENT', value: 50 }],
+        ['CHARGE', 15000, 20000, { preset: 'AMOUNT', value: 10000 }],
+        ['CHARGE', 20000, 0, { preset: 'FREE', value: null }],
+        ['CHARGE', 0, 6000, { preset: 'DEFAULT', value: null }],
+      ]),
+    );
+    expect(audit.every((a) => a.userId === s.manager.userId)).toBe(true);
+    expect(audit.every((a) => a.computedCents === 6000)).toBe(true);
+  });
+
   it('403 without update:Sale; packageOverride without update:ShippingCharge is 403', async () => {
     const s = await seed();
     const reader = await seedUser(s.tenantId, [['Shipment', 'read']]);
