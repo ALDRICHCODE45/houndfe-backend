@@ -560,9 +560,24 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     });
     await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
     const q = await quote(s, s.cashier.auth).expect(201);
+    // L16: each row carries the parameters of the policy version used.
     const breakdown = [
-      { type: 'PER_PIECE', amountCents: 24000, applies: true },
-      { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+      {
+        type: 'PER_PIECE',
+        amountCents: 24000,
+        applies: true,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 2,
+        },
+      },
+      {
+        type: 'FREE_FROM_TOTAL',
+        amountCents: 0,
+        applies: true,
+        rule: { minOrderTotalCents: 200000 },
+      },
     ];
     // Merchandise 2 × 60000 = 120000 → 80000 missing for free shipping.
     expect(q.body.ownRoute).toEqual({
@@ -628,6 +643,7 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
       },
       freeShippingRemainingCents: 80000,
     });
+    expect(kept.body.shipping.support.breakdown).toEqual(breakdown);
 
     // Presets: cost = FedEx 30000 (no insurance), computed 6000.
     await charge(s, s.cashier.auth, {
@@ -650,6 +666,7 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
         shippingChargeCents: expected,
         totalCents: 120000 + expected,
         adjustment: { preset: body.preset, value: body.value ?? null },
+        unchanged: false,
       });
     }
     for (const [body, field, rule] of [
@@ -696,6 +713,33 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     );
     expect(audit.every((a) => a.userId === s.manager.userId)).toBe(true);
     expect(audit.every((a) => a.computedCents === 6000)).toBe(true);
+
+    // A charge equal to the current one (preset or chargeCents) is a no-op:
+    // 200 with unchanged: true, no audit row, the sale untouched.
+    const updatedAt = (
+      await db.sale.findUniqueOrThrow({ where: { id: s.saleId } })
+    ).updatedAt;
+    for (const body of [{ preset: 'DEFAULT' }, { chargeCents: 6000 }]) {
+      const res = await charge(s, s.manager.auth, {
+        ...body,
+        reason: 'Sin cambio',
+      }).expect(200);
+      expect(res.body).toMatchObject({
+        shippingChargeComputedCents: 6000,
+        shippingChargeCents: 6000,
+        totalCents: 126000,
+        unchanged: true,
+      });
+      expect(res.body).not.toHaveProperty('adjustment');
+    }
+    expect(
+      await db.saleShippingChargeAdjustment.count({
+        where: { tenantId: s.tenantId, saleId: s.saleId },
+      }),
+    ).toBe(4);
+    expect(
+      (await db.sale.findUniqueOrThrow({ where: { id: s.saleId } })).updatedAt,
+    ).toEqual(updatedAt);
 
     // Owner L8 «B: solo sobre el envío»: presets apply to the shipping cost
     // only; the insurance charged to the customer is kept on top.

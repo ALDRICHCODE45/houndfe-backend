@@ -552,6 +552,32 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
         label: 'Apoyo de envío de $120 por pieza mayor a $500',
       },
     });
+    // L16: the snapshot stores each row's rule parameters; the bot response
+    // is unchanged (support is exactly {policy, label}, no breakdown/rule).
+    expect(
+      (stored.supportBreakdown as { breakdown: unknown[] }).breakdown,
+    ).toEqual([
+      {
+        type: 'PER_PIECE',
+        amountCents: 12000,
+        applies: true,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 1,
+        },
+      },
+    ]);
+    expect(Object.keys(res.body.support).sort()).toEqual(['label', 'policy']);
+    const raw = JSON.stringify(res.body);
+    for (const key of [
+      'breakdown',
+      'rule',
+      'qualifyingUnits',
+      'minUnitPriceCents',
+    ]) {
+      expect(raw).not.toContain(`"${key}"`);
+    }
   });
 
   it('shipping-support-policy / T1: a published policy changes only the values', async () => {

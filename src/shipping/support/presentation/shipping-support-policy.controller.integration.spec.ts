@@ -507,7 +507,19 @@ describeDb('shipping support policy routes (PostgreSQL)', () => {
         supportCents: 22000,
         customerChargeCents: 8000,
         winningRule: 'PER_PIECE',
-        breakdown: [{ type: 'PER_PIECE', amountCents: 22000, applies: true }],
+        // L16: each row carries the parameters of the rule that produced it.
+        breakdown: [
+          {
+            type: 'PER_PIECE',
+            amountCents: 22000,
+            applies: true,
+            rule: {
+              amountCents: 11000,
+              minUnitPriceCents: 45000,
+              qualifyingUnits: 2,
+            },
+          },
+        ],
         cappedBy: null,
         freeShippingRemainingCents: null,
         wouldEscalateBot: { escalate: false, reasonCode: null },
@@ -535,6 +547,25 @@ describeDb('shipping support policy routes (PostgreSQL)', () => {
         // 600000 merchandise > orderTotalAboveCents 500000.
         wouldEscalateBot: { escalate: true, reasonCode: 'ORDER_OVER_LIMIT' },
       });
+      // L16: the draft's parameters, not a stored version's.
+      expect(res.body.breakdown).toEqual([
+        {
+          type: 'PER_PIECE',
+          amountCents: 20000,
+          applies: true,
+          rule: {
+            amountCents: 10000,
+            minUnitPriceCents: 40000,
+            qualifyingUnits: 2,
+          },
+        },
+        {
+          type: 'FREE_FROM_TOTAL',
+          amountCents: 30000,
+          applies: true,
+          rule: { minOrderTotalCents: 150000 },
+        },
+      ]);
       // A preview never publishes.
       expect(
         await db.shippingSupportPolicy.count({

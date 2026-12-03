@@ -155,7 +155,18 @@ describe('ownRouteCharge (same support engine as the bot, Q6)', () => {
       supportPolicyId: 'policy-1',
       supportPolicyVersion: 1,
       supportBreakdown: {
-        breakdown: [{ type: 'PER_PIECE', amountCents: 12000, applies: true }],
+        breakdown: [
+          {
+            type: 'PER_PIECE',
+            amountCents: 12000,
+            applies: true,
+            rule: {
+              amountCents: 12000,
+              minUnitPriceCents: 50000,
+              qualifyingUnits: 1,
+            },
+          },
+        ],
         winningRule: 'PER_PIECE',
         cappedBy: 'COST',
         freeShippingRemainingCents: null,

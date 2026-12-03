@@ -48,7 +48,9 @@ describe('computeShippingSupport — rule types', () => {
     expect(computeShippingSupport(policy([{ type: 'NONE' }]), input())).toEqual(
       {
         supportCents: 0,
-        breakdown: [{ type: 'NONE', amountCents: 0, applies: true }],
+        breakdown: [
+          { type: 'NONE', amountCents: 0, applies: true, rule: null },
+        ],
         winningRule: null,
         cappedBy: null,
         freeShippingRemainingCents: null,
@@ -66,7 +68,18 @@ describe('computeShippingSupport — rule types', () => {
     );
     expect(result).toEqual({
       supportCents: 3 * 12000,
-      breakdown: [{ type: 'PER_PIECE', amountCents: 36000, applies: true }],
+      breakdown: [
+        {
+          type: 'PER_PIECE',
+          amountCents: 36000,
+          applies: true,
+          rule: {
+            amountCents: 12000,
+            minUnitPriceCents: 50000,
+            qualifyingUnits: 3,
+          },
+        },
+      ],
       winningRule: 'PER_PIECE',
       cappedBy: null,
       freeShippingRemainingCents: null,
@@ -112,7 +125,12 @@ describe('computeShippingSupport — rule types', () => {
     ).toEqual({
       supportCents: 23456,
       breakdown: [
-        { type: 'FREE_FROM_TOTAL', amountCents: 23456, applies: true },
+        {
+          type: 'FREE_FROM_TOTAL',
+          amountCents: 23456,
+          applies: true,
+          rule: { minOrderTotalCents: 150000 },
+        },
       ],
       winningRule: 'FREE_FROM_TOTAL',
       cappedBy: null,
@@ -128,7 +146,14 @@ describe('computeShippingSupport — rule types', () => {
       ),
     ).toEqual({
       supportCents: 0,
-      breakdown: [{ type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true }],
+      breakdown: [
+        {
+          type: 'FREE_FROM_TOTAL',
+          amountCents: 0,
+          applies: true,
+          rule: { minOrderTotalCents: 150000 },
+        },
+      ],
       winningRule: null,
       cappedBy: null,
       freeShippingRemainingCents: 23000,
@@ -181,9 +206,28 @@ describe('computeShippingSupport — combination (owner Q1: largest wins, never 
     expect(result.supportCents).toBe(24000);
     expect(result.winningRule).toBe('PER_PIECE');
     expect(result.breakdown).toEqual([
-      { type: 'PER_PIECE', amountCents: 24000, applies: true },
-      { type: 'FIXED_PER_ORDER', amountCents: 10000, applies: true },
-      { type: 'PERCENT_OF_COST', amountCents: 15000, applies: true },
+      {
+        type: 'PER_PIECE',
+        amountCents: 24000,
+        applies: true,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 2,
+        },
+      },
+      {
+        type: 'FIXED_PER_ORDER',
+        amountCents: 10000,
+        applies: true,
+        rule: { amountCents: 10000 },
+      },
+      {
+        type: 'PERCENT_OF_COST',
+        amountCents: 15000,
+        applies: true,
+        rule: { percent: 50 },
+      },
     ]);
   });
 
@@ -292,7 +336,18 @@ describe('computeShippingSupport — scope', () => {
     // Out of scope: every rule is listed with what it would give, applies false.
     expect(computeShippingSupport(off, input())).toEqual({
       supportCents: 0,
-      breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: false }],
+      breakdown: [
+        {
+          type: 'PER_PIECE',
+          amountCents: 24000,
+          applies: false,
+          rule: {
+            amountCents: 12000,
+            minUnitPriceCents: 50000,
+            qualifyingUnits: 2,
+          },
+        },
+      ],
       winningRule: null,
       cappedBy: null,
       freeShippingRemainingCents: null,
@@ -358,7 +413,18 @@ describe('supportCharge / supportSnapshot', () => {
       supportPolicyId: 'pol-1',
       supportPolicyVersion: 3,
       supportBreakdown: {
-        breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+        breakdown: [
+          {
+            type: 'PER_PIECE',
+            amountCents: 24000,
+            applies: true,
+            rule: {
+              amountCents: 12000,
+              minUnitPriceCents: 50000,
+              qualifyingUnits: 2,
+            },
+          },
+        ],
         winningRule: 'PER_PIECE',
         cappedBy: 'COST',
         freeShippingRemainingCents: null,
@@ -413,5 +479,122 @@ describe('computeShippingSupport — winningRule with zero support (verify D1)',
     expect(result.supportCents).toBe(0);
     expect(result.cappedBy).toBe('MAX_PER_ORDER');
     expect(result.winningRule).toBeNull();
+  });
+});
+
+describe('breakdown rule parameters (L16 — «Por qué este apoyo»)', () => {
+  it('every row carries the parameters of the policy rule that produced it', () => {
+    const result = computeShippingSupport(
+      policy([
+        PER_PIECE,
+        { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+        { type: 'PERCENT_OF_COST', percent: 50 },
+        { type: 'FIXED_PER_ORDER', amountCents: 5000 },
+        { type: 'NONE' },
+      ]),
+      input({
+        lines: [line(60000, 2), line(50001, 1), line(50000, 3), line(1000, 5)],
+        costCents: 30000,
+      }),
+    );
+    expect(result.breakdown).toEqual([
+      {
+        type: 'PER_PIECE',
+        amountCents: 36000,
+        applies: true,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 3,
+        },
+      },
+      {
+        type: 'FREE_FROM_TOTAL',
+        amountCents: 0,
+        applies: true,
+        rule: { minOrderTotalCents: 150000 },
+      },
+      {
+        type: 'PERCENT_OF_COST',
+        amountCents: 15000,
+        applies: true,
+        rule: { percent: 50 },
+      },
+      {
+        type: 'FIXED_PER_ORDER',
+        amountCents: 5000,
+        applies: true,
+        rule: { amountCents: 5000 },
+      },
+      // NONE has no parameters.
+      { type: 'NONE', amountCents: 0, applies: true, rule: null },
+    ]);
+  });
+
+  it('qualifyingUnits uses the exact line-total comparison and is 0 when nothing qualifies', () => {
+    const units = (lines: SupportInput['lines']) =>
+      computeShippingSupport(policy([PER_PIECE]), input({ lines })).breakdown[0]
+        .rule;
+    expect(
+      units([
+        { netUnitPriceCents: 50000, quantity: 3, lineTotalCents: 150001 },
+        { netUnitPriceCents: 50000, quantity: 2, lineTotalCents: 100000 },
+      ]),
+    ).toEqual({
+      amountCents: 12000,
+      minUnitPriceCents: 50000,
+      qualifyingUnits: 3,
+    });
+    expect(units([line(1000, 4)])).toEqual({
+      amountCents: 12000,
+      minUnitPriceCents: 50000,
+      qualifyingUnits: 0,
+    });
+  });
+
+  it('out-of-scope rows (applies false) still carry the rule', () => {
+    const off = policy([PER_PIECE], {
+      appliesTo: { carrier: false, ownRouteSurcharge: true },
+    });
+    expect(computeShippingSupport(off, input()).breakdown).toEqual([
+      {
+        type: 'PER_PIECE',
+        amountCents: 24000,
+        applies: false,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 2,
+        },
+      },
+    ]);
+  });
+
+  it('the stored snapshot keeps the rule of every row', () => {
+    const result = computeShippingSupport(
+      policy([PER_PIECE, { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 9 }]),
+      input({ costCents: 30000 }),
+    );
+    expect(
+      supportSnapshot({ id: 'pol-1', version: 3 }, result).supportBreakdown
+        .breakdown,
+    ).toEqual([
+      {
+        type: 'PER_PIECE',
+        amountCents: 24000,
+        applies: true,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 2,
+        },
+      },
+      {
+        type: 'FREE_FROM_TOTAL',
+        amountCents: 30000,
+        applies: true,
+        rule: { minOrderTotalCents: 9 },
+      },
+    ]);
   });
 });

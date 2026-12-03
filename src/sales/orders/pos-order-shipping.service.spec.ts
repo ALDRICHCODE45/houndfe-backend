@@ -102,6 +102,8 @@ class MemoryStore implements PosOrderStore {
   };
   quotes: Array<NewPosQuote & { id: string }> = [];
   adjustments: NewAdjustment[] = [];
+  /** Every `updateSale` payload, in order. */
+  updates: OrderUpdate[] = [];
   /** L18 — the active (not CANCELLED / FAILED) shipment of the sale. */
   activeShipment: { id: string; status: string } | null = null;
 
@@ -156,6 +158,7 @@ class MemoryStore implements PosOrderStore {
   ): Promise<T> {
     return work(this.row ? { ...this.row } : null, {
       updateSale: (_id: string, data: OrderUpdate) => {
+        this.updates.push(data);
         const { shippingAddress, ...columns } = data;
         Object.assign(this.row!, columns);
         if (shippingAddress) {
@@ -973,7 +976,18 @@ describe('PosOrderShippingService', () => {
         // shipping-support-policy / T2 — FREE zone: cost 0 caps any support.
         support: {
           policyVersion: 1,
-          breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+          breakdown: [
+            {
+              type: 'PER_PIECE',
+              amountCents: 24000,
+              applies: true,
+              rule: {
+                amountCents: 12000,
+                minUnitPriceCents: 50000,
+                qualifyingUnits: 2,
+              },
+            },
+          ],
           winningRule: null,
           cappedBy: 'COST',
           freeShippingRemainingCents: null,
@@ -999,7 +1013,12 @@ describe('PosOrderShippingService', () => {
       const publicSupport = {
         policyVersion: 9,
         breakdown: [
-          { type: 'FIXED_PER_ORDER', amountCents: 5000, applies: true },
+          {
+            type: 'FIXED_PER_ORDER',
+            amountCents: 5000,
+            applies: true,
+            rule: { amountCents: 5000 },
+          },
         ],
         winningRule: 'FIXED_PER_ORDER',
         cappedBy: null,
@@ -1019,7 +1038,12 @@ describe('PosOrderShippingService', () => {
       }
       const breakdown = {
         breakdown: [
-          { type: 'FIXED_PER_ORDER', amountCents: 5000, applies: true },
+          {
+            type: 'FIXED_PER_ORDER',
+            amountCents: 5000,
+            applies: true,
+            rule: { amountCents: 5000 },
+          },
         ],
         winningRule: 'FIXED_PER_ORDER',
         cappedBy: null,
@@ -1071,7 +1095,18 @@ describe('PosOrderShippingService', () => {
         creditCents: 15000,
         support: {
           policyVersion: 1,
-          breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+          breakdown: [
+            {
+              type: 'PER_PIECE',
+              amountCents: 24000,
+              applies: true,
+              rule: {
+                amountCents: 12000,
+                minUnitPriceCents: 50000,
+                qualifyingUnits: 2,
+              },
+            },
+          ],
           winningRule: 'PER_PIECE',
           cappedBy: 'COST',
           freeShippingRemainingCents: null,
@@ -1083,7 +1118,18 @@ describe('PosOrderShippingService', () => {
         creditCents: 24000,
         support: {
           policyVersion: 1,
-          breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+          breakdown: [
+            {
+              type: 'PER_PIECE',
+              amountCents: 24000,
+              applies: true,
+              rule: {
+                amountCents: 12000,
+                minUnitPriceCents: 50000,
+                qualifyingUnits: 2,
+              },
+            },
+          ],
           winningRule: 'PER_PIECE',
           cappedBy: null,
           freeShippingRemainingCents: null,
@@ -1107,7 +1153,12 @@ describe('PosOrderShippingService', () => {
         expect(option.support).toEqual({
           policyVersion: 4,
           breakdown: [
-            { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true },
+            {
+              type: 'FREE_FROM_TOTAL',
+              amountCents: 0,
+              applies: true,
+              rule: { minOrderTotalCents: 150000 },
+            },
           ],
           winningRule: null,
           cappedBy: null,
@@ -1121,7 +1172,12 @@ describe('PosOrderShippingService', () => {
         support: {
           policyVersion: 4,
           breakdown: [
-            { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: false },
+            {
+              type: 'FREE_FROM_TOTAL',
+              amountCents: 0,
+              applies: false,
+              rule: { minOrderTotalCents: 150000 },
+            },
           ],
           winningRule: null,
           cappedBy: null,
@@ -2001,6 +2057,109 @@ describe('PosOrderShippingService', () => {
       });
       expect(view.adjustment).not.toHaveProperty('preset');
       expect(store.adjustments[0]).not.toHaveProperty('details');
+    });
+  });
+
+  describe('PUT /sales/:id/shipping-charge — unchanged (no-op) charge', () => {
+    async function selected() {
+      const env = setup();
+      const quote = await env.service.quote(SALE_ID, {}, ctx);
+      await env.service.select(SALE_ID, CASHIER, {
+        quoteId: quote.quoteId,
+        optionId: 'opt_2',
+      });
+      env.store.updates.length = 0;
+      return env;
+    }
+
+    it('chargeCents equal to the current charge → unchanged: true, no audit row, no update', async () => {
+      // opt_2 DHL: computed = charged = 1000.
+      const { service, store } = await selected();
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Sin cambio',
+      });
+      expect(view).toMatchObject({
+        shippingChargeCents: 1000,
+        shippingChargeComputedCents: 1000,
+        totalCents: 121000,
+        unchanged: true,
+      });
+      expect(view).not.toHaveProperty('adjustment');
+      expect(store.adjustments).toEqual([]);
+      expect(store.updates).toEqual([]);
+    });
+
+    it('a preset resolving to the current charge (DEFAULT on the computed; FREE twice) → unchanged: true', async () => {
+      const { service, store } = await selected();
+      const same = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Sin cambio',
+      } as never);
+      expect(same).toMatchObject({
+        shippingChargeCents: 1000,
+        unchanged: true,
+      });
+      expect(store.adjustments).toEqual([]);
+      expect(store.updates).toEqual([]);
+
+      const free = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'FREE',
+        reason: 'Cortesía',
+      } as never);
+      expect(free).toMatchObject({ shippingChargeCents: 0, unchanged: false });
+      expect(free).toHaveProperty('adjustment');
+      expect(store.adjustments).toHaveLength(1);
+      expect(store.updates).toEqual([{ shippingChargeCents: 0 }]);
+
+      const again = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'FREE',
+        reason: 'Cortesía',
+      } as never);
+      expect(again).toMatchObject({
+        shippingChargeCents: 0,
+        totalCents: 120000,
+        unchanged: true,
+      });
+      expect(store.adjustments).toHaveLength(1);
+      expect(store.updates).toHaveLength(1);
+    });
+
+    it('a different charge → unchanged: false with the audit row', async () => {
+      const { service, store } = await selected();
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      expect(view).toMatchObject({
+        shippingChargeCents: 400,
+        unchanged: false,
+      });
+      expect(store.adjustments).toHaveLength(1);
+    });
+
+    it('validation still runs first on a no-op (reason, selection, draft)', async () => {
+      const { service, store } = await selected();
+      expect(
+        await failure(
+          service.adjustCharge(SALE_ID, 'mgr', {
+            chargeCents: 1000,
+            reason: 'x',
+          }),
+        ),
+      ).toMatchObject({
+        status: 422,
+        body: { code: 'ADJUSTMENT_REASON_REQUIRED' },
+      });
+      store.row!.status = 'CONFIRMED';
+      expect(
+        await failure(
+          service.adjustCharge(SALE_ID, 'mgr', {
+            chargeCents: 1000,
+            reason: 'Sin cambio',
+          }),
+        ),
+      ).toMatchObject({ status: 409, body: { code: 'SALE_NOT_DRAFT' } });
     });
   });
 

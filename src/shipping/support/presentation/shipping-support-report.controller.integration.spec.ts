@@ -49,6 +49,8 @@ interface Charge {
   insuranceCostCents?: number | null;
   /** T5 verify: a staff-approved bot quote with its computed support. */
   override?: { computedSupportCents: number };
+  /** Stored breakdown rows (default none). */
+  breakdown?: unknown[];
 }
 
 function snapshotKeys(charge: Charge) {
@@ -57,7 +59,7 @@ function snapshotKeys(charge: Charge) {
     supportPolicyId: 'policy-1',
     supportPolicyVersion: 2,
     supportBreakdown: {
-      breakdown: [],
+      breakdown: charge.breakdown ?? [],
       winningRule: charge.winningRule ?? null,
       cappedBy: null,
       freeShippingRemainingCents: null,
@@ -717,6 +719,51 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
     expect(groupOf(res.body, 'MANUAL_ADJUSTMENT')).toEqual({
       key: 'MANUAL_ADJUSTMENT',
       ...approved,
+    });
+  });
+
+  it('L16: breakdown rows with and without the rule parameters report alike', async () => {
+    const t = await reader();
+    // Pre-L16 snapshot: rows without `rule`.
+    await botSale(t, {
+      costCents: 30000,
+      creditCents: 24000,
+      customerChargeCents: 6000,
+      winningRule: 'PER_PIECE',
+      breakdown: [{ type: 'PER_PIECE', amountCents: 24000, applies: true }],
+    });
+    // L16 snapshot: rows with `rule`.
+    await posOrder(t, {
+      costCents: 20000,
+      creditCents: 12000,
+      customerChargeCents: 8000,
+      winningRule: 'PER_PIECE',
+      breakdown: [
+        {
+          type: 'PER_PIECE',
+          amountCents: 12000,
+          applies: true,
+          rule: {
+            amountCents: 12000,
+            minUnitPriceCents: 50000,
+            qualifyingUnits: 1,
+          },
+        },
+      ],
+    });
+    const res = await report(t, 'from=2026-12-01&to=2026-12-02&groupBy=rule');
+    expect(res.status).toBe(200);
+    const both = {
+      orders: 2,
+      costCents: 50000,
+      supportCents: 36000,
+      chargedCents: 14000,
+      manualAdjustmentCents: 0,
+    };
+    expect(res.body.totals).toEqual(both);
+    expect(groupOf(res.body, 'PER_PIECE')).toEqual({
+      key: 'PER_PIECE',
+      ...both,
     });
   });
 

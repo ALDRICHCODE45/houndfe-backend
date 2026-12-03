@@ -146,8 +146,22 @@ Money is formatted `$1,500` / `$120.50`. The note is not part of `changes` (show
   "customerChargeCents": 6000,
   "winningRule": "PER_PIECE",
   "breakdown": [
-    { "type": "PER_PIECE", "amountCents": 24000, "applies": true },
-    { "type": "FREE_FROM_TOTAL", "amountCents": 0, "applies": true }
+    {
+      "type": "PER_PIECE",
+      "amountCents": 24000,
+      "applies": true,
+      "rule": {
+        "amountCents": 12000,
+        "minUnitPriceCents": 50000,
+        "qualifyingUnits": 2
+      }
+    },
+    {
+      "type": "FREE_FROM_TOTAL",
+      "amountCents": 0,
+      "applies": true,
+      "rule": { "minOrderTotalCents": 150000 }
+    }
   ],
   "cappedBy": null,
   "freeShippingRemainingCents": 30000,
@@ -157,6 +171,18 @@ Money is formatted `$1,500` / `$120.50`. The note is not part of `changes` (show
 ```
 
 - `breakdown`: every rule in policy order with what it gives **before** MAX and caps. `applies: false` when the policy does not cover this delivery (e.g. `SURCHARGE` with `ownRouteSurcharge: false`); then `amountCents` is informative and `supportCents` is 0.
+- `breakdown[].rule` (additive, L16): the parameters of the rule **of the policy used** (the draft when `policy` is sent, else the active version), so «Por qué este apoyo» never has to guess. Present on every row, including `applies: false`:
+
+| `type`            | `rule`                                                                                                                                                                               |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `PER_PIECE`       | `{ "amountCents", "minUnitPriceCents", "qualifyingUnits" }` — `qualifyingUnits` = Σ quantity of the lines whose net unit price is **> `minUnitPriceCents`** (computed by the server) |
+| `FREE_FROM_TOTAL` | `{ "minOrderTotalCents" }`                                                                                                                                                           |
+| `PERCENT_OF_COST` | `{ "percent" }`                                                                                                                                                                      |
+| `FIXED_PER_ORDER` | `{ "amountCents" }`                                                                                                                                                                  |
+| `NONE`            | `null` (no parameters)                                                                                                                                                               |
+
+Example texts: «2 piezas mayores a $500 × $120 = $240», «Envío gratis desde $1,500», «50 % del envío», «$100 por pedido».
+
 - `winningRule`: the rule that won the MAX (first one on ties), `null` when the support is 0.
 - `cappedBy`: `null` | `"COST"` | `"MAX_PER_ORDER"` (the cap that set the final amount).
 - `freeShippingRemainingCents`: how much merchandise is missing to reach a `FREE_FROM_TOTAL` rule that is not met (owner Q8 upsell), `null` otherwise (also when support does not apply or the shipment costs 0).
@@ -167,7 +193,7 @@ Money is formatted `$1,500` / `$120.50`. The note is not part of `changes` (show
 ## 7. Quotes (no shape change in this slice)
 
 - POS `POST /sales/:id/shipping-quotes` and bot `POST /chatbot-api/shipping/quotes`: same fields as before; `creditCents` is now the support of the active policy and `customerChargeCents = costCents − creditCents`. A published version applies to new quotes only: an existing quote, selection or charged sale keeps its amounts until it expires or is re-quoted.
-- Each stored quote records the policy id, version and breakdown (for the support report, slice 3). The POS `support` block (`policyVersion`, `breakdown`, `cappedBy`, `freeShippingRemainingCents`) is slice 2.
+- Each stored quote records the policy id, version and breakdown (for the support report, slice 3). The POS `support` block (`policyVersion`, `breakdown`, `cappedBy`, `freeShippingRemainingCents`) is slice 2. Since L16 the stored breakdown rows also carry `rule` (same shape as §6) and the POS `support` block exposes it ([41](41-shipping-support-pos.md)); the bot response never does (its `support` stays `{ policy, label }`).
 
 ## 8. `GET /shipping/support-policy/report?from=&to=&groupBy=` — `read:ShippingSupport`
 

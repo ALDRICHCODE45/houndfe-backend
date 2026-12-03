@@ -12,8 +12,22 @@ Shape used by every quote option, the own-route block and `order.shipping`:
 {
   "policyVersion": 3,
   "breakdown": [
-    { "type": "PER_PIECE", "amountCents": 24000, "applies": true },
-    { "type": "FREE_FROM_TOTAL", "amountCents": 0, "applies": true }
+    {
+      "type": "PER_PIECE",
+      "amountCents": 24000,
+      "applies": true,
+      "rule": {
+        "amountCents": 12000,
+        "minUnitPriceCents": 50000,
+        "qualifyingUnits": 2
+      }
+    },
+    {
+      "type": "FREE_FROM_TOTAL",
+      "amountCents": 0,
+      "applies": true,
+      "rule": { "minOrderTotalCents": 150000 }
+    }
   ],
   "winningRule": "PER_PIECE",
   "cappedBy": null,
@@ -23,6 +37,18 @@ Shape used by every quote option, the own-route block and `order.shipping`:
 
 - `policyVersion`: the support policy version that priced this option (a published version only applies to new quotes; an existing quote keeps its snapshot).
 - `breakdown`: every rule of that version in policy order with what it gives **before** MAX and caps. `applies: false` when the policy does not cover this delivery (carrier with `appliesTo.carrier: false`, own-route surcharge with `appliesTo.ownRouteSurcharge: false`); then `amountCents` is informative and `creditCents` is 0.
+- `breakdown[].rule` (additive, L16): the parameters of that rule **in the policy version that priced the option** (not the active one), stored with the quote. Use them for «Por qué este apoyo» instead of the current policy:
+
+  | `type`            | `rule`                                                                                                                                                                        |
+  | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `PER_PIECE`       | `{ "amountCents", "minUnitPriceCents", "qualifyingUnits" }` — `qualifyingUnits` = Σ quantity of the lines whose net unit price (after discounts) is **> `minUnitPriceCents`** |
+  | `FREE_FROM_TOTAL` | `{ "minOrderTotalCents" }` → «Envío gratis desde $1,500»                                                                                                                      |
+  | `PERCENT_OF_COST` | `{ "percent" }` → «50 % del envío»                                                                                                                                            |
+  | `FIXED_PER_ORDER` | `{ "amountCents" }` → «$100 por pedido»                                                                                                                                       |
+  | `NONE`            | `null`                                                                                                                                                                        |
+
+  `rule` is `null` on a quote stored before this change (or a `NONE` row): fall back to the type alone («Envío gratis por monto mínimo») and never print a `$0.00` threshold. Example: «2 piezas mayores a $500 × $120 = $240». Present also when `applies: false`. The chatbot never receives it.
+
 - `winningRule`: the rule that won the MAX (first on ties); `null` when the applied support (`creditCents`) is 0.
 - `cappedBy`: `null` | `"COST"` (support limited to the shipping cost) | `"MAX_PER_ORDER"` (limited by the policy's cap).
 - `freeShippingRemainingCents` (owner Q8 upsell): merchandise still missing to reach an unmet `FREE_FROM_TOTAL` rule (the smallest if there are several); `null` otherwise — also when support does not apply or the shipment costs 0 (FREE zone). Suggested text: «Le faltan $300 para envío gratis».
@@ -42,7 +68,16 @@ Each item of `options[]` and the `ownRoute` block (when not `null`) gain `suppor
     "support": {
       "policyVersion": 1,
       "breakdown": [
-        { "type": "PER_PIECE", "amountCents": 24000, "applies": true }
+        {
+          "type": "PER_PIECE",
+          "amountCents": 24000,
+          "applies": true,
+          "rule": {
+            "amountCents": 12000,
+            "minUnitPriceCents": 50000,
+            "qualifyingUnits": 2
+          }
+        }
       ],
       "winningRule": "PER_PIECE",
       "cappedBy": "COST",
@@ -65,7 +100,16 @@ Each item of `options[]` and the `ownRoute` block (when not `null`) gain `suppor
       "support": {
         "policyVersion": 1,
         "breakdown": [
-          { "type": "PER_PIECE", "amountCents": 24000, "applies": true }
+          {
+            "type": "PER_PIECE",
+            "amountCents": 24000,
+            "applies": true,
+            "rule": {
+              "amountCents": 12000,
+              "minUnitPriceCents": 50000,
+              "qualifyingUnits": 2
+            }
+          }
         ],
         "winningRule": "PER_PIECE",
         "cappedBy": "COST",
@@ -120,6 +164,7 @@ Example with insurance charged to the customer: Estafeta `costCents` 15000, `ins
 - `reason` 3–200 chars (trimmed) as today.
 - `200`: same shape as before; `adjustment` additionally carries `preset` and `value` (`null` for FREE / DEFAULT) when a preset was sent: `adjustment: { previousCents, newCents, computedCents, reason, userId, preset, value }`. A `chargeCents` request answers exactly as before.
 - Audit: a `CHARGE` row as today with `details: { preset, value }`.
+- **No-op** (additive): when the resulting charge equals the current `shippingChargeCents` (preset **or** `chargeCents` mode, e.g. `DEFAULT` while already on the computed charge, or `FREE` twice), the answer is still `200` with the usual body plus `unchanged: true` and **no** `adjustment` key; nothing is written (no audit row, the sale is not updated). Validation (body, `reason`, selection, draft-only, stale quote) still runs first. Every other `200` carries `unchanged: false`. Suggested text: «El cargo ya era $60.00; sin cambios».
 - «Volver al predeterminado» can be `DEFAULT` (audited) or re-selecting the option (resets the adjustment, as today).
 - A new quote or selection still resets any adjustment (preset or not) to the computed charge.
 

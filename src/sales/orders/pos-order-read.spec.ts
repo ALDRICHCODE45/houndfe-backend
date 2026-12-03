@@ -424,6 +424,48 @@ describe('toOrderDetailView (contract §10.4)', () => {
         freeShippingRemainingCents: null,
       });
     });
+
+    it('L16: order.shipping.support rows carry the stored rule; a pre-L16 snapshot → rule null', () => {
+      const options = base.quote!.options as Array<Record<string, unknown>>;
+      const withRule = snapshot(null);
+      withRule.supportBreakdown.breakdown = [
+        {
+          type: 'PER_PIECE',
+          amountCents: 24000,
+          applies: true,
+          rule: {
+            amountCents: 12000,
+            minUnitPriceCents: 50000,
+            qualifyingUnits: 2,
+          },
+        } as (typeof withRule.supportBreakdown.breakdown)[number],
+      ];
+      const read = (stored: object) =>
+        shippingOf({
+          ...base,
+          quote: {
+            ...base.quote!,
+            // The selected option is the second one (see above).
+            options: [options[0], { ...options[1], ...stored }],
+          },
+        })?.support?.breakdown;
+      expect(read(withRule)).toEqual([
+        {
+          type: 'PER_PIECE',
+          amountCents: 24000,
+          applies: true,
+          rule: {
+            amountCents: 12000,
+            minUnitPriceCents: 50000,
+            qualifyingUnits: 2,
+          },
+        },
+      ]);
+      expect(read(snapshot(null))).toEqual([
+        { type: 'PER_PIECE', amountCents: 24000, applies: true, rule: null },
+        { type: 'FREE_FROM_TOTAL', amountCents: 0, applies: true, rule: null },
+      ]);
+    });
   });
 
   describe('T6 (§10.6): order.shipping.pickup = the selected option rules', () => {

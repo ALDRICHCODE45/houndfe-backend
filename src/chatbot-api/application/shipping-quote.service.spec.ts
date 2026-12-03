@@ -354,6 +354,40 @@ describe('ShippingQuoteService — support policy (shipping-support-policy T1)',
     });
   });
 
+  it('shipping-support-policy / L16: the snapshot stores the breakdown rule, the bot response never carries it', async () => {
+    const { quote, create } = setup([valid()], {
+      quantity: 2,
+      finalPriceCents: 120000,
+    });
+    const response = await quote();
+    expect(create.mock.calls[0][0].supportBreakdown.breakdown).toEqual([
+      {
+        type: 'PER_PIECE',
+        amountCents: 24000,
+        applies: true,
+        rule: {
+          amountCents: 12000,
+          minUnitPriceCents: 50000,
+          qualifyingUnits: 2,
+        },
+      },
+    ]);
+    expect(Object.keys(response).sort()).toEqual(RESPONSE_KEYS);
+    expect(response.support).toEqual({
+      policy: 'PER_UNIT',
+      label: 'Apoyo de envío de $120 por pieza mayor a $500',
+    });
+    const body = JSON.stringify(response);
+    for (const key of [
+      'breakdown',
+      'rule',
+      'qualifyingUnits',
+      'minUnitPriceCents',
+    ]) {
+      expect(body).not.toContain(`"${key}"`);
+    }
+  });
+
   it('shipping-support-policy / T4: freeShippingRemainingCents only while FREE_FROM_TOTAL is not met and nothing else wins', async () => {
     const free = (rules: ShippingSupportPolicy['rules']) =>
       setup([valid()], {

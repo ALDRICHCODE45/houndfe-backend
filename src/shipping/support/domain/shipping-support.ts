@@ -121,6 +121,22 @@ export function supportInputFromCreditLines(
   };
 }
 
+/**
+ * shipping-support-policy L16 — the parameters of the policy rule behind a
+ * breakdown row (so the POS can explain «Por qué este apoyo» with the
+ * version actually used). `NONE` has no parameters → null.
+ */
+export type SupportBreakdownRule =
+  | {
+      amountCents: number;
+      minUnitPriceCents: number;
+      /** Σ quantity of the lines whose net unit price > minUnitPriceCents. */
+      qualifyingUnits: number;
+    }
+  | { minOrderTotalCents: number }
+  | { percent: number }
+  | { amountCents: number };
+
 export interface SupportBreakdownItem {
   type: SupportRuleType;
   /** What the rule gives on this input, before combination and caps. */
@@ -130,7 +146,17 @@ export interface SupportBreakdownItem {
    * surcharge out of scope): the amount is informative and never counts.
    */
   applies: boolean;
+  /** L16: the rule parameters (null for NONE). */
+  rule: SupportBreakdownRule | null;
 }
+
+/**
+ * A breakdown row as stored in a snapshot: rows written before L16 have no
+ * `rule` (readers map that to `rule: null`).
+ */
+export type StoredSupportBreakdownItem = Omit<SupportBreakdownItem, 'rule'> & {
+  rule?: SupportBreakdownRule | null;
+};
 
 export type SupportCap = 'COST' | 'MAX_PER_ORDER';
 
@@ -155,6 +181,39 @@ function qualifies(line: SupportLine, minUnitPriceCents: number): boolean {
     : line.netUnitPriceCents > minUnitPriceCents;
 }
 
+function qualifyingUnits(
+  lines: readonly SupportLine[],
+  minUnitPriceCents: number,
+): number {
+  return lines.reduce(
+    (sum, line) =>
+      qualifies(line, minUnitPriceCents) ? sum + line.quantity : sum,
+    0,
+  );
+}
+
+function breakdownRule(
+  rule: SupportRule,
+  input: SupportInput,
+): SupportBreakdownRule | null {
+  switch (rule.type) {
+    case 'NONE':
+      return null;
+    case 'PER_PIECE':
+      return {
+        amountCents: rule.amountCents,
+        minUnitPriceCents: rule.minUnitPriceCents,
+        qualifyingUnits: qualifyingUnits(input.lines, rule.minUnitPriceCents),
+      };
+    case 'FREE_FROM_TOTAL':
+      return { minOrderTotalCents: rule.minOrderTotalCents };
+    case 'PERCENT_OF_COST':
+      return { percent: rule.percent };
+    case 'FIXED_PER_ORDER':
+      return { amountCents: rule.amountCents };
+  }
+}
+
 function ruleAmount(
   rule: SupportRule,
   input: SupportInput,
@@ -164,12 +223,8 @@ function ruleAmount(
     case 'NONE':
       return 0;
     case 'PER_PIECE':
-      return input.lines.reduce(
-        (sum, line) =>
-          qualifies(line, rule.minUnitPriceCents)
-            ? sum + rule.amountCents * line.quantity
-            : sum,
-        0,
+      return (
+        rule.amountCents * qualifyingUnits(input.lines, rule.minUnitPriceCents)
       );
     case 'FREE_FROM_TOTAL':
       return input.merchandiseTotalCents >= rule.minOrderTotalCents
@@ -195,6 +250,7 @@ export function computeShippingSupport(
     type: rule.type,
     amountCents: ruleAmount(rule, input, costCents),
     applies,
+    rule: breakdownRule(rule, input),
   }));
   if (!applies) {
     return {
@@ -273,7 +329,8 @@ export function supportCharge(
 
 /** `supportBreakdown` JSON stored with every quote (§4.1). */
 export interface SupportBreakdownSnapshot {
-  breakdown: SupportBreakdownItem[];
+  /** Rows written before L16 carry no `rule`. */
+  breakdown: StoredSupportBreakdownItem[];
   winningRule: SupportRuleType | null;
   cappedBy: SupportCap | null;
   freeShippingRemainingCents: number | null;
@@ -302,7 +359,10 @@ export function supportSnapshot(
     supportPolicyId: policy.id,
     supportPolicyVersion: policy.version,
     supportBreakdown: {
-      breakdown: result.breakdown.map((item) => ({ ...item })),
+      breakdown: result.breakdown.map((item) => ({
+        ...item,
+        rule: item.rule === null ? null : { ...item.rule },
+      })),
       winningRule: result.winningRule,
       cappedBy: result.cappedBy,
       freeShippingRemainingCents: result.freeShippingRemainingCents,

@@ -849,6 +849,11 @@ export class PosOrderShippingService {
    * `max(0, cost − value) + insurance`; DEFAULT → `computedChargeCents`. Audited as a
    * CHARGE row with `details: { preset, value }` (value null for FREE /
    * DEFAULT).
+   *
+   * When the resulting charge equals the current `shippingChargeCents`
+   * (either mode) the request is a no-op: 200 with the usual body,
+   * `unchanged: true`, no `adjustment`, no audit row and no sale update.
+   * Every other success carries `unchanged: false`.
    */
   async adjustCharge(saleId: string, userId: string, input: ChargeInput) {
     return this.store.withLockedDraft(saleId, async (locked, tx) => {
@@ -868,6 +873,27 @@ export class PosOrderShippingService {
         request.kind === 'CENTS'
           ? request.chargeCents
           : presetChargeCents(request, row, quote);
+      const insuranceView =
+        row.shippingInsuranceChargedToCustomer === null
+          ? null
+          : {
+              enabled: true,
+              chargeToCustomer: row.shippingInsuranceChargedToCustomer,
+              costCents: null,
+            };
+      if (chargeCents === row.shippingChargeCents) {
+        return {
+          ...this.chargeView(sale, null, {
+            deliveryMethod: row.deliveryMethod,
+            selectedOptionId: row.selectedShippingOptionId,
+            computed: row.shippingChargeComputedCents,
+            charged: chargeCents,
+            insurance: insuranceView,
+            adjustment: null,
+          }),
+          unchanged: true,
+        };
+      }
       const presetDetails =
         request.kind === 'PRESET'
           ? { preset: request.preset, value: request.value }
@@ -882,28 +908,24 @@ export class PosOrderShippingService {
         ...(presetDetails ? { details: presetDetails } : {}),
       });
       await tx.updateSale(saleId, { shippingChargeCents: chargeCents });
-      return this.chargeView(sale, null, {
-        deliveryMethod: row.deliveryMethod,
-        selectedOptionId: row.selectedShippingOptionId,
-        computed: row.shippingChargeComputedCents,
-        charged: chargeCents,
-        insurance:
-          row.shippingInsuranceChargedToCustomer === null
-            ? null
-            : {
-                enabled: true,
-                chargeToCustomer: row.shippingInsuranceChargedToCustomer,
-                costCents: null,
-              },
-        adjustment: {
-          previousCents: row.shippingChargeCents,
-          newCents: chargeCents,
-          computedCents: row.shippingChargeComputedCents,
-          reason,
-          userId,
-          ...(presetDetails ?? {}),
-        },
-      });
+      return {
+        ...this.chargeView(sale, null, {
+          deliveryMethod: row.deliveryMethod,
+          selectedOptionId: row.selectedShippingOptionId,
+          computed: row.shippingChargeComputedCents,
+          charged: chargeCents,
+          insurance: insuranceView,
+          adjustment: {
+            previousCents: row.shippingChargeCents,
+            newCents: chargeCents,
+            computedCents: row.shippingChargeComputedCents,
+            reason,
+            userId,
+            ...(presetDetails ?? {}),
+          },
+        }),
+        unchanged: false,
+      };
     });
   }
 
