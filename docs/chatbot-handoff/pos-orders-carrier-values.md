@@ -26,4 +26,4 @@ Nothing to deploy first. If the bot parses `option.carrier` (e.g. splits on `/` 
 - Envíos Perros prices for the bot never include insurance.
 - In dev/staging a production Envíos Perros account is never called (production read guard); the bot then sees Skydropx only.
 
-> **Update 2026-12-03 (shipping support policy T4):** the quote response now also carries `review` and `support` (always present, null when not applicable) and an optional `freeShippingRemainingCents`. Shapes and rules: [shipping-support-fields.md](shipping-support-fields.md). Requires chatbot main 6212304 or later.
+> **Update 2026-12-03 (shipping support policy T4):** the quote response now also carries `review` and `support` (always present, null when not applicable) and an optional `freeShippingRemainingCents`. Shapes and rules: [shipping-support-fields.md](shipping-support-fields.md). Requires chatbot main 6212304 or later for `review`/`support`, and **6655db7 or later** for `freeShippingRemainingCents` (6212304 rejected it with `support: null`).
