@@ -28,6 +28,17 @@
  *                         other drift between the sale and the option. 0 when
  *                         they match (also after a DEFAULT / re-select).
  *
+ * Staff-approved bot quotes (T5 verify; snapshot `supportBreakdown.override
+ * = "SHIPPING_CHARGE_REVIEW"`, the computed policy result kept next to it):
+ * `supportCents` is the COMPUTED policy support
+ * (`supportBreakdown.computedSupportCents`) and `manualAdjustmentCents` the
+ * computed customer charge (`costCents − computed support`) − chargedCents,
+ * i.e. the approved support − the computed support when the sale charged
+ * the approved charge (positive when the staff gave more). Those orders are
+ * always in MANUAL_ADJUSTMENT (also when the amounts happen to match); their
+ * rule group is the computed winning rule. Without a readable computed
+ * support the stored support is kept.
+ *
  * so `chargedCents = costCents − supportCents − manualAdjustmentCents` holds
  * per order, per group and in the totals (the option's
  * `customerChargeCents = costCents − creditCents`).
@@ -174,7 +185,14 @@ export interface SupportReportRow {
   policyVersion: number | null;
   /** Snapshot `winningRule` (raw). */
   winningRule: string | null;
+  /** Snapshot `override` (raw): `SHIPPING_CHARGE_REVIEW` = staff-approved. */
+  override: string | null;
+  /** Snapshot `computedSupportCents` of an override (the policy support). */
+  computedSupportCents: number | null;
 }
+
+/** `supportBreakdown.override` of a staff-approved bot quote (T5). */
+export const SHIPPING_CHARGE_REVIEW_OVERRIDE = 'SHIPPING_CHARGE_REVIEW';
 
 export const SUPPORT_REPORT_CHANNELS = ['POS', 'CHATBOT'] as const;
 export type SupportReportChannel = (typeof SUPPORT_REPORT_CHANNELS)[number];
@@ -226,24 +244,39 @@ interface OrderMoney {
   adjusted: boolean;
 }
 
+const isOverride = (row: SupportReportRow): boolean =>
+  row.override === SHIPPING_CHARGE_REVIEW_OVERRIDE;
+
+/** The policy support of the order (the computed one on an override). */
+function policySupportCents(row: SupportReportRow): number {
+  return isOverride(row) && row.computedSupportCents !== null
+    ? row.computedSupportCents
+    : row.supportCents;
+}
+
 function orderMoney(row: SupportReportRow): OrderMoney {
   const insuranceCents =
     row.insuranceChargedToCustomer === true ? (row.insuranceCostCents ?? 0) : 0;
   const chargedCents = Math.max(0, row.saleChargeCents - insuranceCents);
-  const manualAdjustmentCents = row.customerChargeCents - chargedCents;
+  const supportCents = policySupportCents(row);
+  // The policy's customer charge; equal to the option's outside overrides.
+  const computedChargeCents = isOverride(row)
+    ? row.costCents - supportCents
+    : row.customerChargeCents;
+  const manualAdjustmentCents = computedChargeCents - chargedCents;
   return {
     costCents: row.costCents,
-    supportCents: row.supportCents,
+    supportCents,
     chargedCents,
     manualAdjustmentCents,
-    adjusted: manualAdjustmentCents !== 0,
+    adjusted: manualAdjustmentCents !== 0 || isOverride(row),
   };
 }
 
 /** The partition key of `groupBy=rule` (never MANUAL_ADJUSTMENT). */
 export function ruleKeyOf(row: SupportReportRow): SupportReportRuleKey {
   if (row.policyVersion === null) return 'LEGACY';
-  if (row.supportCents === 0) return 'NO_SUPPORT';
+  if (policySupportCents(row) === 0) return 'NO_SUPPORT';
   if (row.winningRule !== null && WINNING_RULES.has(row.winningRule)) {
     return row.winningRule as SupportReportRuleKey;
   }

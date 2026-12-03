@@ -19,6 +19,10 @@
  * happens in the pure domain (`buildSupportReport`); no per-row queries. Cancelled sales
  * (status CANCELED), drafts, pickups and counter sales (no quote) and FREE
  * deliveries (cost 0, nothing to support) are not part of the report.
+ *
+ * A staff-approved bot quote (`supportBreakdown.override`, T5 verify) also
+ * carries its computed policy support; the domain reports the difference as
+ * a manual adjustment.
  */
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -124,7 +128,13 @@ export class ShippingSupportReportService {
         CASE WHEN jsonb_typeof(charge->'supportPolicyVersion') = 'number'
           THEN (charge->>'supportPolicyVersion')::int END AS "policyVersion",
         CASE WHEN jsonb_typeof(charge->'supportBreakdown'->'winningRule') = 'string'
-          THEN charge->'supportBreakdown'->>'winningRule' END AS "winningRule"
+          THEN charge->'supportBreakdown'->>'winningRule' END AS "winningRule",
+        -- T5 verify: staff-approved bot quote and its computed policy support.
+        CASE WHEN jsonb_typeof(charge->'supportBreakdown'->'override') = 'string'
+          THEN charge->'supportBreakdown'->>'override' END AS "override",
+        CASE WHEN jsonb_typeof(charge->'supportBreakdown'->'computedSupportCents') = 'number'
+          THEN (charge->'supportBreakdown'->>'computedSupportCents')::int
+          END AS "computedSupportCents"
       FROM priced
       WHERE jsonb_typeof(charge->'costCents') = 'number'
         AND jsonb_typeof(charge->'creditCents') = 'number'

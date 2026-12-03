@@ -5,22 +5,26 @@
  *
  * Intake:
  *   1. replay or 409 by `(tenantId, source, sourceRequestId)`;
- *   2. another PENDING requester with the same pins → that one (200);
+ *   2. the pins (`shippingChargePinsOf`: a saved address with its place
+ *      read now) — another PENDING requester with them → that one (200);
  *   3. re-price the pins (`assessShippingCharge`, outside any transaction:
  *      CARRIER_ONLY calls carriers) — they must still cross a limit;
  *   4. create under the per-pins advisory lock, re-checking 1 and 2. A
  *      `P2002` (same key or same pins raced) is recovered by re-reading.
  *
  * Staff resolve: versioned CAS PENDING v1 → RESOLVED v2. APPROVE re-prices
- * and signs a real bot quote first (`signApprovedShippingCharge`); a lost
- * CAS leaves only an unused quote row that expires. Exact replay by
- * `resolutionRequestId` + action returns the stored result.
+ * and signs a real bot quote first (`signApprovedShippingCharge`) and stores
+ * the approved cost and support (the bounds of the same-pin reuse); a lost
+ * CAS leaves only an unused quote row that expires. Replay by
+ * `resolutionRequestId` returns the stored result only for the same decision
+ * and amount (`resolutionRequestHash`); another one is IDEMPOTENCY_CONFLICT.
  *
  * ACK: same as the DELIVERY_ZONE requester (RESOLVED v2 only, one terminal
  * per requester, exact replay by attempt id + evidence hash, 24 h window).
  *
- * The model is not in TENANT_SCOPED_MODELS yet, so every query filters
- * `tenantId` explicitly.
+ * The model is in TENANT_SCOPED_MODELS (tenant-prisma extension scopes it
+ * too); every query still filters `tenantId` explicitly, as defense in
+ * depth and for the raw advisory-lock key.
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -34,7 +38,6 @@ import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import type { QuoteLine } from '../../shipping/quotes/domain/shipping-quote-binding';
 import {
   SHIPPING_CHARGE_APPROVAL_WINDOW_MS,
-  shippingChargePinsHash,
   type ShippingChargeDestination,
   type ShippingChargeReasonCode,
 } from '../../shipping/support/domain/shipping-charge-review';
@@ -60,6 +63,7 @@ import {
 } from '../domain/shipping-charge-intake.request';
 import {
   APPROVE_SHIPPING_CHARGE,
+  hashShippingChargeResolve,
   type ShippingChargeResolveRequest,
 } from '../domain/shipping-charge-resolve.request';
 import {
@@ -124,6 +128,8 @@ function toRecord(row: Row): ShippingChargeRequestRecord {
     createdAt: row.createdAt,
     outcome: row.outcome as ShippingChargeRequestRecord['outcome'],
     approvedChargeCents: row.approvedChargeCents,
+    approvedCostCents: row.approvedCostCents,
+    approvedSupportCents: row.approvedSupportCents,
     approvedQuote:
       row.approvedQuote as unknown as SignedShippingChargeQuote | null,
     resolvedAt: row.resolvedAt,
@@ -169,8 +175,20 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
     const tenantId = this.tenantPrisma.getTenantId();
     const { request } = command;
     const hash = hashShippingChargeIntake(request);
-    const pinsHash = shippingChargePinsHash(request);
 
+    // A replay never needs the pins (the saved address may have changed).
+    const replay = await this.findByKey(
+      this.tenantPrisma.getClient(),
+      tenantId,
+      request,
+      hash,
+    );
+    if (replay !== null) return replay;
+
+    const pinsHash = await this.quotes.shippingChargePinsOf(
+      quoteInputOf(request),
+      request.expectedTotalCents,
+    );
     const known = await this.findKnown(
       this.tenantPrisma.getClient(),
       tenantId,
@@ -293,6 +311,7 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
       version: 2,
       resolvedAt,
       resolutionRequestId: request.resolutionRequestId,
+      resolutionRequestHash: hashShippingChargeResolve(request),
       resolvedByActorId: command.actorUserId,
       resolvedByDisplayName: actor?.name ?? null,
     };
@@ -311,6 +330,8 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
       Object.assign(resolution, {
         outcome: 'APPROVED',
         approvedChargeCents: signed.approvedChargeCents,
+        approvedCostCents: signed.approvedCostCents,
+        approvedSupportCents: signed.approvedSupportCents,
         approvedQuote: { ...signed.quote } as unknown as Prisma.InputJsonValue,
       });
     } else {
@@ -407,6 +428,23 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
     hash: string,
     pinsHash: string,
   ): Promise<ShippingChargeIntakeResult | null> {
+    const replay = await this.findByKey(db, tenantId, request, hash);
+    if (replay !== null) return replay;
+    const pending = await db.shippingChargeRequest.findFirst({
+      where: { tenantId, pinsHash, status: 'PENDING' },
+    });
+    return pending === null
+      ? null
+      : { status: 'existing', record: toRecord(pending) };
+  }
+
+  /** Replay by `sourceRequestId` (same canonical hash) or 409. */
+  private async findByKey(
+    db: Db,
+    tenantId: string,
+    request: ShippingChargeIntakeRequest,
+    hash: string,
+  ): Promise<ShippingChargeIntakeResult | null> {
     const byKey = await db.shippingChargeRequest.findFirst({
       where: {
         tenantId,
@@ -423,12 +461,7 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
       }
       return { status: 'replayed', record: toRecord(byKey) };
     }
-    const pending = await db.shippingChargeRequest.findFirst({
-      where: { tenantId, pinsHash, status: 'PENDING' },
-    });
-    return pending === null
-      ? null
-      : { status: 'existing', record: toRecord(pending) };
+    return null;
   }
 
   private async requireRow(db: Db, tenantId: string, id: string) {
@@ -446,23 +479,28 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
 
   /**
    * Null when the row is still PENDING at the expected version. A RESOLVED
-   * row with the same `resolutionRequestId` and action is an exact replay;
-   * any other resolved row is ALREADY_RESOLVED; a stale version is a
-   * VERSION_CONFLICT.
+   * row with the same `resolutionRequestId` and the same decision and amount
+   * is an exact replay; the same `resolutionRequestId` with another decision
+   * or amount is IDEMPOTENCY_CONFLICT; any other resolved row is
+   * ALREADY_RESOLVED; a stale version is a VERSION_CONFLICT.
    */
   private settledOrConflict(
     row: Row,
     request: ShippingChargeResolveRequest,
   ): ShippingChargeRequestRecord | null {
     if (row.status === 'RESOLVED') {
-      const sameAction =
-        (row.outcome === 'APPROVED') ===
-        (request.action === APPROVE_SHIPPING_CHARGE);
-      if (
-        row.resolutionRequestId === request.resolutionRequestId &&
-        sameAction
-      ) {
-        return toRecord(row);
+      if (row.resolutionRequestId === request.resolutionRequestId) {
+        const same =
+          row.resolutionRequestHash !== null
+            ? row.resolutionRequestHash === hashShippingChargeResolve(request)
+            : // Rows resolved before the hash existed: the action only.
+              (row.outcome === 'APPROVED') ===
+              (request.action === APPROVE_SHIPPING_CHARGE);
+        if (same) return toRecord(row);
+        throw new ShippingChargeError(
+          'IDEMPOTENCY_CONFLICT',
+          'Another decision was already submitted with this resolutionRequestId',
+        );
       }
       throw new ShippingChargeError(
         'ALREADY_RESOLVED',

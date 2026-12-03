@@ -8,7 +8,13 @@
  *   { expectedVersion, resolutionRequestId, action: 'REJECT_SHIPPING_CHARGE' }
  * The amount is checked against the shipping cost re-quoted at resolution
  * time (`SHIPPING_CHARGE_OUT_OF_RANGE`), not here.
+ *
+ * `hashShippingChargeResolve` (T5 verify): the decision and amount of a
+ * request (action, amount kind, amount; not the version nor the request id),
+ * so a replay of the same `resolutionRequestId` with another decision or
+ * amount is a conflict, never a silent replay.
  */
+import { createHash } from 'node:crypto';
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import type { ShippingChargeApproval } from '../../chatbot-api/application/shipping-quote.service';
 
@@ -115,4 +121,26 @@ export function parseShippingChargeResolveRequest(
     action: APPROVE_SHIPPING_CHARGE,
     approval,
   };
+}
+
+export function hashShippingChargeResolve(
+  request: ShippingChargeResolveRequest,
+): string {
+  const canonical =
+    request.action === REJECT_SHIPPING_CHARGE
+      ? [REJECT_SHIPPING_CHARGE, null, null]
+      : 'customerChargeCents' in request.approval
+        ? [
+            APPROVE_SHIPPING_CHARGE,
+            'customerChargeCents',
+            request.approval.customerChargeCents,
+          ]
+        : [
+            APPROVE_SHIPPING_CHARGE,
+            'supportCents',
+            request.approval.supportCents,
+          ];
+  return createHash('sha256')
+    .update(JSON.stringify(canonical), 'utf8')
+    .digest('hex');
 }

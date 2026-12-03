@@ -286,11 +286,13 @@ export class ShippingSupportPolicyService {
     const policy = parsed.policy ?? (await this.getActive(tenantId));
     const result = computeShippingSupport(policy, parsed.input);
     const cost = parsed.input.zoneType === 'FREE' ? 0 : parsed.input.costCents;
-    // §6.2 / §10: the order limit is checked first (same rule as the bot quote).
+    // §6.2 / §10: the order limit is checked first (same rule as the bot
+    // quote); a shipment that costs 0 never escalates.
     const reasonCode: BotEscalationReason | null = botEscalationReason(
       policy.botEscalation,
       parsed.input.merchandiseTotalCents,
       result.supportCents,
+      cost,
     );
     return {
       supportCents: result.supportCents,

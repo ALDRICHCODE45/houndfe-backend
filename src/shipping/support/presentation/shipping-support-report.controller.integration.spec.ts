@@ -47,6 +47,8 @@ interface Charge {
   /** false → written before the policy existed (no snapshot keys). */
   snapshot?: boolean;
   insuranceCostCents?: number | null;
+  /** T5 verify: a staff-approved bot quote with its computed support. */
+  override?: { computedSupportCents: number };
 }
 
 function snapshotKeys(charge: Charge) {
@@ -59,6 +61,12 @@ function snapshotKeys(charge: Charge) {
       winningRule: charge.winningRule ?? null,
       cappedBy: null,
       freeShippingRemainingCents: null,
+      ...(charge.override
+        ? {
+            override: 'SHIPPING_CHARGE_REVIEW',
+            computedSupportCents: charge.override.computedSupportCents,
+          }
+        : {}),
     },
   };
 }
@@ -679,6 +687,36 @@ describeDb('GET /shipping/support-policy/report (PostgreSQL)', () => {
     expect(groupOf(res.body, 'MANUAL_ADJUSTMENT')).toEqual({
       key: 'MANUAL_ADJUSTMENT',
       ...changed,
+    });
+  });
+
+  it('T5 verify: a staff-approved bot quote counts in MANUAL_ADJUSTMENT (computed charge − charged), in its computed rule group', async () => {
+    const t = await reader();
+    // Policy PER_PIECE 24000 of 30000; staff approved charge 5000.
+    await botSale(t, {
+      costCents: 30000,
+      creditCents: 25000,
+      customerChargeCents: 5000,
+      winningRule: 'PER_PIECE',
+      override: { computedSupportCents: 24000 },
+    });
+    const res = await report(t, 'from=2026-12-01&to=2026-12-02&groupBy=rule');
+    expect(res.status).toBe(200);
+    const approved = {
+      orders: 1,
+      costCents: 30000,
+      supportCents: 24000,
+      chargedCents: 5000,
+      manualAdjustmentCents: 1000,
+    };
+    expect(res.body.totals).toEqual(approved);
+    expect(groupOf(res.body, 'PER_PIECE')).toEqual({
+      key: 'PER_PIECE',
+      ...approved,
+    });
+    expect(groupOf(res.body, 'MANUAL_ADJUSTMENT')).toEqual({
+      key: 'MANUAL_ADJUSTMENT',
+      ...approved,
     });
   });
 

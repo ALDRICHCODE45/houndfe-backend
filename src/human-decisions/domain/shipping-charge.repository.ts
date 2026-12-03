@@ -9,7 +9,8 @@
  *
  *   - Same `sourceRequestId` + same canonical hash: replay (200). Same id +
  *     different hash: `IDEMPOTENCY_CONFLICT` (409).
- *   - Another PENDING requester with the same pins: 200 with that one.
+ *   - Another PENDING requester with the same pins (a saved address with
+ *     its place read now): 200 with that one.
  *   - Otherwise the pins are re-priced (`assessShippingCharge`) and must
  *     still cross a limit; the row stores the intake pricing for the staff.
  *
@@ -61,6 +62,9 @@ export interface ShippingChargeRequestRecord {
   createdAt: Date;
   outcome: ShippingChargeOutcome | null;
   approvedChargeCents: number | null;
+  /** Bounds of the same-pin reuse (T5 verify); null unless APPROVED. */
+  approvedCostCents: number | null;
+  approvedSupportCents: number | null;
   approvedQuote: SignedShippingChargeQuote | null;
   resolvedAt: Date | null;
   resolvedByActorId: string | null;

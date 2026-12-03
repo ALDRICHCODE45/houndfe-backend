@@ -4066,9 +4066,15 @@ model ShippingChargeRequest {
   /// APPROVED | REJECTED once resolved.
   outcome                    String?
   approvedChargeCents        Int?
+  /// T5 verify: the cost the approval was priced on and the support absorbed
+  /// at it; the same-pin reuse never exceeds them (dearer cost → review again).
+  approvedCostCents          Int?
+  approvedSupportCents       Int?
   /// Signed quote of an approval (opaque `quoteId` included); never shown to staff.
   approvedQuote              Json?
   resolutionRequestId        String?
+  /// sha-256 of the resolve decision and amount (replay vs. 409).
+  resolutionRequestHash      String?                  @db.Char(64)
   resolvedAt                 DateTime?
   resolvedByActorId          String?
   resolvedByDisplayName      String?

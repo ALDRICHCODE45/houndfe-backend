@@ -36,6 +36,16 @@
  *     signed quote at the approved customer charge instead (`review: null`);
  *   - `assessShippingCharge` (bot intake) and `signApprovedShippingCharge`
  *     (staff approval) reuse the same pricing.
+ *
+ * T5 verify: the reuse is bounded by the approval — only while the current
+ * cost is ≤ the approved cost (the approved charge kept, capped at the
+ * cost, so the support never exceeds the approved one); a dearer cost falls
+ * back to the normal rules (review again when a limit is crossed). A saved
+ * address pins with its place read now (`shippingChargePinsOf`), so editing
+ * it under the same id voids the approval. Staff-approved quotes snapshot
+ * `supportBreakdown.override = "SHIPPING_CHARGE_REVIEW"` with the computed
+ * policy result kept for the support report. A shipment that costs 0 never
+ * escalates.
  */
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -84,6 +94,7 @@ import {
 import { ShippingSupportPolicyService } from '../../shipping/support/application/shipping-support-policy.service';
 import {
   computeShippingSupport,
+  overriddenSupportSnapshot,
   supportCharge,
   supportInputFromCreditLines,
   supportSnapshot,
@@ -95,11 +106,14 @@ import {
 import {
   approvedShippingCharge,
   botEscalationReason,
+  reuseApprovedCharge,
   SHIPPING_CHARGE_APPROVAL_WINDOW_MS,
   SHIPPING_CHARGE_TYPE,
   shippingChargePinsHash,
   type ShippingChargeDestination,
+  type ShippingChargePinDestination,
   type ShippingChargeReasonCode,
+  type StoredShippingChargeApproval,
 } from '../../shipping/support/domain/shipping-charge-review';
 import type {
   ShippingSupportPolicy,
@@ -236,20 +250,13 @@ export class ShippingQuoteService {
     if (assessment.kind === 'NO_ZONE') return noQuote(assessment.zoneStatus);
     const { priced } = assessment;
 
-    const approval = await this.findLiveApproval(priced);
-    if (approval !== null) {
-      const signed = await this.sign(
-        priced,
-        approvedShippingCharge(priced.costCents, approval.approvedChargeCents),
-      );
+    const approved = await this.reusableApproval(priced);
+    if (approved !== null) {
+      const signed = await this.sign(priced, approved, { override: true });
       return { ...signed, review: null };
     }
 
-    const reasonCode = botEscalationReason(
-      priced.policy.botEscalation,
-      priced.merchandiseTotalCents,
-      priced.support.supportCents,
-    );
+    const reasonCode = escalationOf(priced);
     if (reasonCode !== null) return reviewQuote(priced.zone.type, reasonCode);
 
     const signed = await this.sign(
@@ -280,12 +287,10 @@ export class ShippingQuoteService {
     }
     const { priced } = assessment;
     assertExpectedTotal(priced, expectedTotalCents);
-    const reasonCode = botEscalationReason(
-      priced.policy.botEscalation,
-      priced.merchandiseTotalCents,
-      priced.support.supportCents,
-    );
-    if (reasonCode === null || (await this.findLiveApproval(priced)) !== null) {
+    const reasonCode = escalationOf(priced);
+    // A live approval that is still reusable (cost ≤ approved cost) answers
+    // the quote; a dearer cost needs a new review.
+    if (reasonCode === null || (await this.reusableApproval(priced)) !== null) {
       throw reviewNotRequired();
     }
     return {
@@ -311,6 +316,10 @@ export class ShippingQuoteService {
   ): Promise<{
     quote: SignedShippingChargeQuote;
     approvedChargeCents: number;
+    /** The cost the approval was priced on (bounds its reuse). */
+    approvedCostCents: number;
+    /** The support the store absorbs at that cost. */
+    approvedSupportCents: number;
   }> {
     const assessment = await this.assess(input);
     if (assessment.kind === 'NO_ZONE') {
@@ -342,15 +351,18 @@ export class ShippingQuoteService {
       'customerChargeCents' in approval
         ? approval.customerChargeCents
         : priced.costCents - approval.supportCents;
-    const signed = await this.sign(
-      priced,
-      approvedShippingCharge(priced.costCents, approvedChargeCents),
+    const charge = approvedShippingCharge(
+      priced.costCents,
+      approvedChargeCents,
     );
+    const signed = await this.sign(priced, charge, { override: true });
     if (signed.quoteId === null || signed.expiresAt === null) {
       throw new Error('Signed shipping charge quote without id');
     }
     return {
       approvedChargeCents,
+      approvedCostCents: charge.costCents,
+      approvedSupportCents: charge.creditCents,
       quote: {
         quoteId: signed.quoteId,
         expiresAt: signed.expiresAt,
@@ -364,6 +376,33 @@ export class ShippingQuoteService {
         support: null,
       },
     };
+  }
+
+  /**
+   * The pins hash of a bot request (intake): lines checked like the quote,
+   * customer and destination resolved now (a saved address with its place),
+   * no pricing. Same pins as the quote's approval lookup.
+   */
+  async shippingChargePinsOf(
+    input: ShippingQuoteInput,
+    expectedTotalCents: number,
+  ): Promise<string> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const lines = normalizeLines(input.items);
+    assertOneLinePerItem(lines);
+    const customerId = await this.resolveCustomer(tenantId, input);
+    const destination = await this.resolveDestination(
+      tenantId,
+      customerId,
+      input.destination,
+    );
+    return shippingChargePinsHash({
+      phoneCountryCode: input.phoneCountryCode,
+      phone: input.phone,
+      items: lines,
+      destination: pinDestination(destination),
+      expectedTotalCents,
+    });
   }
 
   /** Validation, zone, repricing, cost and support; nothing persisted. */
@@ -459,7 +498,11 @@ export class ShippingQuoteService {
     };
   }
 
-  /** Persists the quote with these money fields; the bot response body. */
+  /**
+   * Persists the quote with these money fields; the bot response body.
+   * `override`: the money is a staff decision (SHIPPING_CHARGE review); the
+   * snapshot keeps the computed policy result and is marked as such.
+   */
   private async sign(
     priced: PricedQuote,
     charge: {
@@ -467,6 +510,7 @@ export class ShippingQuoteService {
       creditCents: number;
       customerChargeCents: number;
     },
+    options: { override?: boolean } = {},
   ): Promise<
     Omit<ShippingQuoteResponse, 'review' | 'support'> & { support: null }
   > {
@@ -499,7 +543,9 @@ export class ShippingQuoteService {
       etaDays: priced.eta.days,
       etaReason: priced.eta.reason,
       ...charge,
-      ...supportSnapshot(priced.policy, priced.support),
+      ...(options.override
+        ? overriddenSupportSnapshot(priced.policy, priced.support)
+        : supportSnapshot(priced.policy, priced.support)),
       expiresAt,
       createdAt: now,
     });
@@ -519,15 +565,26 @@ export class ShippingQuoteService {
     };
   }
 
+  /**
+   * The approved charge on today's cost when the newest live approval of
+   * these pins may be reused (cost ≤ approved cost), else null.
+   */
+  private async reusableApproval(priced: PricedQuote) {
+    const approval = await this.findLiveApproval(priced);
+    return approval === null
+      ? null
+      : reuseApprovedCharge(priced.costCents, approval);
+  }
+
   /** The newest APPROVED review of these pins still inside `applyBefore`. */
   private async findLiveApproval(
     priced: PricedQuote,
-  ): Promise<{ approvedChargeCents: number } | null> {
+  ): Promise<StoredShippingChargeApproval | null> {
     const pinsHash = shippingChargePinsHash({
       phoneCountryCode: priced.input.phoneCountryCode,
       phone: priced.input.phone,
       items: priced.lines,
-      destination: requestDestination(priced.input.destination),
+      destination: pinDestination(priced.destination),
       expectedTotalCents: priced.merchandiseTotalCents,
     });
     const row = await this.tenantPrisma
@@ -543,11 +600,18 @@ export class ShippingQuoteService {
           },
         },
         orderBy: { resolvedAt: 'desc' },
-        select: { approvedChargeCents: true },
+        select: {
+          approvedChargeCents: true,
+          approvedCostCents: true,
+          approvedSupportCents: true,
+        },
       });
-    return row?.approvedChargeCents == null
-      ? null
-      : { approvedChargeCents: row.approvedChargeCents };
+    if (row?.approvedChargeCents == null) return null;
+    return {
+      approvedChargeCents: row.approvedChargeCents,
+      approvedCostCents: row.approvedCostCents ?? null,
+      approvedSupportCents: row.approvedSupportCents ?? null,
+    };
   }
 
   private async quoteByCarrier(
@@ -826,6 +890,36 @@ export function requestDestination(
     municipality: destination.municipality ?? '',
     neighborhood: destination.neighborhood ?? '',
   };
+}
+
+/** The resolved destination as pinned (a saved address with its place). */
+function pinDestination(
+  destination: QuoteDestinationSnapshot,
+): ShippingChargePinDestination {
+  return destination.shippingAddressId !== null
+    ? {
+        shippingAddressId: destination.shippingAddressId,
+        zipCode: destination.zipCode,
+        state: destination.state,
+        municipality: destination.municipality,
+        neighborhood: destination.neighborhood,
+      }
+    : {
+        zipCode: destination.zipCode,
+        state: destination.state ?? '',
+        municipality: destination.municipality ?? '',
+        neighborhood: destination.neighborhood ?? '',
+      };
+}
+
+/** §10.3 limits on a priced quote; a shipment costing 0 never escalates. */
+function escalationOf(priced: PricedQuote): ShippingChargeReasonCode | null {
+  return botEscalationReason(
+    priced.policy.botEscalation,
+    priced.merchandiseTotalCents,
+    priced.support.supportCents,
+    priced.costCents,
+  );
 }
 
 function assertExpectedTotal(

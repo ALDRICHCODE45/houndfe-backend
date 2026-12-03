@@ -582,6 +582,23 @@ describeDb('shipping support policy routes (PostgreSQL)', () => {
         ],
         wouldEscalateBot: { escalate: false, reasonCode: null },
       });
+      // T5 verify: a FREE zone (cost 0) never escalates, whatever the limits.
+      const free = await http()
+        .post('/shipping/support-policy/preview')
+        .set(t.auth)
+        .send({
+          lines: [{ netUnitPriceCents: 600000, quantity: 1 }],
+          shippingCostCents: 0,
+          zoneType: 'FREE',
+          policy: {
+            ...draft,
+            botEscalation: { orderTotalAboveCents: 0, supportAboveCents: 0 },
+          },
+        });
+      expect(free.body.wouldEscalateBot).toEqual({
+        escalate: false,
+        reasonCode: null,
+      });
     });
 
     it('400 SUPPORT_POLICY_INVALID for a malformed body or draft', async () => {

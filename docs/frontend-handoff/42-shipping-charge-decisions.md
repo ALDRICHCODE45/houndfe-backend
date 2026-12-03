@@ -96,7 +96,7 @@ RESOLVED adds:
 ```
 
 - `quote` only when `APPROVED` (absent on `REJECTED`). `option` is `null` for own route.
-- `applyBefore` = `resolvedAt + 24 h`: while it lasts, the bot gets the approved charge again for the same cart and address (a fresh quote each time; with paquetería the cost may move, the customer charge stays, capped by the cost).
+- `applyBefore` = `resolvedAt + 24 h`: while it lasts, the bot gets the approved charge again for the same cart and address (a fresh quote each time). With paquetería the cost may move: while it is **equal or lower** than the approved `costCents` the customer charge stays (capped by the cost) and the store absorbs less; when it is **higher** the approval is not reused (the store would absorb more than you approved): the bot asks again and a **new** decision for the same cart appears in the list. A saved address edited after the approval (same address, other postal code / state / municipality / neighborhood) also voids it.
 - `botApplication`: what the bot reported after telling the customer (`PROVIDER_ACCEPTED`, `PROVIDER_ACCEPTED_LATE`, `DELIVERY_UNKNOWN`, `STALE`) or `null` while it has not.
 
 ## 5. Resolve
@@ -132,7 +132,9 @@ RESOLVED adds:
 - APPROVE takes **either** `customerChargeCents` (what the customer pays for shipping) **or** `supportCents` (what the store absorbs); integers ≥ 0. Suggested UI: presets «Envío gratis» (`customerChargeCents: 0`), «Lo que diría la política» (`customerChargeCents: computedChargeCents`) and a free amount.
 - On APPROVE the backend re-prices the cart **now** (paquetería: the cheapest carrier at this instant), checks `0 ≤ charge ≤ current cost`, signs the quote and stores it. `supportCents` is turned into a charge with the current cost (`charge = cost − supportCents`).
 - Answer: the updated `Decision` (status `RESOLVED`, version 2).
-- Retrying the same request (same `resolutionRequestId` and action) returns the same result.
+- Retrying the same request (same `resolutionRequestId`, action and amount) returns the same result. The same `resolutionRequestId` with another action or amount → `409 IDEMPOTENCY_CONFLICT` (generate a new id per attempt).
+- Two people resolving at once: one wins, the other gets `409 ALREADY_RESOLVED` (or `VERSION_CONFLICT`); only the winner's quote reaches the bot.
+- In the shipping support report (handoff 40 §8) an approved order counts in `MANUAL_ADJUSTMENT`: the difference between what the policy would have given and what you approved.
 
 ### Errors
 
@@ -144,6 +146,7 @@ Shipping envelope, like the POS shipping routes: `{ "statusCode", "error", "mess
 | 403                   | —                                                                                                                                                                                               | No `validate:DeliveryZone`.                                                                                         |
 | 404                   | `NOT_FOUND`                                                                                                                                                                                     | Unknown id or another sucursal.                                                                                     |
 | 409                   | `ALREADY_RESOLVED`                                                                                                                                                                              | Someone else resolved it: reload.                                                                                   |
+| 409                   | `IDEMPOTENCY_CONFLICT`                                                                                                                                                                          | Same `resolutionRequestId` sent before with another action or amount: reload (new id per attempt).                  |
 | 409                   | `VERSION_CONFLICT`                                                                                                                                                                              | `expectedVersion` stale: reload.                                                                                    |
 | 422                   | `SHIPPING_CHARGE_OUT_OF_RANGE` `{costCents}`                                                                                                                                                    | Amount above the current shipping cost; show `costCents` as the maximum.                                            |
 | 422                   | `EXPECTED_TOTAL_MISMATCH` `{currentTotalCents}`                                                                                                                                                 | Cart prices changed since the bot asked; the approval cannot be bound to that cart. Reject; the bot will ask again. |

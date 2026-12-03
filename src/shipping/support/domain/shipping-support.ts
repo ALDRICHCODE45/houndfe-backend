@@ -277,6 +277,15 @@ export interface SupportBreakdownSnapshot {
   winningRule: SupportRuleType | null;
   cappedBy: SupportCap | null;
   freeShippingRemainingCents: number | null;
+  /**
+   * shipping-support-policy T5 verify — present only on a staff-approved bot
+   * quote: the money is the staff decision, not the policy. `winningRule`,
+   * `breakdown` and `computedSupportCents` keep the computed policy result
+   * for reference (the support report counts the difference as a manual
+   * adjustment).
+   */
+  override?: 'SHIPPING_CHARGE_REVIEW';
+  computedSupportCents?: number;
 }
 
 export interface SupportSnapshot {
@@ -297,6 +306,22 @@ export function supportSnapshot(
       winningRule: result.winningRule,
       cappedBy: result.cappedBy,
       freeShippingRemainingCents: result.freeShippingRemainingCents,
+    },
+  };
+}
+
+/** The snapshot of a staff-approved (SHIPPING_CHARGE review) bot quote. */
+export function overriddenSupportSnapshot(
+  policy: Pick<ShippingSupportPolicy, 'id' | 'version'>,
+  result: SupportResult,
+): SupportSnapshot {
+  const snapshot = supportSnapshot(policy, result);
+  return {
+    ...snapshot,
+    supportBreakdown: {
+      ...snapshot.supportBreakdown,
+      override: 'SHIPPING_CHARGE_REVIEW',
+      computedSupportCents: result.supportCents,
     },
   };
 }

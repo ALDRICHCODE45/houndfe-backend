@@ -22,6 +22,8 @@ function row(overrides: Partial<SupportReportRow> = {}): SupportReportRow {
     insuranceCostCents: null,
     policyVersion: 1,
     winningRule: 'PER_PIECE',
+    override: null,
+    computedSupportCents: null,
     ...overrides,
   };
 }
@@ -373,6 +375,102 @@ describe('buildSupportReport', () => {
     const byKey = Object.fromEntries(report.groups.map((g) => [g.key, g]));
     expect(byKey.LEGACY.orders).toBe(1);
     expect(byKey.NO_SUPPORT.orders).toBe(1);
+  });
+
+  it('T5 verify: a staff-approved bot quote (override SHIPPING_CHARGE_REVIEW) counts as a manual adjustment of computed charge − charged; partition by the computed rule', () => {
+    // Policy: PER_PIECE 24000 of 30000. Staff approved charge 5000
+    // (support 25000): the quote row carries 25000 / 5000.
+    const approved = row({
+      channel: 'ONLINE',
+      supportCents: 25000,
+      customerChargeCents: 5000,
+      saleChargeCents: 5000,
+      winningRule: 'PER_PIECE',
+      override: 'SHIPPING_CHARGE_REVIEW',
+      computedSupportCents: 24000,
+    });
+    // Staff approved a charge ABOVE the policy one (support 20000).
+    const stricter = row({
+      channel: 'ONLINE',
+      supportCents: 20000,
+      customerChargeCents: 10000,
+      saleChargeCents: 10000,
+      override: 'SHIPPING_CHARGE_REVIEW',
+      computedSupportCents: 24000,
+    });
+    // Staff approved exactly the policy amount: still a staff decision.
+    const same = row({
+      channel: 'ONLINE',
+      override: 'SHIPPING_CHARGE_REVIEW',
+      computedSupportCents: 24000,
+    });
+    // Policy gave nothing (NO_SUPPORT), staff gave free shipping.
+    const free = row({
+      channel: 'ONLINE',
+      supportCents: 30000,
+      customerChargeCents: 0,
+      saleChargeCents: 0,
+      winningRule: null,
+      override: 'SHIPPING_CHARGE_REVIEW',
+      computedSupportCents: 0,
+    });
+    const report = buildSupportReport(query('rule'), [
+      approved,
+      stricter,
+      same,
+      free,
+    ]);
+    const byKey = Object.fromEntries(report.groups.map((g) => [g.key, g]));
+    expect(byKey.PER_PIECE).toEqual({
+      key: 'PER_PIECE',
+      orders: 3,
+      costCents: 90000,
+      supportCents: 72000,
+      chargedCents: 5000 + 10000 + 6000,
+      // (6000 − 5000) + (6000 − 10000) + (6000 − 6000)
+      manualAdjustmentCents: 1000 - 4000 + 0,
+    });
+    expect(byKey.NO_SUPPORT).toEqual({
+      key: 'NO_SUPPORT',
+      orders: 1,
+      costCents: 30000,
+      supportCents: 0,
+      chargedCents: 0,
+      manualAdjustmentCents: 30000,
+    });
+    expect(byKey.MANUAL_ADJUSTMENT).toEqual({
+      key: 'MANUAL_ADJUSTMENT',
+      orders: 4,
+      costCents: 120000,
+      supportCents: 72000,
+      chargedCents: 21000,
+      manualAdjustmentCents: 27000,
+    });
+    // Partition unchanged: each order once; charged = cost − support − manual.
+    expect(report.totals).toEqual({
+      orders: 4,
+      costCents: 120000,
+      supportCents: 72000,
+      chargedCents: 21000,
+      manualAdjustmentCents: 27000,
+    });
+    const t = report.totals;
+    expect(t.chargedCents).toBe(
+      t.costCents - t.supportCents - t.manualAdjustmentCents,
+    );
+  });
+
+  it('an override without a readable computed support keeps the stored support, still counted as manual', () => {
+    const report = buildSupportReport(query('rule'), [
+      row({ override: 'SHIPPING_CHARGE_REVIEW', computedSupportCents: null }),
+    ]);
+    const byKey = Object.fromEntries(report.groups.map((g) => [g.key, g]));
+    expect(byKey.PER_PIECE.orders).toBe(1);
+    expect(byKey.MANUAL_ADJUSTMENT).toMatchObject({
+      orders: 1,
+      supportCents: 24000,
+      manualAdjustmentCents: 0,
+    });
   });
 
   it('echoes the query and the business timezone', () => {

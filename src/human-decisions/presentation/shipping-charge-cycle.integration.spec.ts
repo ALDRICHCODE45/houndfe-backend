@@ -11,6 +11,12 @@
  * bot read; staff approve → signed quote → same-pin re-quote returns the
  * approved quote within applyBefore and not after; reject; ACK; tenant
  * isolation; DELIVERY_ZONE intake/poll unchanged next to it.
+ *
+ * T5 verify: the reuse is bounded by the approved cost (dearer → review
+ * again, never more support); a saved address edited under the same id
+ * voids the approval; staff-approved quotes are marked as overrides;
+ * concurrent intakes / reviewers; resolve replay with another decision →
+ * 409; a FREE zone never escalates.
  */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -234,7 +240,7 @@ d('SHIPPING_CHARGE bot cycle + staff review (PostgreSQL)', () => {
   /** A sucursal: one $600 product, customer, box, origin, zone, policy. */
   async function sucursal(
     options: {
-      zone?: 'CARRIER_ONLY' | 'SURCHARGE' | 'DENIED';
+      zone?: 'CARRIER_ONLY' | 'SURCHARGE' | 'DENIED' | 'FREE';
       limits?: {
         orderTotalAboveCents: number | null;
         supportAboveCents: number | null;
@@ -302,7 +308,7 @@ d('SHIPPING_CHARGE bot cycle + staff review (PostgreSQL)', () => {
         zipCode: DEST.zipCode,
         type: zone,
         surchargeCents: zone === 'SURCHARGE' ? 30000 : null,
-        etaDays: zone === 'SURCHARGE' ? 2 : null,
+        etaDays: zone === 'SURCHARGE' || zone === 'FREE' ? 2 : null,
         approvedById: randomUUID(),
         approvedByDisplayName: 'Gerente',
         approvedAt: new Date(),
@@ -744,6 +750,282 @@ d('SHIPPING_CHARGE bot cycle + staff review (PostgreSQL)', () => {
       type: 'SHIPPING_CHARGE',
       reasonCode: 'ORDER_OVER_LIMIT',
     });
+  });
+
+  it('T5 verify: a dearer cost than the approved one escalates again (support never grows); intake opens a new review', async () => {
+    const s = await sucursal({
+      limits: { orderTotalAboveCents: 100000, supportAboveCents: null },
+    });
+    const created = await intake(s.bot, intakeBody(s.productId)).expect(201);
+    await resolve(s.validator, created.body.id, {
+      action: 'APPROVE_SHIPPING_CHARGE',
+      customerChargeCents: 5000,
+    }).expect(200);
+    const row = await prisma.shippingChargeRequest.findUniqueOrThrow({
+      where: { id: created.body.id },
+    });
+    expect(row).toMatchObject({
+      approvedChargeCents: 5000,
+      approvedCostCents: 30000,
+      approvedSupportCents: 25000,
+      resolutionRequestHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+
+    // Same cost → the approved amounts.
+    expect((await quote(s.bot, s.productId).expect(201)).body).toMatchObject({
+      costCents: 30000,
+      creditCents: 25000,
+      customerChargeCents: 5000,
+      review: null,
+    });
+    // The carrier got dearer: reusing would give 26000 of support → review.
+    carrierTotal = 31000;
+    expect((await quote(s.bot, s.productId).expect(201)).body).toMatchObject({
+      quoteId: null,
+      costCents: 0,
+      review: { type: 'SHIPPING_CHARGE', reasonCode: 'ORDER_OVER_LIMIT' },
+    });
+    // The bot may open a new review for the same pins (201, not NOT_REQUIRED).
+    const second = await intake(s.bot, intakeBody(s.productId)).expect(201);
+    expect(second.body.id).not.toBe(created.body.id);
+    expect(
+      await prisma.shippingChargeRequest.findUniqueOrThrow({
+        where: { id: second.body.id },
+      }),
+    ).toMatchObject({ status: 'PENDING', costCents: 31000 });
+    // Cheaper again: the first approval applies (charge kept, support less).
+    carrierTotal = 29000;
+    expect((await quote(s.bot, s.productId).expect(201)).body).toMatchObject({
+      costCents: 29000,
+      creditCents: 24000,
+      customerChargeCents: 5000,
+    });
+  });
+
+  it('T5 verify: editing the saved address under the same id voids the approval', async () => {
+    const s = await sucursal({
+      limits: { orderTotalAboveCents: 100000, supportAboveCents: null },
+    });
+    const customer = await prisma.customer.findFirstOrThrow({
+      where: { tenantId: s.tenantId },
+    });
+    const address = await prisma.customerAddress.create({
+      data: {
+        tenantId: s.tenantId,
+        customerId: customer.id,
+        street: 'Calle 1',
+        zipCode: DEST.zipCode,
+        state: DEST.state,
+        municipality: DEST.municipality,
+        neighborhood: DEST.neighborhood,
+      },
+    });
+    const destination = { shippingAddressId: address.id };
+    const byAddress = () =>
+      request(server())
+        .post('/chatbot-api/shipping/quotes')
+        .set('Authorization', `Bearer ${s.bot}`)
+        .send({
+          ...PHONE,
+          items: [{ productId: s.productId, quantity: 2 }],
+          destination,
+        });
+    expect((await byAddress().expect(201)).body.review).toEqual({
+      type: 'SHIPPING_CHARGE',
+      reasonCode: 'ORDER_OVER_LIMIT',
+    });
+    const created = await intake(
+      s.bot,
+      intakeBody(s.productId, { destination }),
+    ).expect(201);
+    expect(created.body.snapshot.destination).toEqual(destination);
+    await resolve(s.validator, created.body.id, {
+      action: 'APPROVE_SHIPPING_CHARGE',
+      customerChargeCents: 5000,
+    }).expect(200);
+    expect((await byAddress().expect(201)).body).toMatchObject({
+      review: null,
+      customerChargeCents: 5000,
+    });
+
+    // Another neighborhood in the same postal code, same address id.
+    await prisma.customerAddress.update({
+      where: { id: address.id },
+      data: { neighborhood: 'Obispado' },
+    });
+    expect((await byAddress().expect(201)).body).toMatchObject({
+      quoteId: null,
+      review: { type: 'SHIPPING_CHARGE', reasonCode: 'ORDER_OVER_LIMIT' },
+    });
+    // A new intake for the edited address is a new review (other pins).
+    const again = await intake(
+      s.bot,
+      intakeBody(s.productId, { destination }),
+    ).expect(201);
+    expect(again.body.id).not.toBe(created.body.id);
+  });
+
+  it('T5 verify: staff-approved quotes are marked as an override with the computed policy result', async () => {
+    const s = await sucursal({
+      limits: { orderTotalAboveCents: 100000, supportAboveCents: null },
+    });
+    const created = await intake(s.bot, intakeBody(s.productId)).expect(201);
+    await resolve(s.validator, created.body.id, {
+      action: 'APPROVE_SHIPPING_CHARGE',
+      supportCents: 30000,
+    }).expect(200);
+    await quote(s.bot, s.productId).expect(201);
+    const quotes = await prisma.shippingQuote.findMany({
+      where: { tenantId: s.tenantId },
+    });
+    // The signed approval and the same-pin re-quote.
+    expect(quotes).toHaveLength(2);
+    for (const row of quotes) {
+      expect(row).toMatchObject({
+        costCents: 30000,
+        creditCents: 30000,
+        customerChargeCents: 0,
+        supportPolicyVersion: 1,
+        supportBreakdown: {
+          override: 'SHIPPING_CHARGE_REVIEW',
+          winningRule: 'PER_PIECE',
+          computedSupportCents: 24000,
+        },
+      });
+    }
+    // A policy quote of other pins carries no override.
+    const s2 = await sucursal();
+    await quote(s2.bot, s2.productId).expect(201);
+    const plain = await prisma.shippingQuote.findFirstOrThrow({
+      where: { tenantId: s2.tenantId },
+    });
+    expect(plain.supportBreakdown).not.toHaveProperty('override');
+  });
+
+  it('T5 verify: N concurrent intakes of the same pins → exactly one PENDING row, every caller gets it', async () => {
+    const s = await sucursal({
+      limits: { orderTotalAboveCents: 100000, supportAboveCents: null },
+    });
+    const bodies = Array.from({ length: 6 }, () => intakeBody(s.productId));
+    const answers = await Promise.all(bodies.map((b) => intake(s.bot, b)));
+    const statuses = answers.map((a) => a.status).sort();
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 201]);
+    const ids = new Set(answers.map((a) => a.body.id as string));
+    expect(ids.size).toBe(1);
+    expect(
+      await prisma.shippingChargeRequest.count({
+        where: { tenantId: s.tenantId, status: 'PENDING' },
+      }),
+    ).toBe(1);
+    expect(
+      await prisma.shippingChargeRequest.count({
+        where: { tenantId: s.tenantId },
+      }),
+    ).toBe(1);
+  });
+
+  it('T5 verify: two reviewers resolving at once → one winner, the other 409; one signed quote reachable by the bot', async () => {
+    const s = await sucursal({
+      limits: { orderTotalAboveCents: 100000, supportAboveCents: null },
+    });
+    const other = await world.member(s.tenantId, 'Gerente Beto', [
+      'DeliveryZone:validate',
+    ]);
+    const created = await intake(s.bot, intakeBody(s.productId)).expect(201);
+    const id = created.body.id as string;
+    const answers = await Promise.all([
+      resolve(s.validator, id, {
+        action: 'APPROVE_SHIPPING_CHARGE',
+        customerChargeCents: 5000,
+      }),
+      resolve(other, id, {
+        action: 'APPROVE_SHIPPING_CHARGE',
+        customerChargeCents: 7000,
+      }),
+    ]);
+    const statuses = answers.map((a) => a.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    const winner = answers.find((a) => a.status === 200)!;
+    const loser = answers.find((a) => a.status === 409)!;
+    expect(['ALREADY_RESOLVED', 'VERSION_CONFLICT']).toContain(
+      loser.body.error,
+    );
+    expect(JSON.stringify(loser.body)).not.toMatch(/shq_/);
+    const charge = winner.body.resolution.quote.customerChargeCents as number;
+
+    const read = await poll(s.bot, id).expect(200);
+    expect(read.body.resolution.customerChargeCents).toBe(charge);
+    const verified = await verifier.verify(read.body.resolution.quoteId, {
+      tenantId: s.tenantId,
+      customer: PHONE,
+      lines: [{ productId: s.productId, quantity: 2 }],
+      destination: DEST,
+    });
+    expect(verified).toMatchObject({
+      status: 'OK',
+      quote: { customerChargeCents: charge },
+    });
+    // Exactly one resolution stored; the bot only ever sees its quote.
+    const row = await prisma.shippingChargeRequest.findUniqueOrThrow({
+      where: { id },
+    });
+    expect(row).toMatchObject({
+      status: 'RESOLVED',
+      version: 2,
+      approvedChargeCents: charge,
+    });
+    expect((await poll(s.bot, id).expect(200)).body.resolution.quoteId).toBe(
+      read.body.resolution.quoteId,
+    );
+  });
+
+  it('T5 verify: resolve replay with the same resolutionRequestId but another decision or amount → 409', async () => {
+    const s = await sucursal({
+      limits: { orderTotalAboveCents: 100000, supportAboveCents: null },
+    });
+    const created = await intake(s.bot, intakeBody(s.productId)).expect(201);
+    const id = created.body.id as string;
+    const resolutionRequestId = randomUUID();
+    await resolve(s.validator, id, {
+      action: 'APPROVE_SHIPPING_CHARGE',
+      customerChargeCents: 5000,
+      resolutionRequestId,
+    }).expect(200);
+    await resolve(s.validator, id, {
+      action: 'APPROVE_SHIPPING_CHARGE',
+      customerChargeCents: 5000,
+      resolutionRequestId,
+    }).expect(200);
+    for (const body of [
+      { action: 'APPROVE_SHIPPING_CHARGE', customerChargeCents: 6000 },
+      { action: 'APPROVE_SHIPPING_CHARGE', supportCents: 5000 },
+      { action: 'REJECT_SHIPPING_CHARGE' },
+    ]) {
+      const res = await resolve(s.validator, id, {
+        ...body,
+        resolutionRequestId,
+      }).expect(409);
+      expect(res.body).toMatchObject({
+        statusCode: 409,
+        error: 'IDEMPOTENCY_CONFLICT',
+      });
+    }
+  });
+
+  it('T5 verify: a FREE zone (cost 0) never escalates nor accepts an intake', async () => {
+    const s = await sucursal({
+      zone: 'FREE',
+      limits: { orderTotalAboveCents: 0, supportAboveCents: 0 },
+    });
+    expect((await quote(s.bot, s.productId).expect(201)).body).toMatchObject({
+      zoneStatus: 'FREE',
+      quoteId: expect.stringMatching(/^shq_/),
+      costCents: 0,
+      review: null,
+    });
+    expect(
+      (await intake(s.bot, intakeBody(s.productId)).expect(422)).body,
+    ).toMatchObject({ error: 'SHIPPING_CHARGE_REVIEW_NOT_REQUIRED' });
   });
 
   it('tenant isolation: another sucursal cannot read, resolve nor ACK the review', async () => {

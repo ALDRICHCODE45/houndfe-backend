@@ -23,6 +23,7 @@ import {
   seedPolicyFromCreditRule,
   type ShippingSupportPolicy,
 } from '../../shipping/support/domain/shipping-support';
+import { shippingChargePinsHash } from '../../shipping/support/domain/shipping-charge-review';
 import type { ChatbotApiService } from './chatbot-api.service';
 import { ShippingQuoteService } from './shipping-quote.service';
 
@@ -76,7 +77,11 @@ function setup(
     } | null;
     finalPriceCents?: number;
     quantity?: number;
-    approval?: { approvedChargeCents: number } | null;
+    approval?: {
+      approvedChargeCents: number;
+      approvedCostCents: number | null;
+      approvedSupportCents: number | null;
+    } | null;
   } = {},
 ) {
   const client = {
@@ -90,6 +95,15 @@ function setup(
     variant: { findMany: jest.fn().mockResolvedValue([]) },
     customer: { findMany: jest.fn().mockResolvedValue([{ id: 'c1' }]) },
     lot: { findMany: jest.fn().mockResolvedValue([]) },
+    customerAddress: {
+      findFirst: jest.fn().mockResolvedValue({
+        id: 'addr-1',
+        zipCode: '64000',
+        state: 'Nuevo León',
+        municipality: 'Monterrey',
+        neighborhood: 'Centro',
+      }),
+    },
     // shipping-support-policy / T5: live SHIPPING_CHARGE approval lookup.
     shippingChargeRequest: {
       findFirst: jest.fn().mockResolvedValue(extra.approval ?? null),
@@ -554,7 +568,11 @@ describe('ShippingQuoteService — SHIPPING_CHARGE escalation (shipping-support-
     const { quote, create, client } = setup([valid()], {
       policy: limits(100000, null),
       finalPriceCents: 120000,
-      approval: { approvedChargeCents: 5000 },
+      approval: {
+        approvedChargeCents: 5000,
+        approvedCostCents: 30000,
+        approvedSupportCents: 25000,
+      },
     });
     const response = await quote();
     expect(Object.keys(response).sort()).toEqual(RESPONSE_KEYS);
@@ -588,5 +606,237 @@ describe('ShippingQuoteService — SHIPPING_CHARGE escalation (shipping-support-
     const since = (where.resolvedAt as { gt: Date }).gt.getTime();
     expect(Date.now() - since).toBeGreaterThanOrEqual(24 * 3_600_000 - 1000);
     expect(Date.now() - since).toBeLessThanOrEqual(24 * 3_600_000 + 1000);
+  });
+  const approval = (approvedCostCents: number | null) => ({
+    approvedChargeCents: 5000,
+    approvedCostCents,
+    approvedSupportCents:
+      approvedCostCents === null ? null : approvedCostCents - 5000,
+  });
+
+  it('T5 verify: the cost rose above the approved cost → review again, the support never grows', async () => {
+    const { quote, create } = setup([valid()], {
+      policy: limits(100000, null),
+      finalPriceCents: 120000,
+      approval: approval(29999),
+    });
+    expect(await quote()).toMatchObject({
+      quoteId: null,
+      review: { type: 'SHIPPING_CHARGE', reasonCode: 'ORDER_OVER_LIMIT' },
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('T5 verify: the cost rose but no limit is crossed any more → the normal policy quote', async () => {
+    const { quote } = setup([valid()], {
+      policy: limits(null, null),
+      finalPriceCents: 120000,
+      approval: approval(29999),
+    });
+    expect(await quote()).toMatchObject({
+      quoteId: expect.stringMatching(/^shq_/) as string,
+      creditCents: 20000,
+      customerChargeCents: 10000,
+      review: null,
+    });
+  });
+
+  it('T5 verify: an approval without a recorded cost is never reused (fail safe)', async () => {
+    const { quote, create } = setup([valid()], {
+      policy: limits(100000, null),
+      finalPriceCents: 120000,
+      approval: approval(null),
+    });
+    expect((await quote()).review).toEqual({
+      type: 'SHIPPING_CHARGE',
+      reasonCode: 'ORDER_OVER_LIMIT',
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('T5 verify: cheaper now → approved charge kept, support below the approved one; the snapshot is marked as a staff override', async () => {
+    const { quote, create } = setup(
+      [rate('std', 28000, new Date(Date.now() + 86_400_000))],
+      {
+        policy: limits(100000, null),
+        finalPriceCents: 120000,
+        approval: approval(30000),
+      },
+    );
+    expect(await quote()).toMatchObject({
+      costCents: 28000,
+      creditCents: 23000,
+      customerChargeCents: 5000,
+      review: null,
+      support: null,
+    });
+    expect(create.mock.calls[0][0]).toMatchObject({
+      creditCents: 23000,
+      supportPolicyVersion: 1,
+      supportBreakdown: {
+        override: 'SHIPPING_CHARGE_REVIEW',
+        winningRule: 'FIXED_PER_ORDER',
+        computedSupportCents: 20000,
+      },
+    });
+  });
+
+  it('T5 verify: a policy quote carries no override mark', async () => {
+    const { quote, create } = setup([valid()], {
+      policy: limits(null, null),
+      finalPriceCents: 120000,
+    });
+    await quote();
+    expect(create.mock.calls[0][0].supportBreakdown).not.toHaveProperty(
+      'override',
+    );
+  });
+
+  it('T5 verify: a FREE zone (cost 0) never escalates, even with limits 0', async () => {
+    const { quote, service } = setup([], {
+      zone: { type: 'FREE', surchargeCents: null },
+      policy: limits(0, 0),
+      finalPriceCents: 120000,
+    });
+    expect(await quote()).toMatchObject({
+      zoneStatus: 'FREE',
+      quoteId: expect.stringMatching(/^shq_/) as string,
+      costCents: 0,
+      review: null,
+    });
+    await expect(
+      service.assessShippingCharge(
+        {
+          phoneCountryCode: '52',
+          phone: '5512345678',
+          items: [{ productId: 'p1', quantity: 1 }],
+          destination: {
+            zipCode: '64000',
+            state: 'Nuevo León',
+            municipality: 'Monterrey',
+            neighborhood: 'Centro',
+          },
+        },
+        120000,
+      ),
+    ).rejects.toMatchObject({ code: 'SHIPPING_CHARGE_REVIEW_NOT_REQUIRED' });
+  });
+
+  describe('assessShippingCharge with an approval of the same pins', () => {
+    const input = {
+      phoneCountryCode: '52',
+      phone: '5512345678',
+      items: [{ productId: 'p1', quantity: 1 }],
+      destination: {
+        zipCode: '64000',
+        state: 'Nuevo León',
+        municipality: 'Monterrey',
+        neighborhood: 'Centro',
+      },
+    };
+
+    it('reusable (cost ≤ approved) → NOT_REQUIRED', async () => {
+      const { service } = setup([valid()], {
+        policy: limits(100000, null),
+        finalPriceCents: 120000,
+        approval: approval(30000),
+      });
+      await expect(
+        service.assessShippingCharge(input, 120000),
+      ).rejects.toMatchObject({ code: 'SHIPPING_CHARGE_REVIEW_NOT_REQUIRED' });
+    });
+
+    it('cost rose → a new review may be opened', async () => {
+      const { service } = setup([valid()], {
+        policy: limits(100000, null),
+        finalPriceCents: 120000,
+        approval: approval(29999),
+      });
+      await expect(
+        service.assessShippingCharge(input, 120000),
+      ).resolves.toMatchObject({
+        reasonCode: 'ORDER_OVER_LIMIT',
+        costCents: 30000,
+      });
+    });
+  });
+
+  it('T5 verify: staff approval returns the approved cost and support and marks the quote as an override', async () => {
+    const { service, create } = setup([valid()], {
+      policy: limits(100000, null),
+      finalPriceCents: 120000,
+    });
+    const signed = await service.signApprovedShippingCharge(
+      {
+        phoneCountryCode: '52',
+        phone: '5512345678',
+        items: [{ productId: 'p1', quantity: 1 }],
+        destination: {
+          zipCode: '64000',
+          state: 'Nuevo León',
+          municipality: 'Monterrey',
+          neighborhood: 'Centro',
+        },
+      },
+      120000,
+      { supportCents: 26000 },
+    );
+    expect(signed).toMatchObject({
+      approvedChargeCents: 4000,
+      approvedCostCents: 30000,
+      approvedSupportCents: 26000,
+    });
+    expect(create.mock.calls[0][0].supportBreakdown).toMatchObject({
+      override: 'SHIPPING_CHARGE_REVIEW',
+      winningRule: 'FIXED_PER_ORDER',
+      computedSupportCents: 20000,
+    });
+  });
+
+  it('T5 verify: a saved address pins with its place read now (editing it under the same id changes the pins)', async () => {
+    const { client, service } = setup([valid()], {
+      policy: limits(100000, null),
+      finalPriceCents: 120000,
+    });
+    const input = {
+      phoneCountryCode: '52',
+      phone: '5512345678',
+      items: [{ productId: 'p1', quantity: 1 }],
+      destination: { shippingAddressId: 'addr-1' },
+    };
+    await service.quote(input);
+    const where = (
+      client.shippingChargeRequest.findFirst.mock.calls[0] as [
+        { where: { pinsHash: string } },
+      ]
+    )[0].where;
+    const expected = shippingChargePinsHash({
+      phoneCountryCode: '52',
+      phone: '5512345678',
+      items: [{ productId: 'p1', variantId: null, quantity: 1 }],
+      destination: {
+        shippingAddressId: 'addr-1',
+        zipCode: '64000',
+        state: 'Nuevo León',
+        municipality: 'Monterrey',
+        neighborhood: 'Centro',
+      },
+      expectedTotalCents: 120000,
+    });
+    expect(where.pinsHash).toBe(expected);
+    // The intake computes the same pins.
+    await expect(service.shippingChargePinsOf(input, 120000)).resolves.toBe(
+      expected,
+    );
+    client.customerAddress.findFirst.mockResolvedValue({
+      id: 'addr-1',
+      zipCode: '64000',
+      state: 'Nuevo León',
+      municipality: 'Monterrey',
+      neighborhood: 'Obispado',
+    });
+    await expect(service.shippingChargePinsOf(input, 120000)).resolves.not.toBe(
+      expected,
+    );
   });
 });
