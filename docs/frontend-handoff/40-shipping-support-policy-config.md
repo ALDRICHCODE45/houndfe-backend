@@ -8,7 +8,7 @@ Contract: `docs/proposals/shipping-support-policy.md` v1 (§1, §2, §4, §8, §
 
 | Permission               | Grants                                                    |
 | ------------------------ | --------------------------------------------------------- |
-| `read:ShippingSupport`   | `GET` policy, `GET` versions, `POST` preview              |
+| `read:ShippingSupport`   | `GET` policy / versions / report, `POST` preview          |
 | `manage:ShippingSupport` | `PUT` (publish a version); CASL `manage` also implies read |
 
 No role gets them by default: only Admin (`manage:all`). The owner assigns them in the roles screen. Without the permission: `403`.
@@ -168,3 +168,131 @@ Money is formatted `$1,500` / `$120.50`. The note is not part of `changes` (show
 
 - POS `POST /sales/:id/shipping-quotes` and bot `POST /chatbot-api/shipping/quotes`: same fields as before; `creditCents` is now the support of the active policy and `customerChargeCents = costCents − creditCents`. A published version applies to new quotes only: an existing quote, selection or charged sale keeps its amounts until it expires or is re-quoted.
 - Each stored quote records the policy id, version and breakdown (for the support report, slice 3). The POS `support` block (`policyVersion`, `breakdown`, `cappedBy`, `freeShippingRemainingCents`) is slice 2.
+
+## 8. `GET /shipping/support-policy/report?from=&to=&groupBy=` — `read:ShippingSupport`
+
+Slice 3 (contract §11.1 Q5, §12.5): how much shipping support the sucursal actually granted, by day, channel or rule. Read-only. `Cache-Control: no-store`.
+
+### 8.1 Query
+
+| Param     | Value                                                                                                                |
+| --------- | -------------------------------------------------------------------------------------------------------------------- |
+| `from`    | `YYYY-MM-DD`, **inclusive**, local date in `America/Mexico_City` (same timezone as the sales analytics)              |
+| `to`      | `YYYY-MM-DD`, **exclusive** (half-open `[from, to)`, like `/analytics/*`); one day = `from=2026-12-01&to=2026-12-02` |
+| `groupBy` | `day` (default) \| `channel` \| `rule`                                                                               |
+
+A sale belongs to the local date it was **charged** (`confirmedAt`). At most 366 days.
+
+**`400 SUPPORT_REPORT_INVALID`** — same envelope as §4.1, `details: { field, rule }`:
+
+| `field`     | `rule`           | When                                                                                             |
+| ----------- | ---------------- | ------------------------------------------------------------------------------------------------ |
+| `from`/`to` | `REQUIRED`       | missing or empty                                                                                 |
+| `from`/`to` | `INVALID_DATE`   | not an exact real `YYYY-MM-DD` (e.g. `2026-12-1`, `2026-02-30`, a timestamp, the param repeated) |
+| `to`        | `NOT_AFTER_FROM` | `to` ≤ `from`                                                                                    |
+| `to`        | `OUT_OF_RANGE`   | more than 366 days                                                                               |
+| `groupBy`   | `OUT_OF_RANGE`   | not `day`, `channel` or `rule`                                                                   |
+
+### 8.2 Response `200`
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-08",
+  "groupBy": "rule",
+  "timeZone": "America/Mexico_City",
+  "groups": [
+    {
+      "key": "PER_PIECE",
+      "orders": 12,
+      "costCents": 360000,
+      "supportCents": 288000,
+      "chargedCents": 72000,
+      "manualAdjustmentCents": 0
+    },
+    {
+      "key": "FREE_FROM_TOTAL",
+      "orders": 3,
+      "costCents": 75000,
+      "supportCents": 75000,
+      "chargedCents": 0,
+      "manualAdjustmentCents": 0
+    },
+    {
+      "key": "PERCENT_OF_COST",
+      "orders": 0,
+      "costCents": 0,
+      "supportCents": 0,
+      "chargedCents": 0,
+      "manualAdjustmentCents": 0
+    },
+    {
+      "key": "FIXED_PER_ORDER",
+      "orders": 0,
+      "costCents": 0,
+      "supportCents": 0,
+      "chargedCents": 0,
+      "manualAdjustmentCents": 0
+    },
+    {
+      "key": "NO_SUPPORT",
+      "orders": 4,
+      "costCents": 32000,
+      "supportCents": 0,
+      "chargedCents": 30000,
+      "manualAdjustmentCents": 2000
+    },
+    {
+      "key": "LEGACY",
+      "orders": 1,
+      "costCents": 20000,
+      "supportCents": 12000,
+      "chargedCents": 8000,
+      "manualAdjustmentCents": 0
+    },
+    {
+      "key": "MANUAL_ADJUSTMENT",
+      "orders": 1,
+      "costCents": 8000,
+      "supportCents": 0,
+      "chargedCents": 6000,
+      "manualAdjustmentCents": 2000
+    }
+  ],
+  "totals": {
+    "orders": 20,
+    "costCents": 487000,
+    "supportCents": 375000,
+    "chargedCents": 110000,
+    "manualAdjustmentCents": 2000
+  }
+}
+```
+
+**Which orders.** Charged (`CONFIRMED`) sales whose shipping was priced by a quote and costs more than 0: bot deliveries and POS orders by carrier or own route. Cancelled sales, drafts, store pickups, counter sales and FREE-zone deliveries (cost 0, nothing to support) are not counted. The money is the quote option the order **actually selected** (POS: the chosen carrier option or own route, not the recommended one).
+
+**Per group / totals** (integer cents):
+
+| Field                   | Meaning                                                                                                                                                                                                                                          |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `orders`                | number of orders                                                                                                                                                                                                                                 |
+| `costCents`             | shipping cost of the selected option (insurance never included)                                                                                                                                                                                  |
+| `supportCents`          | support of the policy («apoyo»), from the quote snapshot                                                                                                                                                                                         |
+| `manualAdjustmentCents` | extra support a manager gave with `PUT /sales/:id/shipping-charge` (presets or `chargeCents`): computed charge − charged. **Negative** when the manager charged more than computed. 0 without an adjustment (a reset / `DEFAULT` counts as none) |
+| `chargedCents`          | shipping actually charged to the customer, without insurance                                                                                                                                                                                     |
+
+Always `chargedCents = costCents − supportCents − manualAdjustmentCents` (per group and in `totals`). «Apoyo total otorgado» = `supportCents + manualAdjustmentCents`.
+
+**Groups are dense** (every key appears, zeros included), in this order:
+
+- `day`: every local date of `[from, to)`, ascending (`"2026-12-01"`, …).
+- `channel`: `POS`, `CHATBOT`.
+- `rule`:
+  - `PER_PIECE`, `FREE_FROM_TOTAL`, `PERCENT_OF_COST`, `FIXED_PER_ORDER` — the rule that won the support (MAX) when the order was quoted;
+  - `NO_SUPPORT` — quoted with a policy, support 0 (no rule met, or the policy does not cover that kind of delivery);
+  - `LEGACY` — quoted before the policy existed (no rule stored); still counted in `day` / `channel`;
+  - `MANUAL_ADJUSTMENT` — the orders with a manager adjustment, **repeated**: each of them is also in its rule group above.
+
+  The first six groups split the orders (each order in exactly one; they add up to `totals`). **Do not add `MANUAL_ADJUSTMENT` to them** — show it apart («de esos, N con ajuste manual»). `totals` counts every order once.
+
+Suggested labels: `PER_PIECE` «Por pieza», `FREE_FROM_TOTAL` «Envío gratis por monto», `PERCENT_OF_COST` «% del envío», `FIXED_PER_ORDER` «Fijo por pedido», `NO_SUPPORT` «Sin apoyo», `LEGACY` «Antes de la política», `MANUAL_ADJUSTMENT` «Ajuste manual», `POS` «Punto de venta», `CHATBOT` «Chatbot».
