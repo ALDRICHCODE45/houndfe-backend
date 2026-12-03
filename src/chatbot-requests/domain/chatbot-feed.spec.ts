@@ -444,6 +444,59 @@ describe('request.answered payload (the bot composes from the fields; text is an
     expect(none).not.toHaveProperty('staffText');
   });
 
+  describe('shipping charge (shipping-support-policy / T5b)', () => {
+    const base = { subtype: 'SHIPPING_CHARGE' as const, legacyId: 'scr-1' };
+
+    it('APPROVED with a charge: action, legacyId and the amount', () => {
+      expect(
+        buildAnswerPayload({
+          ...base,
+          outcome: 'APPROVED',
+          customerChargeCents: 125000,
+        }),
+      ).toEqual({
+        kind: 'DECISION',
+        subtype: 'SHIPPING_CHARGE',
+        action: 'APPROVE_SHIPPING_CHARGE',
+        legacyId: 'scr-1',
+        text: 'Revisamos el envío de su pedido: el cargo de envío es de $1,250.00 MXN.',
+        prefix: null,
+        customerChargeCents: 125000,
+      });
+    });
+
+    it('APPROVED free: never renders $0.00', () => {
+      const payload = buildAnswerPayload({
+        ...base,
+        outcome: 'APPROVED',
+        customerChargeCents: 0,
+      });
+      expect(payload).toMatchObject({
+        action: 'APPROVE_SHIPPING_CHARGE',
+        customerChargeCents: 0,
+        text: 'Revisamos el envío de su pedido: el envío no tiene costo.',
+      });
+      expect(payload.text).not.toContain('$');
+    });
+
+    it('REJECTED: no money keys, no markdown characters', () => {
+      const payload = buildAnswerPayload({
+        ...base,
+        outcome: 'REJECTED',
+        customerChargeCents: null,
+      });
+      expect(payload).toEqual({
+        kind: 'DECISION',
+        subtype: 'SHIPPING_CHARGE',
+        action: 'REJECT_SHIPPING_CHARGE',
+        legacyId: 'scr-1',
+        text: 'Revisamos el envío de su pedido y por ahora no podemos ajustar el cargo de envío.',
+        prefix: null,
+      });
+      expect(payload.text).not.toMatch(/[*_]/);
+    });
+  });
+
   describe('delivery zone', () => {
     const base = {
       subtype: 'DELIVERY_ZONE' as const,

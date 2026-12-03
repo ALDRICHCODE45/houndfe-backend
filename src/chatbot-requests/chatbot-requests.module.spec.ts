@@ -4,6 +4,7 @@ import { ConfigModule } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { ClsService } from 'nestjs-cls';
 import { ChatbotApiModule } from '../chatbot-api/chatbot-api.module';
+import { ShippingQuoteService } from '../chatbot-api/application/shipping-quote.service';
 import { SERVICE_CREDENTIAL_REPOSITORY } from '../chatbot-api/domain/service-credential.repository';
 import { DELIVERY_ZONE_BOT_REPOSITORY } from '../delivery-zones/domain/delivery-zone-bot.repository';
 import { AuthModule } from '../auth/auth.module';
@@ -54,13 +55,15 @@ class IsolatedAuthModule {}
 class IsolatedResolutionModule {}
 
 // The bot guard's collaborators (credential repository, CLS) and the zone
-// intake port come from modules that need the whole application.
+// intake port come from modules that need the whole application. T5b: the
+// SHIPPING_CHARGE intake repository prices with the exported quote service.
 @Module({
   providers: [
     { provide: SERVICE_CREDENTIAL_REPOSITORY, useValue: {} },
     { provide: ClsService, useValue: {} },
+    { provide: ShippingQuoteService, useValue: {} },
   ],
-  exports: [SERVICE_CREDENTIAL_REPOSITORY, ClsService],
+  exports: [SERVICE_CREDENTIAL_REPOSITORY, ClsService, ShippingQuoteService],
 })
 class IsolatedChatbotApiModule {}
 

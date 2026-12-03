@@ -71,7 +71,14 @@ const SUBTYPES = [
   'COMPLAINT',
   'UNKNOWN_QUESTION',
   'DISCOUNT',
+  'SHIPPING_CHARGE',
 ] as const;
+/**
+ * shipping-support-policy / T5b: subtypes a PUT may leave out of `slas`
+ * (added after clients were built: absent keeps the stored value, else the
+ * default). Every other subtype is REQUIRED.
+ */
+export const OPTIONAL_SLA_SUBTYPES: readonly string[] = ['SHIPPING_CHARGE'];
 
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const TEMPLATE_NAME = /^[a-z0-9_]{1,512}$/;
@@ -324,7 +331,13 @@ function collectSlas(value: unknown, add: Add): void {
       add(`${base}.resolveMinutes`, 'RESOLVE_BELOW_CLAIM');
     }
   });
-  if (incomplete || SUBTYPES.some((subtype) => !seen.has(subtype))) {
+  if (
+    incomplete ||
+    SUBTYPES.some(
+      (subtype) =>
+        !seen.has(subtype) && !OPTIONAL_SLA_SUBTYPES.includes(subtype),
+    )
+  ) {
     add('slas', 'REQUIRED');
   }
 }

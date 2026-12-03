@@ -89,6 +89,23 @@ export interface ResolveShippingChargeCommand {
   actorUserId: string;
 }
 
+/**
+ * T5b: an approval signed before the resolve transaction (the staff inbox
+ * signs it first so no carrier call runs while rows are locked). Only used
+ * when it was signed for the same review and the same decision and amount.
+ */
+export interface PreparedShippingChargeApproval {
+  id: string;
+  /** `hashShippingChargeResolve` of the request it was signed for. */
+  requestHash: string;
+  signed: {
+    quote: SignedShippingChargeQuote;
+    approvedChargeCents: number;
+    approvedCostCents: number;
+    approvedSupportCents: number;
+  };
+}
+
 export interface ListShippingChargeQuery {
   status: 'PENDING' | 'RESOLVED';
   page: number;
@@ -109,9 +126,19 @@ export interface IShippingChargeRepository {
     items: ShippingChargeRequestRecord[];
     totalCount: number;
   }>;
+  /**
+   * Resolves the review and closes its inbox request (T5b) in one
+   * transaction; joins the caller's when one is open (the staff inbox).
+   */
   resolve(
     command: ResolveShippingChargeCommand,
+    prepared?: PreparedShippingChargeApproval | null,
   ): Promise<ShippingChargeRequestRecord>;
+  /** Signs an approval of a PENDING review ahead of `resolve` (T5b). */
+  prepareApproval(
+    id: string,
+    request: ShippingChargeResolveRequest,
+  ): Promise<PreparedShippingChargeApproval | null>;
 }
 
 export const SHIPPING_CHARGE_REPOSITORY = Symbol('SHIPPING_CHARGE_REPOSITORY');

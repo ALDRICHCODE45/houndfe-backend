@@ -79,6 +79,26 @@ const MESSAGES: Record<string, string> = {
   TEMPLATE_NOT_CONFIGURED: 'No WhatsApp template is configured',
   REQUEST_ERROR: 'Request failed',
   INTERNAL_ERROR: 'Internal server error',
+  // SHIPPING_CHARGE (shipping-support-policy / T5b): the shipping quote codes.
+  SHIPPING_CHARGE_REVIEW_NOT_REQUIRED:
+    'The cart no longer needs a shipping charge review; quote it normally',
+  SHIPPING_CHARGE_OUT_OF_RANGE:
+    'The approved amount must be between 0 and the current shipping cost',
+  EXPECTED_TOTAL_MISMATCH: 'The merchandise total changed',
+  DELIVERY_ZONE_DENIED: 'The destination zone does not allow this shipment',
+  DELIVERY_ZONE_PENDING: 'The destination zone is pending validation',
+  INVALID_SHIPPING_DESTINATION: 'Invalid shipping destination',
+  PRODUCT_NOT_FOUND: 'Product not found',
+  VARIANT_NOT_FOUND: 'Variant not found',
+  CUSTOMER_NOT_FOUND: 'Customer not found',
+  CUSTOMER_PHONE_AMBIGUOUS: 'The phone matches more than one customer',
+  SHIPPING_ADDRESS_NOT_FOUND: 'Shipping address not found',
+  SHIPPING_ADDRESS_INCOMPLETE: 'The shipping address is incomplete',
+  SHIPPING_ORIGIN_NOT_CONFIGURED: 'The shipping origin is not configured',
+  PRICE_OUT_OF_DATE: 'A price changed',
+  PACKAGING_DATA_MISSING: 'Packaging data is missing for a product',
+  NO_SHIPPING_BOX_FITS: 'No shipping box fits the order',
+  SHIPPING_QUOTE_UNAVAILABLE: 'Shipping quotes are unavailable, retry later',
 };
 
 const HTTP_CODES: Partial<Record<number, string>> = {
@@ -140,6 +160,6 @@ export class ChatbotRequestHttpFilter implements ExceptionFilter {
   }
 
   private build(statusCode: number, code: string) {
-    return { statusCode, code, message: MESSAGES[code] };
+    return { statusCode, code, message: MESSAGES[code] ?? 'Request failed' };
   }
 }

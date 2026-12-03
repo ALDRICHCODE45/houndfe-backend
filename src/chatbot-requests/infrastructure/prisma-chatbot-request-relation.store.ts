@@ -83,6 +83,7 @@ export class PrismaChatbotRequestRelationStore implements ChatbotRequestRelation
              cr."assigneeUserId", cr."assigneeDisplayName", cr."claimedAt",
              cr."overdueAt", cr."closedAt", cr."humanDecisionId",
              cr."deliveryZoneRequestId", cr."receiptEvidenceId",
+             cr."shippingChargeRequestId",
              (SELECT dzr."zipCode" FROM "delivery_zone_requests" dzr
                WHERE dzr."id" = cr."deliveryZoneRequestId"
                  AND dzr."tenantId" = ${this.tenantId}) AS "zipCode"

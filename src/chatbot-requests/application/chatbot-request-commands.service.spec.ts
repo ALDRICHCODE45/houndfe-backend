@@ -679,6 +679,139 @@ describe('ChatbotRequestCommandsService', () => {
       });
     });
 
+    describe('shipping charge (shipping-support-policy / T5b)', () => {
+      const chargeRow = () =>
+        row({
+          kind: 'DECISION',
+          subtype: 'SHIPPING_CHARGE',
+          shippingChargeRequestId: 'scr-1',
+        });
+      const approve = (over: Partial<StaffCommandInput> = {}) =>
+        input({
+          actorCanResolveSubtype: (subtype) => subtype === 'SHIPPING_CHARGE',
+          command: {
+            kind: 'resolve',
+            action: {
+              type: 'APPROVE_SHIPPING_CHARGE',
+              approval: { customerChargeCents: 9000 },
+            },
+          },
+          ...over,
+        });
+      const preparing = (prepared: unknown) => {
+        const order: string[] = [];
+        const seen: unknown[] = [];
+        const resolver: ChatbotRequestResolver = {
+          prepare: (call) => {
+            order.push('prepare');
+            seen.push(call);
+            return Promise.resolve(prepared);
+          },
+          resolve: (call) => {
+            order.push('resolve');
+            seen.push(call);
+            return Promise.resolve();
+          },
+        };
+        return { resolver, order, seen };
+      };
+
+      it('prepares BEFORE the transaction and hands the result to the wrapped resolve', async () => {
+        const { store, calls, applied } = fakeStore(chargeRow());
+        const { resolver, order, seen } = preparing({ signed: 'quote' });
+        const wrapped = { ...store };
+        wrapped.transaction = (work) => {
+          order.push('begin');
+          return store.transaction(work);
+        };
+
+        const view = await new ChatbotRequestCommandsService(
+          wrapped,
+          resolver,
+        ).execute(approve());
+
+        expect(order).toEqual(['prepare', 'begin', 'resolve']);
+        expect(seen[0]).toEqual({
+          requestId: 'req-1',
+          action: {
+            type: 'APPROVE_SHIPPING_CHARGE',
+            approval: { customerChargeCents: 9000 },
+          },
+          resolutionKey: '5f0b2c1e-6a43-4f7e-9c1d-2b3a4c5d6e7f',
+        });
+        expect(seen[1]).toMatchObject({ prepared: { signed: 'quote' } });
+        expect(calls).toContain('enqueueAnswered:req-1');
+        expect(view).toMatchObject({ status: 'RESOLVED' });
+        expect(applied[0]).toMatchObject({
+          patch: {
+            resolution: {
+              action: 'APPROVE_SHIPPING_CHARGE',
+              customerChargeCents: 9000,
+            },
+          },
+        });
+      });
+
+      it('never prepares for a caller who may not resolve SHIPPING_CHARGE (403, no carrier call)', async () => {
+        const { store } = fakeStore(chargeRow());
+        const { resolver, order } = preparing({ signed: 'quote' });
+
+        const error = await failure(
+          new ChatbotRequestCommandsService(store, resolver).execute(
+            approve({ actorCanResolveSubtype: () => false }),
+          ),
+        );
+
+        expect(error).toMatchObject({ code: 'INSUFFICIENT_PERMISSIONS' });
+        expect(order).toEqual([]);
+      });
+
+      it('a typed prepare failure answers before any transaction', async () => {
+        const { store, calls } = fakeStore(chargeRow());
+        const resolver: ChatbotRequestResolver = {
+          prepare: () =>
+            Promise.reject(
+              new ChatbotRequestCommandError(
+                'SHIPPING_CHARGE_OUT_OF_RANGE',
+                422,
+                undefined,
+                { costCents: 30000 },
+              ),
+            ),
+          resolve: () => Promise.reject(new Error('not expected')),
+        };
+
+        const error = await failure(
+          new ChatbotRequestCommandsService(store, resolver).execute(approve()),
+        );
+
+        expect(error).toMatchObject({
+          code: 'SHIPPING_CHARGE_OUT_OF_RANGE',
+          extra: { costCents: 30000 },
+        });
+        expect(calls).toEqual([]);
+      });
+
+      it('refuses a SHIPPING_CHARGE action on another subtype (422)', async () => {
+        const { store } = fakeStore(
+          row({
+            kind: 'DECISION',
+            subtype: 'DELIVERY_ZONE',
+            deliveryZoneRequestId: 'dzr-1',
+          }),
+        );
+        const error = await failure(
+          new ChatbotRequestCommandsService(store, noResolver).execute(
+            approve({ actorCanResolveSubtype: () => true }),
+          ),
+        );
+        expect(error).toMatchObject({
+          code: 'ACTION_NOT_ALLOWED',
+          httpStatus: 422,
+        });
+      });
+    });
+
     describe('delivery zone', () => {
       const zoneRow = (id: string, key: string, over = {}) =>
         row({

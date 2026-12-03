@@ -129,8 +129,10 @@ import { ShippingChargeDecisionsController } from './presentation/shipping-charg
   // The common `resolve` command (unit 3) calls the resolve use case. T4: the
   // backorder sweep creates its staff-only re-estimate decisions through the
   // intake port and registers its resolution listener.
+  // T5b: the inbox resolve of SHIPPING_CHARGE uses the same repository.
   exports: [
     HUMAN_DECISION_REVIEW_RESOLVE_REPOSITORY,
+    SHIPPING_CHARGE_REPOSITORY,
     RESTOCK_INTAKE_REPOSITORY,
     RestockResolutionRegistry,
   ],

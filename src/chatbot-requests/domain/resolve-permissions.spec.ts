@@ -45,6 +45,8 @@ describe('legacyResolvePermission', () => {
     ['EXPIRATION', ['update', 'HumanDecision']],
     ['DELIVERY_ZONE', ['validate', 'DeliveryZone']],
     ['TRANSFER_RECEIPT', ['update', 'ReceiptEvidence']],
+    // shipping-support-policy / T5b: the permission of /shipping-charge-decisions.
+    ['SHIPPING_CHARGE', ['validate', 'DeliveryZone']],
   ] as const)('%s needs %j', (subtype, permission) => {
     expect(legacyResolvePermission(subtype)).toEqual(permission);
   });
@@ -69,6 +71,7 @@ describe('canResolveSubtype', () => {
     'EXPIRATION',
     'DELIVERY_ZONE',
     'TRANSFER_RECEIPT',
+    'SHIPPING_CHARGE',
   ];
 
   it('denies a Cashier-like ability on every subtype', () => {
@@ -82,6 +85,24 @@ describe('canResolveSubtype', () => {
     expect(canResolveSubtype(manager, 'EXPIRATION')).toBe(true);
     expect(canResolveSubtype(manager, 'DELIVERY_ZONE')).toBe(true);
     expect(canResolveSubtype(manager, 'TRANSFER_RECEIPT')).toBe(false);
+    expect(canResolveSubtype(manager, 'SHIPPING_CHARGE')).toBe(true);
+  });
+
+  it('SHIPPING_CHARGE follows validate:DeliveryZone, nothing else', () => {
+    const humanDecisionsOnly = ability([
+      ['read', 'ChatbotRequest'],
+      ['update', 'ChatbotRequest'],
+      ['update', 'HumanDecision'],
+    ]);
+    expect(canResolveSubtype(humanDecisionsOnly, 'SHIPPING_CHARGE')).toBe(
+      false,
+    );
+    expect(
+      canResolveSubtype(
+        ability([['manage', 'DeliveryZone']]),
+        'SHIPPING_CHARGE',
+      ),
+    ).toBe(true);
   });
 
   it('allows every subtype with all the permissions, and with manage:all', () => {

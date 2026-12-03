@@ -514,15 +514,16 @@ export class PrismaChatbotRequestReadStore implements ChatbotRequestReadStore {
       Prisma.sql`
       SELECT ${COLUMNS}, r."needs", r."context", r."resolution", r."resolvedAt",
              r."ambiguousCustomer", r."humanDecisionId", r."deliveryZoneRequestId",
-             r."receiptEvidenceId"
+             r."receiptEvidenceId", r."shippingChargeRequestId"
       FROM "chatbot_requests" r WHERE r."tenantId" = ${tenantId} AND r."id" = ${id}`,
     );
     if (!request) return null;
-    // SAFETY: the detail select adds exactly these three link columns.
+    // SAFETY: the detail select adds exactly these four link columns.
     const links = request as unknown as {
       humanDecisionId: string | null;
       deliveryZoneRequestId: string | null;
       receiptEvidenceId: string | null;
+      shippingChargeRequestId: string | null;
     };
     const customerId = request.customerId;
     const [

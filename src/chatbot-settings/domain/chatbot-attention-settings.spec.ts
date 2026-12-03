@@ -1,6 +1,7 @@
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import {
   ALL_SUBTYPES,
+  completeSlas,
   defaultSettings,
   normalizeSettingsInput,
   settingsEqual,
@@ -49,6 +50,8 @@ describe('defaultSettings (contract §5.5, design §4)', () => {
       COMPLAINT: [30, 240],
       UNKNOWN_QUESTION: [30, 120],
       DISCOUNT: [30, 120],
+      // shipping-support-policy / T5b: defaults like DELIVERY_ZONE.
+      SHIPPING_CHARGE: [60, 240],
     });
   });
 
@@ -162,6 +165,69 @@ describe('normalizeSettingsInput', () => {
       resolveMinutes: 2,
     };
     expect(() => normalizeSettingsInput(unknown)).toThrow(InvalidArgumentError);
+  });
+
+  describe('SHIPPING_CHARGE (shipping-support-policy / T5b)', () => {
+    const withoutShipping = () => {
+      const input = valid();
+      input.slas = input.slas.filter((s) => s.subtype !== 'SHIPPING_CHARGE');
+      return input;
+    };
+
+    it('is optional in a body written before it existed (8 entries): its default fills in', () => {
+      const input = withoutShipping();
+      expect(input.slas).toHaveLength(8);
+      const out = normalizeSettingsInput(input);
+      expect(out.slas).toHaveLength(9);
+      expect(out.slas.find((s) => s.subtype === 'SHIPPING_CHARGE')).toEqual({
+        subtype: 'SHIPPING_CHARGE',
+        claimMinutes: 60,
+        resolveMinutes: 240,
+      });
+    });
+
+    it('is validated like any other subtype when sent', () => {
+      const input = valid();
+      const entry = input.slas.find((s) => s.subtype === 'SHIPPING_CHARGE')!;
+      entry.claimMinutes = 120;
+      entry.resolveMinutes = 60;
+      expect(() => normalizeSettingsInput(input)).toThrow(InvalidArgumentError);
+      entry.claimMinutes = 15;
+      entry.resolveMinutes = 45;
+      expect(
+        normalizeSettingsInput(input).slas.find(
+          (s) => s.subtype === 'SHIPPING_CHARGE',
+        ),
+      ).toEqual({
+        subtype: 'SHIPPING_CHARGE',
+        claimMinutes: 15,
+        resolveMinutes: 45,
+      });
+    });
+
+    it('still requires every older subtype', () => {
+      const input = valid();
+      input.slas = input.slas.filter((s) => s.subtype !== 'DELIVERY_ZONE');
+      expect(() => normalizeSettingsInput(input)).toThrow(InvalidArgumentError);
+    });
+
+    it('completeSlas reads a stored 8-entry list with the fallback entry, else the default', () => {
+      const stored = withoutShipping().slas;
+      expect(completeSlas(stored).map((s) => s.subtype)).toEqual([
+        ...ALL_SUBTYPES,
+      ]);
+      expect(completeSlas(stored).at(-1)).toEqual({
+        subtype: 'SHIPPING_CHARGE',
+        claimMinutes: 60,
+        resolveMinutes: 240,
+      });
+      const kept = {
+        subtype: 'SHIPPING_CHARGE' as const,
+        claimMinutes: 5,
+        resolveMinutes: null,
+      };
+      expect(completeSlas(stored, [kept]).at(-1)).toEqual(kept);
+    });
   });
 
   it('returns the SLA entries in the subtype order whatever the input order', () => {

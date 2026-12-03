@@ -623,6 +623,8 @@ describeIfDb('chatbot request backfill (PostgreSQL)', () => {
         EXPIRATION: { open: 1, resolved: 1 },
         DELIVERY_ZONE: { open: 3, resolved: 1 },
         TRANSFER_RECEIPT: { open: 2, resolved: 1 },
+        // shipping-support-policy / T5b: no review in this fixture.
+        SHIPPING_CHARGE: { open: 0, resolved: 0 },
       });
       expect(tenant.ambiguousCustomers).toBe(1);
       // Only the pre-wrapped decision is a qualifying row with a wrapper.
@@ -653,6 +655,7 @@ describeIfDb('chatbot request backfill (PostgreSQL)', () => {
           fx.receiptOpen,
           fx.receiptOpenNoCustomer,
         ]),
+        SHIPPING_CHARGE: null,
       });
       expect(tenant.oldestOpenAt.RESTOCK?.getTime()).toBeLessThan(
         report.now.getTime() - 39 * DAY_MS,

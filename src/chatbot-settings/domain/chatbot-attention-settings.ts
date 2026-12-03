@@ -27,6 +27,7 @@ import {
   SettingsValidationError,
   START_TIMEOUT_MAX_SECONDS,
   START_TIMEOUT_MIN_SECONDS,
+  OPTIONAL_SLA_SUBTYPES,
   TEMPLATE_LANGUAGE_CODE,
   type FieldError,
 } from './chatbot-settings-validation';
@@ -49,6 +50,8 @@ export const ALL_SUBTYPES = [
   'COMPLAINT',
   'UNKNOWN_QUESTION',
   'DISCOUNT',
+  // shipping-support-policy / T5b (defaults like DELIVERY_ZONE).
+  'SHIPPING_CHARGE',
 ] as const;
 export type SettingsSubtype = (typeof ALL_SUBTYPES)[number];
 
@@ -117,7 +120,35 @@ const DEFAULT_SLAS: Record<SettingsSubtype, [number | null, number | null]> = {
   COMPLAINT: [30, 240],
   UNKNOWN_QUESTION: [30, 120],
   DISCOUNT: [30, 120],
+  SHIPPING_CHARGE: [60, 240],
 };
+
+/** The default SLA entry of one subtype. */
+export function defaultSla(subtype: SettingsSubtype): SlaEntry {
+  return {
+    subtype,
+    claimMinutes: DEFAULT_SLAS[subtype][0],
+    resolveMinutes: DEFAULT_SLAS[subtype][1],
+  };
+}
+
+/**
+ * shipping-support-policy / T5b: every subtype, in canonical order. A list
+ * saved before a subtype existed (8 entries, before SHIPPING_CHARGE) reads
+ * with that subtype's entry from `fallback` (the stored value on a PUT that
+ * omits it), else its default. Unknown entries are dropped.
+ */
+export function completeSlas(
+  slas: readonly SlaEntry[],
+  fallback: readonly SlaEntry[] = [],
+): SlaEntry[] {
+  const pick = (list: readonly SlaEntry[], subtype: SettingsSubtype) =>
+    list.find((entry) => entry.subtype === subtype);
+  return ALL_SUBTYPES.map(
+    (subtype) =>
+      pick(slas, subtype) ?? pick(fallback, subtype) ?? defaultSla(subtype),
+  );
+}
 
 /** The value of a tenant that never saved settings (version 0). */
 export function defaultSettings(): AttentionSettings {
@@ -132,11 +163,7 @@ export function defaultSettings(): AttentionSettings {
     },
     closedDates: [],
     closedDateReasons: {},
-    slas: ALL_SUBTYPES.map((subtype) => ({
-      subtype,
-      claimMinutes: DEFAULT_SLAS[subtype][0],
-      resolveMinutes: DEFAULT_SLAS[subtype][1],
-    })),
+    slas: ALL_SUBTYPES.map(defaultSla),
     windowWarningMinutes: 120,
     templateName: null,
     templateCostText: DEFAULT_TEMPLATE_COST_TEXT,
@@ -217,13 +244,17 @@ function normalizeSlas(input: SlaEntry[]): SlaEntry[] {
       resolveMinutes: resolve,
     });
   }
-  const missing = ALL_SUBTYPES.filter((s) => !seen.has(s));
+  const missing = ALL_SUBTYPES.filter(
+    (s) => !seen.has(s) && !OPTIONAL_SLA_SUBTYPES.includes(s),
+  );
   if (missing.length > 0) {
     throw invalid(
       `slas must list every subtype; missing ${missing.join(', ')}`,
     );
   }
-  return ALL_SUBTYPES.map((s) => seen.get(s)!);
+  // T5b: an optional subtype left out gets its default here; the PUT passes
+  // the stored entry in first, so an older client never resets it.
+  return ALL_SUBTYPES.map((s) => seen.get(s) ?? defaultSla(s));
 }
 
 /**

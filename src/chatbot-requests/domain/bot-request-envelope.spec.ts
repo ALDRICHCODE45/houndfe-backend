@@ -66,6 +66,17 @@ describe('parseBotEnvelope', () => {
     expect(isWrappedSubtype(envelope.subtype)).toBe(true);
   });
 
+  it('SHIPPING_CHARGE is a wrapped subtype (T5b): its detail is required', () => {
+    const detail = { sourceRequestId: ID, type: 'SHIPPING_CHARGE' };
+    const envelope = parseBotEnvelope(
+      { sourceRequestId: ID, subtype: 'SHIPPING_CHARGE', detail },
+      NOW,
+    );
+    expect(isWrappedSubtype(envelope.subtype)).toBe(true);
+    expect(envelope.detail).toEqual(detail);
+    bad({ sourceRequestId: ID, subtype: 'SHIPPING_CHARGE' });
+  });
+
   it('keeps scheduledFor so the service can refuse it until unit 14', () => {
     expect(
       parseBotEnvelope(direct({ scheduledFor: '2026-11-10T15:00:00Z' }), NOW)

@@ -77,6 +77,15 @@ describe('text and links', () => {
     ).toEqual({ title: 'Nueva solicitud', body: 'Queja · S-000007' });
   });
 
+  it('labels a SHIPPING_CHARGE request «Revisión de cobro de envío» (T5b)', () => {
+    expect(
+      noticeText('REQUEST_CREATED', { folio: 7, subtype: 'SHIPPING_CHARGE' }),
+    ).toEqual({
+      title: 'Nueva solicitud',
+      body: 'Revisión de cobro de envío · S-000007',
+    });
+  });
+
   it.each([
     ['CUSTOMER', 'El cliente canceló la solicitud'],
     ['RESOLVED_BY_OTHER', 'Otra persona resolvió la solicitud'],

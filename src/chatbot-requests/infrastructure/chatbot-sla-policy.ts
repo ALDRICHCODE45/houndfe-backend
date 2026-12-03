@@ -22,6 +22,7 @@
  */
 import { Prisma } from '@prisma/client';
 import {
+  completeSlas,
   defaultSettings,
   type AttentionSettings,
   type SettingsSubtype,
@@ -85,7 +86,8 @@ export function rowToSettings(row: SettingsRow): AttentionSettings {
     },
     closedDates: [...row.closedDates],
     closedDateReasons: sortedReasons(row.closedDateReasons),
-    slas: row.slas as AttentionSettings['slas'],
+    // T5b: a list saved before SHIPPING_CHARGE existed reads with its default.
+    slas: completeSlas(row.slas as AttentionSettings['slas']),
     windowWarningMinutes: row.windowWarningMinutes,
     templateName: row.templateName,
     templateCostText: row.templateCostText,

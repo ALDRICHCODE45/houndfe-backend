@@ -3,7 +3,8 @@
  * 3; contract §2.1, §2.3, §2.4). It is the single hook the existing intake and
  * resolve paths call, always on the caller's transaction:
  *
- *   creation   `wrapHumanDecision`, `wrapZoneRequest`, `wrapReceipt`: insert
+ *   creation   `wrapHumanDecision`, `wrapZoneRequest`, `wrapReceipt`,
+ *              `wrapShippingChargeRequest` (T5b): insert
  *              the 1:1 request, its CREATED event and the customer group in
  *              the same transaction as the wrapped row, so a rolled-back
  *              insert leaves no request.
@@ -69,6 +70,8 @@ export const WRAP_SOURCE = {
   humanDecision: 'WRAP:HUMAN_DECISION',
   deliveryZoneRequest: 'WRAP:DELIVERY_ZONE_REQUEST',
   receiptEvidence: 'WRAP:RECEIPT_EVIDENCE',
+  // shipping-support-policy / T5b.
+  shippingChargeRequest: 'WRAP:SHIPPING_CHARGE_REQUEST',
 } as const;
 
 /**
@@ -78,6 +81,8 @@ export const WRAP_SOURCE = {
 export { STAFF_ONLY_REQUEST_ORIGIN };
 
 const SUMMARY_MAX = 140;
+/** Default summary of a wrapped SHIPPING_CHARGE review (T5b). */
+export const SHIPPING_CHARGE_SUMMARY = 'Revisión de cobro de envío';
 const ASSERT_TX = 'ChatbotRequestWrapper must run inside a transaction';
 
 export interface CustomerLink {
@@ -113,7 +118,12 @@ export interface BotIntakeEnvelope {
 }
 
 export interface NewWrappedRequest {
-  subtype: 'RESTOCK' | 'EXPIRATION' | 'DELIVERY_ZONE' | 'TRANSFER_RECEIPT';
+  subtype:
+    | 'RESTOCK'
+    | 'EXPIRATION'
+    | 'DELIVERY_ZONE'
+    | 'TRANSFER_RECEIPT'
+    | 'SHIPPING_CHARGE';
   source: string;
   wrappedId: string;
   fallbackKey: string;
@@ -124,6 +134,7 @@ export interface NewWrappedRequest {
     humanDecisionId?: string;
     deliveryZoneRequestId?: string;
     receiptEvidenceId?: string;
+    shippingChargeRequestId?: string;
   };
   conversationRef?: string;
   lastCustomerMessageAt?: Date;
@@ -185,6 +196,35 @@ export function zoneRequestWrap(
     context: { zipCode: request.zipCode },
     link,
     wrapped: { deliveryZoneRequestId: request.id },
+    conversationRef: request.conversationRef,
+    lastCustomerMessageAt: request.lastCustomerMessageAt,
+  };
+}
+
+/**
+ * shipping-support-policy / T5b: a SHIPPING_CHARGE review, wrapped like a zone
+ * requester (the customer is the phone of its own intake, R1). Summary
+ * «Revisión de cobro de envío», the same label the notifications use.
+ */
+export function shippingChargeRequestWrap(
+  request: {
+    id: string;
+    items: Array<{ productId: string }>;
+    conversationRef: string;
+    lastCustomerMessageAt: Date;
+  },
+  link: CustomerLink,
+): NewWrappedRequest {
+  const productIds = [...new Set(request.items.map((i) => i.productId))];
+  return {
+    subtype: 'SHIPPING_CHARGE',
+    source: WRAP_SOURCE.shippingChargeRequest,
+    wrappedId: request.id,
+    fallbackKey: `unknown:${request.id}`,
+    summary: SHIPPING_CHARGE_SUMMARY,
+    context: { productIds: productIds.slice(0, 20) },
+    link,
+    wrapped: { shippingChargeRequestId: request.id },
     conversationRef: request.conversationRef,
     lastCustomerMessageAt: request.lastCustomerMessageAt,
   };
@@ -437,6 +477,31 @@ export class ChatbotRequestWrapper {
   }): Promise<void> {
     await this.insert(
       zoneRequestWrap(
+        request,
+        await linkByPhone(
+          this.tx,
+          this.tenantPrisma.getTenantId(),
+          request.customerPhoneCountryCode,
+          request.customerPhone,
+        ),
+      ),
+    );
+  }
+
+  /**
+   * shipping-support-policy / T5b: a SHIPPING_CHARGE review is always
+   * created PENDING (it waits for a human), so it is always wrapped.
+   */
+  async wrapShippingChargeRequest(request: {
+    id: string;
+    items: Array<{ productId: string }>;
+    conversationRef: string;
+    customerPhoneCountryCode: string;
+    customerPhone: string;
+    lastCustomerMessageAt: Date;
+  }): Promise<void> {
+    await this.insert(
+      shippingChargeRequestWrap(
         request,
         await linkByPhone(
           this.tx,

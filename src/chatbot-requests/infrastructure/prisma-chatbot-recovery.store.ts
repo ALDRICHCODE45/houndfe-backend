@@ -26,7 +26,7 @@ import type {
 
 const COLUMNS = Prisma.sql`"id", "folio", "kind", "subtype", "status",
   "conversationRef", "humanDecisionId", "deliveryZoneRequestId",
-  "receiptEvidenceId", "whatsappWindowClosesAt", "cancelReason", "createdAt",
+  "receiptEvidenceId", "shippingChargeRequestId", "whatsappWindowClosesAt", "cancelReason", "createdAt",
   "updatedAt", "closedAt"`;
 
 /**

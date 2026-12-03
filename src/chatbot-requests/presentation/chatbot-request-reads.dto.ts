@@ -43,6 +43,7 @@ const SUBTYPES: readonly ChatbotRequestSubtype[] = [
   'COMPLAINT',
   'UNKNOWN_QUESTION',
   'DISCOUNT',
+  'SHIPPING_CHARGE',
 ];
 /** `me`, `unassigned` (`none` is an alias) or a user id. */
 const ASSIGNEE = /^(me|unassigned|none|[0-9a-fA-F-]{36})$/;

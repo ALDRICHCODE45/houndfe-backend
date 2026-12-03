@@ -152,11 +152,58 @@ When the sucursal's active support policy has `botEscalation` limits and the quo
 - On the fresh quote the cost may differ (CARRIER_ONLY is re-quoted). While it is **≤ the approved cost** the customer charge stays the approved one, capped by the cost, and the store absorbs the rest (`creditCents = costCents − customerChargeCents`, never more than the approved support). When it is **above the approved cost** the approval is not reused: normal rules apply, so the quote answers the review variant again (when a limit is crossed) and the intake accepts a **new** decision for the same pins (`201`).
 - A shipment that costs 0 (FREE zone) never escalates: no review variant, and the intake answers `422 SHIPPING_CHARGE_REVIEW_NOT_REQUIRED`.
 
-## 7. The `SHIPPING_CHARGE` decision (T5, contract §10.1, §10.2, §10.4)
+## 7. The `SHIPPING_CHARGE` decision (T5, contract §10.1, §10.2, §10.4; inbox wrapper T5b)
 
-Same routes, scopes, envelope and conventions as `DELIVERY_ZONE`.
+Same routes, scopes, envelope and conventions as `DELIVERY_ZONE`. Since T5b (chatbot decision of 2026-12-03, task log L21) it is a **wrapped subtype of the unified human-requests inbox, exactly like `DELIVERY_ZONE`**: the bot creates it through `POST /chatbot-api/requests` (§7.0), staff resolve it from the inbox, and the answer also reaches the feed (§7.4). The bot still polls `GET /chatbot-api/human-decisions/:id` (§7.2) with the `legacy.id` of the create answer.
 
-### 7.1 Create — `POST /chatbot-api/human-decisions` (`human-decisions:create`)
+### 7.0 Create through the inbox — `POST /chatbot-api/requests` (`requests:create`) — preferred
+
+The same call as a `DELIVERY_ZONE` (docs/chatbot-handoff/chatbot-requests-bot-contract.md, `POST /chatbot-api/requests`): the common envelope with `subtype: "SHIPPING_CHARGE"` and `detail` = **exactly the body of §7.1** (including its own `sourceRequestId`, which must equal the envelope's and the `X-Idempotency-Key`, and `type: "SHIPPING_CHARGE"`), validated by the same parser. A `customer` in the envelope must be the same number as the detail's phone (else `400`). `summary` defaults to «Revisión de cobro de envío».
+
+```json
+{
+  "sourceRequestId": "5d0c4c3e-8a43-4d52-9f6a-2c1b7e9a1f10",
+  "subtype": "SHIPPING_CHARGE",
+  "customer": { "phoneCountryCode": "52", "phone": "5512345678" },
+  "triggerWaMessageId": "wamid.…",
+  "detail": {
+    "sourceRequestId": "5d0c4c3e-8a43-4d52-9f6a-2c1b7e9a1f10",
+    "type": "SHIPPING_CHARGE",
+    "phoneCountryCode": "52",
+    "phone": "5512345678",
+    "conversationRef": "wa:5215512345678",
+    "lastCustomerMessageAt": "2026-12-03T17:30:00.000Z",
+    "items": [{ "productId": "uuid", "quantity": 2 }],
+    "destination": {
+      "zipCode": "64000",
+      "state": "Nuevo León",
+      "municipality": "Monterrey",
+      "neighborhood": "Centro"
+    },
+    "expectedTotalCents": 120000
+  }
+}
+```
+
+The review row and its inbox request are created in **one transaction** (a rejected request leaves neither). Answer:
+
+| Answer                                                                                                | When                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `201 {id, folio, status: "NEW", outcome: "CREATED", mergedIntoId: null, businessHours: null, legacy}` | created; `legacy` = the §7.2 body (poll `legacy.id`)                                                                                                                                                                                                                                                |
+| `200 … outcome: "REPLAYED"`                                                                           | same key, same body                                                                                                                                                                                                                                                                                 |
+| `200 … outcome: "MERGED", mergedIntoId: <request id>, legacy`                                         | another PENDING review has the same phone and pins (contract §10.2 «200 with the existing one»): nothing new is created, the answer is **that review's request** and `legacy` is **that review** (poll its id). Stored by key: a retry answers the same, another body is `409 IDEMPOTENCY_CONFLICT` |
+| `200 {id: null, folio: null, status: "RESOLVED", outcome: "CREATED", legacy}`                         | rare: that existing review's request was already cancelled by the customer while the review stays PENDING; there is no request to merge into, poll `legacy.id`                                                                                                                                      |
+
+Errors use the **request envelope** `{statusCode, code, message, ...details}` (same field set as every `POST /chatbot-api/requests` error):
+
+- the wrapper's own, identical to `DELIVERY_ZONE`: `400 VALIDATION_ERROR` (envelope, detail or a key mismatch), `409 IDEMPOTENCY_CONFLICT`, `409 CUSTOMER_OPEN_LIMIT {limit, open}`, `429 CUSTOMER_RATE_LIMITED {limit}` + `Retry-After`, `409 VERSION_CONFLICT`, `429 RATE_LIMITED`, `401` / `403 INSUFFICIENT_SCOPE` / `403 FORBIDDEN`;
+- the T5 codes of §7.1 with the **same HTTP status and details**, under `code`: `422 SHIPPING_CHARGE_REVIEW_NOT_REQUIRED`, `422 EXPECTED_TOTAL_MISMATCH {currentTotalCents}`, `422 DELIVERY_ZONE_DENIED`, `404 PRODUCT_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `404 SHIPPING_ADDRESS_NOT_FOUND`, `409 CUSTOMER_PHONE_AMBIGUOUS`, `422 SHIPPING_ADDRESS_INCOMPLETE`, `422 SHIPPING_ORIGIN_NOT_CONFIGURED`, `422 PACKAGING_DATA_MISSING`, `422 NO_SHIPPING_BOX_FITS`, `503 SHIPPING_QUOTE_UNAVAILABLE`. Example: `{"statusCode":422,"code":"EXPECTED_TOTAL_MISMATCH","message":"The merchandise total changed","currentTotalCents":118000}`.
+
+Cancel: `POST /chatbot-api/requests/:id/cancel` closes only the request, like every wrapped decision; the review stays PENDING and the staff may still resolve it (then drop your tracking of `legacy.id` and ignore its later outcome).
+
+### 7.1 Create — `POST /chatbot-api/human-decisions` (`human-decisions:create`) — still accepted
+
+Unchanged; since T5b the review it creates is also wrapped in an inbox request (without the bot envelope's customer/summary), so staff see it in the inbox either way.
 
 `X-Idempotency-Key` must equal `sourceRequestId` (raw bytes). Body, exactly these keys:
 
@@ -258,6 +305,33 @@ RESOLVED (`version: 2`, `applyBefore = resolvedAt + 24 h`):
 
 Identical to `DELIVERY_ZONE`: `expectedResolutionVersion: 2`, `attemptId`, outcome `PROVIDER_ACCEPTED` | `PROVIDER_ACCEPTED_LATE` | `DELIVERY_UNKNOWN` | `STALE` (+ evidence), window `[resolvedAt, resolvedAt + 24 h)`, one terminal outcome per decision, exact replay 200, another attempt `409 OUTCOME_ALREADY_RECORDED`, changed evidence `409 IDEMPOTENCY_CONFLICT`. `STALE` covers a changed cart that could not resume.
 
-### 7.4 Not yet
+### 7.4 Inbox and feed (T5b)
 
-The decision is resolved by the staff in a dedicated screen (`/shipping-charge-decisions`, frontend handoff 42). It does **not** appear in the unified chatbot-requests inbox nor in the bot feed yet (follow-up T5b); the bot learns the outcome by polling §7.2.
+Staff resolve the review from the unified inbox (`APPROVE_SHIPPING_CHARGE` with the approved amount / `REJECT_SHIPPING_CHARGE`) or from the T5 screen (`/shipping-charge-decisions`, frontend handoff 42). Both run the **same** resolve: §7.2 then reads `RESOLVED`, `version: 2`, the same `resolution` and `applyBefore = resolvedAt + 24 h`, whichever screen was used.
+
+Each resolution also writes one feed item, like every wrapped decision (`request.answered`, `kind: "DECISION"`):
+
+```json
+{
+  "kind": "DECISION",
+  "subtype": "SHIPPING_CHARGE",
+  "action": "APPROVE_SHIPPING_CHARGE",
+  "legacyId": "<review id>",
+  "text": "Revisamos el envío de su pedido: el cargo de envío es de $90.00 MXN.",
+  "prefix": null,
+  "customerChargeCents": 9000
+}
+```
+
+```json
+{
+  "kind": "DECISION",
+  "subtype": "SHIPPING_CHARGE",
+  "action": "REJECT_SHIPPING_CHARGE",
+  "legacyId": "<review id>",
+  "text": "Revisamos el envío de su pedido y por ahora no podemos ajustar el cargo de envío.",
+  "prefix": null
+}
+```
+
+`customerChargeCents` is present only on an approval (`0` = free shipping; the text then never shows `$0.00`). The quote itself (`quoteId`, option, ETA) is **not** in the item: read it from §7.2. As agreed (L21), the bot treats §7.2 as the source of truth; a parser that does not handle this subtype/action closes the delivery as `STALE` without messaging the customer, which is fine.

@@ -22,17 +22,31 @@
  * ACK: same as the DELIVERY_ZONE requester (RESOLVED v2 only, one terminal
  * per requester, exact replay by attempt id + evidence hash, 24 h window).
  *
+ * shipping-support-policy / T5b — inbox wrapper, exactly like the
+ * DELIVERY_ZONE requester: the create transaction calls
+ * `ChatbotRequestWrapper.wrapShippingChargeRequest` (the 1:1 inbox request,
+ * its CREATED event, notice and group; in envelope mode also the customer
+ * lock, dedup and limits of `POST /chatbot-api/requests`), and the resolve
+ * runs in one transaction: `lockLegacy` (the open wrapping request) before
+ * the CAS, `closeLegacy` (request RESOLVED + `request.answered` feed item)
+ * after it. The staff inbox resolve calls the same `resolve` inside its own
+ * transaction and under `suppressLegacyClose` (it closes the request
+ * itself), passing the approval it signed before opening that transaction
+ * (`prepareApproval`): the re-pricing opens its own snapshot transaction
+ * (promotions) and may call carriers, so it never runs inside the resolve.
+ *
  * The model is in TENANT_SCOPED_MODELS (tenant-prisma extension scopes it
  * too); every query still filters `tenantId` explicitly, as defense in
  * depth and for the raw advisory-lock key.
  */
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
   ShippingQuoteService,
   type ShippingQuoteInput,
   type SignedShippingChargeQuote,
 } from '../../chatbot-api/application/shipping-quote.service';
+import { ChatbotRequestWrapper } from '../../chatbot-requests/infrastructure/chatbot-request-wrapper';
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import type { QuoteLine } from '../../shipping/quotes/domain/shipping-quote-binding';
@@ -64,12 +78,14 @@ import {
 import {
   APPROVE_SHIPPING_CHARGE,
   hashShippingChargeResolve,
+  REJECT_SHIPPING_CHARGE,
   type ShippingChargeResolveRequest,
 } from '../domain/shipping-charge-resolve.request';
 import {
   ShippingChargeError,
   type IShippingChargeRepository,
   type ListShippingChargeQuery,
+  type PreparedShippingChargeApproval,
   type ResolveShippingChargeCommand,
   type ShippingChargeIntakeResult,
   type ShippingChargeRequestRecord,
@@ -78,6 +94,7 @@ import {
 
 type Db = ReturnType<TenantPrismaService['getClient']>;
 type Row = Prisma.ShippingChargeRequestGetPayload<object>;
+type SignedApproval = PreparedShippingChargeApproval['signed'];
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -108,7 +125,8 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-function toRecord(row: Row): ShippingChargeRequestRecord {
+/** T5b: also the inbox detail's `decision` (same staff projection). */
+export function toShippingChargeRecord(row: Row): ShippingChargeRequestRecord {
   return {
     id: row.id,
     sourceRequestId: row.sourceRequestId,
@@ -139,6 +157,8 @@ function toRecord(row: Row): ShippingChargeRequestRecord {
   };
 }
 
+const toRecord = toShippingChargeRecord;
+
 /** The quote request the bot would send for these pins. */
 export function quoteInputOf(pins: {
   phoneCountryCode: string;
@@ -167,6 +187,9 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
   constructor(
     private readonly tenantPrisma: TenantPrismaService,
     private readonly quotes: ShippingQuoteService,
+    // Optional so specs that build the repository alone keep their behavior;
+    // both modules that bind it provide the hook (T5b inbox wrapping).
+    @Optional() private readonly wrapper?: ChatbotRequestWrapper,
   ) {}
 
   async submit(
@@ -242,6 +265,15 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
             supportPolicyVersion: assessment.supportPolicyVersion,
           },
         });
+        // T5b: always PENDING, so always wrapped, in this transaction.
+        await this.wrapper?.wrapShippingChargeRequest({
+          id: created.id,
+          items: request.items,
+          conversationRef: request.conversationRef,
+          customerPhoneCountryCode: request.phoneCountryCode,
+          customerPhone: request.phone,
+          lastCustomerMessageAt: request.lastCustomerMessageAt,
+        });
         return { status: 'created' as const, record: toRecord(created) };
       });
     } catch (error) {
@@ -291,12 +323,62 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
     return { items: rows.map(toRecord), totalCount };
   }
 
+  /**
+   * T5b: signs the approval of a PENDING review before any transaction (the
+   * staff inbox calls it before opening its own). `null` when the row is not
+   * PENDING (the resolve then replays or conflicts without signing) or the
+   * action is a rejection.
+   */
+  async prepareApproval(
+    id: string,
+    request: ShippingChargeResolveRequest,
+  ): Promise<PreparedShippingChargeApproval | null> {
+    if (request.action !== APPROVE_SHIPPING_CHARGE) return null;
+    const tenantId = this.tenantPrisma.getTenantId();
+    const current = await this.requireRow(
+      this.tenantPrisma.getClient(),
+      tenantId,
+      id,
+    );
+    if (current.status !== 'PENDING') return null;
+    return {
+      id: current.id,
+      requestHash: hashShippingChargeResolve(request),
+      signed: await this.sign(current, request),
+    };
+  }
+
+  /**
+   * Versioned CAS PENDING v1 → RESOLVED v2 in one transaction with the
+   * wrapping inbox request (T5b): `lockLegacy` first (lock order: request
+   * row, wrapped row, group), `closeLegacy` after the CAS. An approval is
+   * always signed before the transaction: here when called outside one (the
+   * T5 staff route), by the caller (`prepareApproval`) when it joins one (the
+   * staff inbox).
+   */
   async resolve(
     command: ResolveShippingChargeCommand,
+    prepared?: PreparedShippingChargeApproval | null,
+  ): Promise<ShippingChargeRequestRecord> {
+    const approval =
+      prepared ??
+      (this.tenantPrisma.isInTransaction()
+        ? null
+        : await this.prepareApproval(command.id, command.request));
+    return this.tenantPrisma.runInTransaction(() =>
+      this.resolveLocked(command, approval),
+    );
+  }
+
+  private async resolveLocked(
+    command: ResolveShippingChargeCommand,
+    prepared: PreparedShippingChargeApproval | null,
   ): Promise<ShippingChargeRequestRecord> {
     const tenantId = this.tenantPrisma.getTenantId();
     const db = this.tenantPrisma.getClient();
     const { request } = command;
+    const located = await this.requireRow(db, tenantId, command.id);
+    await this.wrapper?.lockLegacy({ shippingChargeRequestId: located.id });
     const current = await this.requireRow(db, tenantId, command.id);
     const settled = this.settledOrConflict(current, request);
     if (settled !== null) return settled;
@@ -315,18 +397,19 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
       resolvedByActorId: command.actorUserId,
       resolvedByDisplayName: actor?.name ?? null,
     };
+    let signed: SignedApproval | null = null;
     if (request.action === APPROVE_SHIPPING_CHARGE) {
-      const record = toRecord(current);
-      const signed = await this.quotes.signApprovedShippingCharge(
-        quoteInputOf({
-          phoneCountryCode: current.customerPhoneCountryCode,
-          phone: current.customerPhone,
-          items: record.items,
-          destination: record.destination,
-        }),
-        record.expectedTotalCents,
-        request.approval,
-      );
+      if (
+        prepared === null ||
+        prepared.id !== current.id ||
+        prepared.requestHash !== hashShippingChargeResolve(request)
+      ) {
+        // A PENDING row always got its approval signed by `prepareApproval`.
+        throw new Error(
+          'SHIPPING_CHARGE approval was not signed before the transaction',
+        );
+      }
+      signed = prepared.signed;
       Object.assign(resolution, {
         outcome: 'APPROVED',
         approvedChargeCents: signed.approvedChargeCents,
@@ -343,12 +426,50 @@ export class PrismaShippingChargeRepository implements IShippingChargeRepository
       data: resolution,
     });
     const after = await this.requireRow(db, tenantId, command.id);
-    if (updated.count === 1) return toRecord(after);
+    if (updated.count === 1) {
+      // T5b: the wrapping inbox request closes with it (one state, §2.1),
+      // and the bot gets the same `request.answered` item as from the inbox.
+      await this.wrapper?.closeLegacy(
+        { shippingChargeRequestId: current.id },
+        {
+          userId: command.actorUserId,
+          ...(actor?.name ? { displayName: actor.name } : {}),
+        },
+        request.action === APPROVE_SHIPPING_CHARGE
+          ? APPROVE_SHIPPING_CHARGE
+          : REJECT_SHIPPING_CHARGE,
+        signed === null
+          ? {}
+          : { customerChargeCents: signed.approvedChargeCents },
+      );
+      return toRecord(after);
+    }
     const raced = this.settledOrConflict(after, request);
     if (raced !== null) return raced;
     throw new ShippingChargeError(
       'VERSION_CONFLICT',
       'The review was modified by another reviewer',
+    );
+  }
+
+  /** Re-prices the pins now and signs the approved quote (contract §10.1). */
+  private sign(
+    row: Row,
+    request: Extract<
+      ShippingChargeResolveRequest,
+      { action: typeof APPROVE_SHIPPING_CHARGE }
+    >,
+  ): Promise<SignedApproval> {
+    const record = toRecord(row);
+    return this.quotes.signApprovedShippingCharge(
+      quoteInputOf({
+        phoneCountryCode: row.customerPhoneCountryCode,
+        phone: row.customerPhone,
+        items: record.items,
+        destination: record.destination,
+      }),
+      record.expectedTotalCents,
+      request.approval,
     );
   }
 

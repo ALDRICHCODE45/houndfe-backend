@@ -7,7 +7,8 @@
  *
  * What it wraps, per tenant, for rows that have no wrapping request yet:
  *   - PENDING rows (RESTOCK/EXPIRATION `HumanDecision`, `DeliveryZoneRequest`
- *     waiting on a validation, `ReceiptEvidence`) become NEW requests;
+ *     waiting on a validation, `ReceiptEvidence`, `ShippingChargeRequest`
+ *     since shipping-support-policy / T5b) become NEW requests;
  *   - rows RESOLVED in the last 7 days become RESOLVED requests with the
  *     resolution date and actor copied; older resolved rows are left alone.
  *
@@ -51,6 +52,7 @@ import {
   linkByPhone,
   receiptWrap,
   requestCreateData,
+  shippingChargeRequestWrap,
   zoneRequestWrap,
   type NewWrappedRequest,
   type RequestCreateExtras,
@@ -75,6 +77,7 @@ export const SUBTYPES = [
   'EXPIRATION',
   'DELIVERY_ZONE',
   'TRANSFER_RECEIPT',
+  'SHIPPING_CHARGE',
 ] as const;
 export type BackfillSubtype = (typeof SUBTYPES)[number];
 
@@ -114,7 +117,8 @@ export interface BackfillReport {
 export type FamilyName =
   | 'HUMAN_DECISION'
   | 'DELIVERY_ZONE_REQUEST'
-  | 'RECEIPT_EVIDENCE';
+  | 'RECEIPT_EVIDENCE'
+  | 'SHIPPING_CHARGE_REQUEST';
 
 export interface BackfillOptions {
   apply: boolean;
@@ -478,7 +482,108 @@ async function prepareReceipts(
   });
 }
 
-const FAMILIES: readonly Family[] = [decisionFamily, zoneFamily, receiptFamily];
+interface ShippingChargeRow {
+  id: string;
+  createdAt: Date;
+  items: Array<{ productId: string }>;
+  conversationRef: string;
+  lastCustomerMessageAt: Date;
+  customerPhoneCountryCode: string;
+  customerPhone: string;
+  status: string;
+  outcome: string | null;
+  approvedChargeCents: number | null;
+  resolvedAt: Date | null;
+  resolvedByActorId: string | null;
+  resolvedByDisplayName: string | null;
+}
+
+/**
+ * shipping-support-policy / T5b: reviews created by T5 before the inbox
+ * wrapper existed. Every review waits for a human (never born resolved).
+ */
+const shippingChargeFamily: Family = {
+  name: 'SHIPPING_CHARGE_REQUEST',
+  table: Prisma.sql`"shipping_charge_requests" w`,
+  wrappedRef: Prisma.sql`cr."shippingChargeRequestId"`,
+  subtype: Prisma.sql`'SHIPPING_CHARGE'::text`,
+  zip: Prisma.sql`NULL::text`,
+  qualifies: (cutoff) => Prisma.sql`(
+    w."status" = 'PENDING'
+    OR (w."status" = 'RESOLVED' AND w."resolvedAt" >= ${cutoff}))`,
+  load: async (db, tenantId, ids, cutoff, forUpdate) => {
+    const rows = await db.$queryRaw<ShippingChargeRow[]>(Prisma.sql`
+      SELECT w."id", w."createdAt", w."items", w."conversationRef",
+             w."lastCustomerMessageAt", w."customerPhoneCountryCode",
+             w."customerPhone", w."status"::text AS "status", w."outcome",
+             w."approvedChargeCents", w."resolvedAt", w."resolvedByActorId",
+             w."resolvedByDisplayName"
+      FROM "shipping_charge_requests" w
+      WHERE w."tenantId" = ${tenantId} AND w."id" IN (${Prisma.join(ids)})
+        AND ${shippingChargeFamily.qualifies(cutoff)}
+      ORDER BY w."id"
+      ${forUpdate ? FOR_UPDATE : Prisma.empty}`);
+    return {
+      ids: rows.map((row) => row.id),
+      prepare: (skip) =>
+        prepareShippingCharges(
+          db,
+          tenantId,
+          rows.filter((row) => !skip.has(row.id)),
+        ),
+    };
+  },
+};
+
+async function prepareShippingCharges(
+  db: TenantClient,
+  tenantId: string,
+  rows: ShippingChargeRow[],
+): Promise<Prepared[]> {
+  const prepared: Prepared[] = [];
+  for (const row of rows) {
+    // R1, exactly as the creation hook links a review.
+    const link = await linkByPhone(
+      db,
+      tenantId,
+      row.customerPhoneCountryCode,
+      row.customerPhone,
+    );
+    const approved = row.outcome === 'APPROVED';
+    const resolved =
+      row.status === 'RESOLVED' && row.resolvedAt
+        ? {
+            resolvedAt: row.resolvedAt,
+            resolvedByActorId: row.resolvedByActorId,
+            resolvedByDisplayName: row.resolvedByDisplayName,
+            resolution: {
+              action: approved
+                ? 'APPROVE_SHIPPING_CHARGE'
+                : 'REJECT_SHIPPING_CHARGE',
+              via: 'BACKFILL',
+              ...(approved && row.approvedChargeCents !== null
+                ? { customerChargeCents: row.approvedChargeCents }
+                : {}),
+            },
+          }
+        : undefined;
+    prepared.push({
+      id: row.id,
+      subtype: 'SHIPPING_CHARGE',
+      createdAt: row.createdAt,
+      wrap: shippingChargeRequestWrap(row, link),
+      resolved,
+    });
+  }
+  return prepared;
+}
+
+const FAMILIES: readonly Family[] = [
+  decisionFamily,
+  zoneFamily,
+  receiptFamily,
+  shippingChargeFamily,
+];
 
 // ---------------------------------------------------------------- the run
 
@@ -723,6 +828,7 @@ async function runTenant(
       EXPIRATION: null,
       DELIVERY_ZONE: null,
       TRANSFER_RECEIPT: null,
+      SHIPPING_CHARGE: null,
     },
     batches: 0,
   };
@@ -923,6 +1029,11 @@ export async function checkInvariant(
           SELECT w."id", 'TRANSFER_RECEIPT', cr."status"::text
           FROM "receipt_evidences" w
           LEFT JOIN "chatbot_requests" cr ON cr."receiptEvidenceId" = w."id"
+          WHERE w."tenantId" = ${tenantId} AND w."status" = 'PENDING'
+          UNION ALL
+          SELECT w."id", 'SHIPPING_CHARGE', cr."status"::text
+          FROM "shipping_charge_requests" w
+          LEFT JOIN "chatbot_requests" cr ON cr."shippingChargeRequestId" = w."id"
           WHERE w."tenantId" = ${tenantId} AND w."status" = 'PENDING'`);
         const resolvedOpen = await tx.$queryRaw<
           { id: string; subtype: string }[]
@@ -944,7 +1055,13 @@ export async function checkInvariant(
           FROM "chatbot_requests" cr
           JOIN "receipt_evidences" w ON w."id" = cr."receiptEvidenceId"
           WHERE cr."tenantId" = ${tenantId}
-            AND cr."status" IN ('NEW', 'IN_PROGRESS') AND w."status" <> 'PENDING'`,
+            AND cr."status" IN ('NEW', 'IN_PROGRESS') AND w."status" <> 'PENDING'
+          UNION ALL
+          SELECT w."id", 'SHIPPING_CHARGE'
+          FROM "chatbot_requests" cr
+          JOIN "shipping_charge_requests" w ON w."id" = cr."shippingChargeRequestId"
+          WHERE cr."tenantId" = ${tenantId}
+            AND cr."status" IN ('NEW', 'IN_PROGRESS') AND w."status" = 'RESOLVED'`,
         );
         const unwrappedResolved: { id: string; subtype: string }[] = [];
         for (const family of FAMILIES) {
@@ -969,7 +1086,8 @@ export async function checkInvariant(
           WHERE "tenantId" = ${tenantId} AND "status" IN ('NEW', 'IN_PROGRESS')
             AND ("humanDecisionId" IS NOT NULL
               OR "deliveryZoneRequestId" IS NOT NULL
-              OR "receiptEvidenceId" IS NOT NULL)`,
+              OR "receiptEvidenceId" IS NOT NULL
+              OR "shippingChargeRequestId" IS NOT NULL)`,
         );
         const groups = await tx.$queryRaw<{ customerKey: string }[]>(Prisma.sql`
           SELECT coalesce(g."customerKey", r."customerKey") AS "customerKey"

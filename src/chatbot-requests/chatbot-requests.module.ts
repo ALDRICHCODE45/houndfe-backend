@@ -5,8 +5,8 @@
  * `ActiveUserGuard` resolves `PrismaService` from the global `DatabaseModule`;
  * `ChatbotApiModule` supplies the bot guard's credential repository.
  *
- * The bot create route runs the legacy RESTOCK / EXPIRATION / DELIVERY_ZONE
- * intake repositories, so this module instantiates them (stateless adapters)
+ * The bot create route runs the legacy RESTOCK / EXPIRATION / DELIVERY_ZONE /
+ * SHIPPING_CHARGE (shipping-support-policy / T5b) intake repositories, so this module instantiates them (stateless adapters)
  * with the wrapper hook; `HumanDecisionsModule` still owns the old routes.
  */
 import { Module } from '@nestjs/common';
@@ -19,6 +19,8 @@ import { EXPIRATION_INTAKE_REPOSITORY } from '../human-decisions/domain/expirati
 import { RESTOCK_INTAKE_REPOSITORY } from '../human-decisions/domain/restock-intake.repository';
 import { PrismaExpirationIntakeRepository } from '../human-decisions/infrastructure/prisma-expiration-intake.repository';
 import { PrismaRestockIntakeRepository } from '../human-decisions/infrastructure/prisma-restock-intake.repository';
+import { SHIPPING_CHARGE_REPOSITORY } from '../human-decisions/domain/shipping-charge.repository';
+import { PrismaShippingChargeRepository } from '../human-decisions/infrastructure/prisma-shipping-charge.repository';
 import { ActiveUserGuard } from '../auth/guards/active-user.guard';
 import { DatabaseModule } from '../shared/prisma/prisma.module';
 import { RealtimeModule } from '../shared/realtime/realtime.module';
@@ -169,6 +171,11 @@ import { ChatbotRequestRelationsController } from './presentation/chatbot-reques
     {
       provide: EXPIRATION_INTAKE_REPOSITORY,
       useClass: PrismaExpirationIntakeRepository,
+    },
+    // T5b: priced by ChatbotApiModule's exported ShippingQuoteService.
+    {
+      provide: SHIPPING_CHARGE_REPOSITORY,
+      useClass: PrismaShippingChargeRepository,
     },
     {
       provide: CHATBOT_REQUEST_COMMAND_STORE,

@@ -48,6 +48,7 @@ function build() {
     findWrapper: jest.fn().mockResolvedValue(null),
     createDirect: jest.fn(),
     mergeOpen: jest.fn().mockResolvedValue(null),
+    mergeInto: jest.fn().mockResolvedValue(null),
     lockZoneOf: jest.fn().mockResolvedValue(undefined),
     lockRequest: jest.fn(),
     applyCancel: jest.fn().mockResolvedValue(undefined),
@@ -324,6 +325,139 @@ describe('BotRequestIntakeService.create', () => {
       });
       await expect(create(restock())).rejects.toMatchObject({
         code: 'IDEMPOTENCY_CONFLICT',
+      });
+    });
+
+    describe('SHIPPING_CHARGE (shipping-support-policy / T5b)', () => {
+      const charge = (phone = '5512345678') => ({
+        sourceRequestId: ID,
+        subtype: 'SHIPPING_CHARGE',
+        customer: { phoneCountryCode: '52', phone: '5512345678' },
+        detail: {
+          sourceRequestId: ID,
+          type: 'SHIPPING_CHARGE',
+          phoneCountryCode: '52',
+          phone,
+        },
+      });
+
+      it('delegates to the legacy intake like DELIVERY_ZONE: 201 with legacy', async () => {
+        const { create, legacy, store } = build();
+        legacy.submit.mockResolvedValue({
+          status: 'created',
+          wrappedId: 'scr-1',
+          projection: { id: 'scr-1', type: 'SHIPPING_CHARGE' },
+        });
+        store.findWrapper.mockResolvedValue({
+          id: REQ,
+          folio: 3,
+          canonicalRequestHash: null,
+        });
+
+        const result = await create(charge());
+
+        expect(legacy.submit).toHaveBeenCalledWith(
+          'SHIPPING_CHARGE',
+          charge().detail,
+          CRED,
+        );
+        expect(store.findWrapper).toHaveBeenCalledWith(
+          'SHIPPING_CHARGE',
+          'scr-1',
+        );
+        expect(result).toEqual({
+          httpStatus: 201,
+          body: {
+            id: REQ,
+            folio: 'S-000003',
+            status: 'NEW',
+            outcome: 'CREATED',
+            mergedIntoId: null,
+            businessHours: null,
+            legacy: { id: 'scr-1', type: 'SHIPPING_CHARGE' },
+          },
+        });
+      });
+
+      it('requires the envelope customer to match the detail phone', async () => {
+        const { create, legacy } = build();
+        await expect(create(charge('5599999999'))).rejects.toBeInstanceOf(
+          InvalidArgumentError,
+        );
+        expect(legacy.submit).not.toHaveBeenCalled();
+      });
+
+      it('another PENDING review of the same pins: 200 MERGED into its request, stored under the key', async () => {
+        const { create, legacy, store } = build();
+        legacy.submit.mockResolvedValue({
+          status: 'existing',
+          wrappedId: 'scr-0',
+          projection: { id: 'scr-0' },
+        });
+        store.findWrapper.mockResolvedValue({
+          id: OTHER,
+          folio: 2,
+          canonicalRequestHash: 'another-key-hash',
+        });
+        store.mergeInto.mockResolvedValue({
+          outcome: 'MERGED',
+          id: OTHER,
+          folio: 2,
+          status: 'IN_PROGRESS',
+        });
+
+        const result = await create(charge());
+
+        const body = {
+          id: OTHER,
+          folio: 'S-000002',
+          status: 'IN_PROGRESS',
+          outcome: 'MERGED',
+          mergedIntoId: OTHER,
+          businessHours: null,
+          legacy: { id: 'scr-0' },
+        };
+        expect(result).toEqual({ httpStatus: 200, body });
+        expect(store.lockKey).toHaveBeenCalledWith('CREATE', ID);
+        expect(store.mergeInto).toHaveBeenCalledTimes(1);
+        expect(store.mergeInto).toHaveBeenCalledWith(OTHER, expect.anything());
+        expect(store.saveReceipt).toHaveBeenCalledWith(
+          'CREATE',
+          ID,
+          botEnvelopeHash(parseBotEnvelope(charge())),
+          OTHER,
+          body,
+        );
+      });
+
+      it('another PENDING review whose request already closed: no request, legacy to poll', async () => {
+        const { create, legacy, store } = build();
+        legacy.submit.mockResolvedValue({
+          status: 'existing',
+          wrappedId: 'scr-0',
+          projection: { id: 'scr-0' },
+        });
+        store.findWrapper.mockResolvedValue({
+          id: OTHER,
+          folio: 2,
+          canonicalRequestHash: null,
+        });
+
+        const result = await create(charge());
+
+        expect(result).toEqual({
+          httpStatus: 200,
+          body: {
+            id: null,
+            folio: null,
+            status: 'RESOLVED',
+            outcome: 'CREATED',
+            mergedIntoId: null,
+            businessHours: null,
+            legacy: { id: 'scr-0' },
+          },
+        });
+        expect(store.saveReceipt).toHaveBeenCalledTimes(1);
       });
     });
 

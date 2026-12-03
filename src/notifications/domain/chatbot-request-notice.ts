@@ -214,6 +214,8 @@ export const SUBTYPE_LABEL: Record<string, string> = {
   COMPLAINT: 'Queja',
   UNKNOWN_QUESTION: 'Pregunta sin respuesta',
   DISCOUNT: 'Descuento',
+  // shipping-support-policy / T5b.
+  SHIPPING_CHARGE: 'Revisión de cobro de envío',
 };
 
 export const subtypeLabel = (subtype: string): string =>

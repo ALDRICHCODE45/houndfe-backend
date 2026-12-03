@@ -409,6 +409,15 @@ export type AnswerSource =
       legacyId: string;
       status: 'CONFIRMED' | 'REJECTED';
       customerReason: string | null;
+    }
+  | {
+      // shipping-support-policy / T5b: the bot reads the approved quote from
+      // `GET /chatbot-api/human-decisions/:legacyId`; the item only says what
+      // staff decided (and the charge, for the fallback text).
+      subtype: 'SHIPPING_CHARGE';
+      legacyId: string;
+      outcome: 'APPROVED' | 'REJECTED';
+      customerChargeCents: number | null;
     };
 
 export interface AnswerPayload {
@@ -448,7 +457,8 @@ export const LEGACY_DEFAULT_REJECTION_TEXT =
  * tú/usted register (owner decision), **from the structured fields**:
  * `subtype`, `action`, `legacyId` (the id the bot tracks from the create
  * answer) and, per subtype, `productName`, `restockDays`, `zipCode`,
- * `zoneType`, `surchargeCents`, `etaDays`, `customerReason` and `staffText`
+ * `zoneType`, `surchargeCents`, `etaDays`, `customerChargeCents`
+ * (SHIPPING_CHARGE approvals), `customerReason` and `staffText`
  * (text staff wrote for the customer, when there is one). `text` and `prefix`
  * are only a fallback, written in usted: `prefix` is the team prefix when
  * `text` is what staff wrote, else `null`.
@@ -512,6 +522,29 @@ export function buildAnswerPayload(source: AnswerSource): AnswerPayload {
         zoneType,
         ...(surchargeCents === null ? {} : { surchargeCents }),
         ...(etaDays === null ? {} : { etaDays }),
+      };
+    }
+    case 'SHIPPING_CHARGE': {
+      if (source.outcome === 'REJECTED') {
+        return {
+          ...base,
+          subtype: 'SHIPPING_CHARGE',
+          action: 'REJECT_SHIPPING_CHARGE',
+          text: 'Revisamos el envío de su pedido y por ahora no podemos ajustar el cargo de envío.',
+          prefix: null,
+        };
+      }
+      const charge = source.customerChargeCents ?? 0;
+      return {
+        ...base,
+        subtype: 'SHIPPING_CHARGE',
+        action: 'APPROVE_SHIPPING_CHARGE',
+        text:
+          charge > 0
+            ? `Revisamos el envío de su pedido: el cargo de envío es de ${money(charge)}.`
+            : 'Revisamos el envío de su pedido: el envío no tiene costo.',
+        prefix: null,
+        customerChargeCents: charge,
       };
     }
     case 'TRANSFER_RECEIPT': {

@@ -45,6 +45,7 @@ import {
   type StaffActor,
   type StaffCancelReason,
 } from '../domain/chatbot-request.commands';
+import type { ShippingQuoteErrorCode } from '../../shipping/quotes/domain/shipping-quote.errors';
 import { isLiveSubtype } from '../domain/live-session';
 import { legacyResolvePermission } from '../domain/resolve-permissions';
 
@@ -74,7 +75,14 @@ export type ResolveAction =
     }
   | { type: 'REJECT_DELIVERY_ZONE'; expectedZoneSetVersion: number }
   | { type: 'CONFIRM_RECEIPT'; amountCents: number }
-  | { type: 'REJECT_RECEIPT'; reason: string; customerReason: string };
+  | { type: 'REJECT_RECEIPT'; reason: string; customerReason: string }
+  // shipping-support-policy / T5b: exactly one amount, as
+  // `POST /shipping-charge-decisions/:id/resolve`.
+  | {
+      type: 'APPROVE_SHIPPING_CHARGE';
+      approval: { customerChargeCents: number } | { supportCents: number };
+    }
+  | { type: 'REJECT_SHIPPING_CHARGE' };
 
 const ACTION_SUBTYPE: Record<ResolveAction['type'], ChatbotRequestSubtype> = {
   PROVIDE_RESTOCK_ESTIMATE: 'RESTOCK',
@@ -85,6 +93,8 @@ const ACTION_SUBTYPE: Record<ResolveAction['type'], ChatbotRequestSubtype> = {
   REJECT_DELIVERY_ZONE: 'DELIVERY_ZONE',
   CONFIRM_RECEIPT: 'TRANSFER_RECEIPT',
   REJECT_RECEIPT: 'TRANSFER_RECEIPT',
+  APPROVE_SHIPPING_CHARGE: 'SHIPPING_CHARGE',
+  REJECT_SHIPPING_CHARGE: 'SHIPPING_CHARGE',
 };
 
 /** Staff-visible `resolution` column: the option and its parameters (§2.1). */
@@ -99,6 +109,8 @@ function toResolution(action: ResolveAction): Record<string, unknown> {
       };
     case 'REJECT_DELIVERY_ZONE':
       return { action: action.type };
+    case 'APPROVE_SHIPPING_CHARGE':
+      return { action: action.type, ...action.approval };
     default: {
       const { type, ...fields } = action;
       return { action: type, ...fields };
@@ -120,15 +132,29 @@ export interface WrappedResolveInput {
   actorIsSuperAdmin: boolean;
   /** The staff Idempotency-Key; the wrapped use cases take it as their own. */
   resolutionKey: string;
+  /** T5b: what `prepare` returned before the transaction opened, if anything. */
+  prepared?: unknown;
 }
 
 /**
  * Port to the existing resolve use cases (R4: each runs with its own
  * `expectedVersion = 1`). It joins the caller's READ COMMITTED transaction and
  * leaves closing the common requests to the application.
+ *
+ * `prepare` (T5b, optional) runs BEFORE the command's transaction, only for a
+ * caller allowed to resolve the action's subtype: work that cannot run inside
+ * it (a SHIPPING_CHARGE approval re-prices the cart, which opens its own
+ * snapshot transaction, may call carriers, and signs a quote). Its typed
+ * failures (an amount out of range, a cart that no longer prices) answer the
+ * command before any transaction; it decides nothing about the request.
  */
 export interface ChatbotRequestResolver {
   resolve(input: WrappedResolveInput): Promise<void>;
+  prepare?(input: {
+    requestId: string;
+    action: ResolveAction;
+    resolutionKey: string;
+  }): Promise<unknown>;
 }
 
 export type StaffCommand =
@@ -182,6 +208,8 @@ export interface ChatbotRequestRow {
   humanDecisionId: string | null;
   deliveryZoneRequestId: string | null;
   receiptEvidenceId: string | null;
+  /** T5b: the wrapped SHIPPING_CHARGE review; absent on rows built in specs. */
+  shippingChargeRequestId?: string | null;
   /** Unit 14: the booked time and its monotonic version (S20 6). */
   scheduledFor?: Date | null;
   scheduleVersion?: number;
@@ -349,7 +377,16 @@ export type ChatbotRequestCommandErrorCode =
   | 'TEMPLATE_ALREADY_SENT'
   | 'TEMPLATE_NOT_CONFIGURED'
   // Complaints (unit 12).
-  | 'COMPLAINT_OUTCOME_REQUIRED';
+  | 'COMPLAINT_OUTCOME_REQUIRED'
+  // SHIPPING_CHARGE intake and resolve (shipping-support-policy / T5b): the
+  // shipping quote engine's codes, same status and details as its routes.
+  | ShippingQuoteErrorCode
+  | 'VARIANT_NOT_FOUND'
+  | 'CUSTOMER_NOT_FOUND'
+  | 'PRICE_OUT_OF_DATE'
+  | 'PACKAGING_DATA_MISSING'
+  | 'NO_SHIPPING_BOX_FITS'
+  | 'SHIPPING_QUOTE_UNAVAILABLE';
 
 /** §3.8: `ZONE_SET_CHANGED` also carries the new `zoneImpact`. */
 export type ChatbotRequestCommandCurrent = ChatbotRequestError['current'] & {
@@ -507,9 +544,10 @@ export class ChatbotRequestCommandsService {
     private readonly resolver: ChatbotRequestResolver,
   ) {}
 
-  execute(input: StaffCommandInput): Promise<ChatbotRequestView> {
+  async execute(input: StaffCommandInput): Promise<ChatbotRequestView> {
     const hash = commandHash(input);
     const { actorUserId: actorId, idempotencyKey: key } = input;
+    const prepared = await this.prepareResolve(input);
     return withStaffReceipt(this.store, actorId, key, hash, async () => {
       const actor = await this.store.findActor(actorId);
       if (!actor) throw new ChatbotRequestCommandError('UNAUTHORIZED', 401);
@@ -551,7 +589,14 @@ export class ChatbotRequestCommandsService {
       if (!result.ok) throw rejected(result.error);
 
       if (resolving) {
-        await this.resolveWrapped(row, result, input, actor, resolving);
+        await this.resolveWrapped(
+          row,
+          result,
+          input,
+          actor,
+          resolving,
+          prepared,
+        );
       } else if (input.command.kind === 'cancel') {
         // The staff cancellation notice joins the same transaction (§12.14),
         // after the state change and before the group refresh.
@@ -632,6 +677,7 @@ export class ChatbotRequestCommandsService {
     input: StaffCommandInput,
     actor: StaffActor,
     action: ResolveAction,
+    prepared: unknown,
   ): Promise<void> {
     const current = () => ({
       version: row.version,
@@ -683,6 +729,7 @@ export class ChatbotRequestCommandsService {
         actor,
         actorIsSuperAdmin: input.actorIsSuperAdmin === true,
         resolutionKey: input.idempotencyKey,
+        ...(prepared === undefined ? {} : { prepared }),
       });
     } catch (error) {
       if (error instanceof ChatbotRequestCommandError && !error.current) {
@@ -703,6 +750,26 @@ export class ChatbotRequestCommandsService {
       row.customerKey,
       ...siblings.map((sibling) => sibling.customerKey),
     ]);
+  }
+
+  /**
+   * T5b: the resolver's pre-transaction work (see `ChatbotRequestResolver`),
+   * only for a caller who may resolve the action's subtype (anyone else gets
+   * the usual 403 from the transaction, without any pricing or signing).
+   */
+  private async prepareResolve(input: StaffCommandInput): Promise<unknown> {
+    if (input.command.kind !== 'resolve' || !this.resolver.prepare) {
+      return undefined;
+    }
+    const { action } = input.command;
+    if (!input.actorCanResolveSubtype?.(ACTION_SUBTYPE[action.type])) {
+      return undefined;
+    }
+    return this.resolver.prepare({
+      requestId: input.requestId,
+      action,
+      resolutionKey: input.idempotencyKey,
+    });
   }
 
   /** `GET :id/zone-impact`: what approving or rejecting would settle (R9). */

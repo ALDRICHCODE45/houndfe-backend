@@ -76,7 +76,8 @@ export class PutChatbotSettingsDto {
   closedDateReasons?: Record<string, string>;
 
   @IsArray()
-  @ArrayMaxSize(8)
+  // One entry per subtype (T5b: 9 with SHIPPING_CHARGE, optional in a PUT).
+  @ArrayMaxSize(ALL_SUBTYPES.length)
   @ValidateNested({ each: true })
   @Type(() => SlaEntryDto)
   slas!: SlaEntryDto[];
@@ -92,7 +93,7 @@ export class PutChatbotSettingsDto {
   templateCostText!: string;
 
   @IsArray()
-  @ArrayMaxSize(8)
+  @ArrayMaxSize(ALL_SUBTYPES.length)
   @IsIn(ALL_SUBTYPES, { each: true })
   enabledSubtypes!: SettingsSubtype[];
 

@@ -382,7 +382,8 @@ export class ChatbotRequestRelationsService {
     return (
       row.humanDecisionId !== null ||
       row.deliveryZoneRequestId !== null ||
-      row.receiptEvidenceId !== null
+      row.receiptEvidenceId !== null ||
+      (row.shippingChargeRequestId ?? null) !== null
     );
   }
 }

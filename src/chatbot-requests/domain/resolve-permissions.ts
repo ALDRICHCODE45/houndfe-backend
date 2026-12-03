@@ -6,6 +6,9 @@
  *
  *   RESTOCK / EXPIRATION  update:HumanDecision
  *   DELIVERY_ZONE         validate:DeliveryZone
+ *   SHIPPING_CHARGE       validate:DeliveryZone (the permission of the T5
+ *                         `/shipping-charge-decisions` routes; the module has
+ *                         no per-subtype permission of its own)
  *   TRANSFER_RECEIPT      update:ReceiptEvidence
  *
  * One helper for the resolve command and for unit 4's `allowedActions`
@@ -25,6 +28,7 @@ const LEGACY_RESOLVE: Partial<
   RESTOCK: ['update', 'HumanDecision'],
   EXPIRATION: ['update', 'HumanDecision'],
   DELIVERY_ZONE: ['validate', 'DeliveryZone'],
+  SHIPPING_CHARGE: ['validate', 'DeliveryZone'],
   TRANSFER_RECEIPT: ['update', 'ReceiptEvidence'],
 };
 

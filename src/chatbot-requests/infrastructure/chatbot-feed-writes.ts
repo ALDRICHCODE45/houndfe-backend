@@ -112,6 +112,7 @@ export async function enqueueAnswered(
       humanDecisionId: true,
       deliveryZoneRequestId: true,
       receiptEvidenceId: true,
+      shippingChargeRequestId: true,
       context: true,
     },
   });
@@ -120,7 +121,7 @@ export async function enqueueAnswered(
   if (answerable.length === 0) return;
   const ids = (pick: (r: (typeof requests)[number]) => string | null) =>
     answerable.map(pick).filter((id): id is string => id !== null);
-  const [decisions, zones, receipts] = await Promise.all([
+  const [decisions, zones, receipts, charges] = await Promise.all([
     tx.humanDecision.findMany({
       where: { tenantId, id: { in: ids((r) => r.humanDecisionId) } },
       select: {
@@ -147,6 +148,16 @@ export async function enqueueAnswered(
       where: { tenantId, id: { in: ids((r) => r.receiptEvidenceId) } },
       select: { id: true, status: true, customerReason: true },
     }),
+    // shipping-support-policy / T5b.
+    tx.shippingChargeRequest.findMany({
+      where: { tenantId, id: { in: ids((r) => r.shippingChargeRequestId) } },
+      select: {
+        id: true,
+        status: true,
+        outcome: true,
+        approvedChargeCents: true,
+      },
+    }),
   ]);
   const byId = new Map(requests.map((request) => [request.id, request]));
 
@@ -159,7 +170,7 @@ export async function enqueueAnswered(
         type: FEED_TYPE.answered,
         conversationRef: request.conversationRef,
         payload: buildAnswerPayload(
-          answerSource(request, { decisions, zones, receipts }),
+          answerSource(request, { decisions, zones, receipts, charges }),
         ),
       };
     });
@@ -172,6 +183,7 @@ function answerSource(
     humanDecisionId: string | null;
     deliveryZoneRequestId: string | null;
     receiptEvidenceId: string | null;
+    shippingChargeRequestId: string | null;
   },
   wrapped: {
     decisions: Array<{
@@ -194,6 +206,12 @@ function answerSource(
       id: string;
       status: string;
       customerReason: string | null;
+    }>;
+    charges: Array<{
+      id: string;
+      status: string;
+      outcome: string | null;
+      approvedChargeCents: number | null;
     }>;
   },
 ): AnswerSource {
@@ -257,6 +275,24 @@ function answerSource(
         legacyId: receipt.id,
         status: receipt.status as 'CONFIRMED' | 'REJECTED',
         customerReason: receipt.customerReason,
+      };
+    }
+    case 'SHIPPING_CHARGE': {
+      const charge = wrapped.charges.find(
+        (c) => c.id === request.shippingChargeRequestId,
+      );
+      if (
+        !charge ||
+        charge.status !== 'RESOLVED' ||
+        (charge.outcome !== 'APPROVED' && charge.outcome !== 'REJECTED')
+      ) {
+        return unresolved();
+      }
+      return {
+        subtype: 'SHIPPING_CHARGE',
+        legacyId: charge.id,
+        outcome: charge.outcome,
+        customerChargeCents: charge.approvedChargeCents,
       };
     }
     default:

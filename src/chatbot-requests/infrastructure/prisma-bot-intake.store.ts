@@ -63,13 +63,17 @@ const WRAPPER_SOURCE: Record<WrappedSubtype, string> = {
   RESTOCK: WRAP_SOURCE.humanDecision,
   EXPIRATION: WRAP_SOURCE.humanDecision,
   DELIVERY_ZONE: WRAP_SOURCE.deliveryZoneRequest,
+  SHIPPING_CHARGE: WRAP_SOURCE.shippingChargeRequest,
 };
 
 /** The phone a wrapped request's `customerKey` comes from at insert time. */
 function insertPhone(
   envelope: DirectDraft['envelope'],
 ): { phoneCountryCode: string; phone: string } | null {
-  if (envelope.subtype === 'DELIVERY_ZONE') {
+  if (
+    envelope.subtype === 'DELIVERY_ZONE' ||
+    envelope.subtype === 'SHIPPING_CHARGE'
+  ) {
     const { phoneCountryCode, phone } = envelope.detail;
     return typeof phoneCountryCode === 'string' && typeof phone === 'string'
       ? { phoneCountryCode, phone }
@@ -377,6 +381,26 @@ export class PrismaBotIntakeStore implements BotIntakeStore {
       envelope.dedupKey,
     );
     return open ? this.merge(open, draft) : null;
+  }
+
+  /** T5b: see `BotIntakeStore.mergeInto`; the caller holds the key lock. */
+  async mergeInto(
+    requestId: string,
+    draft: DirectDraft,
+  ): Promise<IntakeOutcome | null> {
+    const row = await lockRequestRow(this.tx, this.tenantId, requestId);
+    if (!row || (row.status !== 'NEW' && row.status !== 'IN_PROGRESS')) {
+      return null;
+    }
+    return this.merge(
+      {
+        id: row.id,
+        folio: row.folio,
+        status: row.status,
+        version: row.version,
+      } as OpenRequestRef,
+      draft,
+    );
   }
 
   private async merge(

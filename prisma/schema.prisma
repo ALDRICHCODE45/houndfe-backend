@@ -4088,8 +4088,12 @@ model ShippingChargeRequest {
   createdAt                  DateTime                 @default(now())
   updatedAt                  DateTime                 @updatedAt
 
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  // shipping-support-policy / T5b — the inbox request that wraps this review.
+  chatbotRequest ChatbotRequest?
 
+  // Target of the tenant-consistent FK from chatbot_requests (T5b).
+  @@unique([tenantId, id])
   @@unique([tenantId, source, sourceRequestId])
   @@index([tenantId, pinsHash, status])
   @@index([tenantId, status, lastCustomerMessageAt])
@@ -4231,6 +4235,8 @@ enum ChatbotRequestSubtype {
   COMPLAINT
   UNKNOWN_QUESTION
   DISCOUNT
+  // shipping-support-policy / T5b — wraps a `shipping_charge_requests` row.
+  SHIPPING_CHARGE
 }
 
 enum ChatbotRequestStatus {
@@ -4343,9 +4349,12 @@ model ChatbotRequest {
   dedupKey String?
 
   // Exactly the link its subtype requires (CHECK `wrapped_link`).
-  humanDecisionId       String? @unique
-  deliveryZoneRequestId String? @unique
-  receiptEvidenceId     String? @unique
+  humanDecisionId         String? @unique
+  deliveryZoneRequestId   String? @unique
+  receiptEvidenceId       String? @unique
+  // shipping-support-policy / T5b: tenant-consistent FK (tenantId, id); 1:1
+  // through @@unique([tenantId, shippingChargeRequestId]).
+  shippingChargeRequestId String?
 
   // A staff clarification reply stores `{action: 'REPLY', replyId, text}` here
   // (unit 10); migration-only unique index `chatbot_requests_reply_id_uq` on
@@ -4370,23 +4379,25 @@ model ChatbotRequest {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  customer            Customer?            @relation(fields: [customerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  tenant                Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  customer              Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   // NO ACTION: deleting a wrapped row alone must not erase the request and
   // its audit, while a tenant cascade still removes both in one statement.
-  humanDecision       HumanDecision?       @relation(fields: [humanDecisionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  deliveryZoneRequest DeliveryZoneRequest? @relation(fields: [deliveryZoneRequestId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  receiptEvidence     ReceiptEvidence?     @relation(fields: [receiptEvidenceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  events              ChatbotRequestEvent[]
-  feedItems           ChatbotFeedItem[]
-  liveSessions        ChatbotLiveSession[]
+  humanDecision         HumanDecision?         @relation(fields: [humanDecisionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  deliveryZoneRequest   DeliveryZoneRequest?   @relation(fields: [deliveryZoneRequestId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  receiptEvidence       ReceiptEvidence?       @relation(fields: [receiptEvidenceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  shippingChargeRequest ShippingChargeRequest? @relation(fields: [tenantId, shippingChargeRequestId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  events                ChatbotRequestEvent[]
+  feedItems             ChatbotFeedItem[]
+  liveSessions          ChatbotLiveSession[]
   // restock-backorder / T1 — backorders created from this wrapper request (nullable FK).
-  backorders          Backorder[]
-  sessionTemplates    ChatbotSessionTemplate[]
+  backorders            Backorder[]
+  sessionTemplates      ChatbotSessionTemplate[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, folio])
   @@unique([tenantId, source, sourceRequestId])
+  @@unique([tenantId, shippingChargeRequestId])
   @@index([tenantId, customerKey, status])
   @@index([customerId])
   // §3.8 history filters; the main history order index is partial (migration).

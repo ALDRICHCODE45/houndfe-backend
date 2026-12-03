@@ -5,6 +5,8 @@
  * the staff-visible `resolution` goes is decided by the service (it comes from
  * the request row, the same for every subtype).
  */
+import { toShippingChargeRecord } from '../../human-decisions/infrastructure/prisma-shipping-charge.repository';
+import { toShippingChargeDecisionResponse } from '../../human-decisions/presentation/dto/shipping-charge-decision.response';
 import { readDestinationCheck } from '../../receipts/domain/receipt-destination-check';
 import type { ZoneImpactView } from '../application/chatbot-request-commands.service';
 import type { ChatbotRequestSubtype } from '../domain/chatbot-request.commands';
@@ -14,6 +16,8 @@ export interface WrappedLinks {
   humanDecisionId: string | null;
   deliveryZoneRequestId: string | null;
   receiptEvidenceId: string | null;
+  /** T5b; absent on callers that predate it. */
+  shippingChargeRequestId?: string | null;
 }
 
 export interface DecisionRead {
@@ -101,6 +105,37 @@ export async function readDecision(
       },
       zoneImpact,
     };
+  }
+  // shipping-support-policy / T5b: the projection of the T5 staff screen
+  // (`GET /shipping-charge-decisions/:id`, docs/frontend-handoff/42): intake
+  // snapshot (reasonCode, expectedTotalCents, items with names, destination),
+  // pricing, urgency and resolution. Never the phone, the conversation nor
+  // the signed quote id.
+  if (subtype === 'SHIPPING_CHARGE' && links.shippingChargeRequestId) {
+    const row = await db.shippingChargeRequest.findFirst({
+      where: { tenantId, id: links.shippingChargeRequestId },
+    });
+    if (!row) return NONE;
+    const record = toShippingChargeRecord(row);
+    const ids = [...new Set(record.items.map((line) => line.productId))];
+    const products =
+      ids.length === 0
+        ? []
+        : await db.product.findMany({
+            where: { tenantId, id: { in: ids } },
+            select: { id: true, name: true },
+          });
+    const decision: Record<string, unknown> = {
+      subtype,
+      ...toShippingChargeDecisionResponse(
+        record,
+        new Map(products.map((p) => [p.id, p.name])),
+        new Date(),
+      ),
+    };
+    // `subtype` already says it; `type` is the T5 screen's own key.
+    delete decision.type;
+    return { decision, zoneImpact: null };
   }
   if (subtype === 'TRANSFER_RECEIPT' && links.receiptEvidenceId) {
     const receipt = await db.receiptEvidence.findFirst({

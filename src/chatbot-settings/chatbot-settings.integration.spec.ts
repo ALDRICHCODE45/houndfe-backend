@@ -348,7 +348,7 @@ describeIfDb('chatbot attention settings (PostgreSQL)', () => {
     expect(res.body.version).toBe(0);
     expect(res.body.branchOpeningHours).toBeNull();
     expect(res.body.openingHours.timeZone).toBe('America/Mexico_City');
-    expect(res.body.slas).toHaveLength(8);
+    expect(res.body.slas).toHaveLength(9); // T5b: SHIPPING_CHARGE added
     expect(res.body.receiptCloseMarginMinutes).toBe(60);
     expect(res.body.closedDates).toEqual([]);
     expect(Object.keys(res.body).sort()).toEqual(
@@ -2279,6 +2279,112 @@ describeIfDb('chatbot attention settings (PostgreSQL)', () => {
       } finally {
         await prisma.tenantMembership.delete({ where: { id: membership.id } });
       }
+    });
+  });
+
+  describe('SHIPPING_CHARGE SLA (shipping-support-policy / T5b)', () => {
+    const tenantG: string = randomUUID();
+
+    beforeAll(async () => {
+      await prisma.tenant.create({
+        data: { id: tenantG, name: 'Sucursal G', slug: `cs-${tenantG}` },
+      });
+    });
+
+    afterAll(async () => {
+      await prisma.tenant.delete({ where: { id: tenantG } });
+    });
+
+    const entry = (slas: Array<{ subtype: string }>) =>
+      slas.find((s) => s.subtype === 'SHIPPING_CHARGE');
+    const withoutShipping = () => {
+      const settings = ALWAYS_OPEN();
+      settings.slas = settings.slas.filter(
+        (s) => s.subtype !== 'SHIPPING_CHARGE',
+      );
+      return settings;
+    };
+
+    it('a row saved before T5b (8 entries) reads with the default 60/240', async () => {
+      const legacy = withoutShipping();
+      await prisma.chatbotAttentionSettings.create({
+        data: {
+          tenantId: tenantG,
+          timeZone: 'UTC',
+          days: legacy.openingHours.days as never,
+          closedDates: [],
+          slas: legacy.slas as never,
+          windowWarningMinutes: legacy.windowWarningMinutes,
+          templateCostText: legacy.templateCostText,
+          enabledSubtypes: legacy.enabledSubtypes.filter(
+            (s) => s !== 'SHIPPING_CHARGE',
+          ),
+          receiptCloseMarginMinutes: legacy.receiptCloseMarginMinutes,
+          schedulingEnabled: false,
+          slotMinutes: 30,
+          slotsOffered: 3,
+          maxScheduledPerSlot: 3,
+        },
+      });
+      const res = await get(tenantG).expect(200);
+      expect(res.body.slas).toHaveLength(9);
+      expect(entry(res.body.slas)).toEqual({
+        subtype: 'SHIPPING_CHARGE',
+        claimMinutes: 60,
+        resolveMinutes: 240,
+      });
+    });
+
+    it('a PUT sets it; a client that leaves it out keeps the stored value', async () => {
+      const settings = ALWAYS_OPEN();
+      const custom = settings.slas.map((s) =>
+        s.subtype === 'SHIPPING_CHARGE'
+          ? { ...s, claimMinutes: 20, resolveMinutes: 90 }
+          : s,
+      );
+      const saved = await put(
+        tenantG,
+        body({ ...settings, slas: custom }, 1),
+      ).expect(200);
+      expect(saved.body.version).toBe(2);
+      expect(entry(saved.body.slas)).toMatchObject({
+        claimMinutes: 20,
+        resolveMinutes: 90,
+      });
+      const stored = await prisma.chatbotAttentionSettings.findUniqueOrThrow({
+        where: { tenantId: tenantG },
+      });
+      expect(stored.slas as unknown[]).toHaveLength(9);
+
+      const older = withoutShipping();
+      older.windowWarningMinutes = 60;
+      const kept = await put(tenantG, body(older, 2)).expect(200);
+      expect(kept.body.version).toBe(3);
+      expect(entry(kept.body.slas)).toMatchObject({
+        claimMinutes: 20,
+        resolveMinutes: 90,
+      });
+    });
+
+    it('is validated like DELIVERY_ZONE: resolve below claim is a located 400', async () => {
+      const settings = ALWAYS_OPEN();
+      const slas = settings.slas.map((s) =>
+        s.subtype === 'SHIPPING_CHARGE'
+          ? { ...s, claimMinutes: 120, resolveMinutes: 60 }
+          : s,
+      );
+      const res = await put(tenantG, body({ ...settings, slas }, 3)).expect(
+        400,
+      );
+      const index = slas.findIndex((s) => s.subtype === 'SHIPPING_CHARGE');
+      expect(res.body.fieldErrors).toEqual(
+        expect.arrayContaining([
+          {
+            path: `slas[${index}].resolveMinutes`,
+            code: 'RESOLVE_BELOW_CLAIM',
+          },
+        ]),
+      );
     });
   });
 });

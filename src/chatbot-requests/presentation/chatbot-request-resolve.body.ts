@@ -22,6 +22,11 @@ import {
   RESOLVE_REPORT_EXPIRATION_UNAVAILABLE,
   RESOLVE_REPORT_RESTOCK_ESTIMATE_UNAVAILABLE,
 } from '../../human-decisions/presentation/dto/resolve-human-decision.request';
+import {
+  APPROVE_SHIPPING_CHARGE,
+  parseShippingChargeResolveRequest,
+  REJECT_SHIPPING_CHARGE,
+} from '../../human-decisions/domain/shipping-charge-resolve.request';
 import type { ResolveAction } from '../application/chatbot-request-commands.service';
 
 export interface ParsedResolveBody {
@@ -113,6 +118,19 @@ export function parseResolveBody(
                 expectedZoneSetVersion: zoneSet,
               }
             : { type: parsed.action, expectedZoneSetVersion: zoneSet },
+      };
+    }
+    // shipping-support-policy / T5b: the exact T5 parser (exactly one of
+    // `customerChargeCents` / `supportCents`, integer ≥ 0, on APPROVE).
+    case APPROVE_SHIPPING_CHARGE:
+    case REJECT_SHIPPING_CHARGE: {
+      const parsed = parseShippingChargeResolveRequest(withKey);
+      return {
+        expectedVersion: parsed.expectedVersion,
+        action:
+          parsed.action === APPROVE_SHIPPING_CHARGE
+            ? { type: parsed.action, approval: parsed.approval }
+            : { type: parsed.action },
       };
     }
     case 'CONFIRM_RECEIPT':

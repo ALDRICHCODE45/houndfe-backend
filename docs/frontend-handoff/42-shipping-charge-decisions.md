@@ -2,7 +2,7 @@
 
 Contract: `docs/proposals/shipping-support-policy.md` v1 (§10, §11.1 Q4). Slice 5 of the contract (§11.2). Builds on `40-shipping-support-policy-config.md` (the policy and its `botEscalation` limits). Bot side: `docs/chatbot-handoff/shipping-support-fields.md` §6–§7.
 
-> **Todavía no aparece en el inbox unificado.** A `SHIPPING_CHARGE` decision is **not** a chatbot-requests inbox item yet (no folio, no feed, no SLA, no notification). It has its own routes below; the inbox subtype is follow-up T5b. Until then the screen must list these decisions itself.
+> **Ya aparece en el inbox unificado (T5b).** Every `SHIPPING_CHARGE` decision is now also a chatbot-requests inbox item, exactly like a `DELIVERY_ZONE` one: subtype `SHIPPING_CHARGE`, folio, claim / release / reassign, SLA, staff notifications («Revisión de cobro de envío») and the «Resolver» actions `APPROVE_SHIPPING_CHARGE` / `REJECT_SHIPPING_CHARGE` (§6). The dedicated routes below keep working on the same rows; resolving from either place resolves both (the inbox request closes, and this decision goes `RESOLVED` v2).
 
 ## 1. What it is
 
@@ -153,7 +153,26 @@ Shipping envelope, like the POS shipping routes: `{ "statusCode", "error", "mess
 | 422                   | `DELIVERY_ZONE_DENIED` / `DELIVERY_ZONE_PENDING`                                                                                                                                                | The destination zone changed; reject.                                                                               |
 | 404 / 409 / 422 / 503 | `PRODUCT_NOT_FOUND`, `CUSTOMER_PHONE_AMBIGUOUS`, `SHIPPING_ADDRESS_NOT_FOUND`, `SHIPPING_ORIGIN_NOT_CONFIGURED`, `PACKAGING_DATA_MISSING`, `NO_SHIPPING_BOX_FITS`, `SHIPPING_QUOTE_UNAVAILABLE` | Same meaning as the quote; usually fix the data or retry (503) or reject.                                           |
 
-## 6. Not in this slice (T5b)
+## 6. In the unified inbox (T5b)
 
-- No inbox item in `/chatbot-requests` (subtype, folio, claim, SLA, feed, notifications, «Resolver» actions `APPROVE_SHIPPING_CHARGE` / `REJECT_SHIPPING_CHARGE` there). When T5b lands, this payload and these actions will be reused inside the inbox; the dedicated routes stay.
-- No staff notification/email when a decision opens: poll the list (e.g. on screen focus or every minute while open).
+Same rules as the other wrapped decisions (handoffs 12 and 13): the decision is a `kind: "DECISION"`, `subtype: "SHIPPING_CHARGE"` request in `/chatbot-requests` (filters `subtype=SHIPPING_CHARGE`, groups, counts, history), with its folio, claim / release / reassign, SLA deadlines and notifications. Its summary is «Revisión de cobro de envío» (or what the bot wrote).
+
+- **Permission to resolve**: `read` + `update:ChatbotRequest` **and** `validate:DeliveryZone`, the same permission as §2 (the request's subtype table of handoff 12 gains `SHIPPING_CHARGE → validate:DeliveryZone`; there is no permission of its own). Without it the inbox answers `403 INSUFFICIENT_PERMISSIONS` and `allowedActions` does not offer `RESOLVE`.
+- **Detail** (`GET /chatbot-requests/:id`): `decision` is this document's `Decision` (§4, the same projection, resolution included) with `subtype: "SHIPPING_CHARGE"` instead of `type`; `zoneImpact` is `null` (no zone set, no siblings).
+- **Resolve** (`POST /chatbot-requests/:id/resolve`, `Idempotency-Key` header, body flat with the request's `expectedVersion`, never `resolutionRequestId`):
+
+| `action`                  | Fields                                                                          |
+| ------------------------- | ------------------------------------------------------------------------------- |
+| `APPROVE_SHIPPING_CHARGE` | exactly one of `customerChargeCents` / `supportCents`, integer ≥ 0 (same as §5) |
+| `REJECT_SHIPPING_CHARGE`  | none                                                                            |
+
+```json
+{ "expectedVersion": 1, "action": "APPROVE_SHIPPING_CHARGE", "customerChargeCents": 5000 }
+{ "expectedVersion": 1, "action": "REJECT_SHIPPING_CHARGE" }
+```
+
+It runs the **same** resolve as §5 (re-price now, `0 ≤ charge ≤ current cost`, signed quote, same replay rules): the decision of §4 and the bot read show the same status, version 2, resolution and `applyBefore`. The request's `resolution` is `{ "action": "APPROVE_SHIPPING_CHARGE", "customerChargeCents": 5000 }` (or `supportCents`, as sent) / `{ "action": "REJECT_SHIPPING_CHARGE" }`. The bot also gets one feed answer.
+
+- **Errors** in the inbox envelope `{ statusCode, code, message, current? }` (handoff 11): the usual ones (`409 REQUEST_CLAIMED_BY_OTHER`, `409 REQUEST_CLOSED` when already resolved — also from the §5 screen, `409 VERSION_CONFLICT`, `422 ACTION_NOT_ALLOWED`, `403 INSUFFICIENT_PERMISSIONS`, `400 VALIDATION_ERROR`) plus the §5 shipping codes **under `code`** with the same status and details: `422 SHIPPING_CHARGE_OUT_OF_RANGE {costCents}`, `422 EXPECTED_TOTAL_MISMATCH {currentTotalCents}`, `422 DELIVERY_ZONE_DENIED` / `DELIVERY_ZONE_PENDING`, `404 PRODUCT_NOT_FOUND`, `409 CUSTOMER_PHONE_AMBIGUOUS`, `503 SHIPPING_QUOTE_UNAVAILABLE`, …. These are checked before anything is written (the approval is priced first), so they carry no `current`; nothing changed.
+- **Settings** (`/chatbot-settings`, handoff 16): `slas` has a 9th entry `SHIPPING_CHARGE` (default claim 60 min / resolve 240 min, like `DELIVERY_ZONE`; same validation). A PUT that leaves it out keeps the stored value (older screens keep working); `enabledSubtypes` accepts it.
+- The dedicated `/shipping-charge-decisions` routes stay (a list of reviews only); you may keep or drop that screen.

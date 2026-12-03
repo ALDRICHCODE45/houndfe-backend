@@ -123,6 +123,7 @@ export interface ChatbotRequestLinks {
   humanDecisionId?: string | null;
   deliveryZoneRequestId?: string | null;
   receiptEvidenceId?: string | null;
+  shippingChargeRequestId?: string | null;
 }
 
 /**
@@ -150,6 +151,11 @@ export async function assertTenantLinks(
       tx.receiptEvidence.count({
         where: { tenantId, id: links.receiptEvidenceId },
       }),
+    // T5b: the FK is tenant-consistent already; checked for the same 404.
+    links.shippingChargeRequestId &&
+      tx.shippingChargeRequest.count({
+        where: { tenantId, id: links.shippingChargeRequestId },
+      }),
   ];
   for (const check of checks) {
     if (check && (await check) !== 1) {
@@ -165,6 +171,7 @@ const REQUEST_ROW = Prisma.sql`
          cr."version", cr."customerKey", cr."conversationRef", cr."assigneeUserId",
          cr."assigneeDisplayName", cr."claimedAt", cr."overdueAt", cr."closedAt",
          cr."humanDecisionId", cr."deliveryZoneRequestId", cr."receiptEvidenceId",
+         cr."shippingChargeRequestId",
          cr."scheduledFor", cr."scheduleVersion", cr."needsReschedule",
          -- Unit 11: the request-level session state of §4.2/§12.4. An ENDED
          -- session on an open request is WAITING (reverted or released).
@@ -222,7 +229,9 @@ export function lockRequestRows(
 export type WrappedLink =
   | { humanDecisionId: string }
   | { receiptEvidenceId: string }
-  | { validationId: string };
+  | { validationId: string }
+  // shipping-support-policy / T5b: one request per review.
+  | { shippingChargeRequestId: string };
 
 /**
  * Locks the OPEN requests that wrap a legacy row (id order, §12.11). A zone
@@ -239,7 +248,9 @@ export async function lockOpenWrapping(
       ? Prisma.sql`cr."humanDecisionId" = ${link.humanDecisionId}`
       : 'receiptEvidenceId' in link
         ? Prisma.sql`cr."receiptEvidenceId" = ${link.receiptEvidenceId}`
-        : Prisma.sql`cr."deliveryZoneRequestId" IN (
+        : 'shippingChargeRequestId' in link
+          ? Prisma.sql`cr."shippingChargeRequestId" = ${link.shippingChargeRequestId}`
+          : Prisma.sql`cr."deliveryZoneRequestId" IN (
             SELECT dzr."id" FROM "delivery_zone_requests" dzr
             WHERE dzr."tenantId" = ${tenantId}
               AND dzr."validationId" = ${link.validationId})`;

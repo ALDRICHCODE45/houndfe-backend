@@ -21,7 +21,9 @@ export type ChatbotRequestSubtype =
   | 'TALK_TO_HUMAN'
   | 'COMPLAINT'
   | 'UNKNOWN_QUESTION'
-  | 'DISCOUNT';
+  | 'DISCOUNT'
+  // shipping-support-policy / T5b: wraps a `shipping_charge_requests` row.
+  | 'SHIPPING_CHARGE';
 export type ChatbotRequestStatus =
   | 'NEW'
   | 'IN_PROGRESS'

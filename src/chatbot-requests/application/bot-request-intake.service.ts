@@ -6,7 +6,8 @@
  *   - CLARIFICATION / TALK_TO_HUMAN / COMPLAINT create the request directly,
  *     in one READ COMMITTED transaction: key lock, replay, customer lock,
  *     dedup (merge), limits, folio, insert, group.
- *   - RESTOCK / EXPIRATION / DELIVERY_ZONE hand the legacy `detail` to the
+ *   - RESTOCK / EXPIRATION / DELIVERY_ZONE / SHIPPING_CHARGE (T5b) hand the
+ *     legacy `detail` to the
  *     existing intake repositories, so the unit-3 hook wraps them in the same
  *     transaction as the wrapped row. The hook (envelope mode) does the
  *     customer lock, dedup and limits; when the request must merge it throws
@@ -119,6 +120,14 @@ export interface BotIntakeStore {
   createDirect(draft: DirectDraft): Promise<IntakeOutcome>;
   /** Merges into the open request with the envelope's dedup key, if any. */
   mergeOpen(draft: DirectDraft): Promise<IntakeOutcome | null>;
+  /**
+   * T5b: merges into one given request (the wrapper of an existing
+   * SHIPPING_CHARGE review) when it is still open; `null` when it closed.
+   */
+  mergeInto(
+    requestId: string,
+    draft: DirectDraft,
+  ): Promise<IntakeOutcome | null>;
   lockZoneOf(requestId: string): Promise<void>;
   lockRequest(requestId: string): Promise<ChatbotRequestRow | null>;
   applyCancel(
@@ -130,7 +139,11 @@ export interface BotIntakeStore {
 }
 
 export interface LegacyIntakeResult {
-  status: 'created' | 'replayed';
+  /**
+   * `existing` (SHIPPING_CHARGE only, T5b): another PENDING review of the
+   * same phone and pins answered instead of a new one (contract §10.2).
+   */
+  status: 'created' | 'replayed' | 'existing';
   /** Id of the wrapped legacy row (decision, or zone requester). */
   wrappedId: string;
   /** What the old route answers; the bot still polls those rows by id. */
@@ -352,6 +365,9 @@ export class BotRequestIntakeService {
     const wrapper = await this.store.findWrapper(subtype, legacy.wrappedId);
     // A requester resolved by an existing zone is never wrapped (§2.3).
     if (!wrapper) return this.finishResolved(draft, legacy);
+    if (legacy.status === 'existing') {
+      return this.finishExisting(draft, wrapper, legacy);
+    }
     if (legacy.status === 'replayed') {
       // Created through the old route, the wrapper has no bot hash to compare.
       if (
@@ -410,6 +426,60 @@ export class BotRequestIntakeService {
         legacy: legacy.projection,
       },
     };
+  }
+
+  /**
+   * T5b: SHIPPING_CHARGE answered with another PENDING review of the same
+   * phone and pins (contract §10.2: 200 with the existing one, never a 409).
+   * Nothing was created for this key, so the answer is a merge into that
+   * review's request (MERGED event, window refreshed) stored as a receipt
+   * under the key lock, with the existing review as `legacy`: a retry of the
+   * key answers the same, another body conflicts. If that request already
+   * closed (the customer cancelled it while the review stays PENDING) there is
+   * no open request to merge into: the answer has no request, like a zone
+   * answered at once, and `legacy` is the review to poll.
+   */
+  private finishExisting(
+    draft: DirectDraft,
+    wrapper: RequestRef,
+    legacy: LegacyIntakeResult,
+  ): Promise<BotCreateResult> {
+    return this.store.transaction(async () => {
+      await this.store.lockKey('CREATE', draft.envelope.sourceRequestId);
+      const stored = await this.storedAnswer(draft);
+      if (stored) {
+        return {
+          httpStatus: 200 as const,
+          body:
+            stored.outcome === 'MERGED'
+              ? stored
+              : { ...stored, outcome: 'REPLAYED' as const },
+        };
+      }
+      const merged = await this.store.mergeInto(wrapper.id, draft);
+      const body: BotCreateResponse = merged
+        ? {
+            ...view(merged, 'MERGED', merged.status),
+            legacy: legacy.projection,
+          }
+        : {
+            id: null,
+            folio: null,
+            status: 'RESOLVED',
+            outcome: 'CREATED',
+            mergedIntoId: null,
+            businessHours: null,
+            legacy: legacy.projection,
+          };
+      await this.store.saveReceipt(
+        'CREATE',
+        draft.envelope.sourceRequestId,
+        draft.hash,
+        merged?.id ?? null,
+        body,
+      );
+      return { httpStatus: 200 as const, body };
+    });
   }
 
   /**
@@ -532,8 +602,10 @@ function assertDetail(envelope: BotEnvelope): void {
   }
   const phone = detail.phone;
   const cc = detail.phoneCountryCode;
+  // DELIVERY_ZONE and SHIPPING_CHARGE (T5b) carry the customer's phone.
   if (
-    envelope.subtype === 'DELIVERY_ZONE' &&
+    (envelope.subtype === 'DELIVERY_ZONE' ||
+      envelope.subtype === 'SHIPPING_CHARGE') &&
     envelope.customer &&
     typeof phone === 'string' &&
     typeof cc === 'string' &&

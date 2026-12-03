@@ -16,6 +16,7 @@ const row = (id: string, context: unknown, humanDecisionId = `hd-${id}`) => ({
   humanDecisionId,
   deliveryZoneRequestId: null,
   receiptEvidenceId: null,
+  shippingChargeRequestId: null,
   context,
 });
 
@@ -36,6 +37,7 @@ function build(requests: ReturnType<typeof row>[]) {
     },
     deliveryZoneRequest: { findMany: jest.fn().mockResolvedValue([]) },
     receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
+    shippingChargeRequest: { findMany: jest.fn().mockResolvedValue([]) },
     chatbotFeedItem: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
     $queryRaw: jest.fn().mockResolvedValue([]),
   };

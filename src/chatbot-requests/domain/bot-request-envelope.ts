@@ -14,6 +14,9 @@ export const WRAPPED_SUBTYPES = [
   'RESTOCK',
   'EXPIRATION',
   'DELIVERY_ZONE',
+  // shipping-support-policy / T5b: `detail` is today's body of
+  // `POST /chatbot-api/human-decisions` with `type: "SHIPPING_CHARGE"`.
+  'SHIPPING_CHARGE',
 ] as const;
 export const DIRECT_SUBTYPES = [
   'UNKNOWN_QUESTION',

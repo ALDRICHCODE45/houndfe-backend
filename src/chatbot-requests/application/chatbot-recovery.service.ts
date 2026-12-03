@@ -36,6 +36,8 @@ export interface RecoveryRequestRow {
   humanDecisionId: string | null;
   deliveryZoneRequestId: string | null;
   receiptEvidenceId: string | null;
+  /** T5b; absent on rows built before it. */
+  shippingChargeRequestId?: string | null;
   whatsappWindowClosesAt: Date | null;
   cancelReason: string | null;
   createdAt: Date;
@@ -182,7 +184,9 @@ export class ChatbotRecoveryService {
         legacyId:
           row.humanDecisionId ??
           row.deliveryZoneRequestId ??
-          row.receiptEvidenceId,
+          row.receiptEvidenceId ??
+          row.shippingChargeRequestId ??
+          null,
         whatsappWindowClosesAt: iso(row.whatsappWindowClosesAt),
         cancelReason: row.cancelReason,
         createdAt: row.createdAt.toISOString(),

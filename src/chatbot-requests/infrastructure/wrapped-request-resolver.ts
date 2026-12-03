@@ -7,6 +7,14 @@
  *
  * The old use cases' typed errors become the staff error envelope; anything
  * unknown is rethrown (500), never disguised.
+ *
+ * shipping-support-policy / T5b: SHIPPING_CHARGE resolves through the same T5
+ * repository `resolve` as `POST /shipping-charge-decisions/:id/resolve`
+ * (re-priced, signed quote, approved cost/support, `resolutionRequestHash`),
+ * so `GET /chatbot-api/human-decisions/:id` reads the same status, version,
+ * resolution and `applyBefore`. Its approval is signed by `prepare`, before
+ * the command's transaction; the quote engine's codes keep their status and
+ * details (`SHIPPING_CHARGE_OUT_OF_RANGE {costCents}`, …).
  */
 import { Inject, Injectable } from '@nestjs/common';
 import {
@@ -31,6 +39,17 @@ import {
   type HumanDecisionReviewResolveResult,
   type ResolveHumanDecisionCommand,
 } from '../../human-decisions/domain/human-decision-review-resolve.repository';
+import {
+  SHIPPING_CHARGE_REPOSITORY,
+  type IShippingChargeRepository,
+  type PreparedShippingChargeApproval,
+  ShippingChargeError,
+} from '../../human-decisions/domain/shipping-charge.repository';
+import {
+  APPROVE_SHIPPING_CHARGE,
+  REJECT_SHIPPING_CHARGE,
+  type ShippingChargeResolveRequest,
+} from '../../human-decisions/domain/shipping-charge-resolve.request';
 import { ReceiptReviewService } from '../../sales/review/receipt-review.service';
 import {
   ChatbotRequestCommandError,
@@ -38,6 +57,7 @@ import {
   type WrappedResolveInput,
 } from '../application/chatbot-request-commands.service';
 import { ChatbotRequestWrapper } from './chatbot-request-wrapper';
+import { shippingChargeCommandError } from './shipping-charge-command-error';
 
 /** The ambient-transaction entry point of the human-decision resolve use case. */
 export interface AmbientHumanDecisionResolver {
@@ -75,7 +95,8 @@ function mapCode(code: string): ChatbotRequestCommandError | undefined {
 function translate(error: unknown): Error {
   if (
     error instanceof HumanDecisionReviewResolveError ||
-    error instanceof DeliveryZoneError
+    error instanceof DeliveryZoneError ||
+    error instanceof ShippingChargeError
   ) {
     return mapCode(error.code) ?? error;
   }
@@ -103,14 +124,64 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     private readonly receipts: ReceiptReviewService,
     private readonly wrapper: ChatbotRequestWrapper,
     private readonly tenantPrisma: TenantPrismaService,
+    @Inject(SHIPPING_CHARGE_REPOSITORY)
+    private readonly shippingCharges: IShippingChargeRepository,
   ) {}
 
   async resolve(input: WrappedResolveInput): Promise<void> {
     try {
       await this.wrapper.suppressLegacyClose(() => this.dispatch(input));
     } catch (error) {
+      if (
+        input.action.type === 'APPROVE_SHIPPING_CHARGE' ||
+        input.action.type === 'REJECT_SHIPPING_CHARGE'
+      ) {
+        const shipping = shippingChargeCommandError(error);
+        if (shipping) throw shipping;
+      }
       throw translate(error);
     }
+  }
+
+  /**
+   * T5b: signs a SHIPPING_CHARGE approval before the command's transaction
+   * (the re-pricing opens its own snapshot transaction and may call carriers,
+   * so it cannot run inside it). Unlocked read of the link; a row that is not
+   * a PENDING SHIPPING_CHARGE review yields nothing (the transaction then
+   * answers its own 404 / 409 / 422). Typed failures leave in the staff
+   * envelope, like those of `resolve`.
+   */
+  async prepare(input: {
+    requestId: string;
+    action: WrappedResolveInput['action'];
+    resolutionKey: string;
+  }): Promise<PreparedShippingChargeApproval | null> {
+    try {
+      return await this.prepareShippingCharge(input);
+    } catch (error) {
+      throw shippingChargeCommandError(error) ?? translate(error);
+    }
+  }
+
+  private async prepareShippingCharge(input: {
+    requestId: string;
+    action: WrappedResolveInput['action'];
+    resolutionKey: string;
+  }): Promise<PreparedShippingChargeApproval | null> {
+    if (input.action.type !== 'APPROVE_SHIPPING_CHARGE') return null;
+    const row = await this.tenantPrisma.getClient().chatbotRequest.findFirst({
+      where: {
+        id: input.requestId,
+        tenantId: this.tenantPrisma.getTenantId(),
+        subtype: 'SHIPPING_CHARGE',
+      },
+      select: { shippingChargeRequestId: true },
+    });
+    if (!row?.shippingChargeRequestId) return null;
+    return this.shippingCharges.prepareApproval(
+      row.shippingChargeRequestId,
+      shippingChargeRequest(input.action, input.resolutionKey),
+    );
   }
 
   private async dispatch({
@@ -119,6 +190,7 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     actor,
     actorIsSuperAdmin,
     resolutionKey,
+    prepared,
   }: WrappedResolveInput): Promise<void> {
     const who = { actorUserId: actor.userId, actorIsSuperAdmin };
     switch (action.type) {
@@ -156,6 +228,19 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
                 settings: action.settings,
               }
             : { ...base, action: REJECT_DELIVERY_ZONE },
+        );
+        return;
+      }
+      case 'APPROVE_SHIPPING_CHARGE':
+      case 'REJECT_SHIPPING_CHARGE': {
+        await this.shippingCharges.resolve(
+          {
+            id: this.required(row.shippingChargeRequestId ?? null),
+            request: shippingChargeRequest(action, resolutionKey),
+            actorUserId: actor.userId,
+          },
+          (prepared as PreparedShippingChargeApproval | null | undefined) ??
+            null,
         );
         return;
       }
@@ -211,4 +296,21 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     if (!row) throw new ChatbotRequestCommandError('NOT_FOUND', 404);
     return row.saleId;
   }
+}
+
+/**
+ * The T5 resolve request of an inbox action: `expectedVersion = 1` of the
+ * review (R4) and the staff Idempotency-Key as its `resolutionRequestId`.
+ */
+function shippingChargeRequest(
+  action: Extract<
+    WrappedResolveInput['action'],
+    { type: 'APPROVE_SHIPPING_CHARGE' | 'REJECT_SHIPPING_CHARGE' }
+  >,
+  resolutionKey: string,
+): ShippingChargeResolveRequest {
+  const base = { expectedVersion: 1, resolutionRequestId: resolutionKey };
+  return action.type === 'APPROVE_SHIPPING_CHARGE'
+    ? { ...base, action: APPROVE_SHIPPING_CHARGE, approval: action.approval }
+    : { ...base, action: REJECT_SHIPPING_CHARGE };
 }

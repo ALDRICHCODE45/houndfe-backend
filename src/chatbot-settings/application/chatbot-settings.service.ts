@@ -48,6 +48,7 @@ import { CaslAbilityFactory } from '../../auth/authorization/casl-ability.factor
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import type { OpeningDay } from '../../shipping/pickup/domain/opening-hours';
 import {
+  completeSlas,
   defaultSettings,
   normalizeSettingsInput,
   settingsEqual,
@@ -285,12 +286,19 @@ export class ChatbotSettingsService {
         }
         const before = row ? rowToSettings(row) : defaultSettings();
         // S16: a client that does not know the additive fields must not reset
-        // them; absent (or null) keeps what is stored.
+        // them; absent (or null) keeps what is stored. T5b: the same for an
+        // SLA entry of a subtype added later (SHIPPING_CHARGE).
+        const slaMissing = validated.slas.some(
+          (entry) =>
+            !input.slas.some((given) => given.subtype === entry.subtype),
+        );
         const next =
           input.startTimeoutSeconds == null ||
-          input.templateLanguageCode == null
+          input.templateLanguageCode == null ||
+          slaMissing
             ? normalizeSettingsInput({
                 ...input,
+                slas: completeSlas(input.slas, before.slas),
                 startTimeoutSeconds:
                   input.startTimeoutSeconds ?? before.startTimeoutSeconds,
                 templateLanguageCode:
