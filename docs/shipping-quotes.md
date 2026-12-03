@@ -62,9 +62,16 @@ The bot never sends prices, and unknown keys are rejected with `400`.
   "costCents": 15000,
   "creditCents": 12000,
   "customerChargeCents": 3000,
-  "currency": "MXN"
+  "currency": "MXN",
+  "review": null,
+  "support": {
+    "policy": "PER_UNIT",
+    "label": "Apoyo de envío de $120 por pieza mayor a $500"
+  }
 }
 ```
+
+**Support fields (shipping-support-policy / T4, contract §9.2, §10.3, §11.1 Q8).** `review` and `support` are **always present** in every variant, PENDING and DENIED included: `review` is `null` (the `SHIPPING_CHARGE` review variant comes with T5); `support` is `{ policy, label }` from the winning rule when `creditCents > 0`, else `null`. `freeShippingRemainingCents` (integer > 0) is the only optional key: present only while a `FREE_FROM_TOTAL` rule is not met on a paid, in-scope shipment **and** `support` is `null` or `FREE_OVER_TOTAL`; otherwise omitted. Exact shapes, labels and the rule: `docs/chatbot-handoff/shipping-support-fields.md`.
 
 | `zoneStatus`   | `quoteId` / `expiresAt` | `option`             | Cost                          | `eta.days`                           |
 | -------------- | ----------------------- | -------------------- | ----------------------------- | ------------------------------------ |
@@ -88,7 +95,9 @@ FREE:
   "costCents": 0,
   "creditCents": 0,
   "customerChargeCents": 0,
-  "currency": "MXN"
+  "currency": "MXN",
+  "review": null,
+  "support": null
 }
 ```
 
@@ -104,7 +113,12 @@ SURCHARGE with one unit above $500:
   "costCents": 30000,
   "creditCents": 12000,
   "customerChargeCents": 18000,
-  "currency": "MXN"
+  "currency": "MXN",
+  "review": null,
+  "support": {
+    "policy": "PER_UNIT",
+    "label": "Apoyo de envío de $120 por pieza mayor a $500"
+  }
 }
 ```
 
@@ -120,7 +134,9 @@ PENDING (and DENIED, with `"zoneStatus": "DENIED"`):
   "costCents": 0,
   "creditCents": 0,
   "customerChargeCents": 0,
-  "currency": "MXN"
+  "currency": "MXN",
+  "review": null,
+  "support": null
 }
 ```
 
@@ -168,7 +184,7 @@ Since shipping-support-policy / T1 the credit («apoyo de envío») is **policy-
 - A line's net unit price = repriced line total (`finalPriceCents`, including promotions and the order discount share) ÷ quantity; the engine compares `lineTotal > threshold × quantity` in integers, exactly as before. The merchandise total is the sum of the repriced line totals.
 - Several rules → the **largest** wins (`combine: MAX`, owner Q1). Then capped by the cost, then by `maxPerOrderCents` when set.
 - Scope: `appliesTo.carrier` (CARRIER_ONLY) and `appliesTo.ownRouteSurcharge` (SURCHARGE). A FREE zone always stays at 0.
-- `creditCents` in the response is the support **applied**; `customerChargeCents = costCents − creditCents`, never below 0. The bot response shape is unchanged (contract §6.1, §9.3).
+- `creditCents` in the response is the support **applied**; `customerChargeCents = costCents − creditCents`, never below 0. Since T4 the bot response also says which rule gave it (`support`, `freeShippingRemainingCents`, §2; contract §9.2, §10.3).
 - **Version 1** of each sucursal is seeded lazily on its first read (quote or settings screen) from the former env rule — `SHIPPING_CREDIT_PER_UNIT_CENTS` / `SHIPPING_CREDIT_UNIT_PRICE_THRESHOLD_CENTS` as `PER_PIECE`, carrier always and own-route surcharge per `SHIPPING_CREDIT_APPLIES_TO_SURCHARGE`, no cap, no bot escalation, note «Migrado de la regla fija» — with `INSERT … ON CONFLICT DO NOTHING` (idempotent, race-free; the partial unique index allows one active version per sucursal). With version 1 every quote gives the same `creditCents` / `customerChargeCents` as the former fixed engine (differential test `src/shipping/support/domain/shipping-support-parity.spec.ts`; `computeShippingCredit` survives only as that test's reference).
 
 ### 3.3.1 Support report (shipping-support-policy / T3)

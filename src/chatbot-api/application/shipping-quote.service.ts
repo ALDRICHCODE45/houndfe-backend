@@ -17,8 +17,13 @@
  *
  * shipping-support-policy / T1 (contract §3, §4.1, §6.1) — the credit is the
  * support of the tenant's ACTIVE policy (`computeShippingSupport`); the row
- * stores the policy id/version and breakdown. The response shape is exactly
- * the same as before (no new keys until the chatbot accepts them, §9.3).
+ * stores the policy id/version and breakdown.
+ *
+ * shipping-support-policy / T4 (S5; contract §9.2, §10.3, §11.1 Q8) — the
+ * chatbot accepts the new keys (main 6212304): `review` and `support` are
+ * ALWAYS present (null when not applicable, PENDING / DENIED included);
+ * `freeShippingRemainingCents` is the only optional key
+ * (`botSupportFields`, docs/chatbot-handoff/shipping-support-fields.md).
  */
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -71,6 +76,10 @@ import {
   supportInputFromCreditLines,
   supportSnapshot,
 } from '../../shipping/support/domain/shipping-support';
+import {
+  botSupportFields,
+  type BotSupport,
+} from '../../shipping/support/domain/bot-support';
 import { ChatbotApiService, sellableQuantity } from './chatbot-api.service';
 
 export interface ShippingQuoteInput {
@@ -107,6 +116,11 @@ export interface ShippingQuoteResponse {
   creditCents: number;
   customerChargeCents: number;
   currency: 'MXN';
+  /** Escalation review (shipping-support-policy T5); null until then. */
+  review: null;
+  support: BotSupport | null;
+  /** Upsell; omitted (never null) when not applicable. */
+  freeShippingRemainingCents?: number;
 }
 
 interface ResolvedProduct {
@@ -247,6 +261,8 @@ export class ShippingQuoteService {
       eta,
       ...charge,
       currency: 'MXN',
+      review: null,
+      ...botSupportFields(policy, support),
     };
   }
 
@@ -524,5 +540,7 @@ function noQuote(zoneStatus: 'DENIED' | 'PENDING'): ShippingQuoteResponse {
     creditCents: 0,
     customerChargeCents: 0,
     currency: 'MXN',
+    review: null,
+    support: null,
   };
 }

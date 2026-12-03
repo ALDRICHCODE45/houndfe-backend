@@ -294,6 +294,8 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       creditCents: 0,
       customerChargeCents: 0,
       currency: 'MXN',
+      review: null,
+      support: null,
     });
     expect(carrierRequests).toHaveLength(0);
     const ttl = Date.parse(res.body.expiresAt) - Date.now();
@@ -431,6 +433,8 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       creditCents: 0,
       customerChargeCents: 0,
       currency: 'MXN',
+      review: null,
+      support: null,
     });
     expect(
       await prisma.shippingQuote.count({ where: { tenantId: s.tenantId } }),
@@ -507,8 +511,8 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       totalWeightG: 750,
     });
     // shipping-support-policy / T1 (§4.1, §6.1) — the seeded v1 (former env
-    // rule) priced the credit and is snapshotted; the bot response keys are
-    // exactly the pre-policy ones (no review / support, L3).
+    // rule) priced the credit and is snapshotted; T4: the bot response adds
+    // review (null) and the labelled support.
     const policy = await prisma.shippingSupportPolicy.findFirstOrThrow({
       where: { tenantId: s.tenantId, active: true },
     });
@@ -537,8 +541,17 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       'expiresAt',
       'option',
       'quoteId',
+      'review',
+      'support',
       'zoneStatus',
     ]);
+    expect(res.body).toMatchObject({
+      review: null,
+      support: {
+        policy: 'PER_UNIT',
+        label: 'Apoyo de envío de $120 por pieza mayor a $500',
+      },
+    });
   });
 
   it('shipping-support-policy / T1: a published policy changes only the values', async () => {
@@ -570,8 +583,13 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       creditCents: 15000,
       customerChargeCents: 15000,
     });
-    expect(res.body).not.toHaveProperty('review');
-    expect(res.body).not.toHaveProperty('support');
+    expect(res.body).toMatchObject({
+      review: null,
+      support: {
+        policy: 'PERCENT_OF_SHIPPING',
+        label: '50 % de descuento en el envío',
+      },
+    });
     const rows = await prisma.shippingQuote.findMany({
       where: { tenantId: s.tenantId },
       orderBy: { createdAt: 'asc' },
@@ -582,6 +600,142 @@ d('POST /chatbot-api/shipping/quotes (PostgreSQL)', () => {
       [1, 24000],
       [2, 15000],
     ]);
+  });
+
+  describe('shipping-support-policy / T4: exact bot keys per variant', () => {
+    const BASE_KEYS = [
+      'costCents',
+      'creditCents',
+      'currency',
+      'customerChargeCents',
+      'eta',
+      'expiresAt',
+      'option',
+      'quoteId',
+      'review',
+      'support',
+      'zoneStatus',
+    ];
+    const UPSELL_KEYS = [...BASE_KEYS, 'freeShippingRemainingCents'].sort();
+
+    async function publish(tenantId: string, rules: object[]) {
+      // The active version exists after any read; publish v2 directly (the PUT
+      // route is covered by the support-policy integration spec).
+      await prisma.$transaction([
+        prisma.shippingSupportPolicy.updateMany({
+          where: { tenantId, active: true },
+          data: { active: false },
+        }),
+        prisma.shippingSupportPolicy.create({
+          data: {
+            tenantId,
+            version: 2,
+            active: true,
+            rules,
+            appliesToCarrier: true,
+            appliesToOwnRouteSurcharge: true,
+          },
+        }),
+      ]);
+    }
+
+    async function seeded(s: { token: string; productId: string }) {
+      // First quote seeds v1 (any variant reads the active policy).
+      await post(s.token, body(s.productId, 1));
+    }
+
+    it('FREE: support null, no upsell even with an unmet FREE_FROM_TOTAL', async () => {
+      const s = await sucursal({ priceCents: 60000 });
+      await zone(s.tenantId, 'FREE', { etaDays: 1 });
+      await seeded(s);
+      await publish(s.tenantId, [
+        { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+      ]);
+      const res = await post(s.token, body(s.productId, 1)).expect(201);
+      expect(Object.keys(res.body).sort()).toEqual(BASE_KEYS);
+      expect(res.body).toMatchObject({ review: null, support: null });
+    });
+
+    it('SURCHARGE: unmet FREE_FROM_TOTAL alone → support null + freeShippingRemainingCents', async () => {
+      const s = await sucursal({ priceCents: 60000 });
+      await zone(s.tenantId, 'SURCHARGE', { surchargeCents: 9000, etaDays: 2 });
+      await seeded(s);
+      await publish(s.tenantId, [
+        { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+      ]);
+      const res = await post(s.token, body(s.productId, 2)).expect(201);
+      expect(Object.keys(res.body).sort()).toEqual(UPSELL_KEYS);
+      expect(res.body).toMatchObject({
+        costCents: 9000,
+        creditCents: 0,
+        customerChargeCents: 9000,
+        review: null,
+        support: null,
+        freeShippingRemainingCents: 30000,
+      });
+    });
+
+    it('SURCHARGE: FREE_FROM_TOTAL met → FREE_OVER_TOTAL, no upsell', async () => {
+      const s = await sucursal({ priceCents: 60000 });
+      await zone(s.tenantId, 'SURCHARGE', { surchargeCents: 9000, etaDays: 2 });
+      await seeded(s);
+      await publish(s.tenantId, [
+        { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+      ]);
+      const res = await post(s.token, body(s.productId, 3)).expect(201);
+      expect(Object.keys(res.body).sort()).toEqual(BASE_KEYS);
+      expect(res.body).toMatchObject({
+        creditCents: 9000,
+        customerChargeCents: 0,
+        support: {
+          policy: 'FREE_OVER_TOTAL',
+          label: 'Envío gratis por compra desde $1,500',
+        },
+      });
+    });
+
+    it('CARRIER_ONLY: another rule wins over an unmet FREE_FROM_TOTAL → no upsell', async () => {
+      const s = await sucursal({ priceCents: 60000 });
+      await zone(s.tenantId, 'CARRIER_ONLY');
+      answers.alpha = () =>
+        Promise.resolve([rate({ carrier: 'Alpha', totalCents: 30000 })]);
+      await seeded(s);
+      await publish(s.tenantId, [
+        { type: 'FIXED_PER_ORDER', amountCents: 5000 },
+        { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+      ]);
+      const res = await post(s.token, body(s.productId, 2)).expect(201);
+      expect(Object.keys(res.body).sort()).toEqual(BASE_KEYS);
+      expect(res.body).toMatchObject({
+        zoneStatus: 'CARRIER_ONLY',
+        creditCents: 5000,
+        customerChargeCents: 25000,
+        review: null,
+        support: {
+          policy: 'FIXED_PER_ORDER',
+          label: 'Apoyo de envío de $50',
+        },
+      });
+    });
+
+    it('PENDING and DENIED: review and support null, no upsell', async () => {
+      const s = await sucursal({ priceCents: 60000 });
+      const pending = await post(s.token, body(s.productId, 1)).expect(201);
+      expect(Object.keys(pending.body).sort()).toEqual(BASE_KEYS);
+      expect(pending.body).toMatchObject({
+        zoneStatus: 'PENDING',
+        review: null,
+        support: null,
+      });
+      await zone(s.tenantId, 'DENIED');
+      const denied = await post(s.token, body(s.productId, 1)).expect(201);
+      expect(Object.keys(denied.body).sort()).toEqual(BASE_KEYS);
+      expect(denied.body).toMatchObject({
+        zoneStatus: 'DENIED',
+        review: null,
+        support: null,
+      });
+    });
   });
 
   it('CARRIER_ONLY: one carrier failing uses the other; all failing is SHIPPING_QUOTE_UNAVAILABLE', async () => {

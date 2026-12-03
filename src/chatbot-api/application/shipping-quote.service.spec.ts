@@ -71,9 +71,9 @@ function setup(
   extra: {
     policy?: ShippingSupportPolicy;
     zone?: {
-      type: 'CARRIER_ONLY' | 'SURCHARGE' | 'FREE';
+      type: 'CARRIER_ONLY' | 'SURCHARGE' | 'FREE' | 'DENIED';
       surchargeCents: number | null;
-    };
+    } | null;
     finalPriceCents?: number;
     quantity?: number;
   } = {},
@@ -118,14 +118,18 @@ function setup(
     }),
   } as unknown as ChatbotApiService;
   const zones = {
-    findByZipCode: jest.fn().mockResolvedValue({
-      id: 'zone-1',
-      zipCode: '64000',
-      type: extra.zone?.type ?? 'CARRIER_ONLY',
-      surchargeCents: extra.zone?.surchargeCents ?? null,
-      etaDays: null,
-      isActive: true,
-    }),
+    findByZipCode: jest.fn().mockResolvedValue(
+      extra.zone === null
+        ? null
+        : {
+            id: 'zone-1',
+            zipCode: '64000',
+            type: extra.zone?.type ?? 'CARRIER_ONLY',
+            surchargeCents: extra.zone?.surchargeCents ?? null,
+            etaDays: null,
+            isActive: true,
+          },
+    ),
   } as unknown as IDeliveryZoneRepository;
   const packaging = {
     resolvePackageItems: jest.fn().mockResolvedValue([
@@ -274,6 +278,8 @@ describe('ShippingQuoteService — support policy (shipping-support-policy T1)',
     'expiresAt',
     'option',
     'quoteId',
+    'review',
+    'support',
     'zoneStatus',
   ];
   const valid = () => rate('std', 30000, new Date(Date.now() + 86_400_000));
@@ -312,14 +318,59 @@ describe('ShippingQuoteService — support policy (shipping-support-policy T1)',
     });
   });
 
-  it('keeps the bot response shape EXACTLY (no review / support / new keys, L3)', async () => {
+  it('shipping-support-policy / T4: review and support always present, the support labelled', async () => {
     const { quote } = setup([valid()], {
-      policy: {
-        ...seededV1,
-        rules: [{ type: 'FREE_FROM_TOTAL', minOrderTotalCents: 999999 }],
+      quantity: 2,
+      finalPriceCents: 120000,
+    });
+    const response = await quote();
+    expect(Object.keys(response).sort()).toEqual(RESPONSE_KEYS);
+    expect(response).toMatchObject({
+      creditCents: 24000,
+      review: null,
+      support: {
+        policy: 'PER_UNIT',
+        label: 'Apoyo de envío de $120 por pieza mayor a $500',
       },
     });
-    expect(Object.keys(await quote()).sort()).toEqual(RESPONSE_KEYS);
+  });
+
+  it('shipping-support-policy / T4: freeShippingRemainingCents only while FREE_FROM_TOTAL is not met and nothing else wins', async () => {
+    const free = (rules: ShippingSupportPolicy['rules']) =>
+      setup([valid()], {
+        finalPriceCents: 120000,
+        policy: { ...seededV1, rules },
+      }).quote();
+    const pending = await free([
+      { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+    ]);
+    expect(Object.keys(pending).sort()).toEqual(
+      [...RESPONSE_KEYS, 'freeShippingRemainingCents'].sort(),
+    );
+    expect(pending).toMatchObject({
+      support: null,
+      freeShippingRemainingCents: 30000,
+    });
+    const otherWins = await free([
+      { type: 'FIXED_PER_ORDER', amountCents: 5000 },
+      { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 150000 },
+    ]);
+    expect(Object.keys(otherWins).sort()).toEqual(RESPONSE_KEYS);
+    expect(otherWins.support).toEqual({
+      policy: 'FIXED_PER_ORDER',
+      label: 'Apoyo de envío de $50',
+    });
+  });
+
+  it('shipping-support-policy / T4: PENDING / DENIED carry review and support null', async () => {
+    for (const zone of [
+      null,
+      { type: 'DENIED' as const, surchargeCents: null },
+    ]) {
+      const response = await setup([], { zone }).quote();
+      expect(Object.keys(response).sort()).toEqual(RESPONSE_KEYS);
+      expect(response).toMatchObject({ review: null, support: null });
+    }
   });
 
   it('seeded v1 on a carrier quote: 2 units above $500 → 24000 credit, capped by cost', async () => {
