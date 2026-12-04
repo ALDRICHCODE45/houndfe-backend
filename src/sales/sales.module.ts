@@ -71,6 +71,9 @@ import { AdminPaymentMethodModule } from '../admin/payment-methods/admin-payment
 // pos-orders-shipping / T3 — the order charge re-checks the POS quote's box
 // (packaging + standard boxes).
 import { ShippingPackagingModule } from '../shipping/packaging/shipping-packaging.module';
+// pos-manager-approval / T1 — MANAGER_APPROVAL port (threshold + approver
+// PIN check) used by the manual price draft routes.
+import { PosSettingsModule } from '../pos-settings/pos-settings.module';
 import {
   POS_ORDER_CHARGE_GUARD,
   PrismaOrderChargeGuard,
@@ -94,6 +97,7 @@ import {
     ChatbotRequestWrapperModule,
     TenantModule,
     ShippingPackagingModule,
+    PosSettingsModule,
   ],
   controllers: [
     SalesController,

@@ -88,6 +88,7 @@ import { ShippingProvidersModule } from './shipping/providers/shipping-providers
 import { ShippingPosQuotesModule } from './shipping/pos-quotes/shipping-pos-quotes.module';
 import { PosOrderShippingModule } from './sales/orders/pos-order-shipping.module';
 import { ShippingSupportModule } from './shipping/support/shipping-support.module';
+import { PosSettingsModule } from './pos-settings/pos-settings.module';
 // pca-3b3b - dedicated promotion-capacity outbox poller + dispatcher.
 // Own module so the Inngest dep graph doesn't pollute transitive chains
 // (mirrors the low-stock / hr-time-off / delivery-routes wiring).
@@ -241,6 +242,9 @@ import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-ord
     PosOrderShippingModule,
     // shipping-support-policy / T1 — /shipping/support-policy routes.
     ShippingSupportModule,
+    // pos-manager-approval / T1 — /tenants/:tenantId/pos-settings and
+    // /pos-settings/approval-pin (also imported by SalesModule for the gate).
+    PosSettingsModule,
     // branch-analytics-summary / bas-3a — read-only branch sales summary
     // (GET /analytics/sales/summary behind read:Analytics).
     AnalyticsModule,

@@ -39,6 +39,9 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'ShippingCharge' &&
         // shipping-support-policy / T1: additive support-policy permissions.
         String(p.subject) !== 'ShippingSupport' &&
+        // pos-manager-approval / T1: additive POS settings and price-override approval.
+        String(p.subject) !== 'PosSettings' &&
+        String(p.subject) !== 'PriceOverride' &&
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(String(p.subject) === 'Customer' && String(p.action) === 'export'),
     );

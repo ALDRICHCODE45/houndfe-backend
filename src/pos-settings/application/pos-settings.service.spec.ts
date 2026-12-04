@@ -1,0 +1,100 @@
+/**
+ * pos-manager-approval / T1 (S1) — per-sucursal POS settings. No row means
+ * the default (`manualPriceManagerApprovalPercent: null` = never). Every
+ * query carries `tenantId` explicitly (base client, like the shipping
+ * support policy service).
+ */
+import type { PrismaService } from '../../shared/prisma/prisma.service';
+import { PosSettingsService } from './pos-settings.service';
+
+const UPDATED = new Date('2026-12-04T10:00:00.000Z');
+
+function harness(row: unknown) {
+  const tenantPosSettings = {
+    findUnique: jest.fn().mockResolvedValue(row),
+    upsert: jest.fn(
+      (args: {
+        create: { manualPriceManagerApprovalPercent: number | null };
+      }) =>
+        Promise.resolve({
+          tenantId: 't1',
+          manualPriceManagerApprovalPercent:
+            args.create.manualPriceManagerApprovalPercent,
+          updatedAt: UPDATED,
+        }),
+    ),
+  };
+  const prisma = { tenantPosSettings } as unknown as PrismaService;
+  return { service: new PosSettingsService(prisma), tenantPosSettings };
+}
+
+describe('PosSettingsService (S1)', () => {
+  it('returns the default (null, never configured) when the tenant has no row', async () => {
+    const h = harness(null);
+    await expect(h.service.get('t1')).resolves.toEqual({
+      manualPriceManagerApprovalPercent: null,
+      updatedAt: null,
+    });
+    expect(h.tenantPosSettings.findUnique).toHaveBeenCalledWith({
+      where: { tenantId: 't1' },
+    });
+  });
+
+  it('returns the stored threshold', async () => {
+    const h = harness({
+      tenantId: 't1',
+      manualPriceManagerApprovalPercent: 20,
+      updatedAt: UPDATED,
+    });
+    await expect(h.service.get('t1')).resolves.toEqual({
+      manualPriceManagerApprovalPercent: 20,
+      updatedAt: UPDATED.toISOString(),
+    });
+    await expect(h.service.thresholdPercent('t1')).resolves.toBe(20);
+  });
+
+  it('thresholdPercent is null without a row', async () => {
+    await expect(harness(null).service.thresholdPercent('t1')).resolves.toBe(
+      null,
+    );
+  });
+
+  it('upserts the tenant row with the actor', async () => {
+    const h = harness(null);
+    await expect(
+      h.service.put('t1', 'actor', { manualPriceManagerApprovalPercent: 15 }),
+    ).resolves.toEqual({
+      manualPriceManagerApprovalPercent: 15,
+      updatedAt: UPDATED.toISOString(),
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenCalledWith({
+      where: { tenantId: 't1' },
+      create: {
+        tenantId: 't1',
+        manualPriceManagerApprovalPercent: 15,
+        updatedById: 'actor',
+      },
+      update: { manualPriceManagerApprovalPercent: 15, updatedById: 'actor' },
+    });
+  });
+
+  it('stores null (turn the approval off)', async () => {
+    const h = harness(null);
+    await expect(
+      h.service.put('t1', 'actor', { manualPriceManagerApprovalPercent: null }),
+    ).resolves.toMatchObject({ manualPriceManagerApprovalPercent: null });
+  });
+
+  it.each([0, 100, 2.5])(
+    'refuses %p even if the DTO was bypassed (domain guard)',
+    async (value) => {
+      const h = harness(null);
+      await expect(
+        h.service.put('t1', 'actor', {
+          manualPriceManagerApprovalPercent: value,
+        }),
+      ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
+      expect(h.tenantPosSettings.upsert).not.toHaveBeenCalled();
+    },
+  );
+});

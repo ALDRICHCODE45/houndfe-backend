@@ -574,6 +574,9 @@ model Tenant {
   shipmentTrackingEvents        ShipmentTrackingEvent[]
   // shipping-zones / T7 — weekly opening hours for store pickup.
   openingHours              TenantOpeningHours?
+  // pos-manager-approval / T1 — POS settings and the manual price audit.
+  posSettings               TenantPosSettings?
+  saleManualPriceAudits     SaleManualPriceAudit[]
       // delivery-routes / WU1 — tenant-scoped delivery routes + per-route stops.
       // Cascade delete from Tenant propagates to both tables (allowlist entry
       // in src/shared/tenant/tenant-scoped-models.constant.ts is the runtime
@@ -2138,6 +2141,12 @@ model User {
   // human-intervention / unit 6 — own in-app notices and delivery preferences.
   notifications           Notification[]
   notificationPreference  NotificationPreference?
+  // pos-manager-approval / T1 — personal approval PIN and the manual price
+  // audit actors (Restrict: deleting a User never erases who changed or
+  // approved a price).
+  approvalPin                 UserApprovalPin?
+  manualPriceAuditsActed      SaleManualPriceAudit[] @relation("SaleManualPriceAuditActor")
+  manualPriceAuditsApproved   SaleManualPriceAudit[] @relation("SaleManualPriceAuditApprover")
 
   @@map("users")
 }
@@ -5228,4 +5237,79 @@ model ShipmentTrackingEvent {
   @@unique([shipmentId, dedupeHash])
   @@index([tenantId, shipmentId, occurredAt])
   @@map("shipment_tracking_events")
+}
+
+// ============================================================================
+// POS MANAGER APPROVAL (pos-manager-approval / T1)
+// ============================================================================
+
+// S1 — per-sucursal POS settings. No row = defaults
+// (`manualPriceManagerApprovalPercent` null = never require approval). The
+// 1–99 range is also a CHECK constraint in the migration.
+model TenantPosSettings {
+  tenantId                          String   @id
+  manualPriceManagerApprovalPercent Int?
+  updatedById                       String?
+  createdAt                         DateTime @default(now())
+  updatedAt                         DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("tenant_pos_settings")
+}
+
+// S3 — personal manager approval PIN, one per USER (not per membership): the
+// same person approves with the same PIN in every sucursal where they hold
+// `validate:PriceOverride`, and the failure streak / lock is shared. `pinHash`
+// is bcrypt; the PIN itself is never stored. Global table (no tenantId).
+model UserApprovalPin {
+  userId         String    @id
+  pinHash        String
+  failedAttempts Int       @default(0)
+  lockedUntil    DateTime? @db.Timestamp(3)
+  createdAt      DateTime  @default(now()) @db.Timestamp(3)
+  updatedAt      DateTime  @updatedAt @db.Timestamp(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_approval_pins")
+}
+
+// S2 + L4 — what kind of manual price change an audit row records.
+enum SaleManualPriceChangeKind {
+  PRICE_OVERRIDE
+  DISCOUNT
+}
+
+// S2 + L4 — one row per line for EVERY manual price change of a POS draft
+// (custom/list override or manual line discount), with or without approval.
+// No FK to the sale/line on purpose: drafts are hard-deleted and the audit
+// must outlive them. `referencePriceCents` / `reductionPercent` are null when
+// no list could price the line; `thresholdPercent` is the setting at the time.
+model SaleManualPriceAudit {
+  id                   String                    @id @default(uuid())
+  tenantId             String
+  saleId               String
+  saleItemId           String
+  kind                 SaleManualPriceChangeKind
+  actorUserId          String
+  approverUserId       String?
+  reason               String?
+  beforeUnitPriceCents Int
+  afterUnitPriceCents  Int
+  referencePriceCents  Int?
+  reductionPercent     Decimal?                  @db.Decimal(12, 2)
+  thresholdPercent     Int?
+  approvalRequired     Boolean                   @default(false)
+  createdAt            DateTime                  @default(now())
+
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actor    User   @relation("SaleManualPriceAuditActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  approver User?  @relation("SaleManualPriceAuditApprover", fields: [approverUserId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, saleId, createdAt])
+  @@index([tenantId, createdAt])
+  @@index([actorUserId])
+  @@index([approverUserId])
+  @@map("sale_manual_price_audits")
 }

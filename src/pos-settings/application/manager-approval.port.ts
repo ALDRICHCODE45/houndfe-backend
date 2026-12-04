@@ -1,0 +1,21 @@
+/**
+ * pos-manager-approval / T1 (S2) — the narrow port the sales draft routes use
+ * to gate manual price reductions. Bound to `ManagerApprovalService` by
+ * `PosSettingsModule` and injected (optionally) into `SalesService`.
+ */
+export const MANAGER_APPROVAL = Symbol('MANAGER_APPROVAL');
+
+export interface ManagerApprovalPort {
+  /** Approval threshold of the sucursal; null = never require approval. */
+  thresholdPercent(tenantId: string): Promise<number | null>;
+  /**
+   * Resolves when `approverUserId` may approve in `tenantId` and `pin` is
+   * their PIN; otherwise throws APPROVAL_NOT_ALLOWED / APPROVAL_PIN_NOT_SET /
+   * APPROVAL_PIN_LOCKED / APPROVAL_PIN_INVALID.
+   */
+  verify(input: {
+    tenantId: string;
+    approverUserId: string;
+    pin: string;
+  }): Promise<void>;
+}

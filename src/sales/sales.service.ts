@@ -153,6 +153,20 @@ import {
   withoutQuotedDiscount,
   type KeptQuotedPromotionLine,
 } from './domain/quotation-opening-promotions';
+import {
+  MANAGER_APPROVAL,
+  type ManagerApprovalPort,
+} from '../pos-settings/application/manager-approval.port';
+import {
+  ApprovalReasonRequiredError,
+  ApprovalRequiredError,
+} from '../pos-settings/domain/manager-approval.errors';
+import {
+  exceedsApprovalThreshold,
+  reductionPercent,
+  type ManualPriceAuditRow,
+  type ManualPriceChange,
+} from './approval/manual-price-approval';
 
 /**
  * sales-history-redesign — business timezone of the overdue cut-off and the
@@ -757,6 +771,13 @@ export class SalesService {
     @Optional()
     @Inject(SALE_CANCEL_SHIPMENT_GUARD)
     private readonly saleCancelShipmentGuard?: SaleCancelShipmentGuard,
+    // pos-manager-approval / T1 (S2 + L4) — manual price gate + audit.
+    // Optional like the guards above: legacy constructors (tests, scripts)
+    // keep the previous behaviour (no gate, no audit row). SalesModule
+    // always wires it through PosSettingsModule.
+    @Optional()
+    @Inject(MANAGER_APPROVAL)
+    private readonly managerApproval?: ManagerApprovalPort,
   ) {}
 
   private now(): Date {
@@ -1375,6 +1396,178 @@ export class SalesService {
       select: { id: true },
     });
     return row?.id ?? null;
+  }
+
+  /**
+   * pos-manager-approval / T1 (S2 + L4) — gate and audit the manual price
+   * changes a draft route just applied IN MEMORY (nothing is saved yet).
+   *
+   *   - Reference = the CURRENT tier price of each line in the SALE's list
+   *     (`resolveApprovalReferencePrices`), never `originalPriceCents`.
+   *   - A gated change lowering a line MORE than the sucursal threshold needs
+   *     `approval` (else APPROVAL_REQUIRED with the worst line) and `reason`
+   *     (else APPROVAL_REASON_REQUIRED, checked before any PIN so a missing
+   *     reason never burns an attempt); then the port verifies the approver
+   *     (membership + validate:PriceOverride + PIN with lockout).
+   *   - Below the threshold, threshold null or a non-gated change: unchanged
+   *     behaviour; an `approval` sent anyway is ignored (no PIN check).
+   *   - Every change returns one audit row (reason / approver when present).
+   *
+   * Returns null when the port is not wired (legacy constructors): no gate,
+   * no audit, the caller keeps the previous plain save.
+   */
+  private async gateManualPriceChanges(
+    sale: Sale,
+    changes: ManualPriceChange[],
+    actorId: string,
+    input: {
+      reason?: string;
+      approval?: { approverUserId: string; pin: string };
+    },
+  ): Promise<ManualPriceAuditRow[] | null> {
+    if (!this.managerApproval) return null;
+    if (changes.length === 0) return [];
+    const tenantId = this.tenantPrisma.getTenantId();
+    const thresholdPercent =
+      await this.managerApproval.thresholdPercent(tenantId);
+    const references = await this.resolveApprovalReferencePrices(
+      sale,
+      changes.map((change) => change.itemId),
+    );
+    const reason = input.reason?.trim() ? input.reason.trim() : null;
+
+    const evaluated = changes.map((change) => {
+      const reference = references.get(change.itemId) ?? null;
+      const percent =
+        reference !== null
+          ? reductionPercent(reference, change.afterUnitPriceCents)
+          : null;
+      const approvalRequired =
+        change.gated &&
+        thresholdPercent !== null &&
+        reference !== null &&
+        exceedsApprovalThreshold(
+          reference,
+          change.afterUnitPriceCents,
+          thresholdPercent,
+        );
+      return { change, reference, percent, approvalRequired };
+    });
+
+    const required = evaluated.filter((e) => e.approvalRequired);
+    let approverUserId: string | null = null;
+    if (required.length > 0) {
+      const worst = required.reduce((a, b) =>
+        (b.percent ?? 0) > (a.percent ?? 0) ? b : a,
+      );
+      if (!input.approval) {
+        throw new ApprovalRequiredError({
+          requestedReductionPercent: worst.percent!,
+          thresholdPercent: thresholdPercent!,
+          referencePriceCents: worst.reference!,
+          kind: worst.change.kind,
+          itemId: worst.change.itemId,
+        });
+      }
+      if (reason === null) throw new ApprovalReasonRequiredError();
+      await this.managerApproval.verify({
+        tenantId,
+        approverUserId: input.approval.approverUserId,
+        pin: input.approval.pin,
+      });
+      approverUserId = input.approval.approverUserId;
+    }
+
+    return evaluated.map((e) => ({
+      tenantId,
+      saleId: sale.id,
+      saleItemId: e.change.itemId,
+      kind: e.change.kind,
+      actorUserId: actorId,
+      approverUserId: e.approvalRequired ? approverUserId : null,
+      reason,
+      beforeUnitPriceCents: e.change.beforeUnitPriceCents,
+      afterUnitPriceCents: e.change.afterUnitPriceCents,
+      referencePriceCents: e.reference,
+      reductionPercent: e.percent,
+      thresholdPercent,
+      approvalRequired: e.approvalRequired,
+    }));
+  }
+
+  /**
+   * pos-manager-approval / S2 — the reference price of each line: its tier
+   * price (current quantity) in the SALE's list (sale list, or the default
+   * PUBLICO list when the sale has none); a line that list cannot price
+   * falls back to PUBLICO exactly like the S3 charge validation
+   * (`resolveDefaultListValidationPrice`). A line nothing can price has no
+   * reference (null): it is audited without a percent and never gated.
+   */
+  private async resolveApprovalReferencePrices(
+    sale: Sale,
+    itemIds: string[],
+  ): Promise<Map<string, number>> {
+    const items = sale.items.filter((item) => itemIds.includes(item.id));
+    const references = new Map<string, number>();
+    if (items.length === 0) return references;
+    const listId =
+      sale.globalPriceListId ?? (await this.resolveDefaultGlobalPriceListId());
+    if (listId !== null) {
+      const prices = await this.productsService.batchResolvePriceMap(
+        items.map((item) => ({
+          productId: item.productId,
+          variantId: item.variantId,
+          priceListId: listId,
+          globalPriceListId: listId,
+          quantity: item.quantity,
+        })),
+      );
+      for (const item of items) {
+        const cents = prices
+          .get(`${item.productId}::${item.variantId ?? ''}::${listId}`)
+          ?.get(item.quantity);
+        if (cents !== undefined && cents > 0) references.set(item.id, cents);
+      }
+    }
+    for (const item of items) {
+      if (references.has(item.id)) continue;
+      try {
+        const cents = await this.resolveDefaultListValidationPrice(item);
+        if (cents > 0) references.set(item.id, cents);
+      } catch (error) {
+        // PRICE_OUT_OF_DATE = nothing prices the product: no reference.
+        if (
+          !(error instanceof BusinessRuleViolationError) ||
+          error.code !== 'PRICE_OUT_OF_DATE'
+        ) {
+          throw error;
+        }
+      }
+    }
+    return references;
+  }
+
+  /**
+   * pos-manager-approval / L4 — the draft write and its manual price audit
+   * rows commit together (one ambient transaction; `saleRepo.save` joins
+   * it). `null` audit = legacy wiring: the previous plain save.
+   */
+  private async saveWithManualPriceAudit(
+    sale: Sale,
+    audit: ManualPriceAuditRow[] | null,
+  ): Promise<void> {
+    if (audit === null) {
+      await this.saleRepo.save(sale);
+      return;
+    }
+    await this.tenantPrisma.runInTransaction(async () => {
+      await this.saleRepo.save(sale);
+      if (audit.length > 0) {
+        await this.tenantPrisma
+          .getClient()
+          .saleManualPriceAudit.createMany({ data: audit });
+      }
+    });
   }
 
   /**
@@ -2876,6 +3069,26 @@ export class SalesService {
       });
     }
 
+    // pos-manager-approval / S2 + L4 — gate + audit the manual price BEFORE
+    // the recompute (an automatic promotion re-applied on top is not part of
+    // the manual reduction). Only a custom price is gated; picking a
+    // configured list is audited but never needs approval.
+    const audit = await this.gateManualPriceChanges(
+      sale,
+      [
+        {
+          itemId,
+          kind: 'PRICE_OVERRIDE',
+          beforeUnitPriceCents: previous,
+          afterUnitPriceCents: sale.items.find((i) => i.id === itemId)!
+            .unitPriceCents,
+          gated: dto.customPriceCents !== undefined,
+        },
+      ],
+      actorId,
+      dto,
+    );
+
     // Work Unit 5 — recompute after override. `overridePrice` calls
     // `clearDiscountFields()` (sale-item.entity.ts:226) which wipes any prior
     // discount / `promotionId` on the line. Without recompute, an eligible
@@ -2883,7 +3096,7 @@ export class SalesService {
     // it on the NEW baseline (promo-on-top-of-price-list).
     await this.recomputePricingAndPromotions(sale);
 
-    await this.saleRepo.save(sale);
+    await this.saveWithManualPriceAudit(sale, audit);
     const updated = sale.items.find((i) => i.id === itemId)!;
     this.eventEmitter.emit(
       'sale.item.price.overridden',
@@ -2930,13 +3143,31 @@ export class SalesService {
       );
     }
 
+    const before = sale.items.find((i) => i.id === itemId)?.unitPriceCents;
     sale.applyItemDiscount(itemId, {
       type: dto.type,
       amountCents: dto.amountCents,
       percent: dto.percent,
       discountTitle: dto.title ?? dto.discountTitle,
     });
-    await this.saleRepo.save(sale);
+    // pos-manager-approval / S2 + L4 — a manual line discount is measured
+    // like a manual price: the discounted unit price vs the list price.
+    const audit = await this.gateManualPriceChanges(
+      sale,
+      [
+        {
+          itemId,
+          kind: 'DISCOUNT',
+          beforeUnitPriceCents: before!,
+          afterUnitPriceCents: sale.items.find((i) => i.id === itemId)!
+            .unitPriceCents,
+          gated: true,
+        },
+      ],
+      actorId,
+      dto,
+    );
+    await this.saveWithManualPriceAudit(sale, audit);
 
     const updated = sale.items.find((i) => i.id === itemId)!;
     this.eventEmitter.emit(
@@ -3014,6 +3245,9 @@ export class SalesService {
       );
     }
 
+    const beforeByItem = new Map(
+      sale.items.map((item) => [item.id, item.unitPriceCents] as const),
+    );
     const result = sale.applyGlobalDiscount({
       type: dto.type,
       amountCents: dto.amountCents,
@@ -3021,9 +3255,26 @@ export class SalesService {
       discountTitle: dto.title ?? dto.discountTitle,
       strategy: dto.strategy,
     });
-    await this.saleRepo.save(sale);
-
     const skippedIds = new Set(result.skippedItems.map((item) => item.itemId));
+    // pos-manager-approval / S2 + L4 — the global discount is a manual
+    // discount on every non-skipped line: one approval covers the whole
+    // request, one audit row per discounted line.
+    const audit = await this.gateManualPriceChanges(
+      sale,
+      sale.items
+        .filter((item) => !skippedIds.has(item.id))
+        .map((item) => ({
+          itemId: item.id,
+          kind: 'DISCOUNT' as const,
+          beforeUnitPriceCents: beforeByItem.get(item.id)!,
+          afterUnitPriceCents: item.unitPriceCents,
+          gated: true,
+        })),
+      actorId,
+      dto,
+    );
+    await this.saveWithManualPriceAudit(sale, audit);
+
     for (const item of sale.items) {
       if (
         skippedIds.has(item.id) ||

@@ -40,6 +40,9 @@ describe('purchase-order permission registry', () => {
           'ShippingCharge',
           // shipping-support-policy / T1: additive support-policy permissions.
           'ShippingSupport',
+          // pos-manager-approval / T1: additive POS settings and price-override approval.
+          'PosSettings',
+          'PriceOverride',
         ].includes(p.subject) &&
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(p.subject === 'Customer' && p.action === 'export'),

@@ -1,14 +1,44 @@
-import { IsInt, IsOptional, IsUUID, Min, ValidateIf } from 'class-validator';
-
+import { Transform, Type } from 'class-transformer';
+import {
+  IsInt,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Length,
+  Min,
+  ValidateIf,
+  ValidateNested,
+} from 'class-validator';
+import {
+  MANUAL_PRICE_REASON_MAX,
+  MANUAL_PRICE_REASON_MIN,
+  ManagerApprovalDto,
+  trimReason,
+} from './manager-approval.dto';
 export class OverrideItemPriceDto {
-  @ValidateIf((o) => o.customPriceCents === undefined)
+  @ValidateIf((o: OverrideItemPriceDto) => o.customPriceCents === undefined)
   @IsUUID()
   @IsOptional()
   priceListId?: string;
 
-  @ValidateIf((o) => o.priceListId === undefined)
+  @ValidateIf((o: OverrideItemPriceDto) => o.priceListId === undefined)
   @IsInt()
   @Min(1)
   @IsOptional()
   customPriceCents?: number;
+
+  /** pos-manager-approval / L4 — audited reason (mandatory with approval). */
+  @IsOptional()
+  @Transform(trimReason)
+  @IsString()
+  @Length(MANUAL_PRICE_REASON_MIN, MANUAL_PRICE_REASON_MAX)
+  reason?: string;
+
+  /** pos-manager-approval / S2 — `{ approverUserId, pin }` beyond the threshold. */
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ManagerApprovalDto)
+  approval?: ManagerApprovalDto;
 }

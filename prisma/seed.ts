@@ -1375,6 +1375,13 @@ async function main() {
       permissionKey('Shipment', 'delete'),
       permissionKey('Shipment', 'manage'),
       permissionKey('ShippingCharge', 'update'),
+      // pos-manager-approval / T1 (S5): the manual-price approval threshold
+      // and approving (with the personal PIN) beyond it. Existing databases
+      // get the same rows from
+      // scripts/ops/grant-pos-manager-approval-permissions.cjs.
+      permissionKey('PosSettings', 'read'),
+      permissionKey('PosSettings', 'update'),
+      permissionKey('PriceOverride', 'validate'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

@@ -19,6 +19,19 @@ describe('TENANT_SCOPED_MODELS — POS order shipments (pos-orders-shipping T4)'
   });
 });
 
+describe('TENANT_SCOPED_MODELS — POS manager approval (pos-manager-approval T1)', () => {
+  it.each(['TenantPosSettings', 'SaleManualPriceAudit'])(
+    'scopes %s by tenant',
+    (model) => {
+      expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
+    },
+  );
+
+  it('leaves the per-person approval PIN unscoped (no tenantId column)', () => {
+    expect(TENANT_SCOPED_MODELS.has('UserApprovalPin')).toBe(false);
+  });
+});
+
 describe('TENANT_SCOPED_MODELS — opening hours registration (shipping T7)', () => {
   it('scopes TenantOpeningHours by tenant', () => {
     expect(TENANT_SCOPED_MODELS.has('TenantOpeningHours')).toBe(true);

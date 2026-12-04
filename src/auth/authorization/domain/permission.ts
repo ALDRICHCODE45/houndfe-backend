@@ -105,6 +105,10 @@ export type AppSubjects =
   // shipping-support-policy / T1 (S2, contract §2) — the versioned shipping
   // support policy («apoyo de envío») of the sucursal.
   | 'ShippingSupport'
+  // pos-manager-approval / T1 (S1, S5) — per-sucursal POS settings and the
+  // manager approval of manual prices / line discounts beyond the threshold.
+  | 'PosSettings'
+  | 'PriceOverride'
   | 'all';
 
 /**
@@ -1046,5 +1050,35 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'ShippingSupport',
     action: 'manage',
     description: 'Publish new shipping support policy versions (implies read)',
+  },
+
+  // POS manager approval (pos-manager-approval / T1, S1 + S3 + S5).
+  //   read:PosSettings       — GET  /tenants/:tenantId/pos-settings.
+  //   update:PosSettings     — PUT  /tenants/:tenantId/pos-settings (the
+  //                            manual-price approval threshold).
+  //   validate:PriceOverride — approve, with the user's own PIN, a manual price
+  //                            or line discount beyond the threshold; also
+  //                            gates setting that PIN. `validate` is the
+  //                            registry's approve/reject verb (DeliveryZone
+  //                            precedent), so no new AppActions member.
+  // `manage` is never registered (CASL wildcard; only `manage:all` implies
+  // these). Seeded defaults (prisma/seed.ts): Manager all three, Cashier none.
+  // Existing databases: scripts/ops/grant-pos-manager-approval-permissions.cjs.
+  {
+    subject: 'PosSettings',
+    action: 'read',
+    description: 'View the POS settings of the sucursal',
+  },
+  {
+    subject: 'PosSettings',
+    action: 'update',
+    description:
+      'Edit the POS settings of the sucursal (manual price approval threshold)',
+  },
+  {
+    subject: 'PriceOverride',
+    action: 'validate',
+    description:
+      'Approve with a personal PIN manual prices and line discounts beyond the threshold',
   },
 ];

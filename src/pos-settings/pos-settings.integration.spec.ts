@@ -1,0 +1,281 @@
+/**
+ * pos-manager-approval / T1 (S1, S3) — PostgreSQL integration of the POS
+ * settings, the personal approval PIN (persisted lockout) and the approver
+ * check (real CaslAbilityFactory over real roles / memberships).
+ *
+ * Every test owns a fresh tenant and users (no truncation of shared rows).
+ */
+import { randomUUID } from 'node:crypto';
+import { Prisma, PrismaClient } from '@prisma/client';
+import * as bcrypt from 'bcrypt';
+import { CaslAbilityFactory } from '../auth/authorization/casl-ability.factory';
+import type { PrismaService } from '../shared/prisma/prisma.service';
+import { normalizeTestDatabaseUrl } from '../../test/integration/setup/test-database-url';
+import { ApprovalPinService } from './application/approval-pin.service';
+import { ManagerApprovalService } from './application/manager-approval.service';
+import { PosSettingsService } from './application/pos-settings.service';
+
+const describeDb =
+  process.env.SKIP_DB_INTEGRATION === '1' ? describe.skip : describe;
+
+describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
+  let db: PrismaClient;
+  let settings: PosSettingsService;
+  const ownedTenants: string[] = [];
+  const ownedUsers: string[] = [];
+  const ownedPermissions: string[] = [];
+  let clockNow = new Date('2026-12-04T12:00:00.000Z');
+  let pins: ApprovalPinService;
+  let approvals: ManagerApprovalService;
+
+  beforeAll(() => {
+    normalizeTestDatabaseUrl(process.env.DATABASE_URL, '[pos-settings]');
+    db = new PrismaClient();
+    const prisma = db as unknown as PrismaService;
+    settings = new PosSettingsService(prisma);
+    pins = new ApprovalPinService(prisma, () => clockNow);
+    approvals = new ManagerApprovalService(
+      prisma,
+      new CaslAbilityFactory(prisma),
+      pins,
+      settings,
+    );
+  });
+
+  afterAll(async () => {
+    await db.tenant.deleteMany({ where: { id: { in: ownedTenants } } });
+    await db.user.deleteMany({ where: { id: { in: ownedUsers } } });
+    await db.permission.deleteMany({ where: { id: { in: ownedPermissions } } });
+    await db.$disconnect();
+  });
+
+  async function tenant() {
+    const id = randomUUID();
+    ownedTenants.push(id);
+    await db.tenant.create({ data: { id, name: 'POS approval', slug: id } });
+    return id;
+  }
+
+  async function user(password = 'current-pass') {
+    const id = randomUUID();
+    ownedUsers.push(id);
+    await db.user.create({
+      data: {
+        id,
+        name: 'Gerente',
+        email: `${id}@pos-approval.invalid`,
+        hashedPassword: await bcrypt.hash(password, 4),
+      },
+    });
+    return id;
+  }
+
+  async function permission(subject: string, action: string) {
+    const existing = await db.permission.findUnique({
+      where: { subject_action: { subject, action } },
+    });
+    if (existing) return existing.id;
+    const created = await db.permission.create({ data: { subject, action } });
+    ownedPermissions.push(created.id);
+    return created.id;
+  }
+
+  async function member(
+    tenantId: string,
+    userId: string,
+    grants: Array<[string, string]>,
+  ) {
+    const role = await db.role.create({
+      data: { tenantId, name: `role-${randomUUID()}` },
+    });
+    for (const [action, subject] of grants) {
+      await db.rolePermission.create({
+        data: {
+          roleId: role.id,
+          permissionId: await permission(subject, action),
+        },
+      });
+    }
+    await db.tenantMembership.create({
+      data: { tenantId, userId, roleId: role.id },
+    });
+  }
+
+  // ───────────────────────────────── S1 ─────────────────────────────────
+
+  it('S1 — defaults to null, stores 1–99 and null, per tenant', async () => {
+    const t1 = await tenant();
+    const t2 = await tenant();
+    const actor = await user();
+    await expect(settings.get(t1)).resolves.toEqual({
+      manualPriceManagerApprovalPercent: null,
+      updatedAt: null,
+    });
+    await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 15 });
+    await expect(settings.thresholdPercent(t1)).resolves.toBe(15);
+    await expect(settings.thresholdPercent(t2)).resolves.toBe(null);
+    await settings.put(t1, actor, { manualPriceManagerApprovalPercent: null });
+    await expect(settings.get(t1)).resolves.toMatchObject({
+      manualPriceManagerApprovalPercent: null,
+    });
+    const row = await db.tenantPosSettings.findUnique({
+      where: { tenantId: t1 },
+    });
+    expect(row?.updatedById).toBe(actor);
+  });
+
+  it('S1 — the database CHECK refuses an out-of-range threshold', async () => {
+    const t1 = await tenant();
+    await expect(
+      db.tenantPosSettings.create({
+        data: { tenantId: t1, manualPriceManagerApprovalPercent: 100 },
+      }),
+    ).rejects.toBeInstanceOf(Prisma.PrismaClientUnknownRequestError);
+  });
+
+  // ───────────────────────────────── S3 ─────────────────────────────────
+
+  it('S3 — sets a bcrypt PIN with the current password and verifies it', async () => {
+    const mgr = await user();
+    await expect(pins.setPin(mgr, 'wrong-pass', '1234')).rejects.toMatchObject({
+      code: 'CURRENT_PASSWORD_INVALID',
+    });
+    await expect(pins.status(mgr)).resolves.toMatchObject({ hasPin: false });
+    await pins.setPin(mgr, 'current-pass', '1234');
+    const row = await db.userApprovalPin.findUniqueOrThrow({
+      where: { userId: mgr },
+    });
+    expect(row.pinHash).not.toContain('1234');
+    await expect(bcrypt.compare('1234', row.pinHash)).resolves.toBe(true);
+    await expect(pins.verify(mgr, '1234')).resolves.toBeUndefined();
+    await expect(pins.status(mgr)).resolves.toMatchObject({
+      hasPin: true,
+      lockedUntil: null,
+    });
+  });
+
+  it('S3 — 5 consecutive wrong PINs lock it for 15 minutes (persisted), then a timed unlock', async () => {
+    clockNow = new Date('2026-12-04T12:00:00.000Z');
+    const mgr = await user();
+    await pins.setPin(mgr, 'current-pass', '2468');
+    for (const remaining of [4, 3, 2, 1]) {
+      await expect(pins.verify(mgr, '1111')).rejects.toMatchObject({
+        code: 'APPROVAL_PIN_INVALID',
+        details: { remainingAttempts: remaining },
+      });
+    }
+    const unlockAt = new Date(clockNow.getTime() + 15 * 60_000);
+    await expect(pins.verify(mgr, '1111')).rejects.toMatchObject({
+      code: 'APPROVAL_PIN_LOCKED',
+      details: { unlockAt: unlockAt.toISOString() },
+    });
+    const locked = await db.userApprovalPin.findUniqueOrThrow({
+      where: { userId: mgr },
+    });
+    expect(locked.lockedUntil?.toISOString()).toBe(unlockAt.toISOString());
+    expect(locked.failedAttempts).toBe(0);
+
+    // Even the right PIN is refused while locked.
+    clockNow = new Date(clockNow.getTime() + 14 * 60_000);
+    await expect(pins.verify(mgr, '2468')).rejects.toMatchObject({
+      code: 'APPROVAL_PIN_LOCKED',
+    });
+
+    // After 15 minutes the PIN works again and the lock is cleared.
+    clockNow = new Date(unlockAt.getTime() + 1000);
+    await expect(pins.verify(mgr, '2468')).resolves.toBeUndefined();
+    const unlocked = await db.userApprovalPin.findUniqueOrThrow({
+      where: { userId: mgr },
+    });
+    expect(unlocked.lockedUntil).toBeNull();
+    expect(unlocked.failedAttempts).toBe(0);
+  });
+
+  it('S3 — a right PIN resets the streak; setting a new PIN clears a lock', async () => {
+    clockNow = new Date('2026-12-04T13:00:00.000Z');
+    const mgr = await user();
+    await pins.setPin(mgr, 'current-pass', '1357');
+    await pins.verify(mgr, '0000').catch(() => undefined);
+    await pins.verify(mgr, '0000').catch(() => undefined);
+    await pins.verify(mgr, '1357');
+    await expect(pins.verify(mgr, '0000')).rejects.toMatchObject({
+      details: { remainingAttempts: 4 },
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await pins.verify(mgr, '0000').catch(() => undefined);
+    }
+    await expect(pins.status(mgr)).resolves.toMatchObject({
+      lockedUntil: expect.any(String) as string,
+    });
+    await pins.setPin(mgr, 'current-pass', '97531');
+    await expect(pins.verify(mgr, '97531')).resolves.toBeUndefined();
+  });
+
+  it('S3 — concurrent wrong PINs cannot lose increments or lift the lock', async () => {
+    clockNow = new Date('2026-12-04T14:00:00.000Z');
+    const mgr = await user();
+    await pins.setPin(mgr, 'current-pass', '8642');
+    const results = await Promise.allSettled(
+      Array.from({ length: 7 }, () => pins.verify(mgr, '1111')),
+    );
+    expect(results.every((r) => r.status === 'rejected')).toBe(true);
+    const row = await db.userApprovalPin.findUniqueOrThrow({
+      where: { userId: mgr },
+    });
+    expect(row.lockedUntil?.toISOString()).toBe(
+      new Date(clockNow.getTime() + 15 * 60_000).toISOString(),
+    );
+    await expect(pins.verify(mgr, '8642')).rejects.toMatchObject({
+      code: 'APPROVAL_PIN_LOCKED',
+    });
+  });
+
+  // ───────────────────────── approver check (S2/S3) ─────────────────────────
+
+  it('S2/S3 — only an active member holding validate:PriceOverride may approve', async () => {
+    clockNow = new Date('2026-12-04T15:00:00.000Z');
+    const t1 = await tenant();
+    const t2 = await tenant();
+    const manager = await user();
+    const cashier = await user();
+    const outsider = await user();
+    await member(t1, manager, [['validate', 'PriceOverride']]);
+    await member(t1, cashier, [['update', 'Sale']]);
+    await member(t2, outsider, [['validate', 'PriceOverride']]);
+    for (const id of [manager, cashier, outsider]) {
+      await pins.setPin(id, 'current-pass', '4321');
+    }
+
+    await expect(
+      approvals.verify({ tenantId: t1, approverUserId: manager, pin: '4321' }),
+    ).resolves.toBeUndefined();
+    await expect(
+      approvals.verify({ tenantId: t1, approverUserId: cashier, pin: '4321' }),
+    ).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
+    await expect(
+      approvals.verify({ tenantId: t1, approverUserId: outsider, pin: '4321' }),
+    ).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
+    await expect(
+      approvals.verify({
+        tenantId: t1,
+        approverUserId: randomUUID(),
+        pin: '1',
+      }),
+    ).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
+
+    // A non-approver's PIN counter is never touched.
+    await approvals
+      .verify({ tenantId: t1, approverUserId: cashier, pin: '0000' })
+      .catch(() => undefined);
+    const cashierPin = await db.userApprovalPin.findUniqueOrThrow({
+      where: { userId: cashier },
+    });
+    expect(cashierPin.failedAttempts).toBe(0);
+
+    // An inactive manager can no longer approve.
+    await db.user.update({ where: { id: manager }, data: { isActive: false } });
+    await expect(
+      approvals.verify({ tenantId: t1, approverUserId: manager, pin: '4321' }),
+    ).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
+  });
+});
