@@ -4155,7 +4155,9 @@ model SaleShippingChargeAdjustment {
   reason        String
   userId        String
   /// PACKAGE_OVERRIDE: `{ packageOverride: {lengthCm, widthCm, heightCm,
-  /// weightGrams}, shippingQuoteId }` (the quote row it priced); null for CHARGE.
+  /// weightGrams}, shippingQuoteId }` (the quote row it priced).
+  /// CHARGE: `{ preset, value }` for presets, `{ system: false }` for a manager
+  /// chargeCents save, `{ system: true }` for automatic resets; null on legacy rows.
   /// OPTION_CHANGE (L18): `{ previous, new }`, each `{ shippingQuoteId,
   /// optionId, provider, carrier, service, costCents, insuranceCostCents,
   /// insured, quotedCostCents }` (previous may be null).

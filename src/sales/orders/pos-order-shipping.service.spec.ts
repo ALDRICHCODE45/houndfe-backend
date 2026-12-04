@@ -1748,6 +1748,8 @@ describe('PosOrderShippingService', () => {
           computedCents: 1000,
           reason: 'Cliente frecuente',
           userId: 'mgr',
+          // S7 (L13) — the structured manager marker (not exposed).
+          details: { system: false },
         },
       ]);
     });
@@ -2062,14 +2064,15 @@ describe('PosOrderShippingService', () => {
       });
     });
 
-    it('chargeCents keeps its exact behaviour (no details, no preset keys)', async () => {
+    it('chargeCents keeps its exact behaviour (no preset keys; stored details only carry the S7 manager marker)', async () => {
       const { service, store } = await selected();
       const view = await service.adjustCharge(SALE_ID, 'mgr', {
         chargeCents: 400,
         reason: 'Cliente frecuente',
       });
       expect(view.adjustment).not.toHaveProperty('preset');
-      expect(store.adjustments[0]).not.toHaveProperty('details');
+      expect(view.adjustment).not.toHaveProperty('details');
+      expect(store.adjustments[0].details).toEqual({ system: false });
     });
   });
 
@@ -2236,6 +2239,117 @@ describe('PosOrderShippingService', () => {
       } as never);
       expect(view).toMatchObject({ unchanged: true });
       expect(store.adjustments).toHaveLength(count);
+    });
+
+    it('S7 (L13): a new quote resets a manager adjustment equal to the computed charge (system row) → DEFAULT is a no-op', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Mismo monto que la política',
+      });
+      store.updates.length = 0;
+      await service.quote(SALE_ID, {}, ctx);
+      expect(store.adjustments).toHaveLength(3);
+      expect(store.adjustments[2]).toEqual({
+        kind: 'CHARGE',
+        previousCents: 1000,
+        newCents: 1000,
+        computedCents: 1000,
+        reason: 'Reset: new quote',
+        userId: ctx.userId,
+        details: { system: true },
+      });
+      // The charge does not move: no sale update.
+      expect(store.updates).toEqual([]);
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(view).toMatchObject({
+        shippingChargeCents: 1000,
+        unchanged: true,
+      });
+      expect(store.adjustments).toHaveLength(3);
+    });
+
+    it('S7 (L13): a new selection resets a manager adjustment equal to the computed charge (system row)', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      const quote = await service.quote(SALE_ID, {}, ctx);
+      await service.select(SALE_ID, CASHIER, {
+        quoteId: quote.quoteId,
+        optionId: 'opt_2',
+      });
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Mismo monto que la política',
+      });
+      const count = store.adjustments.length;
+      await service.select(SALE_ID, CASHIER, {
+        quoteId: quote.quoteId,
+        optionId: 'opt_2',
+      });
+      expect(store.adjustments).toHaveLength(count + 1);
+      expect(store.adjustments.at(-1)).toMatchObject({
+        kind: 'CHARGE',
+        previousCents: 1000,
+        newCents: 1000,
+        reason: 'Reset: new selection',
+        details: { system: true },
+      });
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(view).toMatchObject({ unchanged: true });
+      expect(store.adjustments).toHaveLength(count + 1);
+    });
+
+    it('S7 (L13): a manager reason equal to a reset text still counts as an active adjustment', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Reset: new quote',
+      });
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(view).toMatchObject({ unchanged: false });
+      expect(store.adjustments).toHaveLength(3);
+    });
+
+    it('S7 (L13): a legacy reset row (reset reason, no details) is still not an active adjustment', async () => {
+      const { service, store } = await selected();
+      store.adjustments.push({
+        kind: 'CHARGE',
+        previousCents: 400,
+        newCents: 1000,
+        computedCents: 1000,
+        reason: 'Reset: new quote',
+        userId: 'cashier',
+      });
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(view).toMatchObject({ unchanged: true });
+      expect(store.adjustments).toHaveLength(1);
     });
 
     it('validation still runs first on a no-op (reason, selection, draft)', async () => {

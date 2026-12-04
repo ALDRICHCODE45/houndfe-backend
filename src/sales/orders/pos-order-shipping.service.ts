@@ -121,6 +121,7 @@ import {
 import {
   POS_ORDER_STORE,
   type AddressRow,
+  type LatestChargeAdjustment,
   type OrderRow,
   type PosOrderStore,
   type PosOrderWriter,
@@ -710,12 +711,13 @@ export class PosOrderShippingService {
         });
       }
       // A new quote resets a manual adjustment of the current selection
-      // (drafts only: a confirmed order's charge never changes, L18).
+      // (drafts only: a confirmed order's charge never changes, L18). S7
+      // (L13) — an active adjustment equal to the computed charge is reset
+      // too (system row only; the charge does not move).
       if (
         !confirmed &&
         current.shippingQuoteRecordId &&
-        current.shippingChargeComputedCents !== null &&
-        current.shippingChargeCents !== current.shippingChargeComputedCents
+        current.shippingChargeComputedCents !== null
       ) {
         await this.logResetIfAdjusted(
           tx,
@@ -725,9 +727,13 @@ export class PosOrderShippingService {
           context.userId,
           'Reset: new quote',
         );
-        await tx.updateSale(saleId, {
-          shippingChargeCents: current.shippingChargeComputedCents,
-        });
+        if (
+          current.shippingChargeCents !== current.shippingChargeComputedCents
+        ) {
+          await tx.updateSale(saleId, {
+            shippingChargeCents: current.shippingChargeComputedCents,
+          });
+        }
       }
     });
 
@@ -941,7 +947,10 @@ export class PosOrderShippingService {
         computedCents: row.shippingChargeComputedCents,
         reason,
         userId,
-        ...(presetDetails ? { details: presetDetails } : {}),
+        // S7 (L13) — every manager row carries details (`system: false`
+        // for a plain chargeCents save) so a legacy reset row (reset
+        // reason, no details) is never confused with it.
+        details: presetDetails ?? { system: false },
       });
       await tx.updateSale(saleId, { shippingChargeCents: chargeCents });
       return {
@@ -1395,6 +1404,14 @@ export class PosOrderShippingService {
     return quote;
   }
 
+  /**
+   * Writes the system reset row when the current selection carries an
+   * active manager adjustment (`hasActiveChargeAdjustment`: the charge
+   * differs from the computed one, or — pos-manager-approval S7 / L13 — the
+   * newest CHARGE row is a manager adjustment equal to it). The row is
+   * marked `details: { system: true }`, which is what identifies it as a
+   * reset (never the reason text).
+   */
   private async logResetIfAdjusted(
     tx: PosOrderWriter,
     row: OrderRow,
@@ -1403,11 +1420,8 @@ export class PosOrderShippingService {
     userId: string,
     reason: string,
   ): Promise<void> {
-    const adjusted =
-      row.shippingQuoteRecordId !== null &&
-      row.shippingChargeComputedCents !== null &&
-      row.shippingChargeCents !== row.shippingChargeComputedCents;
-    if (!adjusted) return;
+    if (row.shippingQuoteRecordId === null) return;
+    if (!(await hasActiveChargeAdjustment(tx, row))) return;
     await tx.addAdjustment(row.id, {
       kind: 'CHARGE',
       previousCents: row.shippingChargeCents,
@@ -1415,6 +1429,7 @@ export class PosOrderShippingService {
       computedCents,
       reason,
       userId,
+      details: { system: true },
     });
   }
 
@@ -1537,23 +1552,47 @@ function parseChargeRequest(input: ChargeInput): ChargeRequest {
   return { kind: 'PRESET', preset: preset as ChargePreset, value };
 }
 
-/** Reasons of the system rows written by `logResetIfAdjusted`. */
-const SYSTEM_RESET_REASONS: ReadonlySet<string> = new Set([
+/**
+ * Reasons of the system reset rows written by `logResetIfAdjusted` before
+ * they carried `details: { system: true }` (S7 / L13). Only recognised on
+ * rows without `details`: since that change every row (manager or system)
+ * carries details, so a manager reason equal to one of these texts is
+ * still a manager adjustment.
+ */
+const LEGACY_SYSTEM_RESET_REASONS: ReadonlySet<string> = new Set([
   'Reset: fulfillment changed',
   'Reset: fulfillment removed',
   'Reset: new quote',
   'Reset: new selection',
 ]);
 
+function isSystemResetRow(latest: LatestChargeAdjustment): boolean {
+  if (latest.details === null || latest.details === undefined) {
+    return LEGACY_SYSTEM_RESET_REASONS.has(latest.reason);
+  }
+  return (
+    typeof latest.details === 'object' &&
+    (latest.details as { system?: unknown }).system === true
+  );
+}
+
 /**
  * pos-manager-approval / T5 (S7) — the draft has an active manager charge
  * adjustment when its newest CHARGE row was written by the manager (not a
- * system reset row, not a `DEFAULT` preset, which clears) and still
- * describes the current charge (`newCents` = `shippingChargeCents` and
- * `computedCents` = `shippingChargeComputedCents`, so a row of an earlier
- * selection does not count). A charge different from the computed one is
- * always adjusted (`logResetIfAdjusted`); this also catches a manager
+ * system reset row — `details.system === true`, or a legacy row, see
+ * `LEGACY_SYSTEM_RESET_REASONS` — and not a `DEFAULT` preset, which clears)
+ * and still describes the current charge (`newCents` =
+ * `shippingChargeCents` and `computedCents` = `shippingChargeComputedCents`,
+ * so a row of an earlier selection does not count). A charge different from
+ * the computed one is always adjusted; this also catches a manager
  * adjustment whose amount equals the computed charge.
+ *
+ * "Newest" is `createdAt` desc, then `id` desc (the store's
+ * `findLatestChargeAdjustment`). Two rows of the same sale with the same
+ * `createdAt` are ordered by their (random uuid) id, which is arbitrary;
+ * this is accepted as is: rows are written under the sale lock, one per
+ * request, so a tie needs two writes in the same millisecond (L13 —
+ * documented, not fixed).
  */
 async function hasActiveChargeAdjustment(
   tx: PosOrderWriter,
@@ -1566,7 +1605,7 @@ async function hasActiveChargeAdjustment(
     return true;
   }
   const latest = await tx.findLatestChargeAdjustment(row.id);
-  if (!latest || SYSTEM_RESET_REASONS.has(latest.reason)) return false;
+  if (!latest || isSystemResetRow(latest)) return false;
   const preset =
     latest.details !== null && typeof latest.details === 'object'
       ? (latest.details as { preset?: unknown }).preset

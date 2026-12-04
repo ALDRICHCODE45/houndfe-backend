@@ -91,6 +91,9 @@ export interface NewAdjustment {
    * PACKAGE_OVERRIDE: the override and the quote row it priced.
    * OPTION_CHANGE (L18): `{ previous, new }` option snapshots (quote id,
    * option id, provider, carrier, service, costs, insured, quotedCostCents).
+   * CHARGE (pos-manager-approval S7 / L13): `{ system: true }` on a system
+   * reset row; a manager row carries `{ preset, value }` or
+   * `{ system: false }`.
    */
   details?: Record<string, unknown> | null;
 }
@@ -182,7 +185,9 @@ export interface PosOrderWriter {
   /**
    * pos-manager-approval / T5 (S7) — the sale's newest `CHARGE` row
    * (`createdAt`, then `id`, descending), read in the locked transaction;
-   * null when none.
+   * null when none. L13 — a `createdAt` tie falls back to the (random
+   * uuid) id, so the pick between two same-millisecond rows is arbitrary;
+   * accepted as is (one CHARGE row per locked request).
    */
   findLatestChargeAdjustment(
     saleId: string,

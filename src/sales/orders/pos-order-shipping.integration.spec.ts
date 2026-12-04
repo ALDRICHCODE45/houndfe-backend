@@ -887,6 +887,102 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     expect(await auditCount()).toBe(3);
   });
 
+  it('pos-manager-approval S7 (L13): a new quote resets a manager adjustment equal to the computed charge with a system row; reset rows are identified by details.system, not the reason', async () => {
+    const s = await seed({ zone: 'SURCHARGE' });
+    await db.shippingSupportPolicy.create({
+      data: {
+        tenantId: s.tenantId,
+        version: 1,
+        active: true,
+        rules: [
+          { type: 'PER_PIECE', amountCents: 12000, minUnitPriceCents: 50000 },
+          { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 200000 },
+        ],
+        appliesToCarrier: true,
+        appliesToOwnRouteSurcharge: true,
+      },
+    });
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    const q = await quote(s, s.cashier.auth).expect(201);
+    // FedEx: computed 6000.
+    await select(s, s.cashier.auth, {
+      quoteId: q.body.quoteId,
+      optionId: 'opt_2',
+    }).expect(200);
+    const rows = () =>
+      db.saleShippingChargeAdjustment.findMany({
+        where: { tenantId: s.tenantId, saleId: s.saleId, kind: 'CHARGE' },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+
+    // A manager save back to the computed amount whose reason is exactly a
+    // reset text: still a manager adjustment (stored with the marker).
+    await charge(s, s.manager.auth, {
+      chargeCents: 4000,
+      reason: 'Cliente frecuente',
+    }).expect(200);
+    await charge(s, s.manager.auth, {
+      chargeCents: 6000,
+      reason: 'Reset: new quote',
+    }).expect(200);
+    expect((await rows()).at(-1)).toMatchObject({
+      reason: 'Reset: new quote',
+      userId: s.manager.userId,
+      details: { system: false },
+    });
+
+    // A new quote with the same computed charge resets it (system row; the
+    // charge does not move).
+    await quote(s, s.cashier.auth).expect(201);
+    const afterQuote = await rows();
+    expect(afterQuote).toHaveLength(3);
+    expect(afterQuote[2]).toMatchObject({
+      previousCents: 6000,
+      newCents: 6000,
+      computedCents: 6000,
+      reason: 'Reset: new quote',
+      userId: s.cashier.userId,
+      details: { system: true },
+    });
+    expect(
+      await db.sale.findUniqueOrThrow({ where: { id: s.saleId } }),
+    ).toMatchObject({
+      shippingChargeComputedCents: 6000,
+      shippingChargeCents: 6000,
+    });
+
+    // DEFAULT is the plain no-op now.
+    const noop = await charge(s, s.manager.auth, {
+      preset: 'DEFAULT',
+      reason: 'Volver al predeterminado',
+    }).expect(200);
+    expect(noop.body).toMatchObject({ unchanged: true });
+    expect(noop.body).not.toHaveProperty('adjustment');
+    expect(await rows()).toHaveLength(3);
+
+    // A legacy reset row (written before the marker: reset reason, no
+    // details) is still a reset.
+    await db.saleShippingChargeAdjustment.create({
+      data: {
+        tenantId: s.tenantId,
+        saleId: s.saleId,
+        kind: 'CHARGE',
+        previousCents: 4000,
+        newCents: 6000,
+        computedCents: 6000,
+        reason: 'Reset: new selection',
+        userId: s.cashier.userId,
+        createdAt: new Date(Date.now() + 60_000),
+      },
+    });
+    const legacy = await charge(s, s.manager.auth, {
+      preset: 'DEFAULT',
+      reason: 'Volver al predeterminado',
+    }).expect(200);
+    expect(legacy.body).toMatchObject({ unchanged: true });
+    expect(await rows()).toHaveLength(4);
+  });
+
   it('403 without update:Sale; packageOverride without update:ShippingCharge is 403', async () => {
     const s = await seed();
     const reader = await seedUser(s.tenantId, [['Shipment', 'read']]);
