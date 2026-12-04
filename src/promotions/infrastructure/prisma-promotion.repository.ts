@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { Promotion } from '../domain/promotion.entity';
+import { buildPromotionEffectiveStatusWhere } from './prisma-promotion-status-filter';
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import type {
   ActiveAutomaticPromotionSnapshot,
@@ -237,17 +238,13 @@ export class PrismaPromotionRepository implements IPromotionRepository {
     const rows = await this.tenantPrisma.runInTransaction(() => {
       const prisma = this.tenantPrisma.getClient();
       return prisma.promotion.findMany({
-        // Match Promotion.getEffectiveStatus(now): a manual closure is the
-        // only permanent override. Persisted status can be stale after a date
-        // change, so filtering status='ENDED' could hide an active restriction.
+        // Same effective-status rule as Promotion.getEffectiveStatus(now):
+        // a manual closure is the only permanent override; the persisted
+        // status column is stale by design and never consulted.
         where: {
           method: 'AUTOMATIC',
           botEligible: true,
-          manuallyEnded: false,
-          AND: [
-            { OR: [{ startDate: null }, { startDate: { lte: now } }] },
-            { OR: [{ endDate: null }, { endDate: { gte: now } }] },
-          ],
+          ...buildPromotionEffectiveStatusWhere('ACTIVE', now),
         },
         orderBy: { id: 'asc' },
         take: ACTIVE_AUTOMATIC_PROMOTION_CAP + 1,
@@ -283,7 +280,7 @@ export class PrismaPromotionRepository implements IPromotionRepository {
 
     const skip = (page - 1) * limit;
 
-    // Build base where clause (without status — status is lazy)
+    // Build base where clause (status is appended below, derived at read time)
     const where: Prisma.PromotionWhereInput = {};
 
     if (type) {
@@ -302,31 +299,14 @@ export class PrismaPromotionRepository implements IPromotionRepository {
       where.title = { contains: search, mode: 'insensitive' };
     }
 
-    // Status filter — translate to date-range aware conditions
-    if (status) {
-      const now = new Date();
-      switch (status) {
-        case 'ENDED':
-          where.OR = [{ status: 'ENDED' }, { endDate: { lt: now } }];
-          break;
-        case 'SCHEDULED':
-          where.AND = [
-            { startDate: { gt: now } },
-            { status: { not: 'ENDED' } },
-          ];
-          break;
-        case 'ACTIVE':
-          where.AND = [
-            { status: { not: 'ENDED' } },
-            {
-              OR: [{ startDate: null }, { startDate: { lte: now } }],
-            },
-            {
-              OR: [{ endDate: null }, { endDate: { gte: now } }],
-            },
-          ];
-          break;
-      }
+    // Status filter — the effective (read-time) status derived from
+    // manuallyEnded + dates, identical to the `status` returned in each
+    // row's response. The stale persisted `status` column is ignored.
+    if (status === 'ACTIVE' || status === 'SCHEDULED' || status === 'ENDED') {
+      Object.assign(
+        where,
+        buildPromotionEffectiveStatusWhere(status, new Date()),
+      );
     }
 
     const [rows, total] = await Promise.all([

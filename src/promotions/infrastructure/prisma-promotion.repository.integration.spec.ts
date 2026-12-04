@@ -331,4 +331,101 @@ describeIfDb('PrismaPromotionRepository (Integration - Real DB)', () => {
       expect(notFound).toBeNull();
     });
   });
+
+  describe('findAll() status filter - stale persisted status (real DB)', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+
+    // Each row carries a deliberately WRONG persisted status; the expected
+    // bucket is what the dates + manuallyEnded say.
+    async function seed(): Promise<Record<string, string>> {
+      const now = Date.now();
+      const rows = [
+        {
+          key: 'scheduledButRunning',
+          status: 'SCHEDULED' as const,
+          manuallyEnded: false,
+          startDate: new Date(now - 3 * DAY),
+          endDate: new Date(now + 20 * DAY),
+          expected: 'ACTIVE',
+        },
+        {
+          key: 'activeButExpired',
+          status: 'ACTIVE' as const,
+          manuallyEnded: false,
+          startDate: new Date(now - 30 * DAY),
+          endDate: new Date(now - 4 * DAY),
+          expected: 'ENDED',
+        },
+        {
+          key: 'endedColumnButRunning',
+          status: 'ENDED' as const,
+          manuallyEnded: false,
+          startDate: null,
+          endDate: new Date(now + 5 * DAY),
+          expected: 'ACTIVE',
+        },
+        {
+          key: 'activeButFuture',
+          status: 'ACTIVE' as const,
+          manuallyEnded: false,
+          startDate: new Date(now + 5 * DAY),
+          endDate: null,
+          expected: 'SCHEDULED',
+        },
+        {
+          key: 'manuallyEndedInWindow',
+          status: 'ACTIVE' as const,
+          manuallyEnded: true,
+          startDate: new Date(now - 1 * DAY),
+          endDate: new Date(now + 1 * DAY),
+          expected: 'ENDED',
+        },
+      ];
+      const expectedById: Record<string, string> = {};
+      for (const row of rows) {
+        const id = crypto.randomUUID();
+        expectedById[id] = row.expected;
+        await prisma.promotion.create({
+          data: {
+            id,
+            tenantId,
+            title: `Status ${row.key}`,
+            type: 'ORDER_DISCOUNT',
+            method: 'AUTOMATIC',
+            status: row.status,
+            manuallyEnded: row.manuallyEnded,
+            startDate: row.startDate,
+            endDate: row.endDate,
+            discountType: 'PERCENTAGE',
+            discountValue: 10,
+          },
+        });
+      }
+      return expectedById;
+    }
+
+    it.each(['ACTIVE', 'SCHEDULED', 'ENDED'] as const)(
+      'status=%s returns exactly the rows whose response status matches, with a matching total',
+      async (status) => {
+        const expectedById = await seed();
+        const now = new Date();
+
+        const { data, total } = await repository.findAll({
+          page: 1,
+          limit: 50,
+          status,
+        });
+
+        const expectedIds = Object.entries(expectedById)
+          .filter(([, expected]) => expected === status)
+          .map(([id]) => id)
+          .sort();
+        expect(data.map((p) => p.id).sort()).toEqual(expectedIds);
+        expect(total).toBe(expectedIds.length);
+        for (const promotion of data) {
+          expect(promotion.toResponse(now).status).toBe(status);
+        }
+      },
+    );
+  });
 });

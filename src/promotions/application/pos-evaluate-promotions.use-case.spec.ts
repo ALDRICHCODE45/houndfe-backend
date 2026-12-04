@@ -269,6 +269,71 @@ describe('PosEvaluatePromotionsUseCase — load shape (2.6 wiring)', () => {
   });
 });
 
+describe('PosEvaluatePromotionsUseCase — stale persisted status is ignored', () => {
+  async function applies(promo: Promotion): Promise<boolean> {
+    const useCase = new PosEvaluatePromotionsUseCase(makeRepository([promo]));
+    const result = await useCase.evaluate(makeInput({ now: NOW }));
+    return result.lines.some((l) => l.promotionId === promo.id);
+  }
+
+  it('stored ACTIVE whose endDate elapsed does NOT apply', async () => {
+    expect(
+      await applies(
+        makePromotion({
+          id: 'expired',
+          status: 'ACTIVE',
+          startDate: YESTERDAY,
+          endDate: ONE_HOUR_AGO,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('stored SCHEDULED whose window already opened DOES apply', async () => {
+    expect(
+      await applies(
+        makePromotion({
+          id: 'running',
+          status: 'SCHEDULED',
+          startDate: ONE_HOUR_AGO,
+          endDate: NEXT_WEEK,
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it('stored ENDED without the manual flag follows its dates and applies', async () => {
+    expect(
+      await applies(
+        makePromotion({
+          id: 'reopened',
+          status: 'ENDED',
+          manuallyEnded: false,
+          startDate: YESTERDAY,
+          endDate: NEXT_WEEK,
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it.each(['ACTIVE', 'SCHEDULED', 'ENDED'] as const)(
+    'manuallyEnded never applies, even in-window with stored %s',
+    async (status) => {
+      expect(
+        await applies(
+          makePromotion({
+            id: 'manual',
+            status,
+            manuallyEnded: true,
+            startDate: YESTERDAY,
+            endDate: ONE_HOUR_FROM_NOW,
+          }),
+        ),
+      ).toBe(false);
+    },
+  );
+});
+
 describe('PosEvaluatePromotionsUseCase — eligibility (2.1)', () => {
   it('SCHEDULED (startDate in the future) does NOT apply', async () => {
     // Build a promotion whose startDate is in the future so

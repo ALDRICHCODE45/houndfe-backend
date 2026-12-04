@@ -74,7 +74,7 @@ Todos los montos fijos se manejan en `...Cents`/centavos para evitar errores de 
 
 ### 2.5 Status “efectivo” lazy
 
-El status se interpreta con fechas en lectura (`ACTIVE/SCHEDULED/ENDED`) sin cron. Manualmente podés forzar `ENDED` con endpoint dedicado.
+El `status` que devuelve la API (`ACTIVE/SCHEDULED/ENDED`) se **calcula en cada lectura** a partir de `startDate`, `endDate` y del cierre manual (`PATCH /promotions/:id/end`), sin cron. La misma regla se usa en las respuestas (lista y detalle), en el filtro `?status=` (filas y `meta.total`) y en el motor de evaluación del POS/cotizaciones/chatbot, así que nunca se contradicen. Ver la sección 10.
 
 ---
 
@@ -361,9 +361,13 @@ Base: `/promotions`
 
 #### Semántica real del filtro `status`
 
-- `ENDED`: incluye promos con `status=ENDED` **o** con `endDate < now`.
-- `SCHEDULED`: `startDate > now` y `status != ENDED`.
-- `ACTIVE`: `status != ENDED` y `(startDate null o <= now)` y `(endDate null o >= now)`.
+El filtro usa exactamente la regla de la sección 10: cada fila devuelta trae
+en `status` el mismo valor que se filtró, y `meta.total` cuenta con el mismo
+criterio. La columna `status` guardada en la base **no** se consulta.
+
+- `ACTIVE`: sin cierre manual y `(startDate null o <= now)` y `(endDate null o >= now)`.
+- `SCHEDULED`: sin cierre manual y `startDate > now`.
+- `ENDED`: cerrada manualmente **o** (`endDate < now` y ya empezó).
 
 ### 8.2 Respuesta de GET /promotions
 
@@ -513,10 +517,23 @@ Se elimina promoción y filas relacionadas (cascade):
 
 Estado efectivo (`status` en respuestas) sigue esta lógica:
 
-1. Si status guardado es `ENDED` → `ENDED` (override manual permanente)
+1. Si fue cerrada manualmente (`PATCH /promotions/:id/end` o `batch-end`) → `ENDED` (override permanente hasta `activate`)
 2. Si `startDate` > `now` → `SCHEDULED`
 3. Si `endDate` < `now` → `ENDED`
 4. Caso contrario → `ACTIVE`
+
+Los límites son inclusivos: la promo está `ACTIVE` desde el primer
+milisegundo del día de inicio hasta el último milisegundo del día de fin,
+en la zona horaria del negocio (`PROMOTIONS_BUSINESS_TIMEZONE`, por defecto
+`America/Mexico_City`). Las fechas se guardan como esos límites en UTC
+(p. ej. inicio `2026-12-01T06:00:00.000Z`, fin `2026-12-26T05:59:59.999Z`
+para el rango 1–25 de diciembre).
+
+El `status` cambia solo con el paso del tiempo (una promo «Programada» pasa a
+«Activa» y luego a «Finalizada» sin que nadie la edite). Si la UI cachea la
+lista, volvé a pedirla en vez de asumir que el estado sigue igual. La columna
+`status` guardada en la base es solo de compatibilidad y puede quedar
+desactualizada; no la uses fuera de la API.
 
 ### Mapeo UI sugerido
 

@@ -194,6 +194,70 @@ describe('PrismaPromotionRepository', () => {
     });
   });
 
+  describe('findAll() status filter — derived from dates + manuallyEnded', () => {
+    const NOW = new Date('2026-12-04T18:00:00.000Z');
+
+    async function whereFor(status: 'ACTIVE' | 'SCHEDULED' | 'ENDED') {
+      jest.useFakeTimers();
+      jest.setSystemTime(NOW);
+      try {
+        const tenantPrisma = makeTenantPrismaMock();
+        const repo = new PrismaPromotionRepository(tenantPrisma);
+        await repo.findAll({ page: 1, limit: 20, status, search: 'x' });
+        return {
+          findMany: tenantPrisma.client.promotion.findMany.mock.calls[0][0]
+            .where as Record<string, unknown>,
+          count: tenantPrisma.client.promotion.count.mock.calls[0][0]
+            .where as Record<string, unknown>,
+        };
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+
+    it.each(['ACTIVE', 'SCHEDULED', 'ENDED'] as const)(
+      'status=%s never consults the stale persisted status column (rows and total)',
+      async (status) => {
+        const { findMany, count } = await whereFor(status);
+        expect(JSON.stringify(findMany)).not.toContain('"status"');
+        expect(count).toEqual(findMany);
+        expect(findMany.title).toEqual({ contains: 'x', mode: 'insensitive' });
+      },
+    );
+
+    it('ACTIVE excludes only manual closures and out-of-window rows', async () => {
+      const { findMany } = await whereFor('ACTIVE');
+      expect(findMany).toMatchObject({
+        manuallyEnded: false,
+        AND: [
+          { OR: [{ startDate: null }, { startDate: { lte: NOW } }] },
+          { OR: [{ endDate: null }, { endDate: { gte: NOW } }] },
+        ],
+      });
+    });
+
+    it('SCHEDULED is a future start without a manual closure', async () => {
+      const { findMany } = await whereFor('SCHEDULED');
+      expect(findMany).toMatchObject({
+        manuallyEnded: false,
+        startDate: { gt: NOW },
+      });
+    });
+
+    it('ENDED is a manual closure or an elapsed endDate', async () => {
+      const { findMany } = await whereFor('ENDED');
+      expect(findMany.OR).toEqual([
+        { manuallyEnded: true },
+        {
+          AND: [
+            { endDate: { lt: NOW } },
+            { OR: [{ startDate: null }, { startDate: { lte: NOW } }] },
+          ],
+        },
+      ]);
+    });
+  });
+
   describe('findActiveAutomaticSnapshot()', () => {
     it('uses inclusive date bounds at the current instant without filtering weekdays', async () => {
       jest.useFakeTimers();

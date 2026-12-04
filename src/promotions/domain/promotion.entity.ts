@@ -1,4 +1,5 @@
 import { assertBotEligibilitySupported } from './bot-eligibility';
+import { derivePromotionEffectiveStatus } from './promotion-effective-status';
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 
 // ============================================================
@@ -270,24 +271,6 @@ function validateProductUnitCapacity(
   }
 }
 
-/**
- * Derive status from dates alone. Used as a write-through hint for the
- * `status` column and as a building block for `getEffectiveStatus()`.
- *
- * `manuallyEnded` is NOT consulted here — that flag lives outside the
- * date-window semantics and is honoured only at READ time by
- * `getEffectiveStatus()`. This keeps the derivation pure and testable.
- */
-function deriveStatus(
-  startDate: Date | null,
-  endDate: Date | null,
-  now: Date = new Date(),
-): PromotionStatus {
-  if (endDate && endDate < now) return 'ENDED';
-  if (startDate && startDate > now) return 'SCHEDULED';
-  return 'ACTIVE';
-}
-
 // ============================================================
 // Entity
 // ============================================================
@@ -391,10 +374,12 @@ export class Promotion {
       title,
       type: params.type,
       method: params.method,
-      // Persisted column = the date-derived hint. If the operator has
-      // manually ended, reflect that immediately so list filtering works
-      // even before the row is re-fetched from the DB.
-      status: manuallyEnded ? 'ENDED' : deriveStatus(startDate, endDate, now),
+      // Compatibility column only: a snapshot of the shared rule at write
+      // time. Never read for decisions (it goes stale as time passes).
+      status: derivePromotionEffectiveStatus(
+        { manuallyEnded, startDate, endDate },
+        now,
+      ),
       manuallyEnded,
       startDate,
       endDate,
@@ -450,13 +435,19 @@ export class Promotion {
   //      write-through hint and is NEVER trusted to force ENDED.
   //   3. Bounds are inclusive: at exactly endDate the promotion is still
   //      ACTIVE / eligible (matches the POS engine invariant).
+  //
+  // Delegates to `derivePromotionEffectiveStatus` — the same rule the list
+  // filter / count / engine preload translate to SQL.
   // ============================================================
   getEffectiveStatus(now: Date): PromotionStatus {
-    if (this.manuallyEnded) return 'ENDED';
-
-    if (this.startDate && this.startDate > now) return 'SCHEDULED';
-    if (this.endDate && this.endDate < now) return 'ENDED';
-    return 'ACTIVE';
+    return derivePromotionEffectiveStatus(
+      {
+        manuallyEnded: this.manuallyEnded,
+        startDate: this.startDate,
+        endDate: this.endDate,
+      },
+      now,
+    );
   }
 
   // Read-only accessors; remaining is null when unlimited, else max - consumed.
@@ -488,9 +479,8 @@ export class Promotion {
 
   // ============================================================
   // end() — irreversibly end the promotion (operator intent).
-  // Sets both the manual override flag and the persisted status column
-  // so list-filter queries continue to match this row without read-time
-  // recomputation.
+  // Sets the manual override flag (authoritative for reads and filters)
+  // and the compatibility status column.
   // ============================================================
   end(): void {
     if (this.manuallyEnded) return; // idempotent
