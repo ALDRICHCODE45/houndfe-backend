@@ -9,16 +9,18 @@ import { MANAGER_APPROVAL } from './application/manager-approval.port';
 import { ManagerApprovalService } from './application/manager-approval.service';
 import { PosSettingsModule } from './pos-settings.module';
 import { ApprovalPinController } from './presentation/approval-pin.controller';
+import { ApproversController } from './presentation/approvers.controller';
 import { PosSettingsController } from './presentation/pos-settings.controller';
 
 const meta = (key: string, target: object) =>
   Reflect.getMetadata(key, target) as unknown[];
 
 describe('PosSettingsModule wiring', () => {
-  it('registers both controllers', () => {
+  it('registers the controllers (settings, approval PIN, approvers S8)', () => {
     expect(meta(MODULE_METADATA.CONTROLLERS, PosSettingsModule)).toEqual([
       PosSettingsController,
       ApprovalPinController,
+      ApproversController,
     ]);
   });
 

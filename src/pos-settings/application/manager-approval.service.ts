@@ -17,6 +17,7 @@ import { Injectable } from '@nestjs/common';
 import { CaslAbilityFactory } from '../../auth/authorization/casl-ability.factory';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { ApprovalNotAllowedError } from '../domain/manager-approval.errors';
+import { canApprovePriceOverride } from '../domain/approver-rule';
 import { ApprovalPinService } from './approval-pin.service';
 import type { ManagerApprovalPort } from './manager-approval.port';
 import { PosSettingsService } from './pos-settings.service';
@@ -53,7 +54,7 @@ export class ManagerApprovalService implements ManagerApprovalPort {
       input.approverUserId,
       { tenantId: input.tenantId, isSuperAdmin: false },
     );
-    if (!ability.can('validate', 'PriceOverride')) {
+    if (!canApprovePriceOverride(ability)) {
       throw new ApprovalNotAllowedError();
     }
 
