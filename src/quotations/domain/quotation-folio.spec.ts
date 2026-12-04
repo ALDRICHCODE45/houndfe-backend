@@ -60,6 +60,12 @@ describe('quotation folio', () => {
       expect(quotationFolioSearchSuffix(' 000045 ')).toBe('000045');
     });
 
+    it('strips extra leading zeros so 7+ digit queries still match', () => {
+      expect(quotationFolioSearchSuffix('0000045')).toBe('000045');
+      expect(quotationFolioSearchSuffix('0001234567')).toBe('1234567');
+      expect(quotationFolioSearchSuffix('0')).toBe('000000');
+    });
+
     it('returns null for any non-numeric query', () => {
       expect(quotationFolioSearchSuffix('C-202612-000045')).toBeNull();
       expect(quotationFolioSearchSuffix('María')).toBeNull();

@@ -46,5 +46,8 @@ export function formatQuotationFolio(period: string, sequence: number): string {
 export function quotationFolioSearchSuffix(query: string): string | null {
   const trimmed = query.trim();
   if (!/^\d+$/.test(trimmed)) return null;
-  return trimmed.padStart(QUOTATION_FOLIO_SEQUENCE_DIGITS, '0');
+  // Drop extra leading zeros first so «0000045» (7 digits) still matches
+  // «-000045»; folios past 999999 keep their full digits.
+  const digits = trimmed.replace(/^0+(?=\d)/, '');
+  return digits.padStart(QUOTATION_FOLIO_SEQUENCE_DIGITS, '0');
 }
