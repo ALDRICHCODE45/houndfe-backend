@@ -10,6 +10,7 @@ What changes:
 4. **Every manual price change is audited** (one row per line), with or without approval.
 5. **New permissions:** `read:PosSettings`, `update:PosSettings`, `validate:PriceOverride`, and (T2) `delete:SalePromotion`.
 6. **Removing an automatic promotion** (T2) needs `delete:SalePromotion` and a reason. It can be undone, the draft lists it in `excludedPromotions`, it is audited, and it stays removed when the customer changes (§6).
+7. **`method` on applied promotions** (S9): `appliedOrderPromotion.method` and `items[].appliedPromotion.method` (`"AUTOMATIC"` | `"MANUAL"` | `null`) tell the POS which removal flow applies (§6.2).
 
 Existing callers that send no `reason` and no `approval` keep working unchanged while the threshold is `null` or the reduction is at or below the threshold.
 
@@ -315,7 +316,17 @@ Body (new, optional at the validation level):
 
 `reason`: string, trimmed, 3–200 characters. Required (by the service) when the promotion is automatic.
 
-Response `200`: the usual draft DTO. The removed promotion is no longer in `items[].appliedPromotion` / `appliedOrderPromotion`, and it is listed in `excludedPromotions` (§6.4).
+**Which case is it? Read `method`** (S9) on `appliedOrderPromotion` / `items[].appliedPromotion` of the draft (field contract: §1 of `43-pos-sale-pricing-transparency.md`). It is computed with exactly the check this route uses:
+
+| `method`      | "Quitar" (✕) button                                                               | Body                         | Result               |
+| ------------- | --------------------------------------------------------------------------------- | ---------------------------- | -------------------- |
+| `"MANUAL"`    | always shown, **no permission check, no reason dialog**                           | empty                        | opt-out (first row)  |
+| `"AUTOMATIC"` | only when the user holds `delete:SalePromotion` (§6.1); ask for the reason first  | `{ "reason": "…" }` required | exclusion (last row) |
+| `null`        | not a promotion: the seller's manual discount (remove it with the discount route) | —                            | —                    |
+
+A `"MANUAL"` order or line promotion can only be one the seller opted in, so the legacy second row (manual, not opted in) never shows up from the draft.
+
+Response `200`: the usual draft DTO. The removed promotion is no longer in `items[].appliedPromotion` / `appliedOrderPromotion`, and it is listed in `excludedPromotions` (§6.4) — except after a `MANUAL` opt-out, which goes back to `applicable-promotions` and is **not** listed there.
 
 - **Idempotent:** removing a promotion that is already excluded returns `200` with the draft unchanged. The **first** exclusion (who, why, when) is kept and no new audit row is written. The permission and `reason` are still required.
 - **Persistence:** the exclusion stays through every later recompute: adding or removing items, changing quantities, prices or discounts, switching the price list, and **assigning, changing or clearing the customer** ("Sigue quitada"). It only goes away through §6.3 (or with the draft itself).

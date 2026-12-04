@@ -8,6 +8,7 @@ Four changes:
 2. **S2 — behaviour change:** removing the customer recomputes promotions and drops the customer's price list.
 3. **S3 — behaviour change:** a product with price 0 (no price) in a non-PUBLICO list is priced at PUBLICO instead of $0.00.
 4. **S4 — new, additive per-item field `priceFallback`** on POS draft responses that flags the lines S3 priced at PUBLICO.
+5. **`method` (pos-manager-approval S9, 2026-12-04) — new, additive key** on `appliedOrderPromotion` and `items[].appliedPromotion`: `"AUTOMATIC"`, `"MANUAL"` or `null` (§1, «`method`»).
 
 No route, permission or existing field changes.
 
@@ -38,6 +39,7 @@ appliedOrderPromotion: {
   discountValue: number | null;                 // 10 = 10 % or 10 cents, per discountType
   discountAmountCents: number;                  // the order discount in cents
   discountTitle: string | null;                 // the promotion title
+  method: 'AUTOMATIC' | 'MANUAL' | null;        // S9 — see «method» below; null only if the promotion was deleted
 } | null;                                       // null = no order promotion applies
 
 unattributedDiscountCents: number;              // ≥ 0, normally 0 (see below)
@@ -51,6 +53,7 @@ appliedPromotion: {
                                 //        (or a per-unit promotion deleted after it applied)
   title: string | null;         // promotion title; cashier's label for a manual discount
   discountCents: number;        // WHOLE-LINE saving in cents, always > 0
+  method: 'AUTOMATIC' | 'MANUAL' | null; // S9 — null = no promotionId (seller's manual discount / deleted promotion)
 } | null;                       // null = the line has no discount
 ```
 
@@ -58,6 +61,18 @@ appliedPromotion: {
 - `title` comes from the promotion's title at the last recompute (every draft mutation recomputes), so a renamed promotion shows its new title on the next mutation. No extra request is needed.
 - The existing per-item fields (`promotionId`, `discountTitle`, `discountAmountCents`, `rewardKind`, …) are unchanged.
 - Deleted promotions: deleting a promotion nulls the line's `promotionId`. A **per-unit** line (PRODUCT_DISCOUNT) then reads like a manual discount: `appliedPromotion.promotionId: null` with the old title and amount. A **reward** line (BUY_X_GET_Y / ADVANCED) cannot be recognised as a reward without its promotion: `appliedPromotion` is `null` and its reward is no longer counted in `discountCents` / `totalCents` (the line shows at full price). `unattributedDiscountCents` stays 0 in both cases.
+
+### `method` (pos-manager-approval S9)
+
+How the promotion got onto the draft. It is computed on every draft response from data the draft already carries, so there is no extra request.
+
+| `method`      | When                                                                                                                                               |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"MANUAL"`    | the seller opted the promotion in (`POST /sales/drafts/:id/manual-promotions/:promotionId`) and it is still opted in. Order **or** line promotion. |
+| `"AUTOMATIC"` | any other promotion the engine applied (order or line, including 2x1 / BXGY / advanced rewards)                                                    |
+| `null`        | `promotionId` is `null`: the seller's manual discount («Cortesía»), or a promotion deleted after it applied                                        |
+
+It uses the same check as `DELETE /sales/drafts/:id/promotions/:promotionId`: `MANUAL` means removing it is a plain opt-out (no permission, no reason), `AUTOMATIC` means it is an exclusion (`delete:SalePromotion` + `reason`). See §6.2 of `44-pos-manager-approval.md`.
 
 ### How the numbers add up
 
@@ -87,7 +102,8 @@ Croqueta 2 × $10.00 with «10% en croquetas», Juguete 2 × $5.00 with «2x1 en
     "discountType": "percentage",
     "discountValue": 10,
     "discountAmountCents": 260,
-    "discountTitle": "Buen Fin 10%"
+    "discountTitle": "Buen Fin 10%",
+    "method": "AUTOMATIC"
   },
   "unattributedDiscountCents": 0,
   "items": [
@@ -101,7 +117,8 @@ Croqueta 2 × $10.00 with «10% en croquetas», Juguete 2 × $5.00 with «2x1 en
       "appliedPromotion": {
         "promotionId": "51d2…",
         "title": "10% en croquetas",
-        "discountCents": 200
+        "discountCents": 200,
+        "method": "AUTOMATIC"
       }
     },
     {
@@ -115,7 +132,8 @@ Croqueta 2 × $10.00 with «10% en croquetas», Juguete 2 × $5.00 with «2x1 en
       "appliedPromotion": {
         "promotionId": "c94a…",
         "title": "2x1 en juguetes",
-        "discountCents": 500
+        "discountCents": 500,
+        "method": "AUTOMATIC"
       }
     },
     {
@@ -131,7 +149,7 @@ Croqueta 2 × $10.00 with «10% en croquetas», Juguete 2 × $5.00 with «2x1 en
 
 (Item objects abbreviated; all existing fields are still there.) 200 + 500 + 260 + 0 = 960 = `discountCents`.
 
-A manual discount the cashier typed («Cortesía», $3.00 off one unit) looks like `"appliedPromotion": { "promotionId": null, "title": "Cortesía", "discountCents": 300 }`.
+A manual discount the cashier typed («Cortesía», $3.00 off one unit) looks like `"appliedPromotion": { "promotionId": null, "title": "Cortesía", "discountCents": 300, "method": null }`. An opted-in manual promotion looks like any other promotion with `"method": "MANUAL"`.
 
 ## 2. S2 — Removing the customer recomputes (behaviour change)
 

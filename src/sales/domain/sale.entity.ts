@@ -177,6 +177,25 @@ export interface AppliedOrderPromotionSnapshot {
   discountTitle: string | null;
 }
 
+/**
+ * pos-manager-approval / S9 — how an applied promotion got onto the draft:
+ * `MANUAL` = the seller opted it in (it is in `optedInManualPromotionIds`,
+ * the same check `removeAppliedPromotion` uses for opt-out vs exclusion),
+ * `AUTOMATIC` otherwise. `null` when there is no promotion id (cashier's
+ * manual discount, or a promotion deleted after it applied).
+ */
+export type AppliedPromotionMethod = 'AUTOMATIC' | 'MANUAL';
+
+/** DRAFT response shape of the order promotion (snapshot + S9 method). */
+export type AppliedOrderPromotionView = AppliedOrderPromotionSnapshot & {
+  method: AppliedPromotionMethod | null;
+};
+
+/** DRAFT response shape of a line's discount (S1 view + S9 method). */
+export type SaleItemAppliedPromotionView = SaleItemAppliedPromotion & {
+  method: AppliedPromotionMethod | null;
+};
+
 export interface DiscountApplicationResult {
   sale: Sale;
   skippedItems: Array<{ itemId: string; reason: string }>;
@@ -1177,7 +1196,7 @@ export class Sale {
          * pos-sale-ux-fixes / S1 — the discount that affected the line
          * (see `SaleItem.appliedPromotionView`). Only present for DRAFT sales.
          */
-        appliedPromotion?: SaleItemAppliedPromotion | null;
+        appliedPromotion?: SaleItemAppliedPromotionView | null;
         /**
          * pos-sale-ux-fixes / S4 — the line was priced from the default list
          * because the requested list had no usable price (see
@@ -1194,9 +1213,9 @@ export class Sale {
     discountCents?: number;
     /**
      * pos-sale-ux-fixes / S1 — the applied ORDER_DISCOUNT snapshot (null when
-     * none applies). Only present for DRAFT sales.
+     * none applies), plus the S9 `method`. Only present for DRAFT sales.
      */
-    appliedOrderPromotion?: AppliedOrderPromotionSnapshot | null;
+    appliedOrderPromotion?: AppliedOrderPromotionView | null;
     /**
      * pos-sale-ux-fixes / S1 — `discountCents` − order promotion amount −
      * Σ items[].appliedPromotion.discountCents, clamped at 0. Normally 0; a
@@ -1299,14 +1318,24 @@ export class Sale {
    * saving no discount record explains.
    */
   private discountAttribution() {
-    const items = this._items.map((item) => ({
-      ...item.toResponse(),
-      appliedPromotion: item.appliedPromotionView(),
-      // S4 — DRAFT-only, like the attribution keys.
-      priceFallback: item.priceFallbackView(),
-    }));
-    const appliedOrderPromotion = this._appliedOrderPromotion
-      ? { ...this._appliedOrderPromotion }
+    const items = this._items.map((item) => {
+      const view = item.appliedPromotionView();
+      const appliedPromotion: SaleItemAppliedPromotionView | null = view
+        ? { ...view, method: this.promotionMethod(view.promotionId) }
+        : null;
+      return {
+        ...item.toResponse(),
+        appliedPromotion,
+        // S4 — DRAFT-only, like the attribution keys.
+        priceFallback: item.priceFallbackView(),
+      };
+    });
+    const appliedOrderPromotion: AppliedOrderPromotionView | null = this
+      ._appliedOrderPromotion
+      ? {
+          ...this._appliedOrderPromotion,
+          method: this.promotionMethod(this._appliedOrderPromotion.promotionId),
+        }
       : null;
     const attributedCents =
       (appliedOrderPromotion?.discountAmountCents ?? 0) +
@@ -1319,5 +1348,19 @@ export class Sale {
       this.previewTotals().discountCents - attributedCents,
     );
     return { items, appliedOrderPromotion, unattributedDiscountCents };
+  }
+
+  /**
+   * pos-manager-approval / S9 — MANUAL iff the id is in the opted-in manual
+   * set (already loaded on the aggregate; no extra query), AUTOMATIC
+   * otherwise, null without a promotion id.
+   */
+  private promotionMethod(
+    promotionId: string | null,
+  ): AppliedPromotionMethod | null {
+    if (promotionId === null) return null;
+    return this._optedInManualPromotionIds.includes(promotionId)
+      ? 'MANUAL'
+      : 'AUTOMATIC';
   }
 }

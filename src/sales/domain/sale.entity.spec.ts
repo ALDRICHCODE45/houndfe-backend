@@ -1369,13 +1369,24 @@ describe('Sale Entity', () => {
       const response = sale.toResponse();
 
       expect(response.items.map((i) => i.appliedPromotion)).toEqual([
-        { promotionId: 'promo-pd', title: '10% croquetas', discountCents: 200 },
+        {
+          promotionId: 'promo-pd',
+          title: '10% croquetas',
+          discountCents: 200,
+          method: 'AUTOMATIC',
+        },
         {
           promotionId: 'promo-bxgy',
           title: '2x1 juguetes',
           discountCents: 1000,
+          method: 'AUTOMATIC',
         },
-        { promotionId: null, title: 'Cortesía', discountCents: 300 },
+        {
+          promotionId: null,
+          title: 'Cortesía',
+          discountCents: 300,
+          method: null,
+        },
         null,
       ]);
       expect(response.appliedOrderPromotion).toEqual({
@@ -1384,6 +1395,7 @@ describe('Sale Entity', () => {
         discountValue: 5,
         discountAmountCents: 285,
         discountTitle: 'Regalo de bienvenida',
+        method: 'AUTOMATIC',
       });
       // 200 + 1000 + 300 + 285 = 1785 = discountCents
       expect(response.discountCents).toBe(1785);
@@ -1511,6 +1523,150 @@ describe('Sale Entity', () => {
           'appliedPromotion',
         ),
       ).toBe(false);
+    });
+  });
+
+  describe('toResponse — DRAFT promotion method flag (pos-manager-approval S9)', () => {
+    const line = (id: string, quantity: number, unitPriceCents: number) => ({
+      id,
+      saleId: BASE_SALE_ID,
+      productId: `prod-${id}`,
+      variantId: null,
+      productName: `Product ${id}`,
+      variantName: null,
+      quantity,
+      unitPriceCents,
+      unitPriceCurrency: 'MXN',
+    });
+    const orderPromo = (promotionId: string | null) => ({
+      promotionId,
+      discountType: 'amount' as const,
+      discountValue: 100,
+      discountAmountCents: 100,
+      discountTitle: 'Promo pedido',
+    });
+
+    it('an automatic order promotion (not opted in) is AUTOMATIC', () => {
+      const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
+      sale.addItem(line('plain', 1, 1000));
+      sale.setAppliedOrderPromotion(orderPromo('promo-auto'));
+
+      expect(sale.toResponse().appliedOrderPromotion).toEqual({
+        ...orderPromo('promo-auto'),
+        method: 'AUTOMATIC',
+      });
+    });
+
+    it('an opted-in manual order promotion is MANUAL', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'DRAFT',
+        items: [line('plain', 1, 1000)],
+        appliedOrderPromotion: orderPromo('promo-manual'),
+        optedInManualPromotionIds: ['promo-manual'],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      expect(sale.toResponse().appliedOrderPromotion?.method).toBe('MANUAL');
+    });
+
+    it('a deleted order promotion (promotionId null) has method null', () => {
+      const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
+      sale.addItem(line('plain', 1, 1000));
+      sale.setAppliedOrderPromotion(orderPromo(null));
+
+      expect(sale.toResponse().appliedOrderPromotion?.method).toBeNull();
+    });
+
+    it('line promotions follow the same rule; the cashier manual discount is null', () => {
+      const sale = Sale.create({ id: BASE_SALE_ID, userId: USER_ID });
+      sale.addItem(line('manual-promo', 1, 1000));
+      sale.addItem(line('auto-promo', 1, 1000));
+      sale.addItem(line('cashier', 1, 1000));
+      sale.addItem(line('plain', 1, 1000));
+      sale.optInManualPromotion('promo-line-manual');
+      sale.items[0].applyDiscount({
+        type: 'percentage',
+        percent: 10,
+        discountTitle: 'Manual 10%',
+        promotionId: 'promo-line-manual',
+      });
+      sale.items[1].applyDiscount({
+        type: 'percentage',
+        percent: 10,
+        discountTitle: 'Auto 10%',
+        promotionId: 'promo-line-auto',
+      });
+      sale.items[2].applyDiscount({
+        type: 'amount',
+        amountCents: 300,
+        discountTitle: 'Cortesía',
+      });
+
+      const response = sale.toResponse();
+
+      expect(response.items.map((i) => i.appliedPromotion)).toEqual([
+        {
+          promotionId: 'promo-line-manual',
+          title: 'Manual 10%',
+          discountCents: 100,
+          method: 'MANUAL',
+        },
+        {
+          promotionId: 'promo-line-auto',
+          title: 'Auto 10%',
+          discountCents: 100,
+          method: 'AUTOMATIC',
+        },
+        {
+          promotionId: null,
+          title: 'Cortesía',
+          discountCents: 300,
+          method: null,
+        },
+        null,
+      ]);
+      expect(response.appliedOrderPromotion).toBeNull();
+    });
+
+    it('a CONFIRMED sale carries neither the attribution nor the method keys', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'CONFIRMED',
+        items: [
+          {
+            ...line('promo', 1, 900),
+            prePriceCentsBeforeDiscount: 1000,
+            discountType: 'percentage',
+            discountValue: 10,
+            discountAmountCents: 100,
+            discountTitle: 'Manual 10%',
+            promotionId: 'promo-line-manual',
+          },
+        ],
+        appliedOrderPromotion: orderPromo('promo-manual'),
+        optedInManualPromotionIds: ['promo-manual', 'promo-line-manual'],
+        confirmedAt: new Date('2026-05-06T12:00:00.000Z'),
+        folio: 'A-2605-000001',
+        totalCents: 800,
+        paidCents: 800,
+        debtCents: 0,
+        changeDueCents: 0,
+        paymentStatus: 'PAID',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const response = sale.toResponse() as Record<string, unknown>;
+
+      expect(response).not.toHaveProperty('appliedOrderPromotion');
+      expect(response).not.toHaveProperty('method');
+      const [item] = response.items as Array<Record<string, unknown>>;
+      expect(item).not.toHaveProperty('appliedPromotion');
+      expect(item).not.toHaveProperty('method');
     });
   });
 

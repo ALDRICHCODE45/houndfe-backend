@@ -256,11 +256,13 @@ describeDb(
           promotionId: linePromo.id,
           title: '10% en croquetas',
           discountCents: 200, // (1000 − 900) × 2
+          method: 'AUTOMATIC',
         });
         expect(byProduct(juguete).appliedPromotion).toEqual({
           promotionId: bxgyPromo.id,
           title: '2x1 en juguetes',
           discountCents: 500, // one free unit
+          method: 'AUTOMATIC',
         });
         expect(byProduct(plain).appliedPromotion).toBeNull();
         // post-line 1800 + 500 + 300 = 2600 → 10% = 260
@@ -270,9 +272,96 @@ describeDb(
           discountValue: 10,
           discountAmountCents: 260,
           discountTitle: 'Buen Fin 10%',
+          method: 'AUTOMATIC',
         });
         expect(response.discountCents).toBe(200 + 500 + 260);
         expect(response.unattributedDiscountCents).toBe(0);
+      }
+    });
+
+    // ─────────────────────── pos-manager-approval S9 ───────────────────────
+
+    it('S9 — opted-in manual promotions (order + line) read MANUAL after reload; an automatic one AUTOMATIC', async () => {
+      const f = await fixture();
+      const croqueta = await f.product('Croqueta', 1_000);
+      const juguete = await f.product('Juguete', 500);
+      const autoLine = await db.promotion.create({
+        data: {
+          tenantId: f.tenantId,
+          title: '10% en croquetas',
+          type: 'PRODUCT_DISCOUNT',
+          method: 'AUTOMATIC',
+          discountType: 'PERCENTAGE',
+          discountValue: 10,
+          appliesTo: 'PRODUCTS',
+          targetItems: {
+            create: {
+              tenantId: f.tenantId,
+              targetType: 'PRODUCTS',
+              targetId: croqueta,
+            },
+          },
+        },
+      });
+      const manualLine = await db.promotion.create({
+        data: {
+          tenantId: f.tenantId,
+          title: 'Juguete 20% (manual)',
+          type: 'PRODUCT_DISCOUNT',
+          method: 'MANUAL',
+          discountType: 'PERCENTAGE',
+          discountValue: 20,
+          appliesTo: 'PRODUCTS',
+          targetItems: {
+            create: {
+              tenantId: f.tenantId,
+              targetType: 'PRODUCTS',
+              targetId: juguete,
+            },
+          },
+        },
+      });
+      const manualOrder = await db.promotion.create({
+        data: {
+          tenantId: f.tenantId,
+          title: 'Cortesía gerente $1',
+          type: 'ORDER_DISCOUNT',
+          method: 'MANUAL',
+          discountType: 'FIXED',
+          discountValue: 100,
+        },
+      });
+      const saleId = await f.draft();
+      await f.addItem(saleId, croqueta, 1);
+      await f.addItem(saleId, juguete, 1);
+      await f.run(() =>
+        sales.applyManualPromotion(saleId, f.cashierId, manualLine.id),
+      );
+      await f.run(() =>
+        sales.applyManualPromotion(saleId, f.cashierId, manualOrder.id),
+      );
+
+      const single = await f.run(() => sales.getDraft(saleId, f.cashierId));
+      const [listed] = await f.run(() => sales.getUserDrafts(f.cashierId));
+      const reloaded = (await f.run(() =>
+        saleRepo.findById(saleId),
+      ))!.toResponse();
+
+      for (const response of [single, listed, reloaded]) {
+        const byProduct = (id: string) =>
+          response.items.find((i) => i.productId === id)!;
+        expect(byProduct(croqueta).appliedPromotion).toMatchObject({
+          promotionId: autoLine.id,
+          method: 'AUTOMATIC',
+        });
+        expect(byProduct(juguete).appliedPromotion).toMatchObject({
+          promotionId: manualLine.id,
+          method: 'MANUAL',
+        });
+        expect(response.appliedOrderPromotion).toMatchObject({
+          promotionId: manualOrder.id,
+          method: 'MANUAL',
+        });
       }
     });
 
