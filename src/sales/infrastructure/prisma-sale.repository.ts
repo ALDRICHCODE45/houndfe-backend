@@ -23,6 +23,7 @@ import {
   Sale,
   type SaleStatus,
   type AppliedOrderPromotionSnapshot,
+  type PromotionExclusion,
 } from '../domain/sale.entity';
 import {
   SaleItem,
@@ -173,6 +174,54 @@ const ITEMS_WITH_PET_STATUS = {
     priceFallbackUsedList: { select: { name: true } },
   },
 } as const;
+
+/**
+ * pos-manager-approval / T2 (S4) — veto rows of a draft read with who / why /
+ * when and the promotion title + type (one relation load per level, no N+1).
+ * `where: { tenantId }` because nested includes are not tenant-scoped (see
+ * findById). Oldest first so `excludedPromotions` keeps the removal order.
+ */
+function promotionVetoesWithDetail(tenantId: string) {
+  return {
+    select: {
+      promotionId: true,
+      reason: true,
+      createdAt: true,
+      excludedBy: { select: { id: true, name: true } },
+      promotion: { select: { title: true, type: true } },
+    },
+    where: { tenantId },
+    orderBy: { createdAt: 'asc' as const },
+  };
+}
+
+interface PromotionVetoDetailRow {
+  promotionId: string;
+  reason?: string | null;
+  createdAt?: Date | null;
+  excludedBy?: { id: string; name: string } | null;
+  promotion?: { title: string; type: string } | null;
+}
+
+/** pos-manager-approval / T2 — veto rows → entity exclusion details. */
+function promotionExclusionsOf(
+  rows: ReadonlyArray<PromotionVetoDetailRow> | null | undefined,
+): PromotionExclusion[] {
+  return (rows ?? []).map((row) => ({
+    promotionId: row.promotionId,
+    title: row.promotion?.title ?? null,
+    scope: row.promotion
+      ? row.promotion.type === 'ORDER_DISCOUNT'
+        ? 'ORDER'
+        : 'LINE'
+      : null,
+    excludedBy: row.excludedBy
+      ? { id: row.excludedBy.id, name: row.excludedBy.name }
+      : null,
+    reason: row.reason ?? null,
+    excludedAt: row.createdAt ?? null,
+  }));
+}
 
 /**
  * pos-sale-ux-fixes / S4 — the fallback marker of a loaded line. Null unless
@@ -648,18 +697,29 @@ export class PrismaSaleRepository implements ISaleRepository {
     }
 
     // ---- Unit 3 — promotion persistence (veto + applied-order-promo) ----
-    // Veto rows: delete-then-recreate for the sale to stay idempotent across
-    // rapid mutations (and to handle both adds and removes in one pass).
+    // pos-manager-approval / T2 (S4) — veto rows are reconciled by DIFF, not
+    // delete-then-recreate: rows no longer vetoed are deleted, new ones are
+    // inserted (skipDuplicates on the (saleId, promotionId) unique), and the
+    // existing ones are left untouched so the actor / reason / createdAt of
+    // an exclusion survive every later save (recompute, customer change…).
     await prisma.salePromotionVeto.deleteMany({
-      where: { saleId: sale.id, tenantId },
+      where: {
+        saleId: sale.id,
+        tenantId,
+        promotionId: { notIn: [...sale.vetoedPromotionIds] },
+      },
     });
     if (sale.vetoedPromotionIds.length > 0) {
       await prisma.salePromotionVeto.createMany({
-        data: sale.vetoedPromotionIds.map((promotionId) => ({
+        data: sale.promotionExclusions.map((exclusion) => ({
           saleId: sale.id,
-          promotionId,
+          promotionId: exclusion.promotionId,
           tenantId,
+          excludedByUserId: exclusion.excludedBy?.id ?? null,
+          reason: exclusion.reason,
+          ...(exclusion.excludedAt ? { createdAt: exclusion.excludedAt } : {}),
         })),
+        skipDuplicates: true,
       });
     }
 
@@ -770,10 +830,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         // Unit 3 — W2: load veto set + applied order-promo so the engine can
         // exclude vetoed promotions and the draft preview can show the order
         // discount. Item-level promotionId flows through `items`.
-        promotionVetoes: {
-          select: { promotionId: true },
-          where: { tenantId },
-        },
+        promotionVetoes: promotionVetoesWithDetail(tenantId),
         // Unit 6 close-out: load MANUAL opt-in set so a reload preserves the
         // seller's opt-in across draft mutations (addItem, assignCustomer,
         // etc.). Without this, a recompute drops the manual line discount.
@@ -877,6 +934,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       vetoedPromotionIds: (
         (persistedSale.promotionVetoes as Array<{ promotionId: string }>) ?? []
       ).map((v) => v.promotionId),
+      promotionExclusions: promotionExclusionsOf(saleData.promotionVetoes),
       optedInManualPromotionIds: (
         (persistedSale.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
@@ -898,10 +956,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         items: ITEMS_WITH_PET_STATUS,
         customer: DRAFT_CUSTOMER_SUMMARY_INCLUDE,
         // Unit 3 — W2: load veto + applied-promo for draft preview.
-        promotionVetoes: {
-          select: { promotionId: true },
-          where: { tenantId },
-        },
+        promotionVetoes: promotionVetoesWithDetail(tenantId),
         // Unit 6 close-out: load MANUAL opt-in set so draft preview totals
         // and recompute paths see the seller's opt-in.
         promotionOptIns: {
@@ -996,6 +1051,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       vetoedPromotionIds: (
         (saleData.promotionVetoes as Array<{ promotionId: string }>) ?? []
       ).map((v) => v.promotionId),
+      promotionExclusions: promotionExclusionsOf(saleData.promotionVetoes),
       optedInManualPromotionIds: (
         (saleData.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
@@ -1129,8 +1185,9 @@ export class PrismaSaleRepository implements ISaleRepository {
         shippingAddress: { select: { id: true } },
         // drafts-customer-summary — joined summary for the list rows.
         customer: DRAFT_CUSTOMER_SUMMARY_INCLUDE,
-        // Unit 3 — W2: load veto + applied-promo on the draft-list path too.
-        promotionVetoes: { select: { promotionId: true }, where: { tenantId } },
+        // Unit 3 — W2: load veto + applied-promo on the draft-list path too
+        // (T2: with the exclusion detail for `excludedPromotions`).
+        promotionVetoes: promotionVetoesWithDetail(tenantId),
         // Unit 6 close-out: load MANUAL opt-in set on the draft-list path so
         // every draft the user owns surfaces its opt-in state.
         promotionOptIns: { select: { promotionId: true }, where: { tenantId } },
@@ -1227,6 +1284,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             promotionId: string;
           }>) ?? []
         ).map((v) => v.promotionId),
+        promotionExclusions: promotionExclusionsOf(saleData.promotionVetoes),
         optedInManualPromotionIds: (
           ((saleData as any).promotionOptIns as Array<{
             promotionId: string;

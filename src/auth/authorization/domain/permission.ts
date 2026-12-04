@@ -109,6 +109,9 @@ export type AppSubjects =
   // manager approval of manual prices / line discounts beyond the threshold.
   | 'PosSettings'
   | 'PriceOverride'
+  // pos-manager-approval / T2 (S4, S5) — removing (and re-applying) an
+  // AUTOMATIC promotion on a POS draft.
+  | 'SalePromotion'
   | 'all';
 
 /**
@@ -1080,5 +1083,19 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'validate',
     description:
       'Approve with a personal PIN manual prices and line discounts beyond the threshold',
+  },
+
+  // Removing automatic promotions (pos-manager-approval / T2, S4 + S5).
+  //   delete:SalePromotion — DELETE /sales/drafts/:id/promotions/:promotionId
+  //                          on an AUTOMATIC promotion (mandatory reason) and
+  //                          POST /sales/drafts/:id/promotions/:promotionId/restore.
+  // Existing verb on a new subject, so no new AppActions member. Seeded
+  // defaults: Manager yes, Cashier no. Existing databases:
+  // scripts/ops/grant-pos-manager-approval-permissions.cjs.
+  {
+    subject: 'SalePromotion',
+    action: 'delete',
+    description:
+      'Remove (and re-apply) an automatic promotion on a POS sale, with a reason',
   },
 ];

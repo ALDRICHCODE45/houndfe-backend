@@ -102,6 +102,13 @@ export interface SaleFromPersistenceProps {
    */
   vetoedPromotionIds?: ReadonlyArray<string>;
   /**
+   * pos-manager-approval / T2 (S4) — who / why / when of each veto plus the
+   * promotion title and scope (hydrated from `sale_promotion_vetoes` joined
+   * with the promotion and the user). Entries whose id is not in
+   * `vetoedPromotionIds` are ignored. Optional: absent = no detail.
+   */
+  promotionExclusions?: ReadonlyArray<PromotionExclusion>;
+  /**
    * MANUAL promotion ids the seller has opted into on this draft.
    * Default: empty array.
    */
@@ -136,6 +143,26 @@ export interface SaleFromPersistenceProps {
 }
 
 export type SaleDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
+
+/** pos-manager-approval / T2 (S4) — ORDER_DISCOUNT = ORDER, any other = LINE. */
+export type PromotionExclusionScope = 'ORDER' | 'LINE';
+
+/**
+ * pos-manager-approval / T2 (S4) — one excluded (vetoed) promotion of a
+ * draft, as listed in the DRAFT response (`excludedPromotions`). `title` /
+ * `scope` are null when the promotion is unknown; `excludedBy` / `reason` /
+ * `excludedAt` are null for legacy, MANUAL and quotation-sourced vetoes.
+ */
+export interface PromotionExclusion {
+  promotionId: string;
+  title: string | null;
+  scope: PromotionExclusionScope | null;
+  excludedBy: { id: string; name: string } | null;
+  reason: string | null;
+  excludedAt: Date | null;
+}
+
+export type PromotionExclusionDetail = Omit<PromotionExclusion, 'promotionId'>;
 
 /**
  * Sale-level ORDER_DISCOUNT snapshot. Mirrors the columns on
@@ -177,6 +204,8 @@ export class Sale {
   private _estimatedDeliveryAt: Date | null;
   private _appliedOrderPromotion: AppliedOrderPromotionSnapshot | null;
   private _vetoedPromotionIds: string[];
+  // pos-manager-approval / T2 — detail of each veto, keyed by promotion id.
+  private _exclusionDetails = new Map<string, PromotionExclusionDetail>();
   private _optedInManualPromotionIds: string[];
   // WU1 — sale-level price list binding.
   private _globalPriceListId: string | null;
@@ -308,6 +337,11 @@ export class Sale {
     );
     sale._sourceQuotationId = props.sourceQuotationId ?? null;
     sale._deliveryMethod = props.deliveryMethod ?? null;
+    for (const { promotionId, ...detail } of props.promotionExclusions ?? []) {
+      if (sale._vetoedPromotionIds.includes(promotionId)) {
+        sale._exclusionDetails.set(promotionId, { ...detail });
+      }
+    }
     return sale;
   }
 
@@ -503,6 +537,30 @@ export class Sale {
     return this._vetoedPromotionIds;
   }
 
+  /**
+   * pos-manager-approval / T2 (S4) — every vetoed promotion with its detail
+   * (null fields when the veto carries none), in veto order.
+   */
+  get promotionExclusions(): PromotionExclusion[] {
+    return this._vetoedPromotionIds.map((promotionId) => {
+      const detail = this._exclusionDetails.get(promotionId);
+      return detail
+        ? {
+            promotionId,
+            ...detail,
+            excludedBy: detail.excludedBy ? { ...detail.excludedBy } : null,
+          }
+        : {
+            promotionId,
+            title: null,
+            scope: null,
+            excludedBy: null,
+            reason: null,
+            excludedAt: null,
+          };
+    });
+  }
+
   /** MANUAL promotion ids the seller has opted into on this draft. */
   get optedInManualPromotionIds(): ReadonlyArray<string> {
     return this._optedInManualPromotionIds;
@@ -565,10 +623,21 @@ export class Sale {
    * tolerated at the engine layer (see engine MANUAL apply branch,
    * which now also consults the veto set).
    */
-  addVetoedPromotion(promotionId: string): void {
+  addVetoedPromotion(
+    promotionId: string,
+    detail?: PromotionExclusionDetail,
+  ): void {
     this.optOutManualPromotion(promotionId);
     if (!this._vetoedPromotionIds.includes(promotionId)) {
       this._vetoedPromotionIds.push(promotionId);
+      // pos-manager-approval / T2 — the FIRST exclusion's detail stands;
+      // re-vetoing an id never rewrites who removed it or why.
+      if (detail) {
+        this._exclusionDetails.set(promotionId, {
+          ...detail,
+          excludedBy: detail.excludedBy ? { ...detail.excludedBy } : null,
+        });
+      }
     }
   }
 
@@ -577,6 +646,7 @@ export class Sale {
     this._vetoedPromotionIds = this._vetoedPromotionIds.filter(
       (id) => id !== promotionId,
     );
+    this._exclusionDetails.delete(promotionId);
   }
 
   /**
@@ -1150,6 +1220,12 @@ export class Sale {
      * response keeps its exact shape).
      */
     quotationId?: string;
+    /**
+     * pos-manager-approval / T2 (S4) — promotions removed from this draft
+     * (vetoes), for the «Quitaste "…"» banner with undo. Only present for
+     * DRAFT sales.
+     */
+    excludedPromotions?: PromotionExclusion[];
   } {
     const base = {
       id: this.id,
@@ -1209,6 +1285,7 @@ export class Sale {
         ...base,
         ...this.previewTotals(),
         ...this.discountAttribution(),
+        excludedPromotions: this.promotionExclusions,
       };
     }
     return base;

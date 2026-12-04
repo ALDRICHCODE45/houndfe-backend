@@ -42,6 +42,7 @@ import { SetShippingAddressDto } from './dto/set-shipping-address.dto';
 import { ApplyManualPromotionDto } from './dto/apply-manual-promotion.dto';
 import { RemoveManualPromotionDto } from './dto/remove-manual-promotion.dto';
 import { RemoveAppliedPromotionDto } from './dto/remove-applied-promotion.dto';
+import { RestoreExcludedPromotionDto } from './dto/restore-excluded-promotion.dto';
 import { SetPriceListDto } from './dto/set-price-list.dto';
 
 @Controller('sales/drafts')
@@ -391,8 +392,12 @@ export class SalesController {
   /**
    * 6.4 — `DELETE /sales/drafts/:id/promotions/:promotionId`
    *
-   * Veto an AUTO-applied promotion. Adds the id to the per-draft
-   * veto set; subsequent recomputes exclude it. The Promotion catalog
+   * Opted-in MANUAL promotion → opt-out (`update:Sale`, empty body).
+   * AUTO-applied promotion → veto: adds the id to the per-draft veto set;
+   * subsequent recomputes exclude it. pos-manager-approval / T2 (S4): the
+   * automatic case also needs `delete:SalePromotion` (checked in the
+   * service from the caller's ability, so the manual opt-out keeps working
+   * with `update:Sale` only) and a body `{ reason }`. The Promotion catalog
    * is NEVER mutated by this route (6.5 invariant).
    */
   @Delete(':id/promotions/:promotionId')
@@ -401,13 +406,48 @@ export class SalesController {
   removeAppliedPromotion(
     @Param('id', ParseUUIDPipe) id: string,
     @Param('promotionId', ParseUUIDPipe) promotionId: string,
-    @Body() _dto: RemoveAppliedPromotionDto,
+    @Body() dto: RemoveAppliedPromotionDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: { ability?: { can(action: string, subject: string): boolean } },
   ) {
     return this.salesService.removeAppliedPromotion(
       id,
       user.userId,
       promotionId,
+      {
+        reason: dto?.reason,
+        canExcludeAutomatic:
+          req.ability?.can('delete', 'SalePromotion') ?? false,
+      },
+    );
+  }
+
+  /**
+   * pos-manager-approval / T2 (S4) —
+   * `POST /sales/drafts/:id/promotions/:promotionId/restore`
+   *
+   * Re-applies a removed promotion (drops the veto, audited). It is back
+   * only if the engine still finds it eligible. Optional body `{ reason }`.
+   */
+  @Post(':id/promotions/:promotionId/restore')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'Sale'], ['delete', 'SalePromotion'])
+  restoreExcludedPromotion(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('promotionId', ParseUUIDPipe) promotionId: string,
+    @Body() dto: RestoreExcludedPromotionDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Req() req: { ability?: { can(action: string, subject: string): boolean } },
+  ) {
+    return this.salesService.restoreExcludedPromotion(
+      id,
+      user.userId,
+      promotionId,
+      {
+        reason: dto?.reason,
+        canExcludeAutomatic:
+          req.ability?.can('delete', 'SalePromotion') ?? false,
+      },
     );
   }
 }

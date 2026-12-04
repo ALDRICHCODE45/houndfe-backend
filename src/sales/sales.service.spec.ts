@@ -10988,7 +10988,45 @@ describe('SalesService', () => {
 
     // ------------------------------------------------------------------------
     // 6.4 — removeAppliedPromotion (veto an AUTO promo)
+    //
+    // pos-manager-approval / T2 — an AUTOMATIC promotion now needs
+    // delete:SalePromotion + a reason (full contract in
+    // sales.promotion-exclusion.spec.ts); these cases pass both.
     // ------------------------------------------------------------------------
+    const T2_ALLOWED = {
+      reason: 'Cliente no aplica',
+      canExcludeAutomatic: true,
+    };
+    function withAutomaticPromotionLookup() {
+      const client = {
+        globalPriceList: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+        },
+        promotion: {
+          findFirst: jest.fn(({ where }: { where: { id: string } }) =>
+            Promise.resolve({
+              id: where.id,
+              title: 'auto',
+              type: 'PRODUCT_DISCOUNT',
+              method: 'AUTOMATIC',
+            }),
+          ),
+        },
+        user: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ id: 'user-1', name: 'Cajero' }),
+        },
+        salePromotionExclusionAudit: { create: jest.fn() },
+      };
+      tenantPrisma.getClient = jest.fn(() => client as never);
+      (
+        tenantPrisma as unknown as {
+          runInTransaction: (work: () => Promise<unknown>) => Promise<unknown>;
+        }
+      ).runInTransaction = (work) => work();
+      return client;
+    }
     it('6.4 — removeAppliedPromotion adds id to vetoedPromotionIds, recomputes, and saves', async () => {
       const saleId = 'sale-u6-veto';
       const sale = buildDraftSaleWithItem(saleId, 'item-u6-veto');
@@ -11014,7 +11052,13 @@ describe('SalesService', () => {
         targetableManualPromotionIds: [],
       }));
 
-      await service.removeAppliedPromotion(saleId, 'user-1', 'promo-auto-1');
+      withAutomaticPromotionLookup();
+      await service.removeAppliedPromotion(
+        saleId,
+        'user-1',
+        'promo-auto-1',
+        T2_ALLOWED,
+      );
 
       // Veto was added before recompute.
       expect(posEvaluateUseCase.evaluate).toHaveBeenCalledTimes(1);
@@ -11040,10 +11084,18 @@ describe('SalesService', () => {
         targetableManualPromotionIds: [],
       });
 
+      withAutomaticPromotionLookup();
       await expect(
-        service.removeAppliedPromotion(saleId, 'user-1', 'promo-auto-1'),
+        service.removeAppliedPromotion(
+          saleId,
+          'user-1',
+          'promo-auto-1',
+          T2_ALLOWED,
+        ),
       ).resolves.toBeDefined();
-      const savedSale = saleRepo.save.mock.calls.at(-1)?.[0] as Sale;
+      // T2 — already vetoed: idempotent no-op, nothing re-saved.
+      expect(saleRepo.save).not.toHaveBeenCalled();
+      const savedSale = sale;
       // Only one entry in veto set (no duplicates).
       const count = savedSale.vetoedPromotionIds.filter(
         (id) => id === 'promo-auto-1',
@@ -11186,7 +11238,13 @@ describe('SalesService', () => {
         targetableManualPromotionIds: [],
       }));
 
-      await service.removeAppliedPromotion(saleId, 'user-1', 'promo-auto-1');
+      withAutomaticPromotionLookup();
+      await service.removeAppliedPromotion(
+        saleId,
+        'user-1',
+        'promo-auto-1',
+        T2_ALLOWED,
+      );
 
       const savedSale = saleRepo.save.mock.calls.at(-1)?.[0] as Sale;
       expect(savedSale.vetoedPromotionIds).toContain('promo-auto-1');

@@ -35,6 +35,7 @@ function makeMockSalesService() {
     applyManualPromotion: jest.fn(),
     removeManualPromotion: jest.fn(),
     removeAppliedPromotion: jest.fn(),
+    restoreExcludedPromotion: jest.fn(),
     // WU3 — POS Price List Tiers.
     setSalePriceList: jest.fn(),
   } as any;
@@ -641,17 +642,87 @@ describe('SalesController', () => {
         'promo-auto-1',
         {},
         user,
+        {},
       );
 
       expect(result).toEqual({
         id: 'sale-1',
         items: [{ id: 'item-1', promotionId: null, unitPriceCents: 1000 }],
       });
+      // pos-manager-approval / T2 — no ability on the request → the caller
+      // cannot exclude an AUTOMATIC promotion (fail closed).
       expect(service.removeAppliedPromotion).toHaveBeenCalledWith(
         'sale-1',
         'user-1',
         'promo-auto-1',
+        { reason: undefined, canExcludeAutomatic: false },
       );
+    });
+
+    it('T2 — DELETE …/promotions/:promotionId forwards the reason and delete:SalePromotion', async () => {
+      const user = makeMockUser('user-1');
+      service.removeAppliedPromotion.mockResolvedValue({ id: 'sale-1' });
+      const can = jest.fn(
+        (action: string, subject: string) =>
+          action === 'delete' && subject === 'SalePromotion',
+      );
+
+      await controller.removeAppliedPromotion(
+        'sale-1',
+        'promo-auto-1',
+        { reason: 'Cliente no aplica' },
+        user,
+        { ability: { can } },
+      );
+
+      expect(service.removeAppliedPromotion).toHaveBeenCalledWith(
+        'sale-1',
+        'user-1',
+        'promo-auto-1',
+        { reason: 'Cliente no aplica', canExcludeAutomatic: true },
+      );
+    });
+
+    it('T2 — POST …/promotions/:promotionId/restore delegates to restoreExcludedPromotion', async () => {
+      const user = makeMockUser('user-1');
+      service.restoreExcludedPromotion.mockResolvedValue({ id: 'sale-1' });
+
+      const result = await controller.restoreExcludedPromotion(
+        'sale-1',
+        'promo-auto-1',
+        { reason: 'Sí aplica' },
+        user,
+        { ability: { can: () => true } },
+      );
+
+      expect(result).toEqual({ id: 'sale-1' });
+      expect(service.restoreExcludedPromotion).toHaveBeenCalledWith(
+        'sale-1',
+        'user-1',
+        'promo-auto-1',
+        { reason: 'Sí aplica', canExcludeAutomatic: true },
+      );
+    });
+
+    it('T2 — restore requires update:Sale AND delete:SalePromotion at the guard', () => {
+      const required: unknown = Reflect.getMetadata(
+        'required_permissions',
+        // eslint-disable-next-line @typescript-eslint/unbound-method
+        SalesController.prototype.restoreExcludedPromotion,
+      );
+      expect(required).toEqual([
+        ['update', 'Sale'],
+        ['delete', 'SalePromotion'],
+      ]);
+      // The DELETE route keeps update:Sale only (manual opt-out compat); the
+      // automatic-promotion check runs in the service.
+      expect(
+        Reflect.getMetadata(
+          'required_permissions',
+          // eslint-disable-next-line @typescript-eslint/unbound-method
+          SalesController.prototype.removeAppliedPromotion,
+        ) as unknown,
+      ).toEqual([['update', 'Sale']]);
     });
 
     it('routes forward service errors', async () => {

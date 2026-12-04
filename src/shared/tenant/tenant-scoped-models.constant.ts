@@ -154,6 +154,10 @@ export const TENANT_SCOPED_MODELS = new Set([
   // `tenantId` explicitly. `UserApprovalPin` is per person (no tenantId).
   'TenantPosSettings',
   'SaleManualPriceAudit',
+  // pos-manager-approval / T2 — audit of removed / re-applied automatic
+  // promotions. Same fail-open allowlist semantics; the service also passes
+  // `tenantId` explicitly.
+  'SalePromotionExclusionAudit',
   // pos-orders-shipping / T4 — carrier labels of a POS order and their
   // tracking events. Same fail-open allowlist semantics; the shipment store
   // also filters by `tenantId` explicitly (and its raw SQL repeats it).

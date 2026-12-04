@@ -19,6 +19,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'crypto';
 import {
   Sale,
+  type PromotionExclusionScope,
   type SaleCancelReason,
   type SaleDeliveryMethod,
 } from './domain/sale.entity';
@@ -54,6 +55,7 @@ import { ProductsService } from '../products/products.service';
 import {
   EntityNotFoundError,
   BusinessRuleViolationError,
+  InsufficientPermissionsError,
 } from '../shared/domain/domain-error';
 import type {
   IPosEvaluatePromotionsUseCase,
@@ -702,6 +704,11 @@ function linePetProps(
   'petId' | 'petNameSnapshot' | 'petSpeciesSnapshot' | 'petStatus'
 > {
   return pet ? { ...pet, petStatus: 'ACTIVE' } : {};
+}
+
+/** pos-manager-approval / T2 (S4) — ORDER_DISCOUNT = ORDER, any other = LINE. */
+function exclusionScopeOf(type: string): PromotionExclusionScope {
+  return type === 'ORDER_DISCOUNT' ? 'ORDER' : 'LINE';
 }
 
 @Injectable()
@@ -3638,22 +3645,23 @@ export class SalesService {
    * 6.4 — `DELETE /sales/drafts/:id/promotions/:promotionId`
    *
    * Tolerant semantics: the frontend uses this endpoint generically to
-   * "remove" any applied promotion (it cannot tell MANUAL from
-   * AUTOMATIC because the draft response does not expose the promotion
-   * method). The correct behavior depends on whether the id is
-   * currently opted-in:
+   * "remove" any applied promotion. The behavior depends on the id:
    *
    * - If the id IS in `sale.optedInManualPromotionIds` (the seller
    *   had manually applied it) → OPT IT OUT. The promo returns to
-   *   the available list (the seller can re-apply it later). Adding
-   *   it to the veto set would create a (opted-in, vetoed) corrupt
-   *   state — the entity's `addVetoedPromotion` would also cross-clear
-   *   the opt-in, but opt-out is the right USER-FACING semantics:
-   *   for a manual promo "remove" means "stop using it", not
-   *   "ban it forever".
-   * - If the id is NOT opted-in (a genuine AUTO-applied promo) →
-   *   VETO it (existing behavior). The engine excludes it on every
-   *   subsequent recompute.
+   *   the available list (the seller can re-apply it later). For a
+   *   manual promo "remove" means "stop using it", not "ban it forever".
+   *   `update:Sale` only, no reason, no audit (unchanged contract).
+   * - A MANUAL promotion that is not opted in → veto (legacy behavior,
+   *   no reason, no audit; it was not applied anyway).
+   * - An AUTOMATIC promotion → pos-manager-approval / T2 (S4): needs
+   *   `delete:SalePromotion` (`canExcludeAutomatic`, resolved by the
+   *   controller from the caller's ability; 403 INSUFFICIENT_PERMISSIONS)
+   *   and a `reason` (422 PROMOTION_EXCLUSION_REASON_REQUIRED). The veto
+   *   records actor + reason + time and an EXCLUDED audit row is written
+   *   in the same transaction as the draft. The engine excludes it on every
+   *   later recompute, also after a customer change ("Sigue quitada").
+   *   Already excluded → idempotent (first actor/reason kept, no new row).
    *
    * The Promotion catalog (status / method / discountValue) is NEVER
    * mutated — we only touch the per-draft opt-in / veto sets.
@@ -3662,7 +3670,118 @@ export class SalesService {
     saleId: string,
     actorId: string,
     promotionId: string,
+    options: { reason?: string; canExcludeAutomatic?: boolean } = {},
   ) {
+    const sale = await this.loadOwnDraft(saleId, actorId);
+
+    // Mutate BEFORE recompute so the engine sees the updated sets.
+    if (sale.optedInManualPromotionIds.includes(promotionId)) {
+      // Manual promo the seller had opted-in: remove the opt-in so
+      // the promo returns to the available list. No veto added.
+      sale.optOutManualPromotion(promotionId);
+      await this.recomputePricingAndPromotions(sale);
+      await this.saleRepo.save(sale);
+      return sale.toResponse();
+    }
+
+    const promotion = await this.findPromotionForExclusion(promotionId);
+    if (!promotion) {
+      throw new BusinessRuleViolationError(
+        'PROMOTION_NOT_FOUND',
+        'PROMOTION_NOT_FOUND',
+      );
+    }
+    if (promotion.method === 'MANUAL') {
+      // Legacy: a MANUAL promotion that is not opted in is simply vetoed.
+      sale.addVetoedPromotion(promotionId);
+      await this.recomputePricingAndPromotions(sale);
+      await this.saleRepo.save(sale);
+      return sale.toResponse();
+    }
+
+    if (options.canExcludeAutomatic !== true) {
+      throw new InsufficientPermissionsError();
+    }
+    const reason = options.reason?.trim() ?? '';
+    if (reason.length === 0) {
+      throw new BusinessRuleViolationError(
+        'PROMOTION_EXCLUSION_REASON_REQUIRED',
+        'PROMOTION_EXCLUSION_REASON_REQUIRED',
+      );
+    }
+    if (sale.vetoedPromotionIds.includes(promotionId)) {
+      // Idempotent: the first exclusion (actor, reason, time) stands.
+      return sale.toResponse();
+    }
+
+    const excludedAt = this.clock?.() ?? new Date();
+    const actor = await this.tenantPrisma.getClient().user.findUnique({
+      where: { id: actorId },
+      select: { id: true, name: true },
+    });
+    const scope = exclusionScopeOf(promotion.type);
+    sale.addVetoedPromotion(promotionId, {
+      title: promotion.title,
+      scope,
+      excludedBy: { id: actorId, name: actor?.name ?? '' },
+      reason,
+      excludedAt,
+    });
+    await this.recomputePricingAndPromotions(sale);
+    await this.saveWithPromotionExclusionAudit(sale, {
+      promotionId,
+      promotionTitle: promotion.title,
+      scope,
+      action: 'EXCLUDED',
+      actorUserId: actorId,
+      reason,
+      createdAt: excludedAt,
+    });
+    return sale.toResponse();
+  }
+
+  /**
+   * pos-manager-approval / T2 (S4) —
+   * `POST /sales/drafts/:id/promotions/:promotionId/restore`
+   *
+   * Re-applies a removed promotion: drops the veto, recomputes and saves
+   * with a RESTORED audit row (optional reason) in the same transaction.
+   * The promotion only comes back when the engine still finds it eligible.
+   * Same permission as the removal (`delete:SalePromotion`; the route also
+   * requires it). Not excluded → idempotent no-op (no save, no audit). A
+   * deleted promotion can still be restored (audit title/scope null).
+   */
+  async restoreExcludedPromotion(
+    saleId: string,
+    actorId: string,
+    promotionId: string,
+    options: { reason?: string; canExcludeAutomatic?: boolean } = {},
+  ) {
+    const sale = await this.loadOwnDraft(saleId, actorId);
+    if (options.canExcludeAutomatic !== true) {
+      throw new InsufficientPermissionsError();
+    }
+    if (!sale.vetoedPromotionIds.includes(promotionId)) {
+      return sale.toResponse();
+    }
+    const promotion = await this.findPromotionForExclusion(promotionId);
+    const reason = options.reason?.trim();
+    sale.removeVetoedPromotion(promotionId);
+    await this.recomputePricingAndPromotions(sale);
+    await this.saveWithPromotionExclusionAudit(sale, {
+      promotionId,
+      promotionTitle: promotion?.title ?? null,
+      scope: promotion ? exclusionScopeOf(promotion.type) : null,
+      action: 'RESTORED',
+      actorUserId: actorId,
+      reason: reason ? reason : null,
+      createdAt: this.clock?.() ?? new Date(),
+    });
+    return sale.toResponse();
+  }
+
+  /** Work Unit 6 draft guards: exists, DRAFT, owned by the actor. */
+  private async loadOwnDraft(saleId: string, actorId: string): Promise<Sale> {
     const sale = await this.saleRepo.findById(saleId);
     if (!sale) {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
@@ -3676,21 +3795,48 @@ export class SalesService {
         'SALE_UPDATE_FORBIDDEN',
       );
     }
+    return sale;
+  }
 
-    // Mutate BEFORE recompute so the engine sees the updated sets.
-    if (sale.optedInManualPromotionIds.includes(promotionId)) {
-      // Manual promo the seller had opted-in: remove the opt-in so
-      // the promo returns to the available list. No veto added.
-      sale.optOutManualPromotion(promotionId);
-    } else {
-      // Genuine AUTO-applied (or already-opted-out) promo: veto.
-      sale.addVetoedPromotion(promotionId);
-    }
+  /** pos-manager-approval / T2 — the promotion facts the exclusion needs. */
+  private async findPromotionForExclusion(promotionId: string): Promise<{
+    id: string;
+    title: string;
+    type: string;
+    method: string;
+  } | null> {
+    return this.tenantPrisma.getClient().promotion.findFirst({
+      where: { id: promotionId, tenantId: this.tenantPrisma.getTenantId() },
+      select: { id: true, title: true, type: true, method: true },
+    });
+  }
 
-    await this.recomputePricingAndPromotions(sale);
-    await this.saleRepo.save(sale);
-
-    return sale.toResponse();
+  /**
+   * pos-manager-approval / T2 — the draft write and its exclusion audit row
+   * commit together (one ambient transaction; `saleRepo.save` joins it).
+   */
+  private async saveWithPromotionExclusionAudit(
+    sale: Sale,
+    audit: {
+      promotionId: string;
+      promotionTitle: string | null;
+      scope: PromotionExclusionScope | null;
+      action: 'EXCLUDED' | 'RESTORED';
+      actorUserId: string;
+      reason: string | null;
+      createdAt: Date;
+    },
+  ): Promise<void> {
+    await this.tenantPrisma.runInTransaction(async () => {
+      await this.saleRepo.save(sale);
+      await this.tenantPrisma.getClient().salePromotionExclusionAudit.create({
+        data: {
+          tenantId: this.tenantPrisma.getTenantId(),
+          saleId: sale.id,
+          ...audit,
+        },
+      });
+    });
   }
 
   async assignCustomer(saleId: string, userId: string, dto: AssignCustomerDto) {

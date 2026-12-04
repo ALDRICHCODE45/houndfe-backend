@@ -109,14 +109,18 @@ describe('scripts/ops/grant-pos-manager-approval-permissions.cjs', () => {
     { id: 'p-read', subject: 'PosSettings', action: 'read' },
     { id: 'p-update', subject: 'PosSettings', action: 'update' },
     { id: 'p-validate', subject: 'PriceOverride', action: 'validate' },
+    // pos-manager-approval / T2 — the same script also grants this row
+    // (pinned in permission-registry-sale-promotion.spec.ts).
+    { id: 'p-promo', subject: 'SalePromotion', action: 'delete' },
   ];
 
-  it('grants the Manager the same three rows as the seed, nobody else', () => {
+  it('grants the Manager the same rows as the seed, nobody else', () => {
     expect(ops.ROLE_GRANTS).toEqual({
       Manager: [
         { subject: 'PosSettings', action: 'read' },
         { subject: 'PosSettings', action: 'update' },
         { subject: 'PriceOverride', action: 'validate' },
+        { subject: 'SalePromotion', action: 'delete' },
       ],
     });
   });
@@ -133,10 +137,11 @@ describe('scripts/ops/grant-pos-manager-approval-permissions.cjs', () => {
         { id: 't2', slug: 'norte', roles: [] },
       ],
     });
-    expect(plan.totalToAdd).toBe(2);
+    expect(plan.totalToAdd).toBe(3);
     expect(plan.tenants[0].roles[0].add.map((r) => r.action)).toEqual([
       'update',
       'validate',
+      'delete',
     ]);
     expect(plan.tenants[0].roles[0].alreadyHeld.map((r) => r.action)).toEqual([
       'read',

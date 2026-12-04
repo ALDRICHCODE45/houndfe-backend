@@ -577,6 +577,8 @@ model Tenant {
   // pos-manager-approval / T1 — POS settings and the manual price audit.
   posSettings               TenantPosSettings?
   saleManualPriceAudits     SaleManualPriceAudit[]
+  // pos-manager-approval / T2 — audit of removed / re-applied promotions.
+  salePromotionExclusionAudits SalePromotionExclusionAudit[]
       // delivery-routes / WU1 — tenant-scoped delivery routes + per-route stops.
       // Cascade delete from Tenant propagates to both tables (allowlist entry
       // in src/shared/tenant/tenant-scoped-models.constant.ts is the runtime
@@ -2147,6 +2149,10 @@ model User {
   approvalPin                 UserApprovalPin?
   manualPriceAuditsActed      SaleManualPriceAudit[] @relation("SaleManualPriceAuditActor")
   manualPriceAuditsApproved   SaleManualPriceAudit[] @relation("SaleManualPriceAuditApprover")
+  // pos-manager-approval / T2 — who removed an automatic promotion from a
+  // draft (veto row, SetNull) and the exclusion audit actor (Restrict).
+  salePromotionVetoesExcluded SalePromotionVeto[]           @relation("SalePromotionVetoExcludedBy")
+  promotionExclusionAudits    SalePromotionExclusionAudit[] @relation("SalePromotionExclusionAuditActor")
 
   @@map("users")
 }
@@ -2644,16 +2650,25 @@ model SalePromotionApplied {
 // Per-draft veto set: a (sale, promotion) pair the seller has dismissed.
 // promotionId is non-null and Cascade so the unique pair stays well-defined
 // even if the promotion is later deleted. Mirrors PromotionTargetItem etc.
+//
+// pos-manager-approval / T2 (S4) — `excludedByUserId` + `reason` record who
+// removed an AUTOMATIC promotion and why (`createdAt` = when). Both are null
+// for legacy rows, MANUAL vetoes and vetoes carried over from a quotation.
+// Rows are reconciled by diff on save (never delete-then-recreate) so the
+// actor/reason/createdAt of an existing exclusion survive every recompute.
 model SalePromotionVeto {
-  id          String   @id @default(uuid())
-  tenantId    String
-  saleId      String
-  promotionId String
-  createdAt   DateTime @default(now())
+  id               String   @id @default(uuid())
+  tenantId         String
+  saleId           String
+  promotionId      String
+  excludedByUserId String?
+  reason           String?
+  createdAt        DateTime @default(now())
 
-  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  sale      Sale      @relation(fields: [saleId], references: [id], onDelete: Cascade)
-  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  tenant     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale       Sale      @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  promotion  Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  excludedBy User?     @relation("SalePromotionVetoExcludedBy", fields: [excludedByUserId], references: [id], onDelete: SetNull)
 
   @@unique([saleId, promotionId])
   @@index([tenantId])
@@ -5315,4 +5330,43 @@ model SaleManualPriceAudit {
   @@index([actorUserId])
   @@index([approverUserId])
   @@map("sale_manual_price_audits")
+}
+
+// pos-manager-approval / T2 (S4) — what an exclusion audit row records.
+enum SalePromotionExclusionAction {
+  EXCLUDED
+  RESTORED
+}
+
+// pos-manager-approval / T2 (S4) — ORDER (ORDER_DISCOUNT) or LINE (any other
+// promotion type) promotion.
+enum SalePromotionScope {
+  ORDER
+  LINE
+}
+
+// pos-manager-approval / T2 (S4) — one row each time an AUTOMATIC promotion
+// is removed from (EXCLUDED, reason mandatory) or re-applied to (RESTORED,
+// reason optional) a POS draft. No FK to the sale or the promotion on
+// purpose: drafts are hard-deleted and promotions may be deleted, the audit
+// must outlive both (title/scope are snapshots, null when unknown).
+model SalePromotionExclusionAudit {
+  id             String                       @id @default(uuid())
+  tenantId       String
+  saleId         String
+  promotionId    String
+  promotionTitle String?
+  scope          SalePromotionScope?
+  action         SalePromotionExclusionAction
+  actorUserId    String
+  reason         String?
+  createdAt      DateTime                     @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actor  User   @relation("SalePromotionExclusionAuditActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, saleId, createdAt])
+  @@index([tenantId, createdAt])
+  @@index([actorUserId])
+  @@map("sale_promotion_exclusion_audits")
 }

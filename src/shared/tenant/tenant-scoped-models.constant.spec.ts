@@ -32,6 +32,12 @@ describe('TENANT_SCOPED_MODELS — POS manager approval (pos-manager-approval T1
   });
 });
 
+describe('TENANT_SCOPED_MODELS — promotion exclusion audit (pos-manager-approval T2)', () => {
+  it('scopes SalePromotionExclusionAudit by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('SalePromotionExclusionAudit')).toBe(true);
+  });
+});
+
 describe('TENANT_SCOPED_MODELS — opening hours registration (shipping T7)', () => {
   it('scopes TenantOpeningHours by tenant', () => {
     expect(TENANT_SCOPED_MODELS.has('TenantOpeningHours')).toBe(true);

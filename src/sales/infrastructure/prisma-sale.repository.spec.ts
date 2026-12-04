@@ -4641,9 +4641,17 @@ describe('PrismaSaleRepository', () => {
             customer: {
               select: { id: true, firstName: true, lastName: true },
             },
+            // pos-manager-approval / T2 — vetoes carry the exclusion detail.
             promotionVetoes: {
-              select: { promotionId: true },
+              select: {
+                promotionId: true,
+                reason: true,
+                createdAt: true,
+                excludedBy: { select: { id: true, name: true } },
+                promotion: { select: { title: true, type: true } },
+              },
               where: { tenantId: 'tenant-1' },
+              orderBy: { createdAt: 'asc' },
             },
             promotionOptIns: {
               select: { promotionId: true },
@@ -6063,7 +6071,10 @@ describe('PrismaSaleRepository', () => {
         });
       });
 
-      it('persists veto rows delete-then-createMany', async () => {
+      // pos-manager-approval / T2 — reconciled by diff: only the rows no
+      // longer vetoed are deleted; new ones are inserted with skipDuplicates
+      // so an existing exclusion keeps its actor / reason / createdAt.
+      it('persists veto rows by diff (delete removed, insert new skipDuplicates)', async () => {
         const sale = Sale.fromPersistence({
           id: 'sale-save-veto',
           userId: 'user-1',
@@ -6088,7 +6099,11 @@ describe('PrismaSaleRepository', () => {
         await repo.save(sale);
 
         expect(prisma.salePromotionVeto.deleteMany).toHaveBeenCalledWith({
-          where: { saleId: 'sale-save-veto', tenantId: 'tenant-1' },
+          where: {
+            saleId: 'sale-save-veto',
+            tenantId: 'tenant-1',
+            promotionId: { notIn: ['promo-v-new-a', 'promo-v-new-b'] },
+          },
         });
         expect(prisma.salePromotionVeto.createMany).toHaveBeenCalledWith({
           data: expect.arrayContaining([
@@ -6096,6 +6111,8 @@ describe('PrismaSaleRepository', () => {
               saleId: 'sale-save-veto',
               promotionId: 'promo-v-new-a',
               tenantId: 'tenant-1',
+              excludedByUserId: null,
+              reason: null,
             }),
             expect.objectContaining({
               saleId: 'sale-save-veto',
@@ -6103,6 +6120,48 @@ describe('PrismaSaleRepository', () => {
               tenantId: 'tenant-1',
             }),
           ]),
+          skipDuplicates: true,
+        });
+      });
+
+      it('T2 — writes the exclusion actor / reason / time of a new veto', async () => {
+        const excludedAt = new Date('2026-12-05T16:00:00.000Z');
+        const sale = Sale.fromPersistence({
+          id: 'sale-save-veto-detail',
+          userId: 'user-1',
+          status: 'DRAFT',
+          items: [],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        sale.addVetoedPromotion('promo-auto', {
+          title: 'Regalo',
+          scope: 'ORDER',
+          excludedBy: { id: 'manager-1', name: 'Gerente' },
+          reason: 'Cliente no aplica',
+          excludedAt,
+        });
+        prisma.sale.findUnique
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce(
+            makeMockSaleData({ id: 'sale-save-veto-detail' }),
+          );
+        prisma.sale.create.mockResolvedValue({ id: 'sale-save-veto-detail' });
+
+        await repo.save(sale);
+
+        expect(prisma.salePromotionVeto.createMany).toHaveBeenCalledWith({
+          data: [
+            {
+              saleId: 'sale-save-veto-detail',
+              promotionId: 'promo-auto',
+              tenantId: 'tenant-1',
+              excludedByUserId: 'manager-1',
+              reason: 'Cliente no aplica',
+              createdAt: excludedAt,
+            },
+          ],
+          skipDuplicates: true,
         });
       });
     });

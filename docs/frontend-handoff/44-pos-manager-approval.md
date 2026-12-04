@@ -1,6 +1,6 @@
 # 44 — POS manager approval of manual prices / discounts (and removing automatic promotions)
 
-Source: owner decisions relayed by the frontend on 2026-12-04 (`odd/tasks/pos-manager-approval.md`, S1–S3, S5, amendment L4). Part 2 (removing an automatic promotion, T2) is in a later section that hasn't been written yet.
+Source: owner decisions relayed by the frontend on 2026-12-04 (`odd/tasks/pos-manager-approval.md`, S1–S3, S5, amendment L4). Part 2 (removing an automatic promotion, T2, S4) is §6.
 
 What changes:
 
@@ -8,7 +8,8 @@ What changes:
 2. **New personal approval PIN** (4–6 digits) for users who hold `validate:PriceOverride`. They set it themselves.
 3. **Manual price routes** (price override, line discount, global discount) take an optional top-level `reason` and an optional `approval: { approverUserId, pin }`. When the change lowers a line by **more** than the threshold, approval and reason are required. The same pair is accepted (and may be required) when the **quantity** of a custom-priced / manually discounted line changes, and when a **quotation is converted** into a sale (§4.1, §4.2).
 4. **Every manual price change is audited** (one row per line), with or without approval.
-5. **New permissions:** `read:PosSettings`, `update:PosSettings`, `validate:PriceOverride`.
+5. **New permissions:** `read:PosSettings`, `update:PosSettings`, `validate:PriceOverride`, and (T2) `delete:SalePromotion`.
+6. **Removing an automatic promotion** (T2) needs `delete:SalePromotion` and a reason. It can be undone, the draft lists it in `excludedPromotions`, it is audited, and it stays removed when the customer changes (§6).
 
 Existing callers that send no `reason` and no `approval` keep working unchanged while the threshold is `null` or the reduction is at or below the threshold.
 
@@ -283,4 +284,143 @@ There is no read endpoint yet. Ask if you need one, e.g. a sale timeline or an a
 
 ## 6. Removing automatic promotions (T2)
 
-_Placeholder — T2 hasn't been written yet. It will document the `remove:SalePromotion`-style permission, the remove / re-apply endpoints for automatic promotions with a required reason, how exclusions appear in the draft («Quitaste "Regalo de bienvenida"…» with undo), the fact that they persist across a customer change, and their audit._
+Source: S4 + S5 of `odd/tasks/pos-manager-approval.md`, and the owner decision "Sigue quitada" (L2).
+
+### 6.1 Permission
+
+| Code                   | What it allows                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------ |
+| `delete:SalePromotion` | Removing an **automatic** promotion (order or line) from a draft, and re-applying it |
+
+- We used `delete`, a verb that already existed, on the new subject `SalePromotion`. No new action was added to `AppActions`. If your role editor lists actions per subject, add `SalePromotion`.
+- Defaults: **Manager** has it, **Cashier** doesn't, and Super Admin gets it through `manage:all`. On existing databases, ops re-runs the same `scripts/ops/grant-pos-manager-approval-permissions.cjs` after deploying this release. It is idempotent and adds only the missing row.
+- It shows up in `GET /auth/me/permissions`. Use it to decide whether to show the "Quitar" button on automatic promotions.
+- The permission is checked against the **logged-in user**. No PIN is involved: a cashier without the permission can't remove an automatic promotion.
+
+### 6.2 Remove — `DELETE /sales/drafts/:id/promotions/:promotionId`
+
+Same route as today. Route permission: `update:Sale`. What happens depends on the promotion:
+
+| The promotion is…                           | Result                                                                                      | Extra requirements                      |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------- |
+| a **manual** promotion you opted in         | opted out, as today: it goes back to `applicable-promotions`                                | none (empty body still works)           |
+| a **manual** promotion that is not opted in | vetoed, as today                                                                            | none                                    |
+| **automatic** (order or line)               | **excluded** from this draft: it stays out on every recompute, and the exclusion is audited | `delete:SalePromotion` **and** `reason` |
+
+Body (new, optional at the validation level):
+
+```json
+{ "reason": "Cliente no cumple la condición" }
+```
+
+`reason`: string, trimmed, 3–200 characters. Required (by the service) when the promotion is automatic.
+
+Response `200`: the usual draft DTO. The removed promotion is no longer in `items[].appliedPromotion` / `appliedOrderPromotion`, and it is listed in `excludedPromotions` (§6.4).
+
+- **Idempotent:** removing a promotion that is already excluded returns `200` with the draft unchanged. The **first** exclusion (who, why, when) is kept and no new audit row is written. The permission and `reason` are still required.
+- **Persistence:** the exclusion stays through every later recompute: adding or removing items, changing quantities, prices or discounts, switching the price list, and **assigning, changing or clearing the customer** ("Sigue quitada"). It only goes away through §6.3 (or with the draft itself).
+
+Errors:
+
+| Case                                                                                     | Status          | `error`                                                                   |
+| ---------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------- |
+| automatic promotion, caller lacks `delete:SalePromotion`                                 | 403             | `INSUFFICIENT_PERMISSIONS`                                                |
+| automatic promotion, `reason` missing (or blank)                                         | 422             | `PROMOTION_EXCLUSION_REASON_REQUIRED`                                     |
+| `reason` shorter than 3 / longer than 200 after trimming, not a string, unknown body key | 400             | standard validation error                                                 |
+| the promotion id does not exist in this branch (and isn't opted in)                      | 422             | `PROMOTION_NOT_FOUND`                                                     |
+| draft not found / not a draft / someone else's draft                                     | 404 / 409 / 403 | `SALE_NOT_FOUND` / `SALE_NOT_DRAFT` / `SALE_UPDATE_FORBIDDEN` (unchanged) |
+
+Nothing is saved on any error. The permission is checked **before** the reason, so a cashier without the permission gets `403` even with no reason.
+
+```json
+{
+  "statusCode": 422,
+  "error": "PROMOTION_EXCLUSION_REASON_REQUIRED",
+  "message": "PROMOTION_EXCLUSION_REASON_REQUIRED",
+  "timestamp": "2026-12-05T16:30:00.000Z"
+}
+```
+
+### 6.3 Re-apply (undo) — `POST /sales/drafts/:id/promotions/:promotionId/restore`
+
+Route permissions: `update:Sale` **and** `delete:SalePromotion`.
+
+Body (optional):
+
+```json
+{ "reason": "Sí aplica, se confirmó la credencial" }
+```
+
+`reason`: optional, trimmed, 3–200 characters. It goes into the audit.
+
+- Removes the exclusion, recomputes and responds `200` with the draft DTO. The entry disappears from `excludedPromotions`.
+- The promotion comes back **only if it is still eligible right now** (dates, customer, minimum amount, targets, capacity…). If it isn't, the draft simply has no promotion there. Compare `appliedOrderPromotion` / `items[].appliedPromotion` in the response to tell the two cases apart.
+- Works for every entry in `excludedPromotions`, including ones without `excludedBy` (§6.4).
+- Not excluded → `200`, draft unchanged, no audit row (idempotent).
+- For **manual** promotions you can keep using `POST /sales/drafts/:id/manual-promotions/:promotionId` (it also clears a veto, with `update:Sale` only).
+
+| Case                                            | Status          | `error`                   |
+| ----------------------------------------------- | --------------- | ------------------------- |
+| missing `update:Sale` or `delete:SalePromotion` | 403             | standard                  |
+| invalid `reason` / unknown body key             | 400             | standard validation error |
+| draft not found / not a draft / someone else's  | 404 / 409 / 403 | unchanged codes           |
+
+### 6.4 How exclusions appear in the draft — `excludedPromotions`
+
+New key, **DRAFT responses only** (additive): every draft-returning route (`GET /sales/drafts`, `GET /sales/drafts/:id`, every mutation, and `sale` in the quotation conversion response). Confirmed and canceled sales don't have it.
+
+```json
+{
+  "id": "5d1c…",
+  "status": "DRAFT",
+  "appliedOrderPromotion": null,
+  "excludedPromotions": [
+    {
+      "promotionId": "0b7e…",
+      "title": "Regalo de bienvenida",
+      "scope": "ORDER",
+      "excludedBy": { "id": "4b1f…", "name": "Ana López" },
+      "reason": "Cliente no cumple la condición",
+      "excludedAt": "2026-12-05T16:31:02.118Z"
+    }
+  ]
+}
+```
+
+| Field         | Meaning                                                                                                                           |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `promotionId` | the excluded promotion (use it for §6.3)                                                                                          |
+| `title`       | the promotion's **current** title. `null` only if the promotion can't be read any more                                            |
+| `scope`       | `"ORDER"` (order discount) or `"LINE"` (any line promotion: product discount, 2x1 / BXGY, advanced). `null` together with `title` |
+| `excludedBy`  | `{ id, name }` of the user who removed it. `null` for exclusions without an actor (see below)                                     |
+| `reason`      | the trimmed reason. `null` for exclusions without an actor                                                                        |
+| `excludedAt`  | when it was removed (ISO). Treat `null` as unknown                                                                                |
+
+Order: oldest exclusion first. `[]` when nothing is excluded.
+
+**Entries without an actor** (`excludedBy: null`, `reason: null`): promotions excluded by the system, not by a person:
+
+- the **quotation conversion** excludes automatic promotions so the sale opens at exactly the quoted total (they are also in `suppressedPromotions` of that response), and it carries over the quotation's own exclusions;
+- exclusions made before this release;
+- a **manual** promotion that was not opted in and was removed with the legacy `DELETE`.
+
+Show these too, ideally as «Promoción no aplicada: "…"» instead of «Quitaste…». Undo (§6.3) works the same way and needs the same permission.
+
+Banner suggestion: «Quitaste "{title}"» + «{excludedBy.name}: {reason}» + "Deshacer" (only when the user holds `delete:SalePromotion`).
+
+If a promotion is **deleted** from the catalog, its exclusion goes away with it: the draft can't apply a promotion that no longer exists, so there is nothing to undo. Its audit rows stay.
+
+### 6.5 Audit
+
+Every removal of an automatic promotion and every restore writes one row to `sale_promotion_exclusion_audits`, in the same transaction as the draft change:
+
+| Field                     | Meaning                                                                   |
+| ------------------------- | ------------------------------------------------------------------------- |
+| `saleId`, `promotionId`   | the draft and promotion (kept even if either is deleted later)            |
+| `action`                  | `EXCLUDED` \| `RESTORED`                                                  |
+| `actorUserId`             | who did it                                                                |
+| `reason`                  | mandatory for `EXCLUDED`, optional for `RESTORED`                         |
+| `promotionTitle`, `scope` | snapshot taken at that moment (`null` if the promotion no longer existed) |
+| `createdAt`               | when                                                                      |
+
+The draft exclusion itself also keeps who, why and when (`excludedPromotions`). Manual opt-outs and system exclusions are not audited. There is no read endpoint yet. Ask if you need one.

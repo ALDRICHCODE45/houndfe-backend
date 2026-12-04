@@ -1,11 +1,12 @@
 // Ops › grant POS manager approval permissions: gives each tenant's existing
-// Manager role the pos-manager-approval / T1 (S5) permissions, for databases
+// Manager role the pos-manager-approval / T1 + T2 (S5) permissions, for databases
 // whose roles were created before those permissions existed. prisma/seed.ts
 // grants the same list to fresh databases
 // (src/auth/authorization/domain/permission-registry-pos-manager-approval.spec.ts
 // pins both).
 //
-//   Manager — read:PosSettings, update:PosSettings, validate:PriceOverride
+//   Manager — read:PosSettings, update:PosSettings, validate:PriceOverride,
+//             delete:SalePromotion (T2: remove / re-apply automatic promotions)
 //   Cashier — nothing (approval stays with whoever holds validate:PriceOverride)
 //
 // Super Admin keeps manage:all and is not touched. Roles are matched by name
@@ -28,6 +29,8 @@ const ROLE_GRANTS = {
     { subject: 'PosSettings', action: 'read' },
     { subject: 'PosSettings', action: 'update' },
     { subject: 'PriceOverride', action: 'validate' },
+    // pos-manager-approval / T2 (S4) — remove / re-apply automatic promotions.
+    { subject: 'SalePromotion', action: 'delete' },
   ],
 };
 const ROLE_NAMES = Object.keys(ROLE_GRANTS);

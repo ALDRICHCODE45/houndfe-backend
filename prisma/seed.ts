@@ -1382,6 +1382,9 @@ async function main() {
       permissionKey('PosSettings', 'read'),
       permissionKey('PosSettings', 'update'),
       permissionKey('PriceOverride', 'validate'),
+      // pos-manager-approval / T2 (S4, S5): remove / re-apply an automatic
+      // promotion on a POS draft (same ops script for existing databases).
+      permissionKey('SalePromotion', 'delete'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special
