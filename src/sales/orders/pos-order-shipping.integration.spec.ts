@@ -542,6 +542,49 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     });
   });
 
+  it('PUT shipping-charge: the adjustment carries the actor userName and the persisted createdAt, equal to the draft order.shipping.adjustments[] row', async () => {
+    const s = await seed();
+    await db.user.update({
+      where: { id: s.manager.userId },
+      data: { name: 'Gerente Lupita' },
+    });
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    const q = await quote(s, s.cashier.auth).expect(201);
+    await select(s, s.cashier.auth, {
+      quoteId: q.body.quoteId,
+      optionId: 'opt_2',
+    }).expect(200);
+    const adj = await charge(s, s.manager.auth, {
+      chargeCents: 1000,
+      reason: 'Cliente frecuente',
+    }).expect(200);
+    expect(adj.body.adjustment).toMatchObject({
+      userId: s.manager.userId,
+      userName: 'Gerente Lupita',
+      createdAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/),
+    });
+    const row = await db.saleShippingChargeAdjustment.findFirstOrThrow({
+      where: { tenantId: s.tenantId, saleId: s.saleId, kind: 'CHARGE' },
+    });
+    expect(adj.body.adjustment.createdAt).toBe(row.createdAt.toISOString());
+
+    // The kept selection of a no-op fulfillment is the draft's
+    // `order.shipping` view (same loadOrderDetailFacts + orderShippingView).
+    const kept = await fulfillment(s, s.cashier.auth, {
+      method: 'CARRIER',
+    }).expect(200);
+    const drafted = (
+      kept.body.shipping.adjustments as Array<{
+        userId: string;
+        userName: string | null;
+        createdAt: string;
+      }>
+    ).find((a) => a.userId === s.manager.userId);
+    expect(drafted).toBeDefined();
+    expect(adj.body.adjustment.userName).toBe(drafted!.userName);
+    expect(adj.body.adjustment.createdAt).toBe(drafted!.createdAt);
+  });
+
   it('shipping-support-policy T2: support block on every option, the own route and the kept selection; charge presets on a draft, audited', async () => {
     const s = await seed({ zone: 'SURCHARGE' });
     // Active v1: today's per-piece rule + free shipping from $2,000.

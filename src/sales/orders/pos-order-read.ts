@@ -350,6 +350,28 @@ interface StoredOwnRouteView {
 type ShipmentWithEvents = ShipmentRecord & { events: ShipmentEventRecord[] };
 
 /**
+ * Display names of the adjustment actors by user id. T3 verify D3 — `User`
+ * is global: only members of this tenant resolve a name (the users-service
+ * pattern); any other id is absent from the map (→ `userName: null`).
+ */
+export async function tenantUserNames(
+  prisma: ReturnType<TenantPrismaService['getClient']>,
+  tenantId: string,
+  userIds: readonly string[],
+): Promise<Map<string, string>> {
+  const ids = [...new Set(userIds)];
+  if (ids.length === 0) return new Map();
+  const users = await prisma.user.findMany({
+    where: {
+      id: { in: ids },
+      tenantMemberships: { some: { tenantId } },
+    },
+    select: { id: true, name: true },
+  });
+  return new Map(users.map((u) => [u.id, u.name]));
+}
+
+/**
  * Selection, adjustments, contact and pickup location of an order sale or
  * draft (a few small reads, only for orders); T4 adds its shipments.
  */
@@ -434,20 +456,11 @@ export async function loadOrderDetailFacts(
           }) as Promise<ShipmentWithEvents[]>)
         : Promise.resolve<ShipmentWithEvents[]>([]),
     ]);
-  const userIds = [...new Set(adjustments.map((a) => a.userId))];
-  const users =
-    userIds.length > 0
-      ? await prisma.user.findMany({
-          // T3 verify D3 — `User` is global: only members of this tenant
-          // resolve a name (the users-service pattern).
-          where: {
-            id: { in: userIds },
-            tenantMemberships: { some: { tenantId } },
-          },
-          select: { id: true, name: true },
-        })
-      : [];
-  const names = new Map(users.map((u) => [u.id, u.name]));
+  const names = await tenantUserNames(
+    prisma,
+    tenantId,
+    adjustments.map((a) => a.userId),
+  );
   return {
     deliveryMethod: sale.deliveryMethod,
     pickupBy: sale.pickupBy,

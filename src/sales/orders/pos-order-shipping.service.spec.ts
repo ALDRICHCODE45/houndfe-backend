@@ -102,6 +102,13 @@ class MemoryStore implements PosOrderStore {
   };
   quotes: Array<NewPosQuote & { id: string }> = [];
   adjustments: NewAdjustment[] = [];
+  /** `createdAt` of each persisted adjustment row (parallel to `adjustments`). */
+  adjustmentTimes: Date[] = [];
+  /** Tenant member names by user id (unknown ids resolve to null). */
+  userNames: Record<string, string> = {
+    mgr: 'Gerente Uno',
+    'cashier-2': 'Cajera Dos',
+  };
   /** Every `updateSale` payload, in order. */
   updates: OrderUpdate[] = [];
   /** L18 — the active (not CANCELLED / FAILED) shipment of the sale. */
@@ -182,7 +189,14 @@ class MemoryStore implements PosOrderStore {
       },
       addAdjustment: (_id: string, adjustment: NewAdjustment) => {
         this.adjustments.push(adjustment);
-        return Promise.resolve();
+        const createdAt = new Date(
+          Date.UTC(2026, 0, 1, 12, 0, this.adjustmentTimes.length),
+        );
+        this.adjustmentTimes.push(createdAt);
+        return Promise.resolve({
+          createdAt,
+          userName: this.userNames[adjustment.userId] ?? null,
+        });
       },
       findLatestChargeAdjustment: () => {
         const last = this.adjustments.filter((a) => a.kind === 'CHARGE').at(-1);
@@ -2074,6 +2088,39 @@ describe('PosOrderShippingService', () => {
       expect(view.adjustment).not.toHaveProperty('details');
       expect(store.adjustments[0].details).toEqual({ system: false });
     });
+
+    it('the adjustment carries the actor name and the persisted row createdAt (ISO), like the draft adjustments[]', async () => {
+      const { service, store } = await selected();
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      expect(view.adjustment).toMatchObject({
+        userId: 'mgr',
+        userName: 'Gerente Uno',
+        createdAt: store.adjustmentTimes.at(-1)!.toISOString(),
+      });
+      const presetView = await preset(service, { preset: 'FREE' });
+      expect(presetView.adjustment).toMatchObject({
+        userId: 'mgr',
+        userName: 'Gerente Uno',
+        createdAt: store.adjustmentTimes.at(-1)!.toISOString(),
+        preset: 'FREE',
+      });
+    });
+
+    it('an actor outside the tenant gets userName null in the adjustment', async () => {
+      const { service } = await selected();
+      const view = await service.adjustCharge(SALE_ID, 'outsider', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      expect(view.adjustment).toMatchObject({
+        userId: 'outsider',
+        userName: null,
+      });
+      expect(view.adjustment).toHaveProperty('createdAt');
+    });
   });
 
   describe('PUT /sales/:id/shipping-charge — unchanged (no-op) charge', () => {
@@ -2465,6 +2512,12 @@ describe('PosOrderShippingService', () => {
         shippingChargeCents: charge,
         shippingChargeComputedCents: computed,
         totalCents: 120000 + charge,
+        adjustment: {
+          kind: 'OPTION_CHANGE',
+          userId: 'cashier-2',
+          userName: 'Cajera Dos',
+          createdAt: store.adjustmentTimes.at(-1)!.toISOString(),
+        },
       });
       expect(store.adjustments).toEqual([
         {

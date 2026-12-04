@@ -21,7 +21,11 @@ import {
   shippingAddressSnapshotSelect,
 } from '../infrastructure/shipping-address-snapshot.mapper';
 import type { ShippingAddressSnapshot } from '../domain/shipping-address-snapshot';
-import { loadOrderDetailFacts, type OrderDetailFacts } from './pos-order-read';
+import {
+  loadOrderDetailFacts,
+  tenantUserNames,
+  type OrderDetailFacts,
+} from './pos-order-read';
 
 export type OrderDeliveryMethod = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
 
@@ -170,6 +174,12 @@ export interface PosOrderStore {
   ): Promise<T>;
 }
 
+/** The persisted facts of a just-written adjustment row. */
+export interface RecordedAdjustment {
+  createdAt: Date;
+  userName: string | null;
+}
+
 /** pos-manager-approval / T5 (S7) — the newest CHARGE audit row of a sale. */
 export interface LatestChargeAdjustment {
   newCents: number | null;
@@ -181,7 +191,15 @@ export interface LatestChargeAdjustment {
 export interface PosOrderWriter {
   updateSale(saleId: string, data: OrderUpdate): Promise<void>;
   insertQuote(saleId: string, quote: NewPosQuote): Promise<string>;
-  addAdjustment(saleId: string, adjustment: NewAdjustment): Promise<void>;
+  /**
+   * Inserts the audit row; resolves its persisted `createdAt` and the
+   * actor's `userName` (same tenant-scoped resolution as the draft
+   * `order.shipping.adjustments[]`, null outside the tenant).
+   */
+  addAdjustment(
+    saleId: string,
+    adjustment: NewAdjustment,
+  ): Promise<RecordedAdjustment>;
   /**
    * pos-manager-approval / T5 (S7) — the sale's newest `CHARGE` row
    * (`createdAt`, then `id`, descending), read in the locked transaction;
@@ -416,14 +434,22 @@ export class PrismaPosOrderStore implements PosOrderStore {
       },
       addAdjustment: async (saleId, adjustment) => {
         const { details, ...columns } = adjustment;
-        await client().saleShippingChargeAdjustment.create({
+        const created = await client().saleShippingChargeAdjustment.create({
           data: {
             tenantId,
             saleId,
             ...columns,
             ...(details ? { details: json(details) } : {}),
           },
+          select: { createdAt: true },
         });
+        const names = await tenantUserNames(client(), tenantId, [
+          adjustment.userId,
+        ]);
+        return {
+          createdAt: created.createdAt,
+          userName: names.get(adjustment.userId) ?? null,
+        };
       },
       findLatestChargeAdjustment: (saleId) =>
         client().saleShippingChargeAdjustment.findFirst({

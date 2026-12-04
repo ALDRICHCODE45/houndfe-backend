@@ -940,7 +940,7 @@ export class PosOrderShippingService {
         request.kind === 'PRESET'
           ? { preset: request.preset, value: request.value }
           : null;
-      await tx.addAdjustment(saleId, {
+      const recorded = await tx.addAdjustment(saleId, {
         kind: 'CHARGE',
         previousCents: row.shippingChargeCents,
         newCents: chargeCents,
@@ -966,6 +966,8 @@ export class PosOrderShippingService {
             computedCents: row.shippingChargeComputedCents,
             reason,
             userId,
+            userName: recorded.userName,
+            createdAt: recorded.createdAt.toISOString(),
             ...(presetDetails ?? {}),
           },
         }),
@@ -1057,7 +1059,7 @@ export class PosOrderShippingService {
       option,
       insurance !== null,
     );
-    await tx.addAdjustment(row.id, {
+    const recorded = await tx.addAdjustment(row.id, {
       kind: 'OPTION_CHANGE',
       previousCents: row.shippingChargeCents,
       newCents: row.shippingChargeCents,
@@ -1092,6 +1094,8 @@ export class PosOrderShippingService {
         kind: 'OPTION_CHANGE',
         reason,
         userId: actor.userId,
+        userName: recorded.userName,
+        createdAt: recorded.createdAt.toISOString(),
         previous,
         new: next,
       },
