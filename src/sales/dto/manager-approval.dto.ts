@@ -12,9 +12,24 @@
  * Validation messages are fixed strings and the global pipe hides values, so
  * the PIN is never echoed back.
  */
-import type { TransformFnParams } from 'class-transformer';
-import { IsNotEmpty, IsString, Matches, MaxLength } from 'class-validator';
+import { Transform, Type, type TransformFnParams } from 'class-transformer';
+import {
+  IsNotEmpty,
+  IsObject,
+  IsOptional,
+  IsString,
+  Length,
+  Matches,
+  MaxLength,
+  ValidateNested,
+} from 'class-validator';
 import { APPROVAL_PIN_PATTERN } from '../../auth/domain/value-objects/hashed-pin.value-object';
+
+/**
+ * Verify fix (L8) — highest manual unit price accepted (1,000,000.00 MXN).
+ * Keeps prices far inside INT4 and the audit percent inside DECIMAL(12,2).
+ */
+export const MAX_MANUAL_PRICE_CENTS = 100_000_000;
 
 export const MANUAL_PRICE_REASON_MIN = 3;
 export const MANUAL_PRICE_REASON_MAX = 200;
@@ -33,4 +48,24 @@ export class ManagerApprovalDto {
     message: 'approval.pin must be 4 to 6 digits',
   })
   pin!: string;
+}
+
+/**
+ * Verify fix (L8) — the same optional `reason` + `approval` pair for routes
+ * that do not change a price themselves but re-check a manual one:
+ * `PATCH /sales/drafts/:id/items/:itemId` (quantity on a custom-price or
+ * manually discounted line) and `POST /quotations/:id/convert-to-sale`.
+ */
+export class ManualPriceApprovalFieldsDto {
+  @IsOptional()
+  @Transform(trimReason)
+  @IsString()
+  @Length(MANUAL_PRICE_REASON_MIN, MANUAL_PRICE_REASON_MAX)
+  reason?: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ManagerApprovalDto)
+  approval?: ManagerApprovalDto;
 }

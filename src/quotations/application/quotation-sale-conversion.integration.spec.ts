@@ -48,6 +48,7 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
   let saleRepo: PrismaSaleRepository;
   let quotationRepo: PrismaQuotationRepository;
   let sales: SalesService;
+  let products: ProductsService;
   let promoId: string;
   /** AUTOMATIC ORDER_DISCOUNT promotion (only evaluated when active). */
   let orderPromoId: string;
@@ -111,7 +112,7 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
     // SAFETY: the conversion only calls catalog/stock/price reads that run
     // through `tenantPrisma` and `stockJournal.expiredLotQuantity`; the other
     // constructor collaborators are never touched by those methods.
-    const products = new ProductsService(
+    products = new ProductsService(
       undefined as never,
       db as PrismaService,
       undefined as never,
@@ -1278,6 +1279,119 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
       expect(
         await db.quotationPromotionVeto.count({ where: { quotationId } }),
       ).toBe(0);
+    });
+  });
+  /**
+   * pos-manager-approval / verify fix L8 — quotation bypass: a quoted custom
+   * price is measured against the SALE's current list when converting. The
+   * approval port is a deterministic stub here (threshold 20 %, verify
+   * spy); the real approver/PIN chain is covered by pos-settings specs.
+   */
+  describe('pos-manager-approval L8 — conversion gate', () => {
+    function gatedConversion() {
+      const approval = {
+        thresholdPercent: jest.fn().mockResolvedValue(20),
+        verify: jest.fn().mockResolvedValue(undefined),
+      };
+      const gatedSales = new SalesService(
+        saleRepo,
+        products,
+        { emit: () => true } as never,
+        undefined as never,
+        tenantPrisma,
+        undefined,
+        engine,
+        undefined as never,
+        undefined as never,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        approval,
+      );
+      const service = new QuotationSaleConversionService(
+        tenantPrisma,
+        quotationRepo,
+        saleRepo,
+        quotations,
+        gatedSales,
+        products,
+        new PrismaQuotationSaleConversionStore(tenantPrisma),
+      );
+      return { service, approval };
+    }
+
+    it('a quoted custom price beyond the threshold needs reason + approval; the approved sale audits the line', async () => {
+      const f = await fixture();
+      // The sale list prices Playera at 200.00; quoted custom 123.45 = 38.28 %.
+      await db.priceList.create({
+        data: {
+          tenantId: f.tenantId,
+          productId: f.plain.id,
+          globalPriceListId: f.priceListId,
+          priceCents: 20_000,
+        },
+      });
+      const quotationId = await quotation(f);
+      const customLine = await db.quotationItem.findFirstOrThrow({
+        where: { quotationId, productId: f.plain.id },
+      });
+      const { service, approval } = gatedConversion();
+
+      const refused = await codeOf(
+        f.run(() => service.convertToSale(quotationId, f.cashierId, 'gate-1')),
+      );
+      expect(refused).toMatchObject({
+        code: 'APPROVAL_REQUIRED',
+        details: {
+          kind: 'PRICE_OVERRIDE',
+          referencePriceCents: 20_000,
+          thresholdPercent: 20,
+          itemId: customLine.id,
+          itemIds: [customLine.id],
+        },
+      });
+      // Nothing happened: still SENT, no sale, the key is reusable.
+      const untouched = await db.quotation.findUniqueOrThrow({
+        where: { id: quotationId },
+      });
+      expect(untouched.status).toBe('SENT');
+      expect(untouched.convertedSaleId).toBeNull();
+      expect(await db.sale.count({ where: { tenantId: f.tenantId } })).toBe(0);
+      expect(approval.verify).not.toHaveBeenCalled();
+
+      const result = await f.run(() =>
+        service.convertToSale(quotationId, f.cashierId, 'gate-1', {
+          reason: 'Precio pactado',
+          approval: { approverUserId: f.sellerId, pin: '1234' },
+        }),
+      );
+      expect(approval.verify).toHaveBeenCalledWith({
+        tenantId: f.tenantId,
+        approverUserId: f.sellerId,
+        pin: '1234',
+      });
+      const saleLine = result.sale.items.find(
+        (i: { productId: string }) => i.productId === f.plain.id,
+      )!;
+      const rows = await db.saleManualPriceAudit.findMany({
+        where: { tenantId: f.tenantId, saleId: result.sale.id },
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        saleItemId: saleLine.id,
+        kind: 'PRICE_OVERRIDE',
+        actorUserId: f.cashierId,
+        approverUserId: f.sellerId,
+        reason: 'Precio pactado',
+        afterUnitPriceCents: 12_345,
+        referencePriceCents: 20_000,
+        thresholdPercent: 20,
+        approvalRequired: true,
+      });
+      expect(rows[0].reductionPercent?.toString()).toBe('38.28');
     });
   });
 });

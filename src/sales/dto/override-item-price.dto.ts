@@ -6,11 +6,13 @@ import {
   IsString,
   IsUUID,
   Length,
+  Max,
   Min,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import {
+  MAX_MANUAL_PRICE_CENTS,
   MANUAL_PRICE_REASON_MAX,
   MANUAL_PRICE_REASON_MIN,
   ManagerApprovalDto,
@@ -25,6 +27,7 @@ export class OverrideItemPriceDto {
   @ValidateIf((o: OverrideItemPriceDto) => o.priceListId === undefined)
   @IsInt()
   @Min(1)
+  @Max(MAX_MANUAL_PRICE_CENTS)
   @IsOptional()
   customPriceCents?: number;
 

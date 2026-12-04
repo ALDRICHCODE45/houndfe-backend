@@ -25,7 +25,7 @@ const MAYOREO = 'mayoreo';
 interface Harness {
   service: SalesService;
   sale: Sale;
-  saleRepo: { findById: jest.Mock; save: jest.Mock };
+  saleRepo: { findById: jest.Mock; save: jest.Mock; saveDraftItems: jest.Mock };
   audits: Array<Record<string, unknown>>;
   approval: { thresholdPercent: jest.Mock; verify: jest.Mock };
   inTransaction: { value: boolean };
@@ -36,6 +36,8 @@ function harness(opts: {
   threshold: number | null;
   /** list id → product price at qty 1 (absent = no row in that list). */
   prices?: Record<string, number>;
+  /** Optional tier override: list id → price at a given quantity. */
+  tierPrice?: (listId: string, quantity: number) => number | undefined;
   saleList?: string | null;
   items?: Array<{ id: string; unitPriceCents: number }>;
   wired?: boolean;
@@ -67,6 +69,10 @@ function harness(opts: {
       savedInTransaction.push(inTransaction.value);
       return Promise.resolve(value);
     }),
+    saveDraftItems: jest.fn((value: Sale) => {
+      savedInTransaction.push(inTransaction.value);
+      return Promise.resolve(value);
+    }),
   };
   const products = {
     resolveListPrice: jest.fn().mockResolvedValue(700),
@@ -81,7 +87,9 @@ function harness(opts: {
       ) => {
         const map = new Map<string, Map<number, number>>();
         for (const input of inputs) {
-          const cents = prices[input.priceListId];
+          const cents = opts.tierPrice
+            ? opts.tierPrice(input.priceListId, input.quantity)
+            : prices[input.priceListId];
           if (cents === undefined) continue;
           map.set(
             `${input.productId}::${input.variantId ?? ''}::${input.priceListId}`,
@@ -91,9 +99,20 @@ function harness(opts: {
         return Promise.resolve(map);
       },
     ),
-    getProductInfoForSale: jest
+    checkStockAvailability: jest
       .fn()
-      .mockResolvedValue({ unitPriceCents: prices[PUBLICO] ?? 0 }),
+      .mockResolvedValue({ available: true, currentStock: 1000 }),
+    getProductInfoForSale: jest.fn(
+      (productId: string, variantId: string | null) =>
+        Promise.resolve({
+          productId,
+          variantId,
+          productName: productId,
+          variantName: null,
+          imageUrl: null,
+          unitPriceCents: prices[PUBLICO] ?? 0,
+        }),
+    ),
     resolvePriceListGlobalIds: jest.fn().mockResolvedValue(new Map()),
     resolveProductCategoryBrandIds: jest.fn().mockResolvedValue(new Map()),
   };
@@ -544,5 +563,272 @@ describe('SalesService manager approval — manual line discounts (S2)', () => {
     );
     expect(result.sale.items.map((i) => i.unitPriceCents)).toEqual([950, 950]);
     expect(h.audits).toHaveLength(2);
+  });
+});
+
+/**
+ * Verify fix (L8) — quantity-tier bypass: a custom price (or manual
+ * discount) set where the tier reference was low must not survive a
+ * quantity change that raises the reference beyond the threshold.
+ */
+describe('SalesService manager approval — quantity re-check (L8)', () => {
+  // PUBLICO: 1000 at qty < 10, 600 at qty >= 10 (wholesale tier).
+  const tierPrice = (listId: string, quantity: number) =>
+    listId === PUBLICO ? (quantity >= 10 ? 600 : 1000) : undefined;
+
+  function customAtTen(h: Harness, cents = 500) {
+    const line = h.sale.items[0];
+    line.changeQuantity(10);
+    line.overridePrice({
+      priceSource: 'custom',
+      priceCents: cents,
+      customPriceCents: cents,
+      appliedPriceListId: null,
+    });
+  }
+
+  it('custom price re-measured at the new quantity: above the threshold → APPROVAL_REQUIRED, nothing saved', async () => {
+    const h = harness({ threshold: 20, tierPrice });
+    customAtTen(h); // 500 vs 600 = 16.67 % at qty 10
+    const error = (await h.service
+      .updateItemQuantity('sale', 'cashier', 'line', { quantity: 1 })
+      .catch((e: unknown) => e)) as { code: string; details: unknown };
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.details).toMatchObject({
+      requestedReductionPercent: 50,
+      thresholdPercent: 20,
+      referencePriceCents: 1000,
+      kind: 'PRICE_OVERRIDE',
+      itemId: 'line',
+      itemIds: ['line'],
+    });
+    expect(h.saleRepo.saveDraftItems).not.toHaveBeenCalled();
+    expect(h.approval.verify).not.toHaveBeenCalled();
+  });
+
+  it('with reason + approval the quantity change passes and leaves one approved audit row', async () => {
+    const h = harness({ threshold: 20, tierPrice });
+    customAtTen(h);
+    const result = await h.service.updateItemQuantity(
+      'sale',
+      'cashier',
+      'line',
+      { quantity: 1, reason: 'Precio pactado', approval: APPROVAL },
+    );
+    expect(result.items[0]).toMatchObject({ quantity: 1, unitPriceCents: 500 });
+    expect(h.approval.verify).toHaveBeenCalledWith({
+      tenantId: 't1',
+      approverUserId: 'mgr',
+      pin: '1234',
+    });
+    expect(h.savedInTransaction).toEqual([true]);
+    expect(h.audits).toEqual([
+      expect.objectContaining({
+        saleItemId: 'line',
+        kind: 'PRICE_OVERRIDE',
+        approverUserId: 'mgr',
+        reason: 'Precio pactado',
+        beforeUnitPriceCents: 500,
+        afterUnitPriceCents: 500,
+        referencePriceCents: 1000,
+        reductionPercent: 50,
+        approvalRequired: true,
+      }),
+    ]);
+  });
+
+  it('approval without reason → APPROVAL_REASON_REQUIRED before any PIN check', async () => {
+    const h = harness({ threshold: 20, tierPrice });
+    customAtTen(h);
+    await expect(
+      h.service.updateItemQuantity('sale', 'cashier', 'line', {
+        quantity: 1,
+        approval: APPROVAL,
+      }),
+    ).rejects.toMatchObject({ code: 'APPROVAL_REASON_REQUIRED' });
+    expect(h.approval.verify).not.toHaveBeenCalled();
+  });
+
+  it('a manual discount is re-measured too (DISCOUNT)', async () => {
+    const h = harness({ threshold: 20, tierPrice });
+    const line = h.sale.items[0];
+    line.changeQuantity(10);
+    line.reprice({
+      priceCents: 600,
+      priceSource: 'price_list',
+      appliedPriceListId: null,
+    });
+    line.applyDiscount({ type: 'amount', amountCents: 100 }); // 500
+    await expect(
+      h.service.updateItemQuantity('sale', 'cashier', 'line', { quantity: 2 }),
+    ).rejects.toMatchObject({
+      code: 'APPROVAL_REQUIRED',
+      details: { kind: 'DISCOUNT', referencePriceCents: 1000 },
+    });
+  });
+
+  it('still within the threshold at the new quantity: no approval, no audit row', async () => {
+    const h = harness({ threshold: 20, tierPrice });
+    customAtTen(h, 900); // 900 vs 1000 at qty 1 = 10 %
+    await h.service.updateItemQuantity('sale', 'cashier', 'line', {
+      quantity: 1,
+    });
+    expect(h.approval.verify).not.toHaveBeenCalled();
+    expect(h.audits).toEqual([]);
+    expect(h.saleRepo.saveDraftItems).toHaveBeenCalledTimes(1);
+  });
+
+  it('lines without a manual price are unchanged (no gate, no audit)', async () => {
+    const h = harness({ threshold: 1, tierPrice });
+    await h.service.updateItemQuantity('sale', 'cashier', 'line', {
+      quantity: 12,
+    });
+    expect(h.approval.thresholdPercent).not.toHaveBeenCalled();
+    expect(h.audits).toEqual([]);
+    expect(h.saleRepo.saveDraftItems).toHaveBeenCalledTimes(1);
+  });
+
+  it('stacking units onto a custom line via add-item is re-checked as well', async () => {
+    const h = harness({ threshold: 20, tierPrice });
+    const line = h.sale.items[0];
+    line.overridePrice({
+      priceSource: 'custom',
+      priceCents: 900,
+      customPriceCents: 900,
+      appliedPriceListId: null,
+    });
+    // 900 vs 1000 at qty 1 = 10 % (ok); qty 1 + 9 = 10 → ref 600, increase (ok)
+    await h.service.addItem('sale', 'cashier', {
+      productId: 'prod-line',
+      quantity: 9,
+    });
+    expect(h.sale.items[0].quantity).toBe(10);
+
+    const h2 = harness({ threshold: 20, tierPrice });
+    customAtTen(h2); // custom 500 @ qty 10 is fine; tiers only drop with qty
+    h2.sale.items[0].changeQuantity(1);
+    await expect(
+      h2.service.addItem('sale', 'cashier', {
+        productId: 'prod-line',
+        quantity: 1,
+      }),
+    ).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' });
+  });
+});
+
+/**
+ * Verify fix (L8) — quotation bypass: quoted custom prices (and manual
+ * discounts carried to the sale) are measured against the SALE's reference
+ * when the quotation is converted.
+ */
+describe('SalesService manager approval — quotation conversion (L8)', () => {
+  const quotedLine = (over: Record<string, unknown> = {}) => ({
+    productId: 'prod-q',
+    variantId: null,
+    productName: 'Q',
+    variantName: null,
+    quantity: 1,
+    unitPriceCents: 500,
+    unitPriceCurrency: 'MXN',
+    priceSource: 'custom' as const,
+    customPriceCents: 500,
+    appliedPriceListId: null,
+    originalPriceCents: null,
+    sourceLineId: 'q-line-1',
+    manualQuotedPrice: true,
+    ...over,
+  });
+  const open = (h: Harness, extra: Record<string, unknown> = {}) =>
+    h.service.openDraftFromQuotation({
+      userId: 'cashier',
+      customerId: null,
+      sellerUserId: null,
+      globalPriceListId: null,
+      priceListExplicitlySet: false,
+      vetoedPromotionIds: [],
+      lines: [quotedLine()],
+      ...extra,
+    } as Parameters<SalesService['openDraftFromQuotation']>[0]);
+
+  it('a quoted custom price beyond the threshold → APPROVAL_REQUIRED listing the quotation line ids', async () => {
+    const h = harness({ threshold: 20, items: [] });
+    const error = (await open(h, {
+      approvalInput: { actorUserId: 'cashier', reason: 'sin aprobación' },
+    }).catch((e: unknown) => e)) as {
+      code: string;
+      details: unknown;
+    };
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.details).toMatchObject({
+      requestedReductionPercent: 50,
+      referencePriceCents: 1000,
+      kind: 'PRICE_OVERRIDE',
+      itemId: 'q-line-1',
+      itemIds: ['q-line-1'],
+    });
+    expect(h.saleRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('with reason + approval the sale opens and every manual line is audited on it', async () => {
+    const h = harness({ threshold: 20, items: [] });
+    const sale = await open(h, {
+      lines: [
+        quotedLine(),
+        quotedLine({
+          productId: 'prod-r',
+          sourceLineId: 'q-line-2',
+          unitPriceCents: 950,
+          customPriceCents: 950,
+        }),
+        quotedLine({
+          productId: 'prod-s',
+          sourceLineId: 'q-line-3',
+          unitPriceCents: 1000,
+          customPriceCents: 1000,
+          manualQuotedPrice: false,
+        }),
+      ],
+      approvalInput: {
+        actorUserId: 'cashier',
+        reason: 'Cotización autorizada',
+        approval: APPROVAL,
+      },
+    });
+    expect(h.approval.verify).toHaveBeenCalledTimes(1);
+    expect(h.savedInTransaction).toEqual([true]);
+    const ids = new Map(sale.items.map((i) => [i.productId, i.id]));
+    expect(h.audits).toEqual([
+      expect.objectContaining({
+        saleId: sale.id,
+        saleItemId: ids.get('prod-q'),
+        kind: 'PRICE_OVERRIDE',
+        approverUserId: 'mgr',
+        reason: 'Cotización autorizada',
+        afterUnitPriceCents: 500,
+        approvalRequired: true,
+      }),
+      expect.objectContaining({
+        saleItemId: ids.get('prod-r'),
+        approverUserId: null,
+        afterUnitPriceCents: 950,
+        approvalRequired: false,
+      }),
+    ]);
+  });
+
+  it('within the threshold (or threshold null) the conversion is unchanged but the manual lines are audited', async () => {
+    const h = harness({ threshold: null, items: [] });
+    const sale = await open(h, {
+      approvalInput: { actorUserId: 'cashier' },
+    });
+    expect(h.approval.verify).not.toHaveBeenCalled();
+    expect(h.audits).toEqual([
+      expect.objectContaining({
+        saleId: sale.id,
+        kind: 'PRICE_OVERRIDE',
+        actorUserId: 'cashier',
+        approvalRequired: false,
+      }),
+    ]);
   });
 });

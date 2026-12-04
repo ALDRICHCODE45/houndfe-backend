@@ -11,7 +11,11 @@ import * as bcrypt from 'bcrypt';
 import { CaslAbilityFactory } from '../auth/authorization/casl-ability.factory';
 import type { PrismaService } from '../shared/prisma/prisma.service';
 import { normalizeTestDatabaseUrl } from '../../test/integration/setup/test-database-url';
-import { ApprovalPinService } from './application/approval-pin.service';
+import { HashedPin } from '../auth/domain/value-objects/hashed-pin.value-object';
+import {
+  ApprovalPinService,
+  approvalPinPasswordBucketKey,
+} from './application/approval-pin.service';
 import { ManagerApprovalService } from './application/manager-approval.service';
 import { PosSettingsService } from './application/pos-settings.service';
 
@@ -43,6 +47,9 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
   });
 
   afterAll(async () => {
+    await db.authRateBucket.deleteMany({
+      where: { key: { in: ownedUsers.map(approvalPinPasswordBucketKey) } },
+    });
     await db.tenant.deleteMany({ where: { id: { in: ownedTenants } } });
     await db.user.deleteMany({ where: { id: { in: ownedUsers } } });
     await db.permission.deleteMany({ where: { id: { in: ownedPermissions } } });
@@ -173,7 +180,7 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
       where: { userId: mgr },
     });
     expect(locked.lockedUntil?.toISOString()).toBe(unlockAt.toISOString());
-    expect(locked.failedAttempts).toBe(0);
+    expect(locked.failedAttempts).toBe(5);
 
     // Even the right PIN is refused while locked.
     clockNow = new Date(clockNow.getTime() + 14 * 60_000);
@@ -228,6 +235,93 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
     await expect(pins.verify(mgr, '8642')).rejects.toMatchObject({
       code: 'APPROVAL_PIN_LOCKED',
     });
+  });
+
+  it('S3 — a concurrent burst after 4 failures evaluates at most one attempt; the lock holds and the right PIN cannot pass it', async () => {
+    clockNow = new Date('2026-12-04T14:30:00.000Z');
+    const mgr = await user();
+    await pins.setPin(mgr, 'current-pass', '5791');
+    for (let i = 0; i < 4; i += 1) {
+      await pins.verify(mgr, '0000').catch(() => undefined);
+    }
+    const compare = jest.spyOn(HashedPin.prototype, 'compare');
+    try {
+      const burst = Array.from({ length: 8 }, (_, i) =>
+        i === 3 ? '5791' : '1111',
+      );
+      const results = await Promise.allSettled(
+        burst.map((pin) => pins.verify(mgr, pin)),
+      );
+      // Only the 5th (last allowed) attempt may reach the hash comparison.
+      expect(compare.mock.calls.length).toBeLessThanOrEqual(1);
+      const locked = results.filter(
+        (r) =>
+          r.status === 'rejected' &&
+          (r.reason as { code?: string }).code === 'APPROVAL_PIN_LOCKED',
+      );
+      expect(locked.length).toBeGreaterThanOrEqual(7);
+    } finally {
+      compare.mockRestore();
+    }
+    const row = await db.userApprovalPin.findUniqueOrThrow({
+      where: { userId: mgr },
+    });
+    expect(row.lockedUntil?.toISOString()).toBe(
+      new Date(clockNow.getTime() + 15 * 60_000).toISOString(),
+    );
+    await expect(pins.verify(mgr, '5791')).rejects.toMatchObject({
+      code: 'APPROVAL_PIN_LOCKED',
+    });
+  });
+
+  it('S3 — pinSetAt changes only when the PIN is set (failures, resets and locks keep it)', async () => {
+    clockNow = new Date('2026-12-04T16:00:00.000Z');
+    const mgr = await user();
+    const first = await pins.setPin(mgr, 'current-pass', '2580');
+    expect(first.pinSetAt).toBe(clockNow.toISOString());
+    const setAt = first.pinSetAt;
+
+    clockNow = new Date('2026-12-04T16:05:00.000Z');
+    await pins.verify(mgr, '0000').catch(() => undefined);
+    await pins.verify(mgr, '2580');
+    for (let i = 0; i < 5; i += 1) {
+      await pins.verify(mgr, '0000').catch(() => undefined);
+    }
+    const status = await pins.status(mgr);
+    expect(status.lockedUntil).not.toBeNull();
+    expect(status.pinSetAt).toBe(setAt);
+    expect(status).not.toHaveProperty('updatedAt');
+
+    clockNow = new Date('2026-12-04T16:10:00.000Z');
+    const again = await pins.setPin(mgr, 'current-pass', '0852');
+    expect(again.pinSetAt).toBe(clockNow.toISOString());
+  });
+
+  it('S3 — wrong current passwords on setPin are throttled per user (429 APPROVAL_PIN_PASSWORD_RATE_LIMITED)', async () => {
+    const mgr = await user();
+    for (let i = 0; i < 5; i += 1) {
+      await expect(
+        pins.setPin(mgr, 'wrong-pass', '1234'),
+      ).rejects.toMatchObject({ code: 'CURRENT_PASSWORD_INVALID' });
+    }
+    // Even the right password is refused while the budget is exhausted.
+    const error = (await pins
+      .setPin(mgr, 'current-pass', '1234')
+      .catch((e: unknown) => e)) as {
+      getStatus(): number;
+      getResponse(): unknown;
+    };
+    expect(error.getStatus()).toBe(429);
+    expect(error.getResponse()).toMatchObject({
+      code: 'APPROVAL_PIN_PASSWORD_RATE_LIMITED',
+    });
+    await expect(pins.status(mgr)).resolves.toMatchObject({ hasPin: false });
+
+    // Right passwords do not consume the budget.
+    const other = await user();
+    for (let i = 0; i < 7; i += 1) {
+      await pins.setPin(other, 'current-pass', '1234');
+    }
   });
 
   // ───────────────────────── approver check (S2/S3) ─────────────────────────

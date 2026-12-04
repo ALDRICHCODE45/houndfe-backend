@@ -540,4 +540,70 @@ describeDb('POS manager approval on drafts (PostgreSQL)', () => {
     expect(await db.sale.findUnique({ where: { id: saleId } })).toBeNull();
     expect(await f.audits(saleId)).toHaveLength(2);
   });
+  it('L8 — a custom price set at a wholesale tier is re-gated when the quantity drops; approval passes and is audited', async () => {
+    const f = await fixture(20);
+    const productId = await f.product(1_000);
+    const list = await db.priceList.findFirstOrThrow({
+      where: { tenantId: f.tenantId, productId },
+    });
+    await db.tierPrice.create({
+      data: {
+        tenantId: f.tenantId,
+        priceListId: list.id,
+        minQuantity: 10,
+        priceCents: 600,
+      },
+    });
+    const { saleId, itemId } = await f.draftWith(productId);
+    await f.run(() =>
+      sales.updateItemQuantity(saleId, f.cashierId, itemId, { quantity: 10 }),
+    );
+    // 500 vs the qty-10 tier 600 = 16.67 % → no approval.
+    await f.run(() =>
+      sales.overrideItemPrice(
+        saleId,
+        itemId,
+        { customPriceCents: 500 },
+        f.cashierId,
+      ),
+    );
+    const qty = (body: Record<string, unknown>) =>
+      f.run(() =>
+        sales.updateItemQuantity(saleId, f.cashierId, itemId, {
+          quantity: 1,
+          ...body,
+        }),
+      );
+    await expect(qty({})).rejects.toMatchObject({
+      code: 'APPROVAL_REQUIRED',
+      details: {
+        referencePriceCents: 1_000,
+        requestedReductionPercent: 50,
+        kind: 'PRICE_OVERRIDE',
+        itemIds: [itemId],
+      },
+    });
+    const unchanged = await db.saleItem.findUniqueOrThrow({
+      where: { id: itemId },
+    });
+    expect(unchanged.quantity).toBe(10);
+
+    const sale = await qty({
+      reason: 'Precio pactado',
+      approval: { approverUserId: f.managerId, pin: '2468' },
+    });
+    expect(sale.items[0]).toMatchObject({ quantity: 1, unitPriceCents: 500 });
+    const rows = await f.audits(saleId);
+    expect(rows.map((r) => [r.approvalRequired, r.approverUserId])).toEqual([
+      [false, null],
+      [true, f.managerId],
+    ]);
+    expect(rows[1]).toMatchObject({
+      kind: 'PRICE_OVERRIDE',
+      reason: 'Precio pactado',
+      beforeUnitPriceCents: 500,
+      afterUnitPriceCents: 500,
+      referencePriceCents: 1_000,
+    });
+  });
 });

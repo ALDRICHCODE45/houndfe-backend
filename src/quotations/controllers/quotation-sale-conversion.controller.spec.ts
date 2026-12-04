@@ -80,7 +80,22 @@ describe('QuotationSaleConversionController', () => {
     await expect(controller.convertToSale('q-1', 'k-2', user)).resolves.toEqual(
       { ok: 'to-sale' },
     );
-    expect(service.convertToSale).toHaveBeenCalledWith('q-1', 'user-1', 'k-2');
+    expect(service.convertToSale).toHaveBeenCalledWith('q-1', 'user-1', 'k-2', {
+      reason: undefined,
+      approval: undefined,
+    });
+  });
+
+  it('pos-manager-approval L8 — forwards the optional reason + approval of the conversion', async () => {
+    const approval = { approverUserId: 'mgr', pin: '1234' };
+    await controller.convertToSale('q-1', 'k-3', user, {
+      reason: 'Precio pactado',
+      approval,
+    });
+    expect(service.convertToSale).toHaveBeenCalledWith('q-1', 'user-1', 'k-3', {
+      reason: 'Precio pactado',
+      approval,
+    });
   });
 
   it('is registered in QuotationsModule with its service and store', () => {

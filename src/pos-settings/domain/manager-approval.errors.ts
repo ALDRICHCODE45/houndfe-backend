@@ -16,7 +16,10 @@ export class ApprovalRequiredError extends BusinessRuleViolationError {
     thresholdPercent: number;
     referencePriceCents: number;
     kind: ManualPriceChangeKind;
+    /** The worst line (highest reduction). */
     itemId: string;
+    /** Every line above the threshold (L8; quotation line ids on convert). */
+    itemIds: string[];
   }) {
     super('APPROVAL_REQUIRED', 'APPROVAL_REQUIRED', details);
   }

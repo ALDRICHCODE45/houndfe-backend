@@ -91,6 +91,12 @@ export interface ConvertQuotationToSaleResult {
   suppressedPromotions: SuppressedPromotion[];
 }
 
+/** pos-manager-approval / L8 — optional approval of the conversion. */
+export interface ConvertQuotationApprovalInput {
+  reason?: string;
+  approval?: { approverUserId: string; pin: string };
+}
+
 export interface SuppressedPromotion {
   promotionId: string;
   title: string | null;
@@ -265,7 +271,11 @@ export class QuotationSaleConversionService {
     quotationId: string,
     actorUserId: string,
     idempotencyKey: string,
+    approvalInput: ConvertQuotationApprovalInput = {},
   ): Promise<ConvertQuotationToSaleResult> {
+    // pos-manager-approval / L8 — `reason` / `approval` are NOT part of the
+    // fingerprint: a refused conversion rolls the slot back, so the same key
+    // is retried with the approval; the PIN is never hashed or stored.
     const requestHash = hashRequest({ quotationId });
 
     return this.tenantPrisma.runInTransaction(async () => {
@@ -319,6 +329,14 @@ export class QuotationSaleConversionService {
         globalPriceListId: quotation.globalPriceListId,
         priceListExplicitlySet: quotation.priceListExplicitlySet,
         vetoedPromotionIds: quotation.vetoedPromotionIds,
+        // pos-manager-approval / L8 — quoted custom prices (and manual
+        // discounts carried to the sale) go through the manual price gate
+        // against the SALE's reference; audited on the new sale.
+        approvalInput: {
+          actorUserId,
+          reason: approvalInput.reason,
+          approval: approvalInput.approval,
+        },
         lines: quotation.items.map((item) => {
           const facts = catalog.byLineId.get(item.id)!;
           return {
@@ -334,6 +352,9 @@ export class QuotationSaleConversionService {
             // T3 (D2) — kept as this promotion's line application when
             // the sale engine reproduces the quoted discount exactly.
             quotedPromotionId: item.promotionId,
+            // pos-manager-approval / L8 — gate identity of the line.
+            sourceLineId: item.id,
+            manualQuotedPrice: item.priceSource === 'CUSTOM',
           };
         }),
       });

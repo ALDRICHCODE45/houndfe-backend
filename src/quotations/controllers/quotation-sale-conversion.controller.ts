@@ -4,7 +4,9 @@
  *   POST /quotations/from-sale/:saleId     POS DRAFT sale → DRAFT quotation
  *                                          (the draft sale is discarded)
  *   POST /quotations/:id/convert-to-sale   DRAFT/SENT quotation → POS DRAFT
- *                                          sale (quotation CONVERTED_TO_SALE)
+ *                                          sale (quotation CONVERTED_TO_SALE);
+ *                                          optional body { reason?, approval? }
+ *                                          (pos-manager-approval L8)
  *
  * Both are write routes with side effects on two aggregates, so both require
  * the repository's `Idempotency-Key` header (same contract as
@@ -39,6 +41,7 @@ import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../../auth/interfaces/jwt-payload.interface';
 import { QuotationSaleConversionService } from '../application/quotation-sale-conversion.service';
 import { CreateQuotationFromSaleDto } from '../dto/create-quotation-from-sale.dto';
+import { ConvertQuotationToSaleDto } from '../dto/convert-quotation-to-sale.dto';
 
 function requireIdempotencyKey(value: string | undefined): string {
   const key = value?.trim();
@@ -77,11 +80,15 @@ export class QuotationSaleConversionController {
     @Param('id', new ParseUUIDPipe()) id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @CurrentUser() user: AuthenticatedUser,
+    // pos-manager-approval / L8 — optional `{ reason?, approval? }` for quoted
+    // manual prices beyond the sucursal threshold (empty body = as before).
+    @Body() dto?: ConvertQuotationToSaleDto,
   ) {
     return this.conversion.convertToSale(
       id,
       user.userId,
       requireIdempotencyKey(idempotencyKey),
+      { reason: dto?.reason, approval: dto?.approval },
     );
   }
 }

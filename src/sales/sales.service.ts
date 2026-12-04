@@ -772,10 +772,8 @@ export class SalesService {
     @Inject(SALE_CANCEL_SHIPMENT_GUARD)
     private readonly saleCancelShipmentGuard?: SaleCancelShipmentGuard,
     // pos-manager-approval / T1 (S2 + L4) — manual price gate + audit.
-    // Optional like the guards above: legacy constructors (tests, scripts)
-    // keep the previous behaviour (no gate, no audit row). SalesModule
-    // always wires it through PosSettingsModule.
-    @Optional()
+    // Required in the Nest graph (fail closed: the app refuses to boot
+    // without it). The TS `?` only serves direct test constructors.
     @Inject(MANAGER_APPROVAL)
     private readonly managerApproval?: ManagerApprovalPort,
   ) {}
@@ -1424,6 +1422,12 @@ export class SalesService {
       reason?: string;
       approval?: { approverUserId: string; pin: string };
     },
+    options: {
+      /** Re-checks (L8 quantity): audit only the lines that needed approval. */
+      auditOnlyRequired?: boolean;
+      /** Id reported in APPROVAL_REQUIRED (L8 convert: the quotation line). */
+      errorItemId?: (saleItemId: string) => string;
+    } = {},
   ): Promise<ManualPriceAuditRow[] | null> {
     if (!this.managerApproval) return null;
     if (changes.length === 0) return [];
@@ -1461,12 +1465,14 @@ export class SalesService {
         (b.percent ?? 0) > (a.percent ?? 0) ? b : a,
       );
       if (!input.approval) {
+        const errorId = options.errorItemId ?? ((id: string) => id);
         throw new ApprovalRequiredError({
           requestedReductionPercent: worst.percent!,
           thresholdPercent: thresholdPercent!,
           referencePriceCents: worst.reference!,
           kind: worst.change.kind,
-          itemId: worst.change.itemId,
+          itemId: errorId(worst.change.itemId),
+          itemIds: required.map((e) => errorId(e.change.itemId)),
         });
       }
       if (reason === null) throw new ApprovalReasonRequiredError();
@@ -1478,21 +1484,23 @@ export class SalesService {
       approverUserId = input.approval.approverUserId;
     }
 
-    return evaluated.map((e) => ({
-      tenantId,
-      saleId: sale.id,
-      saleItemId: e.change.itemId,
-      kind: e.change.kind,
-      actorUserId: actorId,
-      approverUserId: e.approvalRequired ? approverUserId : null,
-      reason,
-      beforeUnitPriceCents: e.change.beforeUnitPriceCents,
-      afterUnitPriceCents: e.change.afterUnitPriceCents,
-      referencePriceCents: e.reference,
-      reductionPercent: e.percent,
-      thresholdPercent,
-      approvalRequired: e.approvalRequired,
-    }));
+    return evaluated
+      .filter((e) => !options.auditOnlyRequired || e.approvalRequired)
+      .map((e) => ({
+        tenantId,
+        saleId: sale.id,
+        saleItemId: e.change.itemId,
+        kind: e.change.kind,
+        actorUserId: actorId,
+        approverUserId: e.approvalRequired ? approverUserId : null,
+        reason,
+        beforeUnitPriceCents: e.change.beforeUnitPriceCents,
+        afterUnitPriceCents: e.change.afterUnitPriceCents,
+        referencePriceCents: e.reference,
+        reductionPercent: e.percent,
+        thresholdPercent,
+        approvalRequired: e.approvalRequired,
+      }));
   }
 
   /**
@@ -1550,24 +1558,88 @@ export class SalesService {
   /**
    * pos-manager-approval / L4 — the draft write and its manual price audit
    * rows commit together (one ambient transaction; `saleRepo.save` joins
-   * it). `null` audit = legacy wiring: the previous plain save.
+   * it). `null` (legacy wiring) or no rows: the plain `save` (default
+   * `saleRepo.save`; the quantity route passes `saveDraftItems`).
    */
-  private async saveWithManualPriceAudit(
+  private async saveWithManualPriceAudit<T = Sale>(
     sale: Sale,
     audit: ManualPriceAuditRow[] | null,
-  ): Promise<void> {
-    if (audit === null) {
-      await this.saleRepo.save(sale);
-      return;
-    }
-    await this.tenantPrisma.runInTransaction(async () => {
-      await this.saleRepo.save(sale);
-      if (audit.length > 0) {
-        await this.tenantPrisma
-          .getClient()
-          .saleManualPriceAudit.createMany({ data: audit });
-      }
+    save: (sale: Sale) => Promise<T> = (value) =>
+      this.saleRepo.save(value) as Promise<T>,
+  ): Promise<T> {
+    if (audit === null || audit.length === 0) return save(sale);
+    return this.tenantPrisma.runInTransaction(async () => {
+      const saved = await save(sale);
+      await this.tenantPrisma
+        .getClient()
+        .saleManualPriceAudit.createMany({ data: audit });
+      return saved;
     });
+  }
+
+  /**
+   * pos-manager-approval / verify fix L8 — the manual unit price of a line,
+   * when it has one: a manual line discount (final unit price, kind
+   * DISCOUNT) or a custom price (`customPriceCents`, so an automatic
+   * promotion applied on top is not counted; kind PRICE_OVERRIDE). Lines
+   * priced by a list / promotion only return null.
+   */
+  private manualPriceOf(item: SaleItem): {
+    kind: 'PRICE_OVERRIDE' | 'DISCOUNT';
+    afterUnitPriceCents: number;
+  } | null {
+    const manualDiscount =
+      item.discountType !== null &&
+      item.promotionId === null &&
+      !item.isBuyXGetYReward();
+    if (manualDiscount) {
+      return { kind: 'DISCOUNT', afterUnitPriceCents: item.unitPriceCents };
+    }
+    if (item.priceSource === 'custom') {
+      return {
+        kind: 'PRICE_OVERRIDE',
+        afterUnitPriceCents: item.customPriceCents ?? item.unitPriceCents,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * pos-manager-approval / verify fix L8 (quantity-tier bypass) — after a
+   * quantity change on a custom-price or manually discounted line, the same
+   * gate re-measures its (unchanged) manual price against the reference at
+   * the NEW quantity. Above the threshold: APPROVAL_REQUIRED unless the
+   * request carries `reason` + `approval`; the audit keeps one row (kind of
+   * the manual price, before = after) only when the re-check needed and got
+   * approval. Other lines: [] (no gate, no audit). null = legacy wiring.
+   */
+  private async recheckManualPriceForQuantity(
+    sale: Sale,
+    itemId: string,
+    actorId: string,
+    input: {
+      reason?: string;
+      approval?: { approverUserId: string; pin: string };
+    },
+  ): Promise<ManualPriceAuditRow[] | null> {
+    const item = sale.items.find((i) => i.id === itemId);
+    const manual = item ? this.manualPriceOf(item) : null;
+    if (!manual) return this.managerApproval ? [] : null;
+    return this.gateManualPriceChanges(
+      sale,
+      [
+        {
+          itemId,
+          kind: manual.kind,
+          beforeUnitPriceCents: manual.afterUnitPriceCents,
+          afterUnitPriceCents: manual.afterUnitPriceCents,
+          gated: true,
+        },
+      ],
+      actorId,
+      input,
+      { auditOnlyRequired: true },
+    );
   }
 
   /**
@@ -1845,9 +1917,23 @@ export class SalesService {
     // persisting. Same-engine call (so charge totals will agree with the
     // draft preview once Unit 5 wires charge).
     let saved: Sale = sale;
+    // pos-manager-approval / L8 — stacking units onto a custom-price or
+    // manually discounted line changes its tier reference like the quantity
+    // route; add-item carries no approval, so beyond the threshold it is
+    // APPROVAL_REQUIRED (the POS uses PATCH …/items/:itemId with approval).
+    const recheckStacked = async (target: Sale) => {
+      if (!existingItem) return;
+      await this.recheckManualPriceForQuantity(
+        target,
+        existingItem.id,
+        userId,
+        {},
+      );
+    };
     if (dto.petId === undefined && !sale.hasLinePets()) {
       // No pet involved anywhere: exactly the lock-free flow of before.
       addTo(sale);
+      await recheckStacked(sale);
       await this.recomputePricingAndPromotions(sale);
       await this.saleRepo.saveDraftItems(sale);
     } else {
@@ -1864,6 +1950,7 @@ export class SalesService {
         if (!fresh) throw new EntityNotFoundError('Sale', saleId);
         fresh.ensureDraft();
         addTo(fresh);
+        await recheckStacked(fresh);
         if (dto.petId !== undefined) {
           const line = fresh.items.find((i) =>
             i.matches(productInfo.productId, productInfo.variantId),
@@ -1946,10 +2033,22 @@ export class SalesService {
     // Update quantity
     sale.updateItemQuantity(itemId, dto.quantity);
 
+    // pos-manager-approval / L8 — a manual price is re-measured against the
+    // tier reference of the NEW quantity (before the recompute, like the
+    // override route; sticky lines keep their manual price anyway).
+    const audit = await this.recheckManualPriceForQuantity(
+      sale,
+      itemId,
+      userId,
+      dto,
+    );
+
     // Work Unit 4 — recompute (qty change can flip eligibility / re-apply).
     await this.recomputePricingAndPromotions(sale);
 
-    await this.saleRepo.saveDraftItems(sale);
+    await this.saveWithManualPriceAudit(sale, audit, (value) =>
+      this.saleRepo.saveDraftItems(value),
+    );
 
     this.eventEmitter.emit(
       'sale.item.quantity.changed',
@@ -2215,15 +2314,34 @@ export class SalesService {
       Omit<SaleItemProps, 'id' | 'saleId'> & {
         /** Promotion the quoted line discount came from, when any. */
         quotedPromotionId?: string | null;
+        /** pos-manager-approval / L8 — the quotation line id (errors). */
+        sourceLineId?: string;
+        /** pos-manager-approval / L8 — the quotation line had a custom price. */
+        manualQuotedPrice?: boolean;
       }
     >;
+    /**
+     * pos-manager-approval / L8 — manual price gate of the conversion.
+     * Absent = no gate, no audit (legacy callers).
+     */
+    approvalInput?: {
+      actorUserId: string;
+      reason?: string;
+      approval?: { approverUserId: string; pin: string };
+    };
   }): Promise<Sale> {
     const saleId = randomUUID();
-    const lines = input.lines.map(({ quotedPromotionId, ...props }) => ({
-      id: randomUUID(),
-      props,
-      quotedPromotionId: quotedPromotionId ?? null,
-    }));
+    const lines = input.lines.map(
+      ({ quotedPromotionId, sourceLineId, manualQuotedPrice, ...props }) => ({
+        id: randomUUID(),
+        props,
+        quotedPromotionId: quotedPromotionId ?? null,
+        sourceLineId: sourceLineId ?? null,
+        manualQuotedPrice: manualQuotedPrice === true,
+      }),
+    );
+    const saveOpened = (sale: Sale) =>
+      this.saveOpenedQuotationDraft(sale, lines, input.approvalInput);
     const keptLines: KeptQuotedPromotionLine[] = lines.flatMap((line) =>
       line.quotedPromotionId !== null &&
       (line.props.discountAmountCents ?? 0) > 0 &&
@@ -2289,7 +2407,7 @@ export class SalesService {
       }
 
       await this.recomputePricingAndPromotions(sale);
-      if (kept.size === 0) return this.saleRepo.save(sale);
+      if (kept.size === 0) return saveOpened(sale);
 
       const mismatched = keptQuotedPromotionMismatches(
         sale.items.map((item) => ({
@@ -2310,8 +2428,70 @@ export class SalesService {
         kept.clear();
         continue;
       }
-      return this.saleRepo.save(sale);
+      return saveOpened(sale);
     }
+  }
+
+  /**
+   * pos-manager-approval / verify fix L8 (quotation bypass) — the opened
+   * sale's manual lines go through the manual price gate before the save:
+   *   - lines whose quotation line had a custom price (`manualQuotedPrice`),
+   *     measured by their custom price (an automatic promotion kept on top
+   *     is not counted) — or by the final price when a quoted discount was
+   *     carried as a manual discount;
+   *   - lines carrying a manual discount on the sale (a quoted promotion
+   *     discount that no longer reproduces, T2/T3 fallback).
+   * Reference = the SALE's current list / tier (same rule as the draft
+   * routes). Above the threshold: APPROVAL_REQUIRED listing the quotation
+   * line ids, unless `reason` + `approval`; every measured line is audited
+   * on the new sale (before = after = the carried price), in the ambient
+   * conversion transaction.
+   */
+  private async saveOpenedQuotationDraft(
+    sale: Sale,
+    lines: ReadonlyArray<{
+      id: string;
+      sourceLineId: string | null;
+      manualQuotedPrice: boolean;
+    }>,
+    approvalInput:
+      | {
+          actorUserId: string;
+          reason?: string;
+          approval?: { approverUserId: string; pin: string };
+        }
+      | undefined,
+  ): Promise<Sale> {
+    if (!approvalInput) return this.saleRepo.save(sale);
+    const byId = new Map(lines.map((line) => [line.id, line] as const));
+    const changes: ManualPriceChange[] = [];
+    for (const item of sale.items) {
+      const line = byId.get(item.id);
+      const manual = this.manualPriceOf(item);
+      const discounted = manual?.kind === 'DISCOUNT';
+      if (!line?.manualQuotedPrice && !discounted) continue;
+      const after = discounted
+        ? item.unitPriceCents
+        : (item.customPriceCents ?? item.unitPriceCents);
+      changes.push({
+        itemId: item.id,
+        kind: line?.manualQuotedPrice ? 'PRICE_OVERRIDE' : 'DISCOUNT',
+        beforeUnitPriceCents: after,
+        afterUnitPriceCents: after,
+        gated: true,
+      });
+    }
+    const audit = await this.gateManualPriceChanges(
+      sale,
+      changes,
+      approvalInput.actorUserId,
+      approvalInput,
+      {
+        errorItemId: (saleItemId) =>
+          byId.get(saleItemId)?.sourceLineId ?? saleItemId,
+      },
+    );
+    return this.saveWithManualPriceAudit(sale, audit);
   }
 
   /**

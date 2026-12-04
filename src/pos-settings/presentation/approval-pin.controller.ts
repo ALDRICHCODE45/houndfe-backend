@@ -1,8 +1,10 @@
 /**
  * pos-manager-approval / T1 (S3) — self-service personal approval PIN.
  *
- *   GET /pos-settings/approval-pin   validate:PriceOverride → { hasPin, lockedUntil, updatedAt }
+ *   GET /pos-settings/approval-pin   validate:PriceOverride → { hasPin, lockedUntil, pinSetAt }
  *   PUT /pos-settings/approval-pin   validate:PriceOverride, body { currentPassword, pin }
+ *                                    (wrong current passwords: 5 per 15 min per
+ *                                    user, then 429 APPROVAL_PIN_PASSWORD_RATE_LIMITED)
  *
  * Always the caller's own PIN (JWT user); nobody can read or set another
  * person's PIN. The permission is checked in the JWT tenant; the PIN itself

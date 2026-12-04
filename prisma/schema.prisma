@@ -5267,6 +5267,9 @@ model UserApprovalPin {
   pinHash        String
   failedAttempts Int       @default(0)
   lockedUntil    DateTime? @db.Timestamp(3)
+  // L8 — when the PIN itself was last set (setPin only); failures, streak
+  // resets and locks never touch it (they do move `updatedAt`).
+  pinSetAt       DateTime  @default(now()) @db.Timestamp(3)
   createdAt      DateTime  @default(now()) @db.Timestamp(3)
   updatedAt      DateTime  @updatedAt @db.Timestamp(3)
 

@@ -121,6 +121,7 @@ import {
 import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface';
 import { PdfGenerationController } from './pdf-generation.controller';
 import { PdfGenerationService } from './pdf-generation.service';
+import { MANAGER_APPROVAL } from '../pos-settings/application/manager-approval.port';
 
 const SKIP_INTEGRATION =
   process.env.SKIP_DB_INTEGRATION === '1' || !process.env.DATABASE_URL;
@@ -515,6 +516,11 @@ describeIfDb('PdfGenerationController HTTP integration (WU5)', () => {
         {
           provide: PAYMENT_METHOD_RESOLVER,
           useValue: paymentMethodResolverStub,
+        },
+        // pos-manager-approval: SalesService requires the approval port.
+        {
+          provide: MANAGER_APPROVAL,
+          useValue: { thresholdPercent: () => Promise.resolve(null) },
         },
         SalesService,
         PdfGenerationService,
