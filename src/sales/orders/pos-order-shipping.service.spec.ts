@@ -184,6 +184,19 @@ class MemoryStore implements PosOrderStore {
         this.adjustments.push(adjustment);
         return Promise.resolve();
       },
+      findLatestChargeAdjustment: () => {
+        const last = this.adjustments.filter((a) => a.kind === 'CHARGE').at(-1);
+        return Promise.resolve(
+          last
+            ? {
+                newCents: last.newCents,
+                computedCents: last.computedCents,
+                reason: last.reason,
+                details: last.details ?? null,
+              }
+            : null,
+        );
+      },
     }) as Promise<T>;
   }
 }
@@ -2136,6 +2149,93 @@ describe('PosOrderShippingService', () => {
         unchanged: false,
       });
       expect(store.adjustments).toHaveLength(1);
+    });
+
+    it('S7: DEFAULT clears an active adjustment whose amount equals the computed charge → unchanged: false, no adjustment key, reset audit row', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      // A manual save back to the computed amount: charged = computed, but
+      // the newest CHARGE row is still a manager adjustment.
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Mismo monto que la política',
+      });
+      expect(store.adjustments).toHaveLength(2);
+      store.updates.length = 0;
+
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(view).toMatchObject({
+        shippingChargeCents: 1000,
+        shippingChargeComputedCents: 1000,
+        totalCents: 121000,
+        unchanged: false,
+      });
+      expect(view).not.toHaveProperty('adjustment');
+      expect(store.adjustments).toHaveLength(3);
+      expect(store.adjustments[2]).toEqual({
+        kind: 'CHARGE',
+        previousCents: 1000,
+        newCents: 1000,
+        computedCents: 1000,
+        reason: 'Volver al predeterminado',
+        userId: 'mgr',
+        details: { preset: 'DEFAULT', value: null },
+      });
+      expect(store.updates).toEqual([]);
+
+      // Cleared: a second DEFAULT is the plain no-op.
+      const again = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(again).toMatchObject({ unchanged: true });
+      expect(again).not.toHaveProperty('adjustment');
+      expect(store.adjustments).toHaveLength(3);
+    });
+
+    it('S7: an equal chargeCents save stays a no-op even with an active adjustment', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Mismo monto que la política',
+      });
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 1000,
+        reason: 'Sin cambio',
+      });
+      expect(view).toMatchObject({ unchanged: true });
+      expect(store.adjustments).toHaveLength(2);
+    });
+
+    it('S7: a system reset row is not an active adjustment (DEFAULT after a new quote stays a no-op)', async () => {
+      const { service, store } = await selected();
+      await service.adjustCharge(SALE_ID, 'mgr', {
+        chargeCents: 400,
+        reason: 'Cliente frecuente',
+      });
+      await service.quote(SALE_ID, {}, ctx);
+      expect(store.adjustments.at(-1)).toMatchObject({
+        kind: 'CHARGE',
+        reason: 'Reset: new quote',
+      });
+      expect(store.row!.shippingChargeCents).toBe(1000);
+      const count = store.adjustments.length;
+      const view = await service.adjustCharge(SALE_ID, 'mgr', {
+        preset: 'DEFAULT',
+        reason: 'Volver al predeterminado',
+      } as never);
+      expect(view).toMatchObject({ unchanged: true });
+      expect(store.adjustments).toHaveLength(count);
     });
 
     it('validation still runs first on a no-op (reason, selection, draft)', async () => {

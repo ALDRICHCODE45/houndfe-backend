@@ -167,10 +167,26 @@ export interface PosOrderStore {
   ): Promise<T>;
 }
 
+/** pos-manager-approval / T5 (S7) — the newest CHARGE audit row of a sale. */
+export interface LatestChargeAdjustment {
+  newCents: number | null;
+  computedCents: number | null;
+  reason: string;
+  details: unknown;
+}
+
 export interface PosOrderWriter {
   updateSale(saleId: string, data: OrderUpdate): Promise<void>;
   insertQuote(saleId: string, quote: NewPosQuote): Promise<string>;
   addAdjustment(saleId: string, adjustment: NewAdjustment): Promise<void>;
+  /**
+   * pos-manager-approval / T5 (S7) — the sale's newest `CHARGE` row
+   * (`createdAt`, then `id`, descending), read in the locked transaction;
+   * null when none.
+   */
+  findLatestChargeAdjustment(
+    saleId: string,
+  ): Promise<LatestChargeAdjustment | null>;
 }
 
 export const POS_ORDER_STORE = Symbol('POS_ORDER_STORE');
@@ -404,6 +420,17 @@ export class PrismaPosOrderStore implements PosOrderStore {
           },
         });
       },
+      findLatestChargeAdjustment: (saleId) =>
+        client().saleShippingChargeAdjustment.findFirst({
+          where: { tenantId, saleId, kind: 'CHARGE' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: {
+            newCents: true,
+            computedCents: true,
+            reason: true,
+            details: true,
+          },
+        }),
     };
   }
 }

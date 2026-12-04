@@ -769,6 +769,124 @@ describeDb('POS order shipping routes (PostgreSQL)', () => {
     }
   });
 
+  it('pos-manager-approval S7: DEFAULT clears a manager adjustment equal to the computed charge (audited); without one it is a no-op; an equal chargeCents stays a no-op', async () => {
+    const s = await seed({ zone: 'SURCHARGE' });
+    await db.shippingSupportPolicy.create({
+      data: {
+        tenantId: s.tenantId,
+        version: 1,
+        active: true,
+        rules: [
+          { type: 'PER_PIECE', amountCents: 12000, minUnitPriceCents: 50000 },
+          { type: 'FREE_FROM_TOTAL', minOrderTotalCents: 200000 },
+        ],
+        appliesToCarrier: true,
+        appliesToOwnRouteSurcharge: true,
+      },
+    });
+    await fulfillment(s, s.cashier.auth, { method: 'CARRIER' }).expect(200);
+    const q = await quote(s, s.cashier.auth).expect(201);
+    // FedEx: cost 30000, policy support 24000 → computed 6000.
+    await select(s, s.cashier.auth, {
+      quoteId: q.body.quoteId,
+      optionId: 'opt_2',
+    }).expect(200);
+    const auditCount = () =>
+      db.saleShippingChargeAdjustment.count({
+        where: { tenantId: s.tenantId, saleId: s.saleId },
+      });
+
+    // No adjustment yet: DEFAULT (and an equal chargeCents) is the no-op.
+    for (const body of [{ preset: 'DEFAULT' }, { chargeCents: 6000 }]) {
+      const res = await charge(s, s.manager.auth, {
+        ...body,
+        reason: 'Sin cambio',
+      }).expect(200);
+      expect(res.body).toMatchObject({
+        shippingChargeCents: 6000,
+        unchanged: true,
+      });
+      expect(res.body).not.toHaveProperty('adjustment');
+    }
+    expect(await auditCount()).toBe(0);
+
+    // A manual adjustment, then a manual save back to what the policy gives:
+    // the charge equals the computed one but a manager adjustment is active.
+    await charge(s, s.manager.auth, {
+      chargeCents: 4000,
+      reason: 'Cliente frecuente',
+    }).expect(200);
+    await charge(s, s.manager.auth, {
+      chargeCents: 6000,
+      reason: 'Igual que la política',
+    }).expect(200);
+    expect(await auditCount()).toBe(2);
+
+    // An equal chargeCents save stays the no-op.
+    const same = await charge(s, s.manager.auth, {
+      chargeCents: 6000,
+      reason: 'Sin cambio',
+    }).expect(200);
+    expect(same.body).toMatchObject({ unchanged: true });
+    expect(await auditCount()).toBe(2);
+
+    // DEFAULT clears it although the amount is equal.
+    const updatedAt = (
+      await db.sale.findUniqueOrThrow({ where: { id: s.saleId } })
+    ).updatedAt;
+    const cleared = await charge(s, s.manager.auth, {
+      preset: 'DEFAULT',
+      reason: 'Volver al predeterminado',
+    }).expect(200);
+    expect(cleared.body).toMatchObject({
+      shippingChargeComputedCents: 6000,
+      shippingChargeCents: 6000,
+      totalCents: 126000,
+      unchanged: false,
+    });
+    expect(cleared.body).not.toHaveProperty('adjustment');
+    expect(await auditCount()).toBe(3);
+    const resetRow = await db.saleShippingChargeAdjustment.findFirstOrThrow({
+      where: {
+        tenantId: s.tenantId,
+        saleId: s.saleId,
+        reason: 'Volver al predeterminado',
+      },
+    });
+    expect(resetRow).toMatchObject({
+      kind: 'CHARGE',
+      previousCents: 6000,
+      newCents: 6000,
+      computedCents: 6000,
+      userId: s.manager.userId,
+      details: { preset: 'DEFAULT', value: null },
+    });
+    expect(
+      await db.sale.findUniqueOrThrow({ where: { id: s.saleId } }),
+    ).toMatchObject({
+      shippingChargeComputedCents: 6000,
+      shippingChargeCents: 6000,
+      updatedAt,
+    });
+
+    // The order no longer shows as adjusted: charge = computed and a second
+    // DEFAULT is the plain no-op.
+    const kept = await fulfillment(s, s.cashier.auth, {
+      method: 'CARRIER',
+    }).expect(200);
+    expect(kept.body.shipping).toMatchObject({
+      computedChargeCents: 6000,
+      chargeCents: 6000,
+    });
+    expect(kept.body.shipping.adjustments).toHaveLength(3);
+    const again = await charge(s, s.manager.auth, {
+      preset: 'DEFAULT',
+      reason: 'Volver al predeterminado',
+    }).expect(200);
+    expect(again.body).toMatchObject({ unchanged: true });
+    expect(await auditCount()).toBe(3);
+  });
+
   it('403 without update:Sale; packageOverride without update:ShippingCharge is 403', async () => {
     const s = await seed();
     const reader = await seedUser(s.tenantId, [['Shipment', 'read']]);

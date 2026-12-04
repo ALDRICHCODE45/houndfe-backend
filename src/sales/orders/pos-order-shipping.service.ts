@@ -854,6 +854,15 @@ export class PosOrderShippingService {
    * (either mode) the request is a no-op: 200 with the usual body,
    * `unchanged: true`, no `adjustment`, no audit row and no sale update.
    * Every other success carries `unchanged: false`.
+   *
+   * pos-manager-approval / T5 (S7) — exception: `DEFAULT` on a draft with an
+   * active manager adjustment (see `hasActiveChargeAdjustment`) always clears
+   * it, even when its amount already equals the computed charge: 200,
+   * `unchanged: false`, no `adjustment` key, and a CHARGE audit row with
+   * previous = new = the charge and `details: { preset: 'DEFAULT', value:
+   * null }` (that row is what marks the adjustment as cleared). The sale is
+   * not updated (the charge does not move). An equal `chargeCents` or any
+   * other preset stays the no-op.
    */
   async adjustCharge(saleId: string, userId: string, input: ChargeInput) {
     return this.store.withLockedDraft(saleId, async (locked, tx) => {
@@ -881,6 +890,33 @@ export class PosOrderShippingService {
               chargeToCustomer: row.shippingInsuranceChargedToCustomer,
               costCents: null,
             };
+      const clearsAdjustment =
+        chargeCents === row.shippingChargeCents &&
+        request.kind === 'PRESET' &&
+        request.preset === 'DEFAULT' &&
+        (await hasActiveChargeAdjustment(tx, row));
+      if (clearsAdjustment) {
+        await tx.addAdjustment(saleId, {
+          kind: 'CHARGE',
+          previousCents: row.shippingChargeCents,
+          newCents: chargeCents,
+          computedCents: row.shippingChargeComputedCents,
+          reason,
+          userId,
+          details: { preset: 'DEFAULT', value: null },
+        });
+        return {
+          ...this.chargeView(sale, null, {
+            deliveryMethod: row.deliveryMethod,
+            selectedOptionId: row.selectedShippingOptionId,
+            computed: row.shippingChargeComputedCents,
+            charged: chargeCents,
+            insurance: insuranceView,
+            adjustment: null,
+          }),
+          unchanged: false,
+        };
+      }
       if (chargeCents === row.shippingChargeCents) {
         return {
           ...this.chargeView(sale, null, {
@@ -1499,6 +1535,47 @@ function parseChargeRequest(input: ChargeInput): ChargeRequest {
     throw presetInvalid('value', 'OUT_OF_RANGE');
   }
   return { kind: 'PRESET', preset: preset as ChargePreset, value };
+}
+
+/** Reasons of the system rows written by `logResetIfAdjusted`. */
+const SYSTEM_RESET_REASONS: ReadonlySet<string> = new Set([
+  'Reset: fulfillment changed',
+  'Reset: fulfillment removed',
+  'Reset: new quote',
+  'Reset: new selection',
+]);
+
+/**
+ * pos-manager-approval / T5 (S7) — the draft has an active manager charge
+ * adjustment when its newest CHARGE row was written by the manager (not a
+ * system reset row, not a `DEFAULT` preset, which clears) and still
+ * describes the current charge (`newCents` = `shippingChargeCents` and
+ * `computedCents` = `shippingChargeComputedCents`, so a row of an earlier
+ * selection does not count). A charge different from the computed one is
+ * always adjusted (`logResetIfAdjusted`); this also catches a manager
+ * adjustment whose amount equals the computed charge.
+ */
+async function hasActiveChargeAdjustment(
+  tx: PosOrderWriter,
+  row: OrderRow,
+): Promise<boolean> {
+  if (
+    row.shippingChargeComputedCents !== null &&
+    row.shippingChargeCents !== row.shippingChargeComputedCents
+  ) {
+    return true;
+  }
+  const latest = await tx.findLatestChargeAdjustment(row.id);
+  if (!latest || SYSTEM_RESET_REASONS.has(latest.reason)) return false;
+  const preset =
+    latest.details !== null && typeof latest.details === 'object'
+      ? (latest.details as { preset?: unknown }).preset
+      : undefined;
+  return (
+    preset !== 'DEFAULT' &&
+    latest.newCents === row.shippingChargeCents &&
+    latest.computedCents === row.shippingChargeComputedCents
+  );
 }
 
 /** T2 — the charge a preset sets on the current selection (see adjustCharge). */
