@@ -49,9 +49,11 @@ describeIfDb('scheduled jobs under integration tests (real AppModule)', () => {
     const restore = enableSchedulersForSpec();
     try {
       const { intervals, timeouts, crons } = await registered();
-      // 18 @Interval providers today (unnamed jobs get generated ids, so the
+      // 21 @Interval providers today (unnamed jobs get generated ids, so the
       // count is the inventory). Update when a scheduled provider is added.
-      expect(intervals).toHaveLength(18);
+      // +3 since 18: pay-in-store hold expiry (4eb9aa38), backorder
+      // reservation sweep (ec838050), shipment tracking poll (1552a9d8).
+      expect(intervals).toHaveLength(21);
       expect(timeouts).toEqual([]);
       expect(crons).toEqual([]);
     } finally {
