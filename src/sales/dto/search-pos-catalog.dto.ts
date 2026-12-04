@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsString,
   IsInt,
   IsOptional,
@@ -7,7 +8,7 @@ import {
   Max,
   MaxLength,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 
 export class SearchPosCatalogDto {
   @IsOptional()
@@ -35,4 +36,16 @@ export class SearchPosCatalogDto {
   @IsOptional()
   @IsUUID()
   brandId?: string;
+
+  /**
+   * pos-manager-approval / T4 (S6) — `inStock=true` keeps only lines with
+   * sellable stock (`stock.availableToSell` > 0, or stock not tracked). Only
+   * the literals `true`/`false` are accepted; absent = no stock filter.
+   */
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    value === 'true' ? true : value === 'false' ? false : value,
+  )
+  @IsBoolean()
+  inStock?: boolean;
 }

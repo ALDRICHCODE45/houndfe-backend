@@ -2765,10 +2765,13 @@ export class ProductsService {
    * Search products for POS catalog endpoint.
    * Returns paginated POS-optimized product data.
    *
-   * Filters:
+   * Filters (all built by `buildPosCatalogWhere`):
    * - sellInPos=true (always applied)
    * - q: search across product name, SKU, barcode + variant fields
    * - categoryId, brandId: optional filters
+   * - inStock (pos-manager-approval / T4, S6): only lines with sellable stock
+   *
+   * `categoryCounts` (S6): the same WHERE without the selected category.
    *
    * @param dto - Search params with pagination
    * @returns Paginated POS catalog response
@@ -2779,11 +2782,70 @@ export class ProductsService {
     offset?: number;
     categoryId?: string;
     brandId?: string;
+    inStock?: boolean;
   }) {
     const limit = dto.limit ?? 25;
     const offset = dto.offset ?? 0;
+    const inStock = dto.inStock === true;
 
-    // Build WHERE clause
+    const where = this.buildPosCatalogWhere(dto);
+
+    // Execute queries in parallel
+    const tenantClient = this.tenantPrisma.getClient();
+
+    const [products, total, categoryCounts] = await Promise.all([
+      tenantClient.product.findMany({
+        where,
+        take: limit,
+        skip: offset,
+        include: {
+          ...POS_CATALOG_INCLUDE,
+        },
+        orderBy: { name: 'asc' },
+      }),
+      tenantClient.product.count({ where }),
+      this.countPosCatalogCategories(dto),
+    ]);
+
+    // restock-backorder / T5b — one grouped read for the whole page.
+    const reserved = await loadReservedStock(
+      this.tenantPrisma,
+      products.map((product) => product.id),
+    );
+
+    // Map to POS catalog items
+    const items = products.map((product) =>
+      this.mapPosCatalogItem(
+        inStock ? this.withInStockVariants(product) : product,
+        reserved,
+      ),
+    );
+
+    return {
+      items,
+      total,
+      limit,
+      offset,
+      categoryCounts,
+    };
+  }
+
+  /**
+   * The ONE product WHERE of the POS catalog search (items, total and — minus
+   * the selected category — `categoryCounts`).
+   *
+   * pos-manager-approval / T4 (S6) — `inStock=true` uses the stock the catalog
+   * shows per line: `quantity` of the product (no variants) or of a variant,
+   * which is `stock.quantity` === `stock.availableToSell` (RESERVED backorder
+   * units are already journaled out of it). Products with `useStock=false`
+   * have no stock to run out of and stay listed.
+   */
+  private buildPosCatalogWhere(dto: {
+    q?: string;
+    categoryId?: string;
+    brandId?: string;
+    inStock?: boolean;
+  }): Prisma.ProductWhereInput {
     const where: Prisma.ProductWhereInput = {
       sellInPos: true,
     };
@@ -2818,38 +2880,84 @@ export class ProductsService {
       where.brandId = dto.brandId;
     }
 
-    // Execute queries in parallel
-    const tenantClient = this.tenantPrisma.getClient();
-
-    const [products, total] = await Promise.all([
-      tenantClient.product.findMany({
-        where,
-        take: limit,
-        skip: offset,
-        include: {
-          ...POS_CATALOG_INCLUDE,
+    // Stock filter (kept under AND so it never collides with the search OR)
+    if (dto.inStock === true) {
+      where.AND = [
+        {
+          OR: [
+            { useStock: false },
+            { useStock: true, hasVariants: false, quantity: { gt: 0 } },
+            {
+              useStock: true,
+              hasVariants: true,
+              variants: { some: { quantity: { gt: 0 } } },
+            },
+          ],
         },
-        orderBy: { name: 'asc' },
-      }),
-      tenantClient.product.count({ where }),
-    ]);
+      ];
+    }
 
-    // restock-backorder / T5b — one grouped read for the whole page.
-    const reserved = await loadReservedStock(
-      this.tenantPrisma,
-      products.map((product) => product.id),
-    );
+    return where;
+  }
 
-    // Map to POS catalog items
-    const items = products.map((product) =>
-      this.mapPosCatalogItem(product, reserved),
-    );
+  /**
+   * pos-manager-approval / T4 (S6) — matching products per category: ONE
+   * grouped read (tenant-scoped by the tenant client) plus ONE name lookup of
+   * the returned ids. Only count > 0, sorted by name; uncategorized products
+   * are omitted (they cannot be selected as a `categoryId` filter).
+   */
+  private async countPosCatalogCategories(dto: {
+    q?: string;
+    brandId?: string;
+    inStock?: boolean;
+  }): Promise<Array<{ categoryId: string; name: string; count: number }>> {
+    const tenantClient = this.tenantPrisma.getClient();
+    // The selected category is deliberately NOT part of the counts WHERE.
+    const where = this.buildPosCatalogWhere({
+      q: dto.q,
+      brandId: dto.brandId,
+      inStock: dto.inStock,
+    });
+    const groups = await tenantClient.product.groupBy({
+      by: ['categoryId'],
+      where: { ...where, categoryId: { not: null } },
+      _count: { _all: true },
+    });
 
+    const countById = new Map<string, number>();
+    for (const group of groups) {
+      if (group.categoryId && group._count._all > 0) {
+        countById.set(group.categoryId, group._count._all);
+      }
+    }
+    if (countById.size === 0) return [];
+
+    const categories = await tenantClient.category.findMany({
+      where: { id: { in: [...countById.keys()] } },
+      select: { id: true, name: true },
+    });
+
+    return categories
+      .map((category) => ({
+        categoryId: category.id,
+        name: category.name,
+        count: countById.get(category.id) ?? 0,
+      }))
+      .filter((row) => row.count > 0)
+      .sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  }
+
+  /**
+   * pos-manager-approval / T4 (S6) — with `inStock=true` a stock-tracked
+   * variant product lists only its variants with stock (`quantity` > 0).
+   */
+  private withInStockVariants(product: PosCatalogProduct): PosCatalogProduct {
+    if (!product.useStock || !product.hasVariants) return product;
     return {
-      items,
-      total,
-      limit,
-      offset,
+      ...product,
+      variants: product.variants.filter(
+        (variant) => (variant.quantity ?? 0) > 0,
+      ),
     };
   }
 

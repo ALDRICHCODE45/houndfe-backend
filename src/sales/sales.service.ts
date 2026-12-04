@@ -2538,6 +2538,7 @@ export class SalesService {
     offset?: number;
     categoryId?: string;
     brandId?: string;
+    inStock?: boolean;
   }) {
     return this.productsService.searchForPOS(dto);
   }

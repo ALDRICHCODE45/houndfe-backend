@@ -29,6 +29,8 @@ function makeMockPrisma() {
       findMany: jest.fn(),
       findFirst: jest.fn(),
       count: jest.fn(),
+      // pos-manager-approval / T4 (S6) — categoryCounts grouped read.
+      groupBy: jest.fn().mockResolvedValue([]),
     },
     backorder: { groupBy: jest.fn().mockResolvedValue([]) },
   };

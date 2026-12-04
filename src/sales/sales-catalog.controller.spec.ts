@@ -116,6 +116,25 @@ describe('SalesCatalogController', () => {
 
       expect(service.searchPosCatalog).toHaveBeenCalledWith(dto);
     });
+
+    /* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- `service` is the file's untyped mock */
+    it('passes inStock through and returns categoryCounts (pos-manager-approval / T4, S6)', async () => {
+      const response = {
+        items: [],
+        total: 0,
+        limit: 25,
+        offset: 0,
+        categoryCounts: [{ categoryId: 'cat-1', name: 'Alimento', count: 3 }],
+      };
+      service.searchPosCatalog.mockResolvedValue(response);
+
+      const dto = { q: 'cro', inStock: true, limit: 25, offset: 0 };
+      const result = await controller.searchPosCatalog(dto);
+
+      expect(service.searchPosCatalog).toHaveBeenCalledWith(dto);
+      expect(result).toEqual(response);
+    });
+    /* eslint-enable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access */
   });
 
   describe('GET /sales/pos-catalog/:productId', () => {

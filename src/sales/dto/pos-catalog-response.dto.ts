@@ -54,9 +54,22 @@ export interface PosCatalogItem {
   variants: PosCatalogVariant[];
 }
 
+/**
+ * pos-manager-approval / T4 (S6) — products matching the search (`q`, `brandId`,
+ * `inStock`) per category, ignoring the selected `categoryId` so the POS can
+ * switch category. Only count > 0, sorted by name; uncategorized products are
+ * not listed (they cannot be selected as a `categoryId` filter).
+ */
+export interface PosCatalogCategoryCount {
+  categoryId: string;
+  name: string;
+  count: number;
+}
+
 export interface PosCatalogResponse {
   items: PosCatalogItem[];
   total: number;
   limit: number;
   offset: number;
+  categoryCounts: PosCatalogCategoryCount[];
 }

@@ -366,6 +366,7 @@ describe('ProductsService POS catalog — stock fields (GET /sales/pos-catalog)'
           posProduct({ id: 'prod-nostock', useStock: false, quantity: 0 }),
         ]),
         count: jest.fn().mockResolvedValue(3),
+        groupBy: jest.fn().mockResolvedValue([]),
       },
       backorder: { groupBy },
     };
