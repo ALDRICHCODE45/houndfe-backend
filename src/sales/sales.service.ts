@@ -878,7 +878,9 @@ export class SalesService {
     //     `_appliedPriceListId` only; `_originalPriceCents` and the
     //     discount fields are left untouched on every line, sticky or
     //     not, by design.
-    await this.repriceNonStickyLines(sale);
+    //     S4 — bot pricing (ONLINE, `botEligibleOnly`) never shows the
+    //     POS fallback marker, so it skips the marker's names lookup.
+    await this.repriceNonStickyLines(sale, !botEligibleOnly);
 
     // (3) Build input + (4) call engine — see `buildPosEvalInput`.
     //     `effectiveUnitPriceCents` reads the post-reprice
@@ -1081,7 +1083,10 @@ export class SalesService {
    * Empty input → no DB call (defensive — matches the
    * `batchResolvePriceMap` contract).
    */
-  private async repriceNonStickyLines(sale: Sale): Promise<void> {
+  private async repriceNonStickyLines(
+    sale: Sale,
+    markFallbacks = true,
+  ): Promise<void> {
     const nonStickyInputs: Array<{
       productId: string;
       variantId: string | null;
@@ -1110,9 +1115,15 @@ export class SalesService {
     for (const item of sale.items) {
       const isManualDiscount =
         item.discountType !== null && item.promotionId === null;
+      // S4 — a custom price never comes from the fallback. A manual-discount
+      // line keeps its price verbatim, so it keeps its marker too.
+      if (item.priceSource === 'custom') item.clearPriceFallback();
       if (item.priceSource === 'custom' || isManualDiscount) {
         continue;
       }
+      // S4 — every repriced line starts unmarked; `repriceFromDefaultList`
+      // marks the ones the default list prices instead of their own list.
+      item.clearPriceFallback();
       const effectiveListId = item.appliedPriceListId ?? effectiveGlobalListId;
       if (effectiveListId === null) {
         continue;
@@ -1179,7 +1190,12 @@ export class SalesService {
       });
     }
 
-    await this.repriceFromDefaultList(sale, unpriced, effectiveGlobalListId);
+    await this.repriceFromDefaultList(
+      sale,
+      unpriced,
+      effectiveGlobalListId,
+      markFallbacks,
+    );
   }
 
   /**
@@ -1194,6 +1210,7 @@ export class SalesService {
     sale: Sale,
     unpriced: SaleItem[],
     effectiveGlobalListId: string | null,
+    markFallbacks = true,
   ): Promise<void> {
     if (unpriced.length === 0) return;
     // With no sale list the effective sale list already IS the default one.
@@ -1218,6 +1235,7 @@ export class SalesService {
         quantity: item.quantity,
       })),
     );
+    const fellBack: SaleItem[] = [];
     for (const item of items) {
       const cents = prices
         .get(`${item.productId}::${item.variantId ?? ''}::${defaultListId}`)
@@ -1227,6 +1245,72 @@ export class SalesService {
         priceCents: cents,
         priceSource: 'price_list',
         appliedPriceListId: item.appliedPriceListId,
+      });
+      fellBack.push(item);
+    }
+    if (markFallbacks) {
+      await this.markPriceFallbacks(
+        fellBack,
+        effectiveGlobalListId,
+        defaultListId,
+      );
+    }
+  }
+
+  /**
+   * pos-sale-ux-fixes / S4 — stamps the fallback marker on the lines the
+   * default list just priced. The requested list is the sale list, or, for a
+   * per-item override, that `PriceList` row's global list. At most two extra
+   * queries, only when a line fell back: the override → global-list
+   * translation (when an override fell back) and one names lookup. A line
+   * whose list names cannot be resolved stays unmarked.
+   */
+  private async markPriceFallbacks(
+    items: SaleItem[],
+    effectiveGlobalListId: string | null,
+    defaultListId: string,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    const overrideIds = items
+      .map((item) => item.appliedPriceListId)
+      .filter((id): id is string => id !== null);
+    const overrideGlobalIds =
+      overrideIds.length > 0
+        ? await this.productsService.resolvePriceListGlobalIds(overrideIds)
+        : new Map<string, string>();
+    const requestedOf = (item: SaleItem): string | null =>
+      item.appliedPriceListId !== null
+        ? (overrideGlobalIds.get(item.appliedPriceListId) ?? null)
+        : effectiveGlobalListId;
+    const listIds = [
+      ...new Set([
+        defaultListId,
+        ...items.map(requestedOf).filter((id): id is string => id !== null),
+      ]),
+    ];
+    const rows = await this.tenantPrisma.getClient().globalPriceList.findMany({
+      where: { id: { in: listIds } },
+      select: { id: true, name: true },
+    });
+    const names = new Map(rows.map((row) => [row.id, row.name] as const));
+    const usedPriceListName = names.get(defaultListId);
+    if (usedPriceListName === undefined) return;
+    for (const item of items) {
+      const requestedPriceListId = requestedOf(item);
+      // An override row of the default list itself did not "fall back".
+      if (
+        requestedPriceListId === null ||
+        requestedPriceListId === defaultListId
+      ) {
+        continue;
+      }
+      const requestedPriceListName = names.get(requestedPriceListId);
+      if (requestedPriceListName === undefined) continue;
+      item.markPriceFallback({
+        requestedPriceListId,
+        requestedPriceListName,
+        usedPriceListId: defaultListId,
+        usedPriceListName,
       });
     }
   }

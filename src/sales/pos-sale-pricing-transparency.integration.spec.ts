@@ -13,6 +13,8 @@
  * - S3: a non-PUBLICO list price of 0 falls back to PUBLICO on reprice and
  *   in charge validation; the chatbot preview (shared resolver) keeps a real
  *   customer-list price and falls back to PUBLICO for a 0 one.
+ * - S4: the S3 fallback leaves a persisted `items[].priceFallback` marker
+ *   (requested / used list names) on DRAFT reads, cleared by a real price.
  *
  * Every test owns a fresh tenant (no truncation of shared rows).
  */
@@ -177,6 +179,7 @@ describeDb(
         tenantId,
         cashierId,
         mayoreoId: mayoreo.id,
+        mayoreoName: mayoreo.name,
         product,
         run,
         draft,
@@ -454,6 +457,158 @@ describeDb(
       );
 
       expect(preview.items.map((i) => i.unitPriceCents)).toEqual([800, 1_000]);
+    });
+
+    // ───────────────────────────────── S4 ─────────────────────────────────
+
+    it('S4 — a 0 list price sets priceFallback (names, persisted, every draft read); a real price clears it', async () => {
+      const f = await fixture();
+      const publicName = (
+        await db.globalPriceList.findUniqueOrThrow({
+          where: { id: publicListId },
+        })
+      ).name;
+      const especial = await db.globalPriceList.create({
+        data: { name: `Especial ${randomUUID()}` },
+      });
+      ownedGlobalLists.push(especial.id);
+      const sinPrecio = await f.product('Sin precio mayoreo', 1_500, 0);
+      const conPrecio = await f.product('Con precio mayoreo', 1_200, 900);
+      await db.priceList.create({
+        data: {
+          tenantId: f.tenantId,
+          productId: sinPrecio,
+          globalPriceListId: especial.id,
+          priceCents: 1_300,
+        },
+      });
+      const saleId = await f.draft();
+      const added = await f.addItem(saleId, sinPrecio);
+      await f.addItem(saleId, conPrecio);
+      expect(added.items[0].priceFallback).toBeNull();
+
+      const switched = await f.run(() =>
+        sales.setSalePriceList(saleId, f.cashierId, {
+          globalPriceListId: f.mayoreoId,
+        }),
+      );
+      const expected = {
+        requestedPriceListId: f.mayoreoId,
+        requestedPriceListName: f.mayoreoName,
+        usedPriceListName: publicName,
+      };
+      const single = await f.run(() => sales.getDraft(saleId, f.cashierId));
+      const [listed] = await f.run(() => sales.getUserDrafts(f.cashierId));
+      for (const response of [switched!, single, listed]) {
+        const byProduct = (id: string) =>
+          response.items.find((i) => i.productId === id)!;
+        expect(byProduct(sinPrecio).unitPriceCents).toBe(1_500);
+        expect(byProduct(sinPrecio).priceFallback).toEqual(expected);
+        expect(byProduct(conPrecio).unitPriceCents).toBe(900);
+        expect(byProduct(conPrecio).priceFallback).toBeNull();
+      }
+      const row = await db.saleItem.findFirstOrThrow({
+        where: { saleId, productId: sinPrecio },
+      });
+      expect(row).toMatchObject({
+        priceFallbackRequestedListId: f.mayoreoId,
+        priceFallbackUsedListId: publicListId,
+      });
+      // A later unrelated mutation (quantity) keeps it.
+      const bumped = await f.run(() =>
+        sales.updateItemQuantity(saleId, f.cashierId, row.id, {
+          quantity: 2,
+        } as never),
+      );
+      expect(
+        bumped.items.find((i) => i.productId === sinPrecio)!.priceFallback,
+      ).toEqual(expected);
+
+      // Switch to a list with a real price → cleared, persisted.
+      await f.run(() =>
+        sales.setSalePriceList(saleId, f.cashierId, {
+          globalPriceListId: especial.id,
+        }),
+      );
+      const real = await f.run(() => sales.getDraft(saleId, f.cashierId));
+      const line = real.items.find((i) => i.productId === sinPrecio)!;
+      expect(line.unitPriceCents).toBe(1_300);
+      expect(line.priceFallback).toBeNull();
+      expect(
+        await db.saleItem.findFirstOrThrow({
+          where: { saleId, productId: sinPrecio },
+        }),
+      ).toMatchObject({
+        priceFallbackRequestedListId: null,
+        priceFallbackUsedListId: null,
+      });
+
+      // Back to Mayoreo (marked again), then no list → cleared.
+      await f.run(() =>
+        sales.setSalePriceList(saleId, f.cashierId, {
+          globalPriceListId: f.mayoreoId,
+        }),
+      );
+      const cleared = await f.run(() =>
+        sales.setSalePriceList(saleId, f.cashierId, {
+          globalPriceListId: null,
+        }),
+      );
+      expect(
+        cleared!.items.find((i) => i.productId === sinPrecio)!.priceFallback,
+      ).toBeNull();
+    });
+
+    it('S4 — a per-item override list without a price marks the override list; a custom price clears it', async () => {
+      const f = await fixture();
+      const publicName = (
+        await db.globalPriceList.findUniqueOrThrow({
+          where: { id: publicListId },
+        })
+      ).name;
+      const sinPrecio = await f.product('Sin precio mayoreo', 1_500, 0);
+      const mayoreoRow = await db.priceList.findFirstOrThrow({
+        where: { productId: sinPrecio, globalPriceListId: f.mayoreoId },
+      });
+      const saleId = await f.draft();
+      const added = await f.addItem(saleId, sinPrecio);
+      const itemId = added.items[0].id;
+
+      const overridden = await f.run(() =>
+        sales.overrideItemPrice(
+          saleId,
+          itemId,
+          { priceListId: mayoreoRow.id } as never,
+          f.cashierId,
+        ),
+      );
+      expect(overridden.items[0]).toMatchObject({
+        unitPriceCents: 1_500,
+        appliedPriceListId: mayoreoRow.id,
+        priceFallback: {
+          requestedPriceListId: f.mayoreoId,
+          requestedPriceListName: f.mayoreoName,
+          usedPriceListName: publicName,
+        },
+      });
+      const reloaded = await f.run(() => sales.getDraft(saleId, f.cashierId));
+      expect(reloaded.items[0].priceFallback).toEqual(
+        overridden.items[0].priceFallback,
+      );
+
+      const custom = await f.run(() =>
+        sales.overrideItemPrice(
+          saleId,
+          itemId,
+          { customPriceCents: 1_111 } as never,
+          f.cashierId,
+        ),
+      );
+      expect(custom.items[0].priceFallback).toBeNull();
+      const afterCustom = await f.run(() =>
+        sales.getDraft(saleId, f.cashierId),
+      );
+      expect(afterCustom.items[0].priceFallback).toBeNull();
     });
 
     // Verifier follow-up — charge validation vs. repricing.

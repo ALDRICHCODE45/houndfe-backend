@@ -63,6 +63,32 @@ export interface SaleItemProps {
    * back; an in-memory assignment is always of an ACTIVE pet.
    */
   petStatus?: PetStatus | null;
+  /**
+   * pos-sale-ux-fixes / S4 — set when the line was priced from the default
+   * list because the requested list had no usable price. Null otherwise.
+   */
+  priceFallback?: SaleItemPriceFallback | null;
+}
+
+/**
+ * pos-sale-ux-fixes / S4 — the S3 fallback marker: the line asked
+ * `requestedPriceListId` (sale list or the per-item override's global list)
+ * for a price, found none (missing or ≤ 0) and was priced from the default
+ * list `usedPriceListId`. The names are read from the global price lists
+ * (on load, via the FK join; on marking, by the service).
+ */
+export interface SaleItemPriceFallback {
+  requestedPriceListId: string;
+  requestedPriceListName: string;
+  usedPriceListId: string;
+  usedPriceListName: string;
+}
+
+/** pos-sale-ux-fixes / S4 — the DRAFT wire shape of the marker. */
+export interface SaleItemPriceFallbackView {
+  requestedPriceListId: string;
+  requestedPriceListName: string;
+  usedPriceListName: string;
 }
 
 export interface ApplySaleItemDiscountInput {
@@ -193,6 +219,9 @@ export class SaleItem {
   private _petSpeciesSnapshot: PetSpecies | null = null;
   private _petStatus: PetStatus | null = null;
 
+  /** pos-sale-ux-fixes / S4 — see `SaleItemPriceFallback`. */
+  private _priceFallback: SaleItemPriceFallback | null = null;
+
   private constructor(
     public readonly id: string,
     public readonly saleId: string,
@@ -260,6 +289,9 @@ export class SaleItem {
       props.promotionId ?? null,
     );
     item.hydratePet(props);
+    item._priceFallback = props.priceFallback
+      ? { ...props.priceFallback }
+      : null;
     return item;
   }
 
@@ -294,6 +326,9 @@ export class SaleItem {
     // non-reward rows.
     item._rewardKind = props.rewardKind ?? null;
     item.hydratePet(props);
+    item._priceFallback = props.priceFallback
+      ? { ...props.priceFallback }
+      : null;
     return item;
   }
 
@@ -414,6 +449,33 @@ export class SaleItem {
     return this._promotionId;
   }
 
+  get priceFallback(): SaleItemPriceFallback | null {
+    return this._priceFallback ? { ...this._priceFallback } : null;
+  }
+
+  /**
+   * pos-sale-ux-fixes / S4 — record that the current price came from the
+   * default list because the requested list had no usable price. Only the
+   * repricing step (`SalesService.repriceFromDefaultList`) calls it.
+   */
+  markPriceFallback(fallback: SaleItemPriceFallback): void {
+    this._priceFallback = { ...fallback };
+  }
+
+  clearPriceFallback(): void {
+    this._priceFallback = null;
+  }
+
+  /** pos-sale-ux-fixes / S4 — DRAFT wire view (no used-list id). */
+  priceFallbackView(): SaleItemPriceFallbackView | null {
+    if (this._priceFallback === null) return null;
+    return {
+      requestedPriceListId: this._priceFallback.requestedPriceListId,
+      requestedPriceListName: this._priceFallback.requestedPriceListName,
+      usedPriceListName: this._priceFallback.usedPriceListName,
+    };
+  }
+
   changeQuantity(newQuantity: number): void {
     if (newQuantity < 1) {
       throw new InvalidArgumentError('Quantity must be at least 1');
@@ -446,6 +508,9 @@ export class SaleItem {
     this._priceSource = input.priceSource;
     this._appliedPriceListId = input.appliedPriceListId;
     this._customPriceCents = input.customPriceCents;
+    // S4 — an explicit override replaces the fallback price; the recompute
+    // that follows re-marks a list override that still falls back.
+    this._priceFallback = null;
     this.clearDiscountFields();
   }
 

@@ -2477,6 +2477,12 @@ describe('PrismaSaleRepository', () => {
             discountTitle: 'Projection promotion',
             discountedAt,
             promotionId: 'promotion-1',
+            priceFallback: {
+              requestedPriceListId: 'gpl-mayoreo',
+              requestedPriceListName: 'Mayoreo',
+              usedPriceListId: 'gpl-publico',
+              usedPriceListName: 'PUBLICO',
+            },
           },
         ],
         createdAt: new Date('2026-06-01T00:00:00.000Z'),
@@ -2539,6 +2545,9 @@ describe('PrismaSaleRepository', () => {
             petId: null,
             petNameSnapshot: null,
             petSpeciesSnapshot: null,
+            // pos-sale-ux-fixes / S4 — the fallback marker's two FK columns.
+            priceFallbackRequestedListId: 'gpl-mayoreo',
+            priceFallbackUsedListId: 'gpl-publico',
             tenantId: 'tenant-1',
           },
         ],
@@ -2805,7 +2814,11 @@ describe('PrismaSaleRepository', () => {
         expect(prisma.sale.findUnique).toHaveBeenCalledWith(
           expect.objectContaining({
             include: expect.objectContaining({
-              items: { include: { pet: { select: { status: true } } } },
+              items: {
+                include: expect.objectContaining({
+                  pet: { select: { status: true } },
+                }),
+              },
             }),
           }),
         );
@@ -2930,6 +2943,9 @@ describe('PrismaSaleRepository', () => {
             petId: null,
             petNameSnapshot: null,
             petSpeciesSnapshot: null,
+            // pos-sale-ux-fixes / S4 — no fallback marker.
+            priceFallbackRequestedListId: null,
+            priceFallbackUsedListId: null,
             tenantId: 'tenant-1',
           },
         ],
@@ -3059,6 +3075,9 @@ describe('PrismaSaleRepository', () => {
             petId: null,
             petNameSnapshot: null,
             petSpeciesSnapshot: null,
+            // pos-sale-ux-fixes / S4 — no fallback marker.
+            priceFallbackRequestedListId: null,
+            priceFallbackUsedListId: null,
             tenantId: 'tenant-1',
           },
         ],
@@ -4255,6 +4274,72 @@ describe('PrismaSaleRepository', () => {
       expect(result?.id).toBe('sale-4');
       expect(result?.items).toHaveLength(1);
       expect(result?.items[0].productId).toBe('prod-3');
+    });
+
+    // pos-sale-ux-fixes / S4 — the fallback marker is read from the two FK
+    // columns plus the joined global list names; a partial marker (a list
+    // deleted → SetNull) reads as none.
+    it('S4 — maps the price fallback marker from the joined list names', async () => {
+      const item = (id: string, extra: Record<string, unknown>) => ({
+        id,
+        saleId: 'sale-s4',
+        productId: `prod-${id}`,
+        variantId: null,
+        productName: id,
+        variantName: null,
+        quantity: 1,
+        unitPriceCents: 1500,
+        unitPriceCurrency: 'MXN',
+        priceSource: 'PRICE_LIST',
+        ...extra,
+      });
+      prisma.sale.findUnique.mockResolvedValue({
+        id: 'sale-s4',
+        userId: 'user-1',
+        status: 'DRAFT',
+        createdAt: new Date('2026-04-01'),
+        updatedAt: new Date('2026-04-01'),
+        items: [
+          item('marked', {
+            priceFallbackRequestedListId: 'gpl-mayoreo',
+            priceFallbackUsedListId: 'gpl-publico',
+            priceFallbackRequestedList: { name: 'Mayoreo' },
+            priceFallbackUsedList: { name: 'PUBLICO' },
+          }),
+          item('partial', {
+            priceFallbackRequestedListId: null,
+            priceFallbackUsedListId: 'gpl-publico',
+            priceFallbackRequestedList: null,
+            priceFallbackUsedList: { name: 'PUBLICO' },
+          }),
+          item('plain', {}),
+        ],
+      });
+
+      const sale = await repo.findById('sale-s4');
+
+      expect(sale!.items.map((i) => i.priceFallback)).toEqual([
+        {
+          requestedPriceListId: 'gpl-mayoreo',
+          requestedPriceListName: 'Mayoreo',
+          usedPriceListId: 'gpl-publico',
+          usedPriceListName: 'PUBLICO',
+        },
+        null,
+        null,
+      ]);
+      expect(prisma.sale.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          include: expect.objectContaining({
+            items: {
+              include: expect.objectContaining({
+                priceFallbackRequestedList: { select: { name: true } },
+                priceFallbackUsedList: { select: { name: true } },
+              }),
+            },
+          }),
+        }),
+      );
     });
 
     it('should return null when sale does not exist', async () => {

@@ -1460,6 +1460,11 @@ model GlobalPriceList {
   tenantCatalogBindings  TenantCatalogPriceList[]
   productCatalogBindings ProductCatalogPriceList[]
 
+  // pos-sale-ux-fixes / S4 — sale lines priced from the default list because
+  // this list had no usable price (requested) / the default list used.
+  saleItemPriceFallbacksRequested SaleItem[] @relation("SaleItemPriceFallbackRequested")
+  saleItemPriceFallbacksUsed      SaleItem[] @relation("SaleItemPriceFallbackUsed")
+
   @@map("global_price_lists")
 }
 
@@ -1741,6 +1746,13 @@ model SaleItem {
   petId                       String?
   petNameSnapshot             String?
   petSpeciesSnapshot          CustomerPetSpecies?
+  // pos-sale-ux-fixes / S4 — the S3 fallback marker: the line was priced from
+  // the default list `priceFallbackUsedListId` because the requested global
+  // list `priceFallbackRequestedListId` (sale list or the per-item override's
+  // list) had no usable price. Both null = priced normally. SetNull when a
+  // list is deleted (the read then reports no marker).
+  priceFallbackRequestedListId String?
+  priceFallbackUsedListId      String?
   tenantId                    String
   createdAt                   DateTime              @default(now())
   updatedAt                   DateTime              @updatedAt
@@ -1748,6 +1760,8 @@ model SaleItem {
   // Relations
   tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   sale      Sale       @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  priceFallbackRequestedList GlobalPriceList? @relation("SaleItemPriceFallbackRequested", fields: [priceFallbackRequestedListId], references: [id], onDelete: SetNull)
+  priceFallbackUsedList      GlobalPriceList? @relation("SaleItemPriceFallbackUsed", fields: [priceFallbackUsedListId], references: [id], onDelete: SetNull)
   product   Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
   variant   Variant?   @relation(fields: [variantId], references: [id], onDelete: Restrict)
   // Promotion back-reference (audit). SetNull preserves the sale row if the
@@ -1760,6 +1774,8 @@ model SaleItem {
   @@index([tenantId])
   @@index([promotionId])
   @@index([petId])
+  @@index([priceFallbackRequestedListId])
+  @@index([priceFallbackUsedListId])
   @@map("sale_items")
 }
 

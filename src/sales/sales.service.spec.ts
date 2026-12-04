@@ -13315,6 +13315,8 @@ describe('SalesService', () => {
         globalPriceList: {
           findUnique: jest.fn().mockResolvedValue({ id: 'gpl-mayoreo' }),
           findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+          // S4 — names of the fallback marker.
+          findMany: jest.fn().mockResolvedValue([]),
         },
       });
       saleRepo.findDraftResponseById.mockResolvedValue({} as never);
@@ -13474,6 +13476,231 @@ describe('SalesService', () => {
           validateWith(service)(sale.items[0], sale),
         ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
       });
+    });
+  });
+
+  // ==========================================================================
+  // pos-sale-ux-fixes / S4 — the S3 fallback leaves a persisted marker on the
+  // line (`priceFallback`): set when the default list priced it because the
+  // requested list (sale list or per-item override) had no usable price;
+  // cleared when a later reprice finds a real price, the sale has no list,
+  // the line goes custom, or nothing prices it.
+  // ==========================================================================
+  describe('S4 — price fallback marker (set / clear transitions)', () => {
+    const SALE_ID = 'sale-s4';
+    const MAYOREO_MARK = {
+      requestedPriceListId: 'gpl-mayoreo',
+      requestedPriceListName: 'Mayoreo',
+      usedPriceListId: 'gpl-publico',
+      usedPriceListName: 'PUBLICO',
+    };
+    const line = (
+      id: string,
+      unitPriceCents: number,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      id,
+      saleId: SALE_ID,
+      productId: `prod-${id}`,
+      variantId: null,
+      productName: id,
+      variantName: null,
+      quantity: 1,
+      unitPriceCents,
+      unitPriceCurrency: 'MXN',
+      priceSource: 'price_list' as const,
+      ...extra,
+    });
+    const draft = (items: unknown[], globalPriceListId: string | null) =>
+      Sale.fromPersistence({
+        id: SALE_ID,
+        userId: 'user-1',
+        status: 'DRAFT',
+        items,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        globalPriceListId,
+        priceListExplicitlySet: true,
+      } as never);
+    /** Mayoreo prices only `prod-real`; Especial prices `prod-zero`. */
+    const catalog = (
+      inputs: Array<{ productId: string; priceListId: string }>,
+    ) => {
+      const prices: Record<string, number> = {
+        'prod-real::gpl-mayoreo': 900,
+        'prod-zero::gpl-especial': 1300,
+        'prod-zero::gpl-publico': 1500,
+        'prod-real::gpl-publico': 1200,
+        'prod-manual::gpl-publico': 1000,
+      };
+      const out = new Map<string, Map<number, number>>();
+      for (const i of inputs) {
+        const cents = prices[`${i.productId}::${i.priceListId}`];
+        if (cents !== undefined) {
+          out.set(`${i.productId}::::${i.priceListId}`, new Map([[1, cents]]));
+        }
+      }
+      return Promise.resolve(out);
+    };
+    const names: Record<string, string> = {
+      'gpl-mayoreo': 'Mayoreo',
+      'gpl-especial': 'Especial',
+      'gpl-publico': 'PUBLICO',
+    };
+    let findMany: jest.Mock;
+
+    beforeEach(() => {
+      (productsService.batchResolvePriceMap as jest.Mock).mockImplementation(
+        catalog,
+      );
+      findMany = jest.fn(({ where }: { where: { id: { in: string[] } } }) =>
+        Promise.resolve(
+          where.id.in
+            .filter((id) => names[id] !== undefined)
+            .map((id) => ({ id, name: names[id] })),
+        ),
+      );
+      (tenantPrisma.getClient as jest.Mock).mockReturnValue({
+        globalPriceList: {
+          findUnique: jest
+            .fn()
+            .mockImplementation(({ where }: { where: { id: string } }) =>
+              Promise.resolve({ id: where.id }),
+            ),
+          findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+          findMany,
+        },
+      });
+      saleRepo.findDraftResponseById.mockResolvedValue({} as never);
+    });
+
+    const switchTo = (sale: Sale, globalPriceListId: string | null) => {
+      saleRepo.findById.mockResolvedValue(sale);
+      return service.setSalePriceList(SALE_ID, 'user-1', {
+        globalPriceListId,
+      });
+    };
+    const byId = (sale: Sale, id: string) =>
+      sale.items.find((i) => i.id === id)!;
+
+    it('sets the marker (requested = sale list, used = default list) on a fallback line only; one names query', async () => {
+      const sale = draft(
+        [
+          line('zero', 2000),
+          line('real', 1200),
+          line('custom', 4321, {
+            priceSource: 'custom',
+            customPriceCents: 4321,
+          }),
+        ],
+        'gpl-especial',
+      );
+
+      await switchTo(sale, 'gpl-mayoreo');
+
+      expect(byId(sale, 'zero').unitPriceCents).toBe(1500);
+      expect(byId(sale, 'zero').priceFallback).toEqual(MAYOREO_MARK);
+      expect(byId(sale, 'real').priceFallback).toBeNull();
+      expect(byId(sale, 'custom').priceFallback).toBeNull();
+      expect(findMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('a per-item override list that falls back marks the override list as requested', async () => {
+      productsService.resolvePriceListGlobalIds.mockResolvedValue(
+        new Map([['pl-row-vacia', 'gpl-mayoreo']]),
+      );
+      const sale = draft(
+        [line('zero', 0, { appliedPriceListId: 'pl-row-vacia' })],
+        'gpl-especial',
+      );
+
+      await switchTo(sale, 'gpl-especial');
+
+      expect(sale.items[0].unitPriceCents).toBe(1500);
+      expect(sale.items[0].appliedPriceListId).toBe('pl-row-vacia');
+      expect(sale.items[0].priceFallback).toEqual(MAYOREO_MARK);
+    });
+
+    it('is cleared when a later reprice finds a real list price', async () => {
+      const sale = draft(
+        [line('zero', 1500, { priceFallback: MAYOREO_MARK })],
+        'gpl-mayoreo',
+      );
+
+      await switchTo(sale, 'gpl-especial');
+
+      expect(sale.items[0].unitPriceCents).toBe(1300);
+      expect(sale.items[0].priceFallback).toBeNull();
+      expect(findMany).not.toHaveBeenCalled();
+    });
+
+    it('is cleared when the sale goes back to no list (the default list prices it)', async () => {
+      const sale = draft(
+        [line('zero', 1500, { priceFallback: MAYOREO_MARK })],
+        'gpl-mayoreo',
+      );
+
+      await switchTo(sale, null);
+
+      expect(sale.items[0].unitPriceCents).toBe(1500);
+      expect(sale.items[0].priceFallback).toBeNull();
+    });
+
+    it('is cleared when neither the list nor the default list prices the line', async () => {
+      const sale = draft(
+        [line('nothing', 700, { priceFallback: MAYOREO_MARK })],
+        'gpl-mayoreo',
+      );
+
+      await switchTo(sale, 'gpl-mayoreo');
+
+      expect(sale.items[0].unitPriceCents).toBe(700);
+      expect(sale.items[0].priceFallback).toBeNull();
+    });
+
+    it('is cleared on a custom-price line; a manual-discount line (price kept verbatim) keeps it', async () => {
+      const sale = draft(
+        [
+          line('custom', 4321, {
+            priceSource: 'custom',
+            customPriceCents: 4321,
+            priceFallback: MAYOREO_MARK,
+          }),
+          line('manual', 900, {
+            prePriceCentsBeforeDiscount: 1000,
+            discountType: 'amount',
+            discountValue: 100,
+            discountAmountCents: 100,
+            discountTitle: 'Cortesía',
+            priceFallback: MAYOREO_MARK,
+          }),
+        ],
+        'gpl-mayoreo',
+      );
+
+      await switchTo(sale, 'gpl-especial');
+
+      expect(byId(sale, 'custom').priceFallback).toBeNull();
+      expect(byId(sale, 'manual').unitPriceCents).toBe(900);
+      expect(byId(sale, 'manual').priceFallback).toEqual(MAYOREO_MARK);
+    });
+
+    it('overriding the line to a custom price clears the marker', async () => {
+      const sale = draft(
+        [line('zero', 1500, { priceFallback: MAYOREO_MARK })],
+        'gpl-mayoreo',
+      );
+      saleRepo.findById.mockResolvedValue(sale);
+
+      await service.overrideItemPrice(
+        SALE_ID,
+        'zero',
+        { customPriceCents: 1111 } as never,
+        'user-1',
+      );
+
+      expect(sale.items[0].priceSource).toBe('custom');
+      expect(sale.items[0].priceFallback).toBeNull();
     });
   });
 

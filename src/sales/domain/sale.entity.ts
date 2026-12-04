@@ -8,6 +8,7 @@ import {
   OverrideSaleItemPriceInput,
   ApplySaleItemDiscountInput,
   SaleItemAppliedPromotion,
+  SaleItemPriceFallbackView,
 } from './sale-item.entity';
 import {
   InvalidDueDateError,
@@ -1107,6 +1108,12 @@ export class Sale {
          * (see `SaleItem.appliedPromotionView`). Only present for DRAFT sales.
          */
         appliedPromotion?: SaleItemAppliedPromotion | null;
+        /**
+         * pos-sale-ux-fixes / S4 — the line was priced from the default list
+         * because the requested list had no usable price (see
+         * `SaleItem.priceFallbackView`). Only present for DRAFT sales.
+         */
+        priceFallback?: SaleItemPriceFallbackView | null;
       }
     >;
     createdAt?: Date;
@@ -1218,6 +1225,8 @@ export class Sale {
     const items = this._items.map((item) => ({
       ...item.toResponse(),
       appliedPromotion: item.appliedPromotionView(),
+      // S4 — DRAFT-only, like the attribution keys.
+      priceFallback: item.priceFallbackView(),
     }));
     const appliedOrderPromotion = this._appliedOrderPromotion
       ? { ...this._appliedOrderPromotion }

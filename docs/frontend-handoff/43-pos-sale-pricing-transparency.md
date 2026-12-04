@@ -1,12 +1,13 @@
 # 43 — POS sale pricing transparency (draft discount attribution, clear customer, $0 list prices)
 
-Source: frontend UX audit of 2026-12-03 (`odd/tasks/pos-sale-ux-fixes.md`, S1–S3). Builds on `docs/promotions-in-sale-frontend-prompt.md` §4 (totals contract unchanged: `discountCents === subtotalCents − totalCents`).
+Source: frontend UX audit of 2026-12-03 (`odd/tasks/pos-sale-ux-fixes.md`, S1–S3) and the frontend's follow-up request of 2026-12-04 (S4). Builds on `docs/promotions-in-sale-frontend-prompt.md` §4 (totals contract unchanged: `discountCents === subtotalCents − totalCents`).
 
-Three changes:
+Four changes:
 
 1. **S1 — new, additive fields on every POS draft response** that say where each peso of `discountCents` comes from.
 2. **S2 — behaviour change:** removing the customer recomputes promotions and drops the customer's price list.
 3. **S3 — behaviour change:** a product with price 0 (no price) in a non-PUBLICO list is priced at PUBLICO instead of $0.00.
+4. **S4 — new, additive per-item field `priceFallback`** on POS draft responses that flags the lines S3 priced at PUBLICO.
 
 No route, permission or existing field changes.
 
@@ -150,10 +151,70 @@ A product created without a price in a list other than PUBLICO has price 0 in th
 
 Now, when a line is priced from a non-PUBLICO list (sale list from `PUT …/price-list`, a customer's list, or a per-item list override) and that list's price is 0 or missing, the line gets the **PUBLICO** price instead (quantity tiers still apply: a positive tier price in the list still wins). A real list price is used as before. Custom/manual price lines are never repriced.
 
-- The line keeps `priceSource: "price_list"` (and its `appliedPriceListId` if it had a per-item override); only `unitPriceCents` shows the PUBLICO amount. There is no separate flag for «fell back to PUBLICO».
+- The line keeps `priceSource: "price_list"` (and its `appliedPriceListId` if it had a per-item override); only `unitPriceCents` shows the PUBLICO amount. The line is flagged with `priceFallback` (§4).
 - Charging validates against the same fallback price, so the draft charges normally. A line still stored at $0 from before this change answers `PRICE_OUT_OF_DATE` at charge; any mutation (or re-selecting the list) reprices it.
 - Charge validation also uses the PUBLICO **tier** price on drafts without a list (before it compared against the PUBLICO base price, so a line priced by a PUBLICO quantity tier answered `PRICE_OUT_OF_DATE`).
 - A product with **no PUBLICO price row** and no usable list price cannot be charged: the non-custom line answers `PRICE_OUT_OF_DATE` (set a custom price or give the product a price).
 - The chatbot price preview, bot checkout and the backorder reference list use the same rule (already documented as «falls back to PUBLICO» in `docs/chatbot-customer-pricing.md`).
 - PUBLICO itself is the fallback: a product whose PUBLICO price is 0 is still priced 0.
 - Quotations follow the same rule: when a quotation's list (or a line's own list) has no price or a price of 0 for a product, the line is quoted at the PUBLICO price, quantity tiers included — even if a previous list had priced it differently. Lines with a custom price are never touched. Converting the quotation to a sale carries that PUBLICO price. If PUBLICO has no price for the product either, the line keeps the price it already had.
+
+## 4. S4 — `priceFallback`: which lines fell back to PUBLICO
+
+Frontend request (2026-12-04): show «Sin precio en Mayoreo: se usa PUBLICO» on the line.
+
+### Where
+
+Every POS **draft** response (the same routes as S1 — §1 table, including each row of `GET /sales/drafts`). Confirmed and canceled sales do **not** carry the key.
+
+### Field
+
+Per item (new):
+
+```ts
+priceFallback: {
+  requestedPriceListId: string;   // the global list that had no price
+  requestedPriceListName: string; // e.g. "Mayoreo"
+  usedPriceListName: string;      // the default list actually used, e.g. "PUBLICO"
+} | null;                         // null = the line is priced normally
+```
+
+- **Set** when the line's price came from the S3 fallback: its list (the sale list, or the line's own list chosen with the item price override) has no price or a price of 0 for the product, and the default (PUBLICO) list priced it. For a per-item list override, `requestedPriceListId` / `requestedPriceListName` are that override's list (the same global list the override's `priceListId` row belongs to).
+- **Cleared** (`null`) as soon as a later reprice resolves a real price from the line's list (e.g. switching to a list that prices it), when the draft goes back to no list (`globalPriceListId: null` = PUBLICO is then the line's own list), when the line gets a custom price, or when PUBLICO cannot price the product either.
+- A line with a **manual discount** keeps its price verbatim on reprices (unchanged rule), so it also keeps its `priceFallback` until the discount is removed and the line is repriced.
+- It is **persisted**: reloading the draft (`GET /sales/drafts/:id`, `GET /sales/drafts`) shows the same value. Names are read from the price lists at load time, so a renamed list shows its new name. If one of the two lists is deleted, the field reads `null`.
+- `priceSource`, `appliedPriceListId` and `unitPriceCents` keep their S3 meaning; use `priceFallback` only for the label.
+
+### Example
+
+Draft switched to «Mayoreo»; Croqueta has no Mayoreo price (PUBLICO $15.00), Arena has a real Mayoreo price:
+
+```json
+{
+  "id": "a3c1…",
+  "status": "DRAFT",
+  "globalPriceListId": "9f2d…",
+  "items": [
+    {
+      "productName": "Croqueta",
+      "unitPriceCents": 1500,
+      "priceSource": "price_list",
+      "appliedPriceListId": null,
+      "priceFallback": {
+        "requestedPriceListId": "9f2d…",
+        "requestedPriceListName": "Mayoreo",
+        "usedPriceListName": "PUBLICO"
+      }
+    },
+    {
+      "productName": "Arena",
+      "unitPriceCents": 900,
+      "priceSource": "price_list",
+      "appliedPriceListId": null,
+      "priceFallback": null
+    }
+  ]
+}
+```
+
+(Item objects abbreviated; all existing fields are still there.) Suggested label: `Sin precio en ${requestedPriceListName}: se usa ${usedPriceListName}`.

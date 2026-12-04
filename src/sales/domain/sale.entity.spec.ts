@@ -1514,6 +1514,77 @@ describe('Sale Entity', () => {
     });
   });
 
+  describe('toResponse — DRAFT price fallback marker (S4)', () => {
+    const line = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      saleId: BASE_SALE_ID,
+      productId: `prod-${id}`,
+      variantId: null,
+      productName: `Product ${id}`,
+      variantName: null,
+      quantity: 1,
+      unitPriceCents: 1500,
+      unitPriceCurrency: 'MXN',
+      priceSource: 'price_list' as const,
+      ...extra,
+    });
+    const fallback = {
+      requestedPriceListId: 'gpl-mayoreo',
+      requestedPriceListName: 'Mayoreo',
+      usedPriceListId: 'gpl-publico',
+      usedPriceListName: 'PUBLICO',
+    };
+
+    it('a DRAFT item carries priceFallback (or null when priced normally)', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'DRAFT',
+        items: [line('fallback', { priceFallback: fallback }), line('plain')],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      } as never);
+
+      const response = sale.toResponse();
+
+      expect(response.items.map((i) => i.priceFallback)).toEqual([
+        {
+          requestedPriceListId: 'gpl-mayoreo',
+          requestedPriceListName: 'Mayoreo',
+          usedPriceListName: 'PUBLICO',
+        },
+        null,
+      ]);
+    });
+
+    it('does not add priceFallback to a CONFIRMED sale response', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'CONFIRMED',
+        items: [line('fallback', { priceFallback: fallback })],
+        confirmedAt: new Date('2026-05-06T12:00:00.000Z'),
+        folio: 'A-2605-000001',
+        totalCents: 1500,
+        paidCents: 1500,
+        debtCents: 0,
+        changeDueCents: 0,
+        paymentStatus: 'PAID',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      } as never);
+
+      const response = sale.toResponse();
+
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          response.items[0],
+          'priceFallback',
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe('overrideItemPrice', () => {
     it('should delegate override to selected item', () => {
       const sale = Sale.create({

@@ -24,7 +24,10 @@ import {
   type SaleStatus,
   type AppliedOrderPromotionSnapshot,
 } from '../domain/sale.entity';
-import { SaleItem } from '../domain/sale-item.entity';
+import {
+  SaleItem,
+  type SaleItemPriceFallback,
+} from '../domain/sale-item.entity';
 import { toSaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type {
   PetSpecies,
@@ -162,8 +165,50 @@ function extractCatalogSnapshot(
  * the line's own FK, so it cannot cross tenants.
  */
 const ITEMS_WITH_PET_STATUS = {
-  include: { pet: { select: { status: true } } },
+  include: {
+    pet: { select: { status: true } },
+    // pos-sale-ux-fixes / S4 — the fallback marker's list names, joined by
+    // the line's own FKs (global lists carry no tenant).
+    priceFallbackRequestedList: { select: { name: true } },
+    priceFallbackUsedList: { select: { name: true } },
+  },
 } as const;
+
+/**
+ * pos-sale-ux-fixes / S4 — the fallback marker of a loaded line. Null unless
+ * both lists still exist (SetNull on delete leaves a partial marker, which
+ * reads as "no marker").
+ */
+function priceFallbackOf(item: {
+  priceFallbackRequestedListId?: string | null;
+  priceFallbackUsedListId?: string | null;
+  priceFallbackRequestedList?: { name: string } | null;
+  priceFallbackUsedList?: { name: string } | null;
+}): SaleItemPriceFallback | null {
+  if (
+    !item.priceFallbackRequestedListId ||
+    !item.priceFallbackUsedListId ||
+    !item.priceFallbackRequestedList ||
+    !item.priceFallbackUsedList
+  ) {
+    return null;
+  }
+  return {
+    requestedPriceListId: item.priceFallbackRequestedListId,
+    requestedPriceListName: item.priceFallbackRequestedList.name,
+    usedPriceListId: item.priceFallbackUsedListId,
+    usedPriceListName: item.priceFallbackUsedList.name,
+  };
+}
+
+/** pos-sale-ux-fixes / S4 — the marker's write columns. */
+function priceFallbackWriteColumns(item: SaleItem) {
+  const fallback = item.priceFallback;
+  return {
+    priceFallbackRequestedListId: fallback?.requestedPriceListId ?? null,
+    priceFallbackUsedListId: fallback?.usedPriceListId ?? null,
+  };
+}
 
 /** The pet columns of a loaded line, as `SaleItem.fromPersistence` takes them. */
 function petColumnsOf(item: {
@@ -207,6 +252,8 @@ type PrismaSaleItemRow = Prisma.SaleItemGetPayload<{
     discountTitle: true;
     discountedAt: true;
     promotionId: true;
+    priceFallbackRequestedListId: true;
+    priceFallbackUsedListId: true;
     tenantId: true;
   };
 }>;
@@ -376,6 +423,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       discountedAt: item.discountedAt,
       promotionId: item.promotionId,
       ...this.petWriteColumns(item, livePets),
+      ...priceFallbackWriteColumns(item),
       tenantId,
     };
   }
@@ -508,6 +556,8 @@ export class PrismaSaleRepository implements ISaleRepository {
           discountTitle: true,
           discountedAt: true,
           promotionId: true,
+          priceFallbackRequestedListId: true,
+          priceFallbackUsedListId: true,
           tenantId: true,
         },
       });
@@ -806,6 +856,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         discountedAt: item.discountedAt,
         promotionId: item.promotionId ?? null,
         ...petColumnsOf(item),
+        priceFallback: priceFallbackOf(item),
       })),
       createdAt: persistedSale.createdAt,
       updatedAt: persistedSale.updatedAt,
@@ -925,6 +976,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         discountedAt: item.discountedAt,
         promotionId: item.promotionId ?? null,
         ...petColumnsOf(item),
+        priceFallback: priceFallbackOf(item),
       })),
       createdAt: saleData.createdAt,
       updatedAt: saleData.updatedAt,
@@ -1144,6 +1196,7 @@ export class PrismaSaleRepository implements ISaleRepository {
           discountedAt: item.discountedAt,
           promotionId: item.promotionId ?? null,
           ...petColumnsOf(item),
+          priceFallback: priceFallbackOf(item),
         })),
         confirmedAt: (saleData as any).confirmedAt,
         folio: (saleData as any).folio,
@@ -1311,6 +1364,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         discountedAt: item.discountedAt,
         promotionId: item.promotionId ?? null,
         ...petColumnsOf(item),
+        priceFallback: priceFallbackOf(item),
       })),
       createdAt: persistedSale.createdAt,
       updatedAt: persistedSale.updatedAt,
@@ -1584,6 +1638,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             discountedAt: item.discountedAt,
             promotionId: item.promotionId,
             ...this.petWriteColumns(item, livePets),
+            ...priceFallbackWriteColumns(item),
             tenantId,
           })) as Prisma.SaleItemCreateManyInput[],
         });

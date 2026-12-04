@@ -1624,4 +1624,97 @@ describe('SaleItem Entity', () => {
       expect(item.toResponse().rewardKind).toBe('advanced');
     });
   });
+
+  // pos-sale-ux-fixes / S4 — the persisted «priced from the default list»
+  // marker (set by SalesService when the requested list had no usable price).
+  describe('S4 — price fallback marker', () => {
+    const props = {
+      id: 'item-s4',
+      saleId: 'sale-s4',
+      productId: 'prod-s4',
+      variantId: null as string | null,
+      productName: 'Croqueta',
+      variantName: null as string | null,
+      quantity: 1,
+      unitPriceCents: 1500,
+      unitPriceCurrency: 'MXN',
+      priceSource: 'price_list' as const,
+    };
+    const fallback = {
+      requestedPriceListId: 'gpl-mayoreo',
+      requestedPriceListName: 'Mayoreo',
+      usedPriceListId: 'gpl-publico',
+      usedPriceListName: 'PUBLICO',
+    };
+
+    it('starts without a marker', () => {
+      const item = SaleItem.create(props);
+      expect(item.priceFallback).toBeNull();
+      expect(item.priceFallbackView()).toBeNull();
+    });
+
+    it('markPriceFallback stores the marker; the view omits the used list id', () => {
+      const item = SaleItem.create(props);
+      item.markPriceFallback(fallback);
+      expect(item.priceFallback).toEqual(fallback);
+      expect(item.priceFallbackView()).toEqual({
+        requestedPriceListId: 'gpl-mayoreo',
+        requestedPriceListName: 'Mayoreo',
+        usedPriceListName: 'PUBLICO',
+      });
+    });
+
+    it('clearPriceFallback removes it', () => {
+      const item = SaleItem.create(props);
+      item.markPriceFallback(fallback);
+      item.clearPriceFallback();
+      expect(item.priceFallback).toBeNull();
+      expect(item.priceFallbackView()).toBeNull();
+    });
+
+    it('is round-tripped by fromPersistence', () => {
+      const item = SaleItem.fromPersistence({
+        ...props,
+        priceFallback: fallback,
+      });
+      expect(item.priceFallback).toEqual(fallback);
+    });
+
+    it.each([
+      [
+        'a custom price',
+        {
+          priceCents: 999,
+          priceSource: 'custom' as const,
+          appliedPriceListId: null,
+          customPriceCents: 999,
+        },
+      ],
+      [
+        'a per-item list override',
+        {
+          priceCents: 900,
+          priceSource: 'price_list' as const,
+          appliedPriceListId: 'pl-row',
+          customPriceCents: null,
+        },
+      ],
+    ])('overridePrice to %s clears the marker', (_label, input) => {
+      const item = SaleItem.create(props);
+      item.markPriceFallback(fallback);
+      item.overridePrice(input);
+      expect(item.priceFallback).toBeNull();
+    });
+
+    it('the base toResponse() does not carry the key (DRAFT-only, added by Sale)', () => {
+      const item = SaleItem.create(props);
+      item.markPriceFallback(fallback);
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          item.toResponse(),
+          'priceFallback',
+        ),
+      ).toBe(false);
+    });
+  });
 });
