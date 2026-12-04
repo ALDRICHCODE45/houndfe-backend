@@ -699,6 +699,57 @@ describe('Quotation Entity', () => {
     });
   });
 
+  // ── global-search T1 (S5) — folio ─────────────────────────────────────
+
+  describe('folio (global-search T1 / S5)', () => {
+    const persisted = (overrides: Record<string, unknown> = {}) =>
+      Quotation.fromPersistence({
+        id: 'q-folio',
+        sellerUserId: SELLER,
+        customerId: null,
+        globalPriceListId: null,
+        priceListExplicitlySet: false,
+        status: 'DRAFT',
+        expiresAt: null,
+        cancelReason: null,
+        subtotalCents: 0,
+        discountCents: 0,
+        totalCents: 0,
+        manuallyEnded: false,
+        items: [validItemProps('item-1')],
+        vetoedPromotionIds: [],
+        optedInManualPromotionIds: [],
+        folio: 'C-202612-000045',
+        createdAt: new Date('2026-12-04T10:00:00Z'),
+        updatedAt: new Date('2026-12-04T10:00:00Z'),
+        ...overrides,
+      });
+
+    it('is null on a not-yet-persisted draft (the repository assigns it on insert)', () => {
+      const q = Quotation.create({ id: 'q-new', sellerUserId: SELLER });
+      expect(q.folio).toBeNull();
+      expect(q.toResponse().folio).toBeNull();
+    });
+
+    it('round-trips the persisted folio onto the wire', () => {
+      const q = persisted();
+      expect(q.folio).toBe('C-202612-000045');
+      expect(q.toResponse().folio).toBe('C-202612-000045');
+    });
+
+    it('maps a legacy missing folio to null', () => {
+      expect(persisted({ folio: undefined }).folio).toBeNull();
+    });
+
+    it('survives every status copy (send, cancel, markConvertedToSale)', () => {
+      expect(persisted().send().folio).toBe('C-202612-000045');
+      expect(persisted().cancel('OTHER').folio).toBe('C-202612-000045');
+      expect(persisted().markConvertedToSale('sale-1').folio).toBe(
+        'C-202612-000045',
+      );
+    });
+  });
+
   // ── WU4 — send() ──────────────────────────────────────────────────────
 
   describe('lifecycle — send() (WU4)', () => {

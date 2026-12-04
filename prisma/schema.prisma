@@ -522,6 +522,7 @@ model Tenant {
   saleIdempotencies         SaleIdempotency[]
   saleCollections           SaleCollection[]
   saleFolioCounters         SaleFolioCounter[]
+  quotationFolioCounters    QuotationFolioCounter[]
   salePromotionApplied      SalePromotionApplied[]
   salePromotionVetoes       SalePromotionVeto[]
   salePromotionOptIns       SalePromotionOptIn[]
@@ -2739,6 +2740,12 @@ model Quotation {
   // which the conversion treats as convertible again.
   convertedSaleId        String?                @unique
   convertedAt            DateTime?
+  // global-search T1 (S5) — human folio `C-YYYYMM-NNNNNN` (owner decision
+  // 2026-12-04), per tenant (sucursal) and UTC month like the sale folio.
+  // Allocated from `QuotationFolioCounter` inside the insert transaction,
+  // never rewritten. Nullable at the DB level only so the additive migration
+  // could backfill legacy rows; every create sets it.
+  folio                  String?
   tenantId               String
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
@@ -2753,6 +2760,7 @@ model Quotation {
   promotionVetoes QuotationPromotionVeto[]
   promotionOptIns QuotationPromotionOptIn[]
 
+  @@unique([tenantId, folio])
   @@index([tenantId])
   @@index([tenantId, status])
   @@index([tenantId, createdAt(sort: Desc)])
@@ -2760,6 +2768,25 @@ model Quotation {
   @@index([customerId])
   @@index([expiresAt])
   @@map("quotations")
+}
+
+// global-search T1 (S5) — per-tenant, per-UTC-month quotation folio counter
+// (same pattern as SaleFolioCounter, separate sequence). Incremented with an
+// atomic INSERT … ON CONFLICT DO UPDATE … RETURNING inside the quotation
+// insert transaction (see quotation-folio.allocator.ts).
+model QuotationFolioCounter {
+  id         String   @id @default(uuid())
+  tenantId   String
+  period     String
+  lastNumber Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, period])
+  @@index([tenantId])
+  @@map("quotation_folio_counters")
 }
 
 model QuotationItem {

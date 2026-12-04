@@ -80,6 +80,13 @@ export class QuotationIvaBreakdownEntryDto {
 
 export class QuotationResponseDto {
   id: string;
+  /**
+   * global-search T1 (S5) — human folio `C-YYYYMM-NNNNNN` (per sucursal
+   * and UTC month, like the sale folio `A-YYYYMM-NNNNNN`). Assigned at
+   * creation (DRAFT included) and never changes; legacy quotations were
+   * backfilled by creation order. Typed nullable only for defensive reads.
+   */
+  folio: string | null;
   sellerUserId: string;
   status: QuotationStatus;
   effectiveStatus?: QuotationStatus;

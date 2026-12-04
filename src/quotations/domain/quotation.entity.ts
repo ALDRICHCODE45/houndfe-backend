@@ -91,6 +91,12 @@ export interface QuotationFromPersistenceProps {
   /** quotation-sale-conversion / T1 — linked POS draft sale (nullable). */
   convertedSaleId?: string | null;
   convertedAt?: Date | null;
+  /**
+   * global-search T1 (S5) — `C-YYYYMM-NNNNNN`, assigned by the repository
+   * on insert. Nullable only for rows a legacy reader might still see
+   * before the backfill migration ran.
+   */
+  folio?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -126,6 +132,7 @@ export class Quotation {
   private _taxRate: number;
   private _convertedSaleId: string | null;
   private _convertedAt: Date | null;
+  private _folio: string | null;
 
   private constructor(
     public readonly id: string,
@@ -150,6 +157,7 @@ export class Quotation {
     taxRate: number = 0.16,
     convertedSaleId: string | null = null,
     convertedAt: Date | null = null,
+    folio: string | null = null,
   ) {
     this._items = items;
     this._sellerUserId = sellerUserId;
@@ -163,6 +171,7 @@ export class Quotation {
     this._taxRate = taxRate;
     this._convertedSaleId = convertedSaleId;
     this._convertedAt = convertedAt;
+    this._folio = folio;
   }
 
   // ── Factories ────────────────────────────────────────────────────────
@@ -222,6 +231,7 @@ export class Quotation {
       props.taxRate ?? 0.16,
       props.convertedSaleId ?? null,
       props.convertedAt ?? null,
+      props.folio ?? null,
     );
   }
 
@@ -280,6 +290,14 @@ export class Quotation {
 
   get convertedAt(): Date | null {
     return this._convertedAt;
+  }
+
+  /**
+   * global-search T1 (S5) — `C-YYYYMM-NNNNNN`. Null until the repository
+   * inserts the row (it allocates the folio inside the insert transaction).
+   */
+  get folio(): string | null {
+    return this._folio;
   }
 
   /** Add a new line or stack the quantity on a matching product+variant. */
@@ -594,6 +612,7 @@ export class Quotation {
       this._taxRate,
       this._convertedSaleId,
       this._convertedAt,
+      this._folio,
     );
   }
 
@@ -644,6 +663,7 @@ export class Quotation {
       this._taxRate,
       this._convertedSaleId,
       this._convertedAt,
+      this._folio,
     );
   }
 
@@ -712,6 +732,7 @@ export class Quotation {
       this._taxRate,
       saleId,
       convertedAt,
+      this._folio,
     );
   }
 
@@ -758,6 +779,8 @@ export class Quotation {
     const totals = this.recomputeTotals();
     return {
       id: this.id,
+      // global-search T1 (S5) — human folio `C-YYYYMM-NNNNNN`.
+      folio: this._folio,
       sellerUserId: this.sellerUserId,
       status: this.status,
       customerId: this._customerId,

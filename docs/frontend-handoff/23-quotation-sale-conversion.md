@@ -218,6 +218,7 @@ After `201`: open the POS with `sale.id` (it is already one of the cashier's dra
 
 ## 3. The new status and the links (S4, S7)
 
+- Since global search T1, every quotation read (including `quotation` in the convert and from-sale responses) also carries `folio` (`C-YYYYMM-NNNNNN`). See [46-quotation-folio.md](46-quotation-folio.md).
 - Quotation status `CONVERTED_TO_SALE` (terminal). Badge: "Convertida en venta". It is accepted by the list filter: `GET /quotations?status=CONVERTED_TO_SALE`.
 - Every quotation read (`GET /quotations`, `GET /quotations/:id`, every mutation response, and `quotation` in the convert response) now carries `saleId` (string or `null`), `convertedAt` (ISO or `null`) and `saleStatus: 'DRAFT' | 'CONFIRMED' | 'CANCELED' | null` — the current status of the linked sale (`null` when there is no link or the sale was deleted). It is read live on every request (the list uses one batched query), except inside an idempotent replay of `convert-to-sale`, which returns the original body (`DRAFT`).
 - "Ver venta" by `saleStatus`:

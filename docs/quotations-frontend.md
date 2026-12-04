@@ -113,7 +113,7 @@ Abre una nueva cotización en estado `DRAFT`.
 | `limit`      | number   | `20`    | Items por página                           |
 | `status`     | string   | —       | Filtrar por estado (CSV, OR): `DRAFT`,`SENT`,`EXPIRED`,`CANCELLED`,`CONVERTED_TO_SALE` |
 | `customerId` | UUID     | —       | Filtrar por cliente                        |
-| `search`     | string   | —       | Búsqueda por nombre de cliente             |
+| `search`     | string   | —       | Búsqueda por nombre de cliente o folio (`C-202612-000045` exacto, o solo dígitos: termina en `-NNNNNN`) |
 | `sortBy`     | string   | `createdAt` | Campo de orden                         |
 | `sortOrder`  | string   | `desc`  | `asc` o `desc`                             |
 
@@ -171,7 +171,7 @@ Renderiza el PDF de la cotización. Funciona en **cualquier estado** (DRAFT, SEN
 | --------- | ------ | ---------------- | ------------------------------------------ |
 | `format`  | string | `quotation-a4`   | Por ahora solo `quotation-a4` es válido; sin `format` (o vacío) se usa `quotation-a4` |
 
-**Response**: `200` con `Content-Type: application/pdf` y `Content-Disposition: inline; filename="cotizacion-COT-{8 hex}.pdf"` (folio corto, p. ej. `cotizacion-COT-c55bed88.pdf`; el PDF imprime el mismo folio).
+**Response**: `200` con `Content-Type: application/pdf` y `Content-Disposition: inline; filename="cotizacion-{folio}.pdf"` (p. ej. `cotizacion-C-202612-000045.pdf`; el PDF imprime el mismo folio). Cotizaciones sin folio (no debería haber tras la migración) usan el folio corto `COT-{8 hex}`. Ver `docs/frontend-handoff/46-quotation-folio.md`.
 
 **Errores**:
 | Código | Mensaje | Causa |

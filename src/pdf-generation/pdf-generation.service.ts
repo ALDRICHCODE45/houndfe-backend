@@ -92,6 +92,17 @@ const UNNAMED_SELLER = 'Vendedor sin nombre';
  * (`seller.name === sellerUserId` when the user record is missing) are NOT
  * names: they read «Vendedor sin nombre», never a user id.
  */
+/**
+ * global-search T1 (S5) — the folio printed on (and naming) the quotation
+ * PDF: the persisted `C-YYYYMM-NNNNNN`. Every quotation has one after the
+ * backfill migration; the shortened `COT-` + 8 hex id is only a defensive
+ * fallback for a folio-less DTO (never the full UUID).
+ */
+function printedQuotationFolio(quotation: QuotationResponseDto): string {
+  const folio = quotation.folio?.trim();
+  return folio ? folio : formatQuotationFolio(quotation.id);
+}
+
 function sellerDisplayName(quotation: QuotationResponseDto): string {
   const name = quotation.seller?.name?.trim();
   if (
@@ -404,7 +415,7 @@ export class PdfGenerationService implements OnModuleInit {
       throw new InternalServerErrorException('PDF_GENERATION_FAILED');
     }
 
-    return { stream, folio: formatQuotationFolio(quotation.id) };
+    return { stream, folio: printedQuotationFolio(quotation) };
   }
 
   /**
@@ -566,9 +577,9 @@ export class PdfGenerationService implements OnModuleInit {
         logoUrl: LOGO_URL,
       },
       quotation: {
-        // Printed folio: the quotation model has no folio column, so the id
-        // prints shortened (`COT-` + first 8 hex chars), never the full UUID.
-        id: formatQuotationFolio(quotation.id),
+        // Printed folio (global-search T1 / S5): the persisted
+        // `C-YYYYMM-NNNNNN`; the short `COT-` id only for a folio-less DTO.
+        id: printedQuotationFolio(quotation),
         date:
           quotation.createdAt instanceof Date
             ? quotation.createdAt.toISOString()

@@ -7,8 +7,8 @@
  * («Página X de Y» through react-pdf's `render` prop).
  *
  * Visible contract (every field the legacy layout printed is kept):
- *   - Header: «Cotización» kicker + folio (the quotation id the caller
- *     passes) + the packaged wordmark (kit; `business.logoUrl` is not fetched).
+ *   - Header: «Cotización» kicker + folio (the `quotation.id` the caller
+ *     passes — the persisted `C-YYYYMM-NNNNNN` folio) + the packaged wordmark (kit; `business.logoUrl` is not fetched).
  *   - Meta bar: «Fecha», «Vendedor» (only when a seller is known) and
  *     «Válido hasta» (only when an expiry was set).
  *   - Cliente: name («Público en General» when absent) and email.
@@ -92,9 +92,10 @@ export interface QuotationDocumentProps {
 const SUBTITLE = 'Punto de Venta';
 
 /**
- * Human-readable quotation folio for the PDF. The quotation model has no
- * folio/number column, so the UUID id prints shortened: `COT-` + its first
- * 8 hex characters (never the full UUID).
+ * Fallback folio for a quotation DTO without a persisted folio. Since
+ * global-search T1 (S5) every quotation carries `C-YYYYMM-NNNNNN` and the
+ * service prints that; this shortened id (`COT-` + the first 8 hex
+ * characters, never the full UUID) is only a defensive fallback.
  */
 export function formatQuotationFolio(id: string): string {
   return `COT-${id.replace(/-/g, '').slice(0, 8)}`;

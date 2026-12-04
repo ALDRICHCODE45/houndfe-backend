@@ -612,6 +612,7 @@ describe('PdfGenerationService', () => {
     function makeQuotationResponse(
       overrides: Partial<{
         id: string;
+        folio: string | null;
         status: string;
         createdAt: Date;
         expiresAt: Date | null;
@@ -780,6 +781,41 @@ describe('PdfGenerationService', () => {
         quantity: 2,
         unitPriceCents: 5000,
         subtotalCents: 10000,
+      });
+    });
+
+    // ── global-search T1 (S5): persisted quotation folio ─────────────
+
+    describe('persisted folio (global-search T1 / S5)', () => {
+      const mockedRenderToStream = jest.mocked(renderToStream);
+
+      async function renderFolio(folio: string | null) {
+        mockedRenderToStream.mockResolvedValue(
+          Readable.from(['pdf']) as unknown as NodeJS.ReadableStream,
+        );
+        const result = await service.renderQuotationPdf(
+          makeQuotationResponse({ folio }) as never,
+          'quotation-a4',
+        );
+        const rendered: unknown = mockedRenderToStream.mock.calls.at(-1)?.[0];
+        if (!isValidElement<QuotationDocumentProps>(rendered)) {
+          throw new Error('Expected a quotation React element');
+        }
+        return { result, props: rendered.props };
+      }
+
+      it('prints the persisted quotation folio (C-YYYYMM-NNNNNN) and returns it for the filename', async () => {
+        const { result, props } = await renderFolio('C-202612-000045');
+
+        expect(props.quotation.id).toBe('C-202612-000045');
+        expect(result.folio).toBe('C-202612-000045');
+      });
+
+      it('falls back to the short COT- id only when a quotation has no folio', async () => {
+        const { result, props } = await renderFolio(null);
+
+        expect(props.quotation.id).toBe('COT-00000000');
+        expect(result.folio).toBe('COT-00000000');
       });
     });
 

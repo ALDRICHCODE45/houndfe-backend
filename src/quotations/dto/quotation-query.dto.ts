@@ -21,7 +21,12 @@ import {
  *                          behaviour (backward compatible).
  *   - `customerId`       — CSV multi-value UUID filter (OR).
  *   - `search`           — case-insensitive `contains` on the assigned
- *                          customer's `firstName` / `lastName` only.
+ *                          customer's `firstName` / `lastName`, OR the
+ *                          quotation folio (global-search T1): a purely
+ *                          numeric value matches the six-digit sequence
+ *                          suffix (`45` → `C-…-000045`); anything else is a
+ *                          case-insensitive `contains` (`C-202612-000045`,
+ *                          `c-202612`).
  *   - `createdFrom`/
  *     `createdTo`        — inclusive date range on `createdAt`.
  *   - `expiresFrom`/

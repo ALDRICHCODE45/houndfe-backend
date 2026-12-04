@@ -30,6 +30,8 @@ import type {
   QuotationFindAllResult,
 } from '../domain/quotation.repository';
 import type { QuotationIvaRateClassification } from '../domain/quotation-tax.types';
+import { quotationFolioSearchSuffix } from '../domain/quotation-folio';
+import { allocateQuotationFolio } from './quotation-folio.allocator';
 
 const QUOTATION_INCLUDE = {
   items: true,
@@ -134,12 +136,23 @@ export class PrismaQuotationRepository implements IQuotationRepository {
     }
 
     if (!existing) {
+      // global-search T1 (S5) — the folio is assigned HERE, once, at
+      // creation (every quotation — DRAFT included — is findable by
+      // folio; unlike sales there is no confirm step to defer to). The
+      // counter increment runs in THIS transaction, so it is serialized per
+      // tenant/month and rolled back together with a failed insert.
+      // `createdAt` is pinned to the same instant so the folio month always
+      // equals the row's UTC creation month (the backfill rule).
+      const createdAt = new Date();
+      const folio = await allocateQuotationFolio(prisma, tenantId, createdAt);
       // `tenantId` rides along explicitly so a row can never land in the
       // wrong tenant (the FK to Tenant rejects a bogus id).
       await prisma.quotation.create({
         data: {
           id: quotation.id,
           tenantId,
+          folio,
+          createdAt,
           ...rootData,
         } as Prisma.QuotationUncheckedCreateInput,
       });
@@ -294,7 +307,7 @@ export class PrismaQuotationRepository implements IQuotationRepository {
    * generated SQL stays flat when there is only one filter.
    *
    * Semantics: OR inside each multi-value group (`status`, `customerId`,
-   * `search` first/last name), AND between groups. `expiresAt`/`totalCents`
+   * `search` first/last name/folio), AND between groups. `expiresAt`/`totalCents`
    * ranges use `!== undefined` checks so a `0` bound (e.g. minTotalCents=0)
    * is honored.
    */
@@ -311,12 +324,21 @@ export class PrismaQuotationRepository implements IQuotationRepository {
 
     const search = query.search?.trim();
     if (search) {
+      // global-search T1 (S5) — the folio is searchable like the sale
+      // folio in `listSales`: a purely numeric query matches the six-digit
+      // sequence suffix (`45` → `…-000045`, never the year/month digits);
+      // anything else is a case-insensitive `contains` (covers the exact
+      // folio and prefixes such as `C-202612`).
+      const folioSuffix = quotationFolioSearchSuffix(search);
       andClauses.push({
         OR: [
           {
             customer: { firstName: { contains: search, mode: 'insensitive' } },
           },
           { customer: { lastName: { contains: search, mode: 'insensitive' } } },
+          folioSuffix
+            ? { folio: { endsWith: `-${folioSuffix}` } }
+            : { folio: { contains: search, mode: 'insensitive' } },
         ],
       });
     }
@@ -414,6 +436,7 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       taxRate: data.taxRate,
       convertedSaleId: data.convertedSaleId,
       convertedAt: data.convertedAt,
+      folio: data.folio,
       items: data.items.map((item) => ({
         id: item.id,
         quotationId: item.quotationId,

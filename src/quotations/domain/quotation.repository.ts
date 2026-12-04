@@ -32,7 +32,10 @@ export interface QuotationFindAllInput {
   limit: number;
   status?: QuotationStatus[];
   customerId?: string[];
-  /** Case-insensitive `contains` on the customer's `firstName`/`lastName`. */
+  /**
+   * Case-insensitive `contains` on the customer's `firstName`/`lastName`,
+   * OR the folio (numeric-only → sequence suffix, else `contains`).
+   */
   search?: string;
   createdFrom?: Date;
   createdTo?: Date;
@@ -80,7 +83,10 @@ export interface QuotationFindAllQuery {
   limit: number;
   status?: QuotationStatus[];
   customerId?: string[];
-  /** Case-insensitive `contains` on the customer's `firstName`/`lastName`. */
+  /**
+   * Case-insensitive `contains` on the customer's `firstName`/`lastName`,
+   * OR the folio (numeric-only → sequence suffix, else `contains`).
+   */
   search?: string;
   /** Date-range filter on `createdAt`. */
   createdFrom?: Date;
