@@ -232,6 +232,8 @@ describeIfDb('audit-fixes U5 — sales findings (PostgreSQL)', () => {
       ]);
       const res = await cancel(c, manager.token, {
         reason: 'CUSTOMER_REQUEST',
+        // W3b2 — optional free text beside the reason (trimmed).
+        cancelNote: '  Se llevó otro modelo  ',
       });
 
       expect(res.status).toBe(200);
@@ -246,6 +248,7 @@ describeIfDb('audit-fixes U5 — sales findings (PostgreSQL)', () => {
       expect(sale).toMatchObject({
         status: 'CANCELED',
         cancelReason: 'CUSTOMER_REQUEST',
+        cancelNote: 'Se llevó otro modelo',
         canceledByUserId: manager.userId,
       });
       const product = await prisma.product.findUniqueOrThrow({
@@ -274,6 +277,7 @@ describeIfDb('audit-fixes U5 — sales findings (PostgreSQL)', () => {
       expect(detail.body).toMatchObject({
         status: 'CANCELED',
         cancelReason: 'CUSTOMER_REQUEST',
+        cancelNote: 'Se llevó otro modelo',
         canceledBy: { id: manager.userId, name: 'Gerente U5' },
       });
     });
@@ -381,6 +385,20 @@ describeIfDb('audit-fixes U5 — sales findings (PostgreSQL)', () => {
         actorId: c.member.userId,
         approverUserId: manager.userId,
         reason: 'Cortesía por reclamo',
+      });
+      // W3b2 — and as a first-class sale-level audit row (same tx).
+      const audits = await prisma.saleManualPriceAudit.findMany({
+        where: { tenantId: c.tenantId, saleId: c.saleId },
+      });
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({
+        saleItemId: null,
+        kind: 'ZERO_TOTAL',
+        actorUserId: c.member.userId,
+        approverUserId: manager.userId,
+        reason: 'Cortesía por reclamo',
+        afterUnitPriceCents: 0,
+        approvalRequired: true,
       });
     });
   });

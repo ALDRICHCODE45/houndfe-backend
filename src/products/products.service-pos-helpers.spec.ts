@@ -167,6 +167,7 @@ describe('ProductsService — POS Helpers', () => {
         imageUrl: null,
         ivaRate: 'IVA_16',
         chargeProductTaxes: true,
+        archived: false,
       });
     });
 
@@ -216,6 +217,7 @@ describe('ProductsService — POS Helpers', () => {
         imageUrl: null,
         ivaRate: 'IVA_0',
         chargeProductTaxes: true,
+        archived: false,
       });
     });
 

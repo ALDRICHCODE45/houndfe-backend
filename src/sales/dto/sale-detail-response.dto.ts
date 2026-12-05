@@ -198,6 +198,8 @@ export interface SaleDetailResponseDto {
   /** Cancellation facts; all null and `refunds: []` unless canceled. */
   canceledAt: string | null;
   cancelReason: SaleCancelReason | null;
+  /** audit-fixes D8 — optional free text typed beside `cancelReason`. */
+  cancelNote: string | null;
   canceledBy: { id: string; name: string } | null;
   refunds: SaleDetailRefundDto[];
 }

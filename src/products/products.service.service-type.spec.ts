@@ -485,7 +485,8 @@ describe('ProductsService — findAll() type filter (R8)', () => {
     await service.findAll({ type: 'SERVICE' } as any);
 
     const call = (prisma.product.findMany as jest.Mock).mock.calls[0]?.[0];
-    expect(call?.where).toEqual({ type: 'SERVICE' });
+    // PRODUCTOS-08 — archived products are hidden by default.
+    expect(call?.where).toEqual({ type: 'SERVICE', archivedAt: null });
   });
 
   it('forwards ?type=PRODUCT to Prisma', async () => {
@@ -498,7 +499,7 @@ describe('ProductsService — findAll() type filter (R8)', () => {
     await service.findAll({ type: 'PRODUCT' } as any);
 
     const call = (prisma.product.findMany as jest.Mock).mock.calls[0]?.[0];
-    expect(call?.where).toEqual({ type: 'PRODUCT' });
+    expect(call?.where).toEqual({ type: 'PRODUCT', archivedAt: null });
   });
 
   it('does not apply a type filter when omitted', async () => {
@@ -511,7 +512,7 @@ describe('ProductsService — findAll() type filter (R8)', () => {
     await service.findAll({} as any);
 
     const call = (prisma.product.findMany as jest.Mock).mock.calls[0]?.[0];
-    expect(call?.where).toBeUndefined();
+    expect(call?.where).toEqual({ archivedAt: null });
   });
 
   it('combines search and type filters with AND', async () => {
@@ -548,6 +549,8 @@ describe('ProductsService — findAll() type filter (R8)', () => {
         },
         { type: 'SERVICE' },
       ],
+      // PRODUCTOS-08 — archived products are hidden by default.
+      archivedAt: null,
     });
   });
 });

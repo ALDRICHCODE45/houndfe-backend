@@ -2015,3 +2015,122 @@ describe('DeliveryRoutesService — concurrent stale-snapshot interleavings (ODD
     expect(store.outboxRows).toHaveLength(0);
   });
 });
+
+describe('DeliveryRoutesService — logged-in actor on every action (audit-fixes ENVIOS-06)', () => {
+  const MANAGER_ID = 'manager-7';
+  const managerCtx = (): DeliveryRouteRequestContext => ({
+    userId: MANAGER_ID,
+    ability: { can: jest.fn(() => true) } as unknown as AppAbility,
+  });
+
+  it('records the creator', async () => {
+    const { service, repo } = makeService({
+      repo: {
+        findOneWithStops: jest.fn(() => Promise.resolve(null)),
+      },
+    });
+    (
+      service as unknown as {
+        optimizer: { optimize: jest.Mock };
+      }
+    ).optimizer.optimize.mockResolvedValue({ orderedSaleIds: ['sale-1'] });
+    repo.save.mockImplementation((r: DeliveryRoute) => {
+      repo.findOneWithStops.mockResolvedValue(readModelFor(r));
+      return Promise.resolve(r);
+    });
+    (
+      service as unknown as { tenantPrisma: { getClient: () => unknown } }
+    ).tenantPrisma.getClient = () => ({
+      sale: {
+        findFirst: jest.fn(() =>
+          Promise.resolve({
+            deliveryStatus: 'PENDING',
+            shippingStreet: 'Av. Reforma',
+            deliveryMethod: null,
+          }),
+        ),
+      },
+    });
+
+    await service.create(managerCtx(), {
+      driverUserId: USER_ID,
+      saleIds: ['sale-1'],
+    });
+
+    const saved = repo.save.mock.calls[0][0];
+    expect(saved.toPersistence().createdByUserId).toBe(MANAGER_ID);
+  });
+
+  it('records who started the route (not the assigned driver)', async () => {
+    const route = await makeRoute(['sale-1'], 'DRAFT');
+    const { service, repo } = makeService({
+      repo: {
+        findById: jest.fn(() => Promise.resolve(route)),
+        findOneWithStops: jest.fn(() => Promise.resolve(readModelFor(route))),
+      },
+    });
+
+    await service.start(managerCtx(), route.id);
+
+    const saved = repo.save.mock.calls[0][0];
+    expect(saved.toPersistence().startedByUserId).toBe(MANAGER_ID);
+  });
+
+  it('records who checked a stop in, who skipped one and who cancelled', async () => {
+    const route = await makeRoute(['sale-1', 'sale-2', 'sale-3'], 'ACTIVE');
+    const { service, repo } = makeService({
+      repo: {
+        findById: jest.fn(() => Promise.resolve(route)),
+        findOneWithStops: jest.fn(() => Promise.resolve(readModelFor(route))),
+      },
+    });
+
+    await service.checkInStop(managerCtx(), route.id, route.stops[0].id);
+    await service.skipStop(managerCtx(), route.id, route.stops[1].id, {
+      reason: 'Cliente ausente',
+    });
+    await service.cancel(managerCtx(), route.id);
+
+    const committed = repo.commitTransition.mock.calls.map((call) =>
+      call[0].next.toPersistence(),
+    );
+    const last = committed[committed.length - 1];
+    expect(last.stops[0].checkedInByUserId).toBe(MANAGER_ID);
+    expect(last.stops[1].skippedByUserId).toBe(MANAGER_ID);
+    expect(last.cancelledByUserId).toBe(MANAGER_ID);
+  });
+
+  it('answers the persisted actors on the timeline, and null for history', async () => {
+    const route = await makeRoute(['sale-1', 'sale-2'], 'ACTIVE');
+    const later = new Date(NOW.getTime() + 5_000);
+    route.stops[0].markCompleted(later);
+    const base = readModelFor(route);
+    const manager = { id: MANAGER_ID, name: 'Gerente Siete' };
+    const row: DeliveryRouteReadModel = {
+      ...base,
+      actors: {
+        createdBy: manager,
+        startedBy: null,
+        completedBy: null,
+        cancelledBy: null,
+      },
+      stops: base.stops.map((stop, index) => ({
+        ...stop,
+        checkedInBy: index === 0 ? manager : null,
+        skippedBy: null,
+        skippedAt: null,
+      })),
+    };
+    const { service } = makeService({
+      repo: { findOneWithStops: jest.fn(() => Promise.resolve(row)) },
+    });
+
+    const dto = await service.getById(managerCtx(), route.id);
+
+    expect(dto.timeline.map((event) => [event.type, event.actor])).toEqual([
+      ['ROUTE_CREATED', manager],
+      ['ROUTE_STARTED', null],
+      ['STOP_CHECKED_IN', manager],
+    ]);
+  });
+});

@@ -108,6 +108,8 @@ export interface CreateDeliveryRouteInput {
   notes?: string | null;
   /** Caller-supplied `now` (test seam). Defaults to `new Date()`. */
   now?: Date;
+  /** audit-fixes ENVIOS-06 — the logged-in creator (null when omitted). */
+  actorUserId?: string | null;
   /** Eligibility probe — must be supplied; null/undefined throws. */
   checkSaleEligibility: (
     saleId: string,
@@ -133,17 +135,24 @@ export interface AssignDriverInput {
   now?: Date;
 }
 
+/**
+ * audit-fixes ENVIOS-06 — every lifecycle input takes the LOGGED-IN user who
+ * performs it (`actorUserId`); omitted ⇒ null (never the assigned driver).
+ */
 export interface StartInput {
   now?: Date;
+  actorUserId?: string | null;
 }
 
 export interface CheckInStopInput {
   stopId: string;
   now?: Date;
+  actorUserId?: string | null;
 }
 
 export interface CancelInput {
   now?: Date;
+  actorUserId?: string | null;
 }
 
 /** D25 — «no entregada / omitida» needs a reason (3–500 chars, trimmed). */
@@ -151,6 +160,7 @@ export interface SkipStopInput {
   stopId: string;
   reason: string;
   now?: Date;
+  actorUserId?: string | null;
 }
 
 export const SKIP_REASON_MIN_LENGTH = 3;
@@ -179,8 +189,28 @@ export interface FromPersistenceDeliveryRouteInput {
   notes: string | null;
   createdAt: Date;
   updatedAt: Date;
+  /** audit-fixes ENVIOS-06 — persisted per-action actors (null on history). */
+  createdByUserId?: string | null;
+  startedByUserId?: string | null;
+  completedByUserId?: string | null;
+  cancelledByUserId?: string | null;
   stops: DeliveryRouteStopProps[];
 }
+
+/** audit-fixes ENVIOS-06 — route-level action actors. */
+export interface DeliveryRouteActors {
+  createdByUserId: string | null;
+  startedByUserId: string | null;
+  completedByUserId: string | null;
+  cancelledByUserId: string | null;
+}
+
+const NO_ROUTE_ACTORS: DeliveryRouteActors = {
+  createdByUserId: null,
+  startedByUserId: null,
+  completedByUserId: null,
+  cancelledByUserId: null,
+};
 
 /**
  * Result of `checkInStop`: returns the stop the caller can use to emit
@@ -207,6 +237,7 @@ export class DeliveryRoute {
   private _cancelledAt: Date | null;
   private _notes: string | null;
   private _updatedAt: Date;
+  private _actors: DeliveryRouteActors;
 
   private constructor(
     public readonly id: string,
@@ -220,7 +251,9 @@ export class DeliveryRoute {
     public readonly createdAt: Date,
     updatedAt: Date,
     stops: DeliveryRouteStop[],
+    actors: DeliveryRouteActors = NO_ROUTE_ACTORS,
   ) {
+    this._actors = { ...actors };
     this._stops = stops;
     this._status = status;
     this._driverUserId = driverUserId;
@@ -305,6 +338,7 @@ export class DeliveryRoute {
       now,
       now,
       stops,
+      { ...NO_ROUTE_ACTORS, createdByUserId: input.actorUserId ?? null },
     );
   }
 
@@ -334,6 +368,12 @@ export class DeliveryRoute {
       input.createdAt,
       input.updatedAt,
       stops,
+      {
+        createdByUserId: input.createdByUserId ?? null,
+        startedByUserId: input.startedByUserId ?? null,
+        completedByUserId: input.completedByUserId ?? null,
+        cancelledByUserId: input.cancelledByUserId ?? null,
+      },
     );
   }
 
@@ -369,6 +409,11 @@ export class DeliveryRoute {
 
   get stops(): ReadonlyArray<DeliveryRouteStop> {
     return this._stops;
+  }
+
+  /** audit-fixes ENVIOS-06 — who performed each route-level action. */
+  get actors(): Readonly<DeliveryRouteActors> {
+    return this._actors;
   }
 
   // ── DRAFT-only mutators ─────────────────────────────────────────────
@@ -561,6 +606,7 @@ export class DeliveryRoute {
     }
     this._status = 'ACTIVE';
     this._startedAt = now;
+    this._actors.startedByUserId = input.actorUserId ?? null;
     this._updatedAt = now;
     return this;
   }
@@ -624,7 +670,8 @@ export class DeliveryRoute {
       );
     }
     const now = input.now ?? new Date();
-    stop.markCompleted(now);
+    const actorUserId = input.actorUserId ?? null;
+    stop.markCompleted(now, actorUserId);
 
     // Find the next PENDING stop in sortOrder ascending order. Returns
     // null when the route just completed its last stop.
@@ -639,6 +686,7 @@ export class DeliveryRoute {
       }
       this._status = 'COMPLETED';
       this._completedAt = now;
+      this._actors.completedByUserId = actorUserId;
       this._updatedAt = now;
     } else {
       this._updatedAt = now;
@@ -690,7 +738,8 @@ export class DeliveryRoute {
       );
     }
     const now = input.now ?? new Date();
-    stop.markSkipped(reason, now);
+    const actorUserId = input.actorUserId ?? null;
+    stop.markSkipped(reason, now, actorUserId);
     stop.setActiveRouteId(null);
 
     const nextStop = this.nextPendingStop();
@@ -700,6 +749,7 @@ export class DeliveryRoute {
       }
       this._status = 'COMPLETED';
       this._completedAt = now;
+      this._actors.completedByUserId = actorUserId;
     }
     this._updatedAt = now;
     return { route: this, skippedStop: stop, nextStop };
@@ -728,6 +778,7 @@ export class DeliveryRoute {
     }
     this._status = 'CANCELLED';
     this._cancelledAt = now;
+    this._actors.cancelledByUserId = input.actorUserId ?? null;
     this._updatedAt = now;
     return this;
   }
@@ -760,6 +811,10 @@ export class DeliveryRoute {
     notes: string | null;
     createdAt: Date;
     updatedAt: Date;
+    createdByUserId: string | null;
+    startedByUserId: string | null;
+    completedByUserId: string | null;
+    cancelledByUserId: string | null;
     stops: ReturnType<DeliveryRouteStop['toPersistence']>[];
   } {
     return {
@@ -773,6 +828,7 @@ export class DeliveryRoute {
       notes: this._notes,
       createdAt: this.createdAt,
       updatedAt: this._updatedAt,
+      ...this._actors,
       stops: this._stops.map((s) => s.toPersistence()),
     };
   }

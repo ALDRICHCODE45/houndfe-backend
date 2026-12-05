@@ -91,6 +91,8 @@ export interface QuotationFromPersistenceProps {
   /** quotation-sale-conversion / T1 — linked POS draft sale (nullable). */
   convertedSaleId?: string | null;
   convertedAt?: Date | null;
+  /** audit-fixes COT-16 — when the quotation was sent (null = never). */
+  sentAt?: Date | null;
   /**
    * global-search T1 (S5) — `C-YYYYMM-NNNNNN`, assigned by the repository
    * on insert. Nullable only for rows a legacy reader might still see
@@ -133,6 +135,7 @@ export class Quotation {
   private _convertedSaleId: string | null;
   private _convertedAt: Date | null;
   private _folio: string | null;
+  private _sentAt: Date | null;
 
   private constructor(
     public readonly id: string,
@@ -158,7 +161,9 @@ export class Quotation {
     convertedSaleId: string | null = null,
     convertedAt: Date | null = null,
     folio: string | null = null,
+    sentAt: Date | null = null,
   ) {
+    this._sentAt = sentAt;
     this._items = items;
     this._sellerUserId = sellerUserId;
     this._customerId = customerId;
@@ -232,6 +237,7 @@ export class Quotation {
       props.convertedSaleId ?? null,
       props.convertedAt ?? null,
       props.folio ?? null,
+      props.sentAt ?? null,
     );
   }
 
@@ -290,6 +296,14 @@ export class Quotation {
 
   get convertedAt(): Date | null {
     return this._convertedAt;
+  }
+
+  /**
+   * audit-fixes COT-16 — when the quotation was sent: stamped by `send()`,
+   * or by a conversion when it was never sent. Null on DRAFT / never sent.
+   */
+  get sentAt(): Date | null {
+    return this._sentAt;
   }
 
   /**
@@ -613,6 +627,8 @@ export class Quotation {
       this._convertedSaleId,
       this._convertedAt,
       this._folio,
+      // audit-fixes COT-16.
+      sentAt,
     );
   }
 
@@ -664,6 +680,7 @@ export class Quotation {
       this._convertedSaleId,
       this._convertedAt,
       this._folio,
+      this._sentAt,
     );
   }
 
@@ -733,6 +750,9 @@ export class Quotation {
       saleId,
       convertedAt,
       this._folio,
+      // audit-fixes COT-16 — a never-sent quotation counts as sent when it
+      // becomes a sale.
+      this._sentAt ?? convertedAt,
     );
   }
 
@@ -810,6 +830,8 @@ export class Quotation {
       // Null unless `status === 'CONVERTED_TO_SALE'` with a live sale.
       saleId: this._convertedSaleId,
       convertedAt: this._convertedAt,
+      // audit-fixes COT-16 — null while never sent.
+      sentAt: this._sentAt,
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };

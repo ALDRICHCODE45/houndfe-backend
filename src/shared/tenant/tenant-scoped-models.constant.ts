@@ -154,6 +154,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   // `tenantId` explicitly. `UserApprovalPin` is per person (no tenantId).
   'TenantPosSettings',
   'SaleManualPriceAudit',
+  // audit-fixes D17 (W3b2) — quotation manual price audit; the service also
+  // passes `tenantId` explicitly.
+  'QuotationManualPriceAudit',
   // pos-manager-approval / T2 — audit of removed / re-applied automatic
   // promotions. Same fail-open allowlist semantics; the service also passes
   // `tenantId` explicitly.

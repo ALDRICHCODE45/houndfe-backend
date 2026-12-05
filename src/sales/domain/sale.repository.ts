@@ -491,6 +491,8 @@ export interface ISaleRepository {
   persistCancellation(
     sale: Sale,
     refunds: PersistedSaleRefundRecord[],
+    /** audit-fixes D8 — optional free text stored beside `cancelReason`. */
+    options?: { cancelNote?: string | null },
   ): Promise<void>;
 
   persistCollectedPayment(input: {
@@ -789,6 +791,8 @@ export interface ISaleRepository {
     /** Cancellation facts; null on non-canceled sales. Absent on older repository mocks. */
     canceledAt?: Date | null;
     cancelReason?: SaleCancelReason | null;
+    /** audit-fixes D8 — free text typed beside `cancelReason`. */
+    cancelNote?: string | null;
     canceledBy?: { id: string; name: string } | null;
     /** Refund obligations recorded at cancellation, oldest first. */
     refunds?: Array<{

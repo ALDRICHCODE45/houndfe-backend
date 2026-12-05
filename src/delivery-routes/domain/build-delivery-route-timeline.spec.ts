@@ -173,4 +173,51 @@ describe('buildDeliveryRouteTimeline (delivery-routes / WU3)', () => {
     const ats = events.map((e) => e.at);
     expect(ats).toEqual([...ats].sort());
   });
+  it('Given persisted actors (ENVIOS-06), when the timeline is built, then each event carries the user who performed it and a skip is dated by skippedAt', () => {
+    const t0 = new Date('2026-12-05T10:00:00.000Z');
+    const t1 = new Date('2026-12-05T11:00:00.000Z');
+    const t2 = new Date('2026-12-05T12:00:00.000Z');
+    const t3 = new Date('2026-12-05T13:00:00.000Z');
+    const manager = { id: 'mgr-1', name: 'Gerente' };
+    const driver = { id: 'drv-1', name: 'Chofer' };
+    const events = buildDeliveryRouteTimeline({
+      createdAt: t0,
+      startedAt: t1,
+      completedAt: t3,
+      cancelledAt: null,
+      actors: {
+        createdBy: manager,
+        startedBy: manager,
+        completedBy: driver,
+        cancelledBy: null,
+      },
+      stops: [
+        {
+          id: 'stop-a',
+          sortOrder: 0,
+          status: 'COMPLETED',
+          checkedInAt: t2,
+          completedAt: t2,
+          checkedInBy: manager,
+        },
+        {
+          id: 'stop-b',
+          sortOrder: 1,
+          status: 'SKIPPED',
+          checkedInAt: null,
+          completedAt: t2,
+          skippedAt: t3,
+          skippedReason: 'Cliente ausente',
+          skippedBy: driver,
+        },
+      ],
+    });
+    expect(events.map((e) => [e.type, e.actor?.id ?? null, e.at])).toEqual([
+      ['ROUTE_CREATED', 'mgr-1', t0.toISOString()],
+      ['ROUTE_STARTED', 'mgr-1', t1.toISOString()],
+      ['STOP_CHECKED_IN', 'mgr-1', t2.toISOString()],
+      ['STOP_SKIPPED', 'drv-1', t3.toISOString()],
+      ['ROUTE_COMPLETED', 'drv-1', t3.toISOString()],
+    ]);
+  });
 });

@@ -168,7 +168,6 @@ export class DeliveryRoutesService {
     dto: CreateDeliveryRouteDto,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
-    void ctx;
     const ordered = await this.runOptimizer({
       tenantId,
       saleIds: dto.saleIds,
@@ -180,6 +179,8 @@ export class DeliveryRoutesService {
       driverUserId: dto.driverUserId,
       saleIds: ordered.orderedSaleIds,
       notes: dto.notes ?? null,
+      // ENVIOS-06 — the logged-in creator.
+      actorUserId: ctx.userId,
       checkSaleEligibility: (saleId) =>
         this.checkSaleEligibility(saleId, tenantId),
     });
@@ -365,7 +366,7 @@ export class DeliveryRoutesService {
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
       this.assertInstancePermission(ctx.ability, existing.driverUserId);
-      existing.start({});
+      existing.start({ actorUserId: ctx.userId });
       await this.repo.save(existing);
     });
     return this.toResponseDto(
@@ -395,7 +396,7 @@ export class DeliveryRoutesService {
       async (tx, before) => {
         this.assertInstancePermission(ctx.ability, before.driverUserId);
         const expected = captureRouteTransitionExpectation(before);
-        before.cancel({});
+        before.cancel({ actorUserId: ctx.userId });
         const outcome = await this.repo.commitTransition({
           tx,
           tenantId,
@@ -490,7 +491,11 @@ export class DeliveryRoutesService {
         // next-stop row (a replayed COMPLETED stop must not).
         const wasPending =
           before.stops.find((stop) => stop.id === stopId)?.status === 'PENDING';
-        const checkIn = before.checkInStop({ stopId });
+        // ENVIOS-06 — the logged-in user who checks in (driver or manager).
+        const checkIn = before.checkInStop({
+          stopId,
+          actorUserId: ctx.userId,
+        });
 
         // Conditional, tenant-qualified commit of the transition. On a
         // stale snapshot this attempt rolls back and the driver
@@ -614,7 +619,11 @@ export class DeliveryRoutesService {
       async (tx, before) => {
         this.assertInstancePermission(ctx.ability, before.driverUserId);
         const expected = captureRouteTransitionExpectation(before);
-        before.skipStop({ stopId, reason: dto.reason });
+        before.skipStop({
+          stopId,
+          reason: dto.reason,
+          actorUserId: ctx.userId,
+        });
         const outcome = await this.repo.commitTransition({
           tx,
           tenantId,
@@ -947,6 +956,7 @@ export class DeliveryRoutesService {
         checkedInAt: stop.checkedInAt ? stop.checkedInAt.toISOString() : null,
         completedAt: stop.completedAt ? stop.completedAt.toISOString() : null,
         skippedReason: stop.skippedReason ?? null,
+        skippedAt: stop.skippedAt ? stop.skippedAt.toISOString() : null,
         customer: stop.customer
           ? {
               id: stop.customer.id,
@@ -967,19 +977,24 @@ export class DeliveryRoutesService {
         shippingAddress: stop.shippingAddress,
         balance: stop.balance ?? null,
       })),
-      // ENVIOS-06 — no actor is inferred from the assigned driver.
+      // ENVIOS-06 — the persisted logged-in actors; never inferred from the
+      // assigned driver (null for history before the actor columns).
       timeline: buildDeliveryRouteTimeline({
         createdAt: row.createdAt,
         startedAt: row.startedAt,
         completedAt: row.completedAt,
         cancelledAt: row.cancelledAt,
+        actors: row.actors,
         stops: row.stops.map((stop) => ({
           id: stop.id,
           sortOrder: stop.sortOrder,
           status: stop.status,
           checkedInAt: stop.checkedInAt,
           completedAt: stop.completedAt,
+          skippedAt: stop.skippedAt ?? null,
           skippedReason: stop.skippedReason ?? null,
+          checkedInBy: stop.checkedInBy ?? null,
+          skippedBy: stop.skippedBy ?? null,
         })),
       }),
     };

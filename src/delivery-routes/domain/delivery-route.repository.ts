@@ -86,6 +86,9 @@ export interface ListDeliveryRoutesInput {
  * ADR-7 `activeRouteId` marker column is NOT selected (it is
  * authorization / invariant machinery, not wire data).
  */
+/** audit-fixes ENVIOS-06 — a persisted actor, named for the timeline. */
+export type DeliveryRouteActorView = { id: string; name: string } | null;
+
 export interface DeliveryRouteReadModel {
   id: string;
   tenantId: string;
@@ -98,6 +101,17 @@ export interface DeliveryRouteReadModel {
   createdAt: Date;
   updatedAt: Date;
   driver: { id: string; name: string; email: string } | null;
+  /**
+   * audit-fixes ENVIOS-06 — who performed each route action; null for
+   * history written before the actor columns (or a deleted user).
+   * Optional only for older in-memory read models (treated as all null).
+   */
+  actors?: {
+    createdBy: DeliveryRouteActorView;
+    startedBy: DeliveryRouteActorView;
+    completedBy: DeliveryRouteActorView;
+    cancelledBy: DeliveryRouteActorView;
+  };
   stops: Array<{
     id: string;
     saleId: string;
@@ -108,6 +122,13 @@ export interface DeliveryRouteReadModel {
     completedAt: Date | null;
     /** D25 — reason recorded when the stop was skipped; null otherwise. */
     skippedReason: string | null;
+    /** ENVIOS-06 — skip instant (null on history: see `completedAt`).
+     *  The three actor fields are optional only for older in-memory read
+     *  models (treated as null). */
+    skippedAt?: Date | null;
+    /** ENVIOS-06 — who checked the stop in / skipped it (null on history). */
+    checkedInBy?: DeliveryRouteActorView;
+    skippedBy?: DeliveryRouteActorView;
     /**
      * D24 — raw phone parts; the service serializes them through
      * `toStaffPhone` (masked without `read:CustomerPhone`). Never on the

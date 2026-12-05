@@ -518,7 +518,7 @@ describe('ProductsService — findOneForPOS', () => {
     expect(result).toBeNull();
     expect(prisma.product.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: 'missing-id', sellInPos: true },
+        where: { id: 'missing-id', sellInPos: true, archivedAt: null },
       }),
     );
   });

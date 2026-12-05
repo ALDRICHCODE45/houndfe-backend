@@ -163,7 +163,18 @@ export class PrismaQuotationSaleConversionStore {
         updatedAt: convertedAt,
       },
     });
-    return updated.count === 1;
+    if (updated.count !== 1) return false;
+    // audit-fixes COT-16 — a quotation converted without ever being sent
+    // counts as sent at its conversion (same transaction, row still locked).
+    await prisma.quotation.updateMany({
+      where: {
+        id: quotationId,
+        tenantId: this.tenantPrisma.getTenantId(),
+        sentAt: null,
+      },
+      data: { sentAt: convertedAt },
+    });
+    return true;
   }
 
   // ── Draft sale discard guards (S3) ────────────────────────────────

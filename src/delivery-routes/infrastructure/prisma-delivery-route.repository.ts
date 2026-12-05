@@ -39,6 +39,7 @@ import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
 import { DeliveryRoute } from '../domain/delivery-route.entity';
 import { DeliveryRouteSaleAlreadyInActiveRouteError } from '../domain/delivery-route.errors';
 import type {
+  DeliveryRouteActorView,
   DeliveryRouteReadModel,
   DeliveryRouteStateExpectation,
   DeliveryRouteTransitionOutcome,
@@ -163,8 +164,63 @@ type RouteReadStopProjection = {
   checkedInAt: Date | null;
   completedAt: Date | null;
   skippedReason: string | null;
+  // ENVIOS-06 — optional so pre-migration rows / doubles still map.
+  skippedAt?: Date | null;
+  checkedInByUserId?: string | null;
+  skippedByUserId?: string | null;
   sale: StopSaleProjection | null;
 };
+
+/** ENVIOS-06 — actor id → `{ id, name }` resolved in one user read. */
+type ActorNames = ReadonlyMap<string, { id: string; name: string }>;
+
+const actorView = (
+  names: ActorNames,
+  userId: string | null | undefined,
+): DeliveryRouteActorView => (userId ? (names.get(userId) ?? null) : null);
+
+/** The route columns the read model names (optional: pre-migration rows). */
+type RouteActorColumns = {
+  createdByUserId?: string | null;
+  startedByUserId?: string | null;
+  completedByUserId?: string | null;
+  cancelledByUserId?: string | null;
+  stops: Array<{
+    checkedInByUserId?: string | null;
+    skippedByUserId?: string | null;
+  }>;
+};
+
+function collectActorIds(rows: ReadonlyArray<RouteActorColumns>): string[] {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    for (const id of [
+      row.createdByUserId,
+      row.startedByUserId,
+      row.completedByUserId,
+      row.cancelledByUserId,
+      ...row.stops.flatMap((stop) => [
+        stop.checkedInByUserId,
+        stop.skippedByUserId,
+      ]),
+    ]) {
+      if (id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+function routeActorsView(
+  row: RouteActorColumns,
+  names: ActorNames,
+): DeliveryRouteReadModel['actors'] {
+  return {
+    createdBy: actorView(names, row.createdByUserId),
+    startedBy: actorView(names, row.startedByUserId),
+    completedBy: actorView(names, row.completedByUserId),
+    cancelledBy: actorView(names, row.cancelledByUserId),
+  };
+}
 
 /**
  * Project one tenant-owned stop into the route read model (ODD O1).
@@ -182,6 +238,7 @@ type RouteReadStopProjection = {
 function mapRouteStopReadModel(
   stop: RouteReadStopProjection,
   routeTenantId: string,
+  names: ActorNames = new Map(),
 ): DeliveryRouteReadModel['stops'][number] {
   const sale =
     stop.sale !== null && stop.sale.tenantId === routeTenantId
@@ -202,6 +259,9 @@ function mapRouteStopReadModel(
     checkedInAt: stop.checkedInAt,
     completedAt: stop.completedAt,
     skippedReason: stop.skippedReason ?? null,
+    skippedAt: stop.skippedAt ?? null,
+    checkedInBy: actorView(names, stop.checkedInByUserId),
+    skippedBy: actorView(names, stop.skippedByUserId),
     customer: customer
       ? {
           id: customer.id,
@@ -263,6 +323,11 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
           notes: data.notes,
           createdAt: data.createdAt,
           updatedAt: data.updatedAt,
+          // ENVIOS-06 — per-action actors.
+          createdByUserId: data.createdByUserId,
+          startedByUserId: data.startedByUserId,
+          completedByUserId: data.completedByUserId,
+          cancelledByUserId: data.cancelledByUserId,
         },
         update: {
           driverUserId: data.driverUserId,
@@ -272,6 +337,9 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
           cancelledAt: data.cancelledAt,
           notes: data.notes,
           updatedAt: data.updatedAt,
+          startedByUserId: data.startedByUserId,
+          completedByUserId: data.completedByUserId,
+          cancelledByUserId: data.cancelledByUserId,
         },
       });
 
@@ -324,6 +392,10 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
             completedAt: stop.completedAt,
             skippedReason: stop.skippedReason,
             activeRouteId: stop.activeRouteId,
+            // ENVIOS-06 — the delete-then-recreate keeps the stop actors.
+            checkedInByUserId: stop.checkedInByUserId,
+            skippedByUserId: stop.skippedByUserId,
+            skippedAt: stop.skippedAt,
             createdAt: stop.createdAt,
             updatedAt: stop.updatedAt,
           })),
@@ -455,6 +527,11 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
         cancelledAt: nextRow.cancelledAt,
         notes: nextRow.notes,
         updatedAt: nextRow.updatedAt,
+        // ENVIOS-06 — the actor of this transition (start / cancel /
+        // the check-in or skip that completed the route).
+        startedByUserId: nextRow.startedByUserId,
+        completedByUserId: nextRow.completedByUserId,
+        cancelledByUserId: nextRow.cancelledByUserId,
       },
     });
     if (parent.count === 0) {
@@ -467,6 +544,9 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
     const expectedStops = new Map(
       expected.stops.map((stop) => [stop.id, stop]),
     );
+    // ENVIOS-06 — the user whose stop action this transition records; it
+    // completes the route if the persisted reconciliation below does.
+    let stopActorUserId: string | null = null;
     for (const stop of input.next.stops) {
       const prior = expectedStops.get(stop.id);
       if (!prior) {
@@ -493,18 +573,29 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
           // D25 — a skip transition carries its reason.
           skippedReason: data.skippedReason,
           activeRouteId: data.activeRouteId,
+          // ENVIOS-06 — who checked in / skipped, and when it was skipped.
+          checkedInByUserId: data.checkedInByUserId,
+          skippedByUserId: data.skippedByUserId,
+          skippedAt: data.skippedAt,
           updatedAt: data.updatedAt,
         },
       });
       if (written.count === 0) {
         return this.classifyStaleTransition(prisma, tenantId, routeId);
       }
+      stopActorUserId =
+        data.checkedInByUserId ?? data.skippedByUserId ?? stopActorUserId;
     }
 
     // 3. Route completion is decided from the PERSISTED stop set, so two
     //    concurrent final pending stops cannot leave an ACTIVE route with
     //    no pending stops.
-    await this.reconcileRouteCompletion(prisma, tenantId, routeId);
+    await this.reconcileRouteCompletion(
+      prisma,
+      tenantId,
+      routeId,
+      stopActorUserId,
+    );
     return { kind: 'committed' };
   }
 
@@ -533,6 +624,7 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
     prisma: ReturnType<TenantPrismaService['getClient']>,
     tenantId: string,
     routeId: string,
+    completedByUserId: string | null = null,
   ): Promise<void> {
     const openStops = await prisma.deliveryRouteStop.count({
       where: {
@@ -546,7 +638,13 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
     const now = new Date();
     await prisma.deliveryRoute.updateMany({
       where: { id: routeId, tenantId, status: 'ACTIVE' },
-      data: { status: 'COMPLETED', completedAt: now, updatedAt: now },
+      data: {
+        status: 'COMPLETED',
+        completedAt: now,
+        updatedAt: now,
+        // ENVIOS-06 — the user whose stop action closed the route.
+        completedByUserId,
+      },
     });
     await prisma.deliveryRouteStop.updateMany({
       where: { routeId, tenantId, activeRouteId: { not: null } },
@@ -581,6 +679,10 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
       notes: row.notes,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
+      createdByUserId: row.createdByUserId ?? null,
+      startedByUserId: row.startedByUserId ?? null,
+      completedByUserId: row.completedByUserId ?? null,
+      cancelledByUserId: row.cancelledByUserId ?? null,
       stops: row.stops.map((stop) => ({
         id: stop.id,
         tenantId: stop.tenantId,
@@ -596,10 +698,31 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
         completedAt: stop.completedAt,
         skippedReason: stop.skippedReason,
         activeRouteId: stop.activeRouteId,
+        checkedInByUserId: stop.checkedInByUserId ?? null,
+        skippedByUserId: stop.skippedByUserId ?? null,
+        skippedAt: stop.skippedAt ?? null,
         createdAt: stop.createdAt,
         updatedAt: stop.updatedAt,
       })),
     });
+  }
+
+  /**
+   * ENVIOS-06 — name every persisted actor of the given routes in ONE user
+   * read (users are global rows; the ids come from this tenant's own route
+   * and stop rows). No query when nothing carries an actor.
+   */
+  private async loadActorNames(
+    prisma: ReturnType<TenantPrismaService['getClient']>,
+    rows: ReadonlyArray<RouteActorColumns>,
+  ): Promise<ActorNames> {
+    const ids = collectActorIds(rows);
+    if (ids.length === 0) return new Map();
+    const users = await prisma.user.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true },
+    });
+    return new Map(users.map((user) => [user.id, user]));
   }
 
   async findOneWithStops(input: {
@@ -628,6 +751,7 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
       },
     });
     if (!row) return null;
+    const names = await this.loadActorNames(prisma, [row]);
     return {
       id: row.id,
       tenantId: row.tenantId,
@@ -646,8 +770,11 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
             email: row.driver.email,
           }
         : null,
+      actors: routeActorsView(row, names),
       // ODD O1 — tenant-qualified nested projection (see the mapper).
-      stops: row.stops.map((stop) => mapRouteStopReadModel(stop, row.tenantId)),
+      stops: row.stops.map((stop) =>
+        mapRouteStopReadModel(stop, row.tenantId, names),
+      ),
     };
   }
 
@@ -679,6 +806,7 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
       },
       orderBy: { createdAt: 'desc' },
     });
+    const names = await this.loadActorNames(prisma, rows);
     return rows.map((row) => ({
       id: row.id,
       tenantId: row.tenantId,
@@ -697,8 +825,11 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
             email: row.driver.email,
           }
         : null,
+      actors: routeActorsView(row, names),
       // ODD O1 — same tenant-qualified nested projection as the detail read.
-      stops: row.stops.map((stop) => mapRouteStopReadModel(stop, row.tenantId)),
+      stops: row.stops.map((stop) =>
+        mapRouteStopReadModel(stop, row.tenantId, names),
+      ),
     }));
   }
 

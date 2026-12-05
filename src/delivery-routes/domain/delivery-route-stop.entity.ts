@@ -45,9 +45,28 @@ export interface DeliveryRouteStopProps {
    * on the read model.
    */
   activeRouteId: string | null;
+  /** audit-fixes ENVIOS-06 — who checked the stop in (null on history). */
+  checkedInByUserId?: string | null;
+  /** audit-fixes ENVIOS-06 — who skipped the stop (null on history). */
+  skippedByUserId?: string | null;
+  /** audit-fixes ENVIOS-06 — when the stop was skipped (null on history). */
+  skippedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
+
+/** audit-fixes ENVIOS-06 — per-stop action actors. */
+interface StopActors {
+  checkedInByUserId: string | null;
+  skippedByUserId: string | null;
+  skippedAt: Date | null;
+}
+
+const NO_STOP_ACTORS: StopActors = {
+  checkedInByUserId: null,
+  skippedByUserId: null,
+  skippedAt: null,
+};
 
 export interface CreateDeliveryRouteStopInput {
   id: string;
@@ -68,6 +87,7 @@ export class DeliveryRouteStop {
   private _skippedReason: string | null;
   private _activeRouteId: string | null;
   private _updatedAt: Date;
+  private _actors: StopActors;
 
   private constructor(
     public readonly id: string,
@@ -82,7 +102,9 @@ export class DeliveryRouteStop {
     activeRouteId: string | null,
     public readonly createdAt: Date,
     updatedAt: Date,
+    actors: StopActors = NO_STOP_ACTORS,
   ) {
+    this._actors = { ...actors };
     this._sortOrder = sortOrder;
     this._status = status;
     this._checkedInAt = checkedInAt;
@@ -146,6 +168,11 @@ export class DeliveryRouteStop {
       props.activeRouteId,
       props.createdAt,
       props.updatedAt,
+      {
+        checkedInByUserId: props.checkedInByUserId ?? null,
+        skippedByUserId: props.skippedByUserId ?? null,
+        skippedAt: props.skippedAt ?? null,
+      },
     );
   }
 
@@ -175,6 +202,18 @@ export class DeliveryRouteStop {
     return this._activeRouteId;
   }
 
+  get checkedInByUserId(): string | null {
+    return this._actors.checkedInByUserId;
+  }
+
+  get skippedByUserId(): string | null {
+    return this._actors.skippedByUserId;
+  }
+
+  get skippedAt(): Date | null {
+    return this._actors.skippedAt;
+  }
+
   get updatedAt(): Date {
     return this._updatedAt;
   }
@@ -188,11 +227,16 @@ export class DeliveryRouteStop {
    * aggregate mutates this method's callers (never the service layer
    * directly — the aggregate owns the lifecycle).
    */
-  markCompleted(now: Date): DeliveryRouteStop {
+  markCompleted(
+    now: Date,
+    actorUserId: string | null = null,
+  ): DeliveryRouteStop {
     if (this._status === 'COMPLETED') {
       return this;
     }
     this._status = 'COMPLETED';
+    // ENVIOS-06 — the logged-in user who checked the stop in.
+    this._actors.checkedInByUserId = actorUserId;
     this._checkedInAt = now;
     this._completedAt = now;
     this._updatedAt = now;
@@ -204,9 +248,17 @@ export class DeliveryRouteStop {
    * records when the stop was resolved; `checkedInAt` stays null (nobody
    * checked in). Validation lives in the aggregate.
    */
-  markSkipped(reason: string, now: Date): DeliveryRouteStop {
+  markSkipped(
+    reason: string,
+    now: Date,
+    actorUserId: string | null = null,
+  ): DeliveryRouteStop {
     this._status = 'SKIPPED';
     this._skippedReason = reason;
+    // ENVIOS-06 — who skipped it and when (`completedAt` keeps the
+    // resolution instant for older readers).
+    this._actors.skippedByUserId = actorUserId;
+    this._actors.skippedAt = now;
     this._completedAt = now;
     this._updatedAt = now;
     return this;
@@ -298,6 +350,9 @@ export class DeliveryRouteStop {
     completedAt: Date | null;
     skippedReason: string | null;
     activeRouteId: string | null;
+    checkedInByUserId: string | null;
+    skippedByUserId: string | null;
+    skippedAt: Date | null;
     createdAt: Date;
     updatedAt: Date;
   } {
@@ -312,6 +367,9 @@ export class DeliveryRouteStop {
       completedAt: this._completedAt,
       skippedReason: this._skippedReason,
       activeRouteId: this._activeRouteId,
+      checkedInByUserId: this._actors.checkedInByUserId,
+      skippedByUserId: this._actors.skippedByUserId,
+      skippedAt: this._actors.skippedAt,
       createdAt: this.createdAt,
       updatedAt: this._updatedAt,
     };

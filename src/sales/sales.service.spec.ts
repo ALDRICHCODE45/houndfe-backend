@@ -3216,6 +3216,16 @@ describe('SalesService', () => {
         saleRepo.findByIdForUpdate.mockResolvedValue(sale);
         saleRepo.allocateNextFolio.mockResolvedValue('A-2605-000099');
         saleRepo.persistChargeConfirmation.mockResolvedValue([]);
+        // W3b2 — the approved charge also writes its ZERO_TOTAL audit row.
+        const client = {
+          globalPriceList: {
+            findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+          },
+          saleManualPriceAudit: { create: jest.fn().mockResolvedValue({}) },
+        };
+        (tenantPrisma.getClient as jest.Mock).mockImplementation(
+          () => client as never,
+        );
         return sale;
       };
 
@@ -3315,6 +3325,84 @@ describe('SalesService', () => {
             approverUserId: 'mgr-1',
             reason: 'Regalo de cortesía',
           }),
+        );
+      });
+
+      it('records the approval as a first-class ZERO_TOTAL audit row in the charge transaction', async () => {
+        const verify = jest.fn().mockResolvedValue(undefined);
+        const sale = Sale.fromPersistence({
+          id: 'sale-zero-audit',
+          userId: 'user-1',
+          customerId: null,
+          status: 'DRAFT',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          items: [
+            {
+              id: 'sale-zero-audit-item-1',
+              saleId: 'sale-zero-audit',
+              productId: 'prod-1',
+              variantId: null,
+              productName: 'Arnés',
+              variantName: null,
+              quantity: 2,
+              unitPriceCents: 0,
+              unitPriceCurrency: 'MXN',
+              priceSource: 'custom',
+              customPriceCents: 0,
+              prePriceCentsBeforeDiscount: 15000,
+              discountAmountCents: 15000,
+              discountType: 'percentage',
+              discountValue: 100,
+            },
+          ],
+        });
+        saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+        saleRepo.allocateNextFolio.mockResolvedValue('A-2605-000100');
+        saleRepo.persistChargeConfirmation.mockResolvedValue([]);
+        const auditCreate = jest.fn().mockResolvedValue({ id: 'audit-1' });
+        const client = {
+          globalPriceList: {
+            findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+          },
+          saleManualPriceAudit: { create: auditCreate },
+        };
+        (tenantPrisma.getClient as jest.Mock).mockImplementation(
+          () => client as never,
+        );
+
+        await zeroService(verify).chargeDraft(
+          sale.id,
+          'user-1',
+          {
+            method: 'cash',
+            amountCents: 0,
+            reason: 'Regalo de cortesía',
+            approval: { approverUserId: 'mgr-1', pin: '1234' },
+          },
+          'idem-zero-audit',
+        );
+
+        expect(auditCreate).toHaveBeenCalledWith({
+          data: {
+            tenantId: 'tenant-1',
+            saleId: sale.id,
+            saleItemId: null,
+            kind: 'ZERO_TOTAL',
+            actorUserId: 'user-1',
+            approverUserId: 'mgr-1',
+            reason: 'Regalo de cortesía',
+            beforeUnitPriceCents: 30000,
+            afterUnitPriceCents: 0,
+            referencePriceCents: null,
+            reductionPercent: null,
+            thresholdPercent: null,
+            approvalRequired: true,
+          },
+        });
+        // Same transaction as the confirmation, after it.
+        expect(auditCreate.mock.invocationCallOrder[0]).toBeGreaterThan(
+          saleRepo.persistChargeConfirmation.mock.invocationCallOrder[0],
         );
       });
 
@@ -5262,6 +5350,22 @@ describe('SalesService', () => {
         createdAt: new Date('2026-06-23T09:55:00.000Z'),
         updatedAt: new Date('2026-06-23T10:00:00.000Z'),
       });
+
+    it('stores the optional free-text note with the cancellation (D8)', async () => {
+      const sale = buildConfirmedSaleForCancel('sale-cancel-note', 'CREDIT');
+      saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+
+      await service.cancelSale(sale.id, 'user-1', {
+        reason: 'OTHER',
+        cancelNote: 'Cliente se arrepintió',
+      });
+
+      expect(saleRepo.persistCancellation).toHaveBeenCalledWith(
+        expect.objectContaining({ id: sale.id, cancelReason: 'OTHER' }),
+        [],
+        { cancelNote: 'Cliente se arrepintió' },
+      );
+    });
 
     it('cancels a confirmed non-delivered sale with restock, refund audit, and outbox', async () => {
       const sale = buildConfirmedSaleForCancel();
@@ -7823,6 +7927,31 @@ describe('SalesService', () => {
       ).rejects.toThrow(/not own this sale/);
     });
 
+    it('refuses a new line for an archived product (PRODUCTOS-08)', async () => {
+      const sale = Sale.create({ id: 'sale-arch', userId: 'user-1' });
+      saleRepo.findById.mockResolvedValue(sale);
+      productsService.getProductInfoForSale.mockResolvedValue({
+        productId: 'prod-1',
+        productName: 'Pelota',
+        variantId: null,
+        variantName: null,
+        unitPriceCents: 1000,
+        imageUrl: null,
+        ivaRate: 'IVA_16',
+        chargeProductTaxes: true,
+        archived: true,
+      } as never);
+
+      await expect(
+        service.addItem('sale-arch', 'user-1', {
+          productId: 'prod-1',
+          variantId: null,
+          quantity: 1,
+        }),
+      ).rejects.toMatchObject({ code: 'PRODUCT_ARCHIVED' });
+      expect(saleRepo.save).not.toHaveBeenCalled();
+    });
+
     it('should reject when stock is insufficient', async () => {
       const sale = Sale.create({ id: 'sale-3', userId: 'user-1' });
       saleRepo.findById.mockResolvedValue(sale);
@@ -9197,6 +9326,46 @@ describe('SalesService', () => {
   });
 
   describe('getSaleDetail', () => {
+    it('returns the cancellation note next to the reason (D8)', async () => {
+      saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
+        id: 'b5e2b8fd-bdfd-471f-b687-ec340d578800',
+        folio: 'A-1',
+        status: 'CANCELED',
+        channel: 'POS',
+        register: 'Principal',
+        confirmedAt: new Date('2026-12-05T11:00:00.000Z'),
+        createdAt: new Date('2026-12-05T10:00:00.000Z'),
+        dueDate: null,
+        subtotalCents: 2000,
+        discountCents: 0,
+        totalCents: 2000,
+        paidCents: 0,
+        debtCents: 0,
+        changeDueCents: 0,
+        paymentStatus: 'CREDIT',
+        deliveryStatus: 'PENDING',
+        customer: null,
+        cashier: { id: 'user-1', name: 'Caja' },
+        seller: null,
+        items: [],
+        payments: [],
+        canceledAt: new Date('2026-12-05T12:00:00.000Z'),
+        cancelReason: 'OTHER',
+        cancelNote: 'Cliente se arrepintió',
+        canceledBy: { id: 'user-1', name: 'Caja' },
+      });
+      saleCommentRepo.findActiveBySale.mockResolvedValue([]);
+
+      const detail = await service.getSaleDetail(
+        'b5e2b8fd-bdfd-471f-b687-ec340d578800',
+      );
+
+      expect(detail).toMatchObject({
+        cancelReason: 'OTHER',
+        cancelNote: 'Cliente se arrepintió',
+      });
+    });
+
     it('surfaces a persisted shipping charge separately so totals reconcile', async () => {
       saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
         id: 'b5e2b8fd-bdfd-471f-b687-ec340d578885',

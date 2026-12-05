@@ -122,10 +122,13 @@ function setup(
     },
     user: { findUnique: jest.fn(async () => null) },
     sale: { findMany: jest.fn(async () => []) },
+    // audit-fixes D17 (W3b2) — the quotation manual price audit table.
+    quotationManualPriceAudit: { create: jest.fn(async () => ({})) },
   };
   const tenantPrisma = {
     getClient: jest.fn(() => client),
     getTenantId: jest.fn(() => TENANT),
+    runInTransaction: jest.fn(async (work: () => Promise<unknown>) => work()),
   };
   const productsService = {
     getProductInfoForSale: jest.fn(async () => ({
@@ -189,6 +192,8 @@ function setup(
     engine,
     pdfService,
     promotionFindMany,
+    auditCreate: client.quotationManualPriceAudit.create,
+    tenantPrisma,
     get current() {
       return current;
     },
@@ -341,6 +346,9 @@ describe('QuotationsService — audit fixes (D16–D19, COT-05/06/14)', () => {
         totalCents: 13800,
       });
       expect(result.items).toHaveLength(1);
+      // audit-fixes COT-16 — the send instant is stamped and answered.
+      expect(result.sentAt).toBeInstanceOf(Date);
+      expect(ctx.current.sentAt).toEqual(result.sentAt);
     });
   });
 
@@ -530,6 +538,56 @@ describe('QuotationsService — audit fixes (D16–D19, COT-05/06/14)', () => {
         unitPriceCents: 15000,
         priceSource: 'CUSTOM',
       });
+      // W3b2 — the approval is a row of quotation_manual_price_audits,
+      // written in the same transaction as the price.
+      expect(ctx.auditCreate).toHaveBeenCalledTimes(1);
+      expect(ctx.auditCreate).toHaveBeenCalledWith({
+        data: {
+          tenantId: TENANT,
+          quotationId: ctx.current.id,
+          quotationItemId: 'item-1',
+          kind: 'PRICE_OVERRIDE',
+          actorUserId: 'user-cashier',
+          approverUserId: 'mgr-1',
+          reason: 'Cliente mayorista',
+          beforeUnitPriceCents: 16900,
+          afterUnitPriceCents: 15000,
+          referencePriceCents: 16900,
+          reductionPercent: 11.24,
+          thresholdPercent: 10,
+          approvalRequired: true,
+        },
+      });
+      expect(ctx.tenantPrisma.runInTransaction).toHaveBeenCalled();
+    });
+
+    it('audits a change within the threshold too (no approver), like the POS', async () => {
+      const port = approvalPort(10);
+      const ctx = setup({
+        q: draftWithPelota(),
+        priceCents: 16900,
+        managerApproval: port,
+      });
+
+      await ctx.service.overrideItemPrice(
+        ctx.current.id,
+        'item-1',
+        { unitPriceCents: 16000, reason: 'Redondeo' },
+        'user-cashier',
+      );
+
+      expect(ctx.auditCreate).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          quotationItemId: 'item-1',
+          kind: 'PRICE_OVERRIDE',
+          actorUserId: 'user-cashier',
+          approverUserId: null,
+          reason: 'Redondeo',
+          beforeUnitPriceCents: 16900,
+          afterUnitPriceCents: 16000,
+          approvalRequired: false,
+        }),
+      });
     });
 
     it('propagates a wrong PIN and saves nothing', async () => {
@@ -558,6 +616,7 @@ describe('QuotationsService — audit fixes (D16–D19, COT-05/06/14)', () => {
         ),
       ).rejects.toMatchObject({ code: 'APPROVAL_PIN_INVALID' });
       expect(ctx.repo.save).not.toHaveBeenCalled();
+      expect(ctx.auditCreate).not.toHaveBeenCalled();
     });
 
     it('within the threshold (or no threshold, or a price increase) needs no approval', async () => {

@@ -380,6 +380,7 @@ describe('PrismaPublicCatalogRepository (WARNING-01 regression)', () => {
 
       const where = {
         includeInOnlineCatalog: true,
+        archivedAt: null, // audit-fixes PRODUCTOS-08
         type: 'PRODUCT',
         AND: [
           {
@@ -782,6 +783,8 @@ describe('F1.WU5c1 repository publication gates', () => {
     expect(args.where).toEqual({
       id: 'prod-1',
       includeInOnlineCatalog: true,
+      // audit-fixes PRODUCTOS-08 — archived products leave the store.
+      archivedAt: null,
       type: 'PRODUCT',
       AND: [PUBLICATION_SURVIVORSHIP],
     });

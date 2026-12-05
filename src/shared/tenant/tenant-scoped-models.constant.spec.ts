@@ -126,3 +126,9 @@ describe('TENANT_SCOPED_MODELS — search recents (global-search T3)', () => {
     expect(TENANT_SCOPED_MODELS.has('SearchRecent')).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — quotation manual price audit (audit-fixes D17)', () => {
+  it('scopes QuotationManualPriceAudit by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('QuotationManualPriceAudit')).toBe(true);
+  });
+});

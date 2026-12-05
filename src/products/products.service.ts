@@ -14,7 +14,10 @@ import { SatCatalogService } from '../sat-catalog/sat-catalog.service';
 import { productSearchTerms } from './domain/product-search-terms';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
-import { ListProductsQueryDto } from './dto/list-products-query.dto';
+import {
+  ListProductsQueryDto,
+  type ProductArchivedFilter,
+} from './dto/list-products-query.dto';
 import { CreateVariantDto, UpdateVariantDto } from './dto/variant.dto';
 import { CreateLotDto, UpdateLotDto } from './dto/lot.dto';
 import { UpdatePriceListDto } from './dto/price-list.dto';
@@ -126,6 +129,18 @@ function isMissingListPrice(
   isDefaultList: boolean | undefined,
 ): boolean {
   return resolvedCents <= 0 && isDefaultList !== true;
+}
+
+/**
+ * audit-fixes PRODUCTOS-08 — `GET /products?archived=` → WHERE clause.
+ * Default (`exclude`) hides archived products; `include` = no filter.
+ */
+function productArchivedWhere(
+  archived: ProductArchivedFilter | undefined,
+): Prisma.ProductWhereInput | undefined {
+  if (archived === 'include') return undefined;
+  if (archived === 'only') return { archivedAt: { not: null } };
+  return { archivedAt: null };
 }
 
 @Injectable()
@@ -682,11 +697,20 @@ export class ProductsService {
     // R8 — `?type=PRODUCT|SERVICE` filter. Combined with the search
     // term via AND (filter narrows; search matches). The DTO already
     // validates the enum; here we forward to Prisma's `where.type`.
+    // audit-fixes PRODUCTOS-08 — archived products are hidden unless
+    // `?archived=include` (everyone) or `?archived=only` (archived only).
+    // The archived predicate is a sibling key of the search / type WHERE
+    // (implicit AND), so their shapes are unchanged.
+    const archivedWhere = productArchivedWhere(query.archived);
     const finalWhere: Prisma.ProductWhereInput | undefined = (() => {
-      if (where && query.type) return { AND: [where, { type: query.type }] };
-      if (where) return where;
-      if (query.type) return { type: query.type };
-      return undefined;
+      const base: Prisma.ProductWhereInput | undefined = (() => {
+        if (where && query.type) return { AND: [where, { type: query.type }] };
+        if (where) return where;
+        if (query.type) return { type: query.type };
+        return undefined;
+      })();
+      if (!archivedWhere) return base;
+      return { ...(base ?? {}), ...archivedWhere };
     })();
 
     // Pagination is opt-in: applied only when EITHER `page` or `limit` is
@@ -783,6 +807,9 @@ export class ProductsService {
       const publicoPriceCents = product.priceLists?.[0]?.priceCents ?? 0;
       const responseWithPublicPrice = {
         ...baseResponse,
+        // audit-fixes PRODUCTOS-08.
+        archivedAt: product.archivedAt?.toISOString() ?? null,
+        archivedBy: product.archivedBy ?? null,
         category: product.category ?? null,
         brand: product.brand ?? null,
         priceCents: publicoPriceCents,
@@ -1219,6 +1246,34 @@ export class ProductsService {
       }
     });
 
+    return this.buildFullResponse(id);
+  }
+
+  /**
+   * audit-fixes PRODUCTOS-08 — «Archivar» (always allowed, also with sales):
+   * hidden from the POS catalog, the store and the default list; history is
+   * untouched. Idempotent: an archived product keeps its first
+   * `archivedAt` / `archivedBy`. 200 with the detail.
+   */
+  async archive(id: string, userId: string) {
+    const product = await this.productRepo.findById(id);
+    if (!product) throw new EntityNotFoundError('Product', id);
+    await this.tenantPrisma.getClient().product.updateMany({
+      where: { id, archivedAt: null },
+      data: { archivedAt: new Date(), archivedBy: userId },
+    });
+    return this.buildFullResponse(id);
+  }
+
+  /** audit-fixes PRODUCTOS-08 — back to the catalogs; restoring an active
+   *  product is a no-op. */
+  async restore(id: string) {
+    const product = await this.productRepo.findById(id);
+    if (!product) throw new EntityNotFoundError('Product', id);
+    await this.tenantPrisma.getClient().product.updateMany({
+      where: { id, archivedAt: { not: null } },
+      data: { archivedAt: null, archivedBy: null },
+    });
     return this.buildFullResponse(id);
   }
 
@@ -2699,6 +2754,9 @@ export class ProductsService {
           select: {
             category: { select: { id: true, name: true } },
             brand: { select: { id: true, name: true } },
+            // audit-fixes PRODUCTOS-08.
+            archivedAt: true,
+            archivedBy: true,
           },
         }),
         tenantClient.priceList.findMany({
@@ -2758,6 +2816,9 @@ export class ProductsService {
 
     return {
       ...product.toResponse(),
+      // audit-fixes PRODUCTOS-08 — null while the product is active.
+      archivedAt: relations?.archivedAt?.toISOString() ?? null,
+      archivedBy: relations?.archivedBy ?? null,
       satKeyDescription: satKey?.description ?? null,
       category: relations?.category ?? null,
       brand: relations?.brand ?? null,
@@ -2879,6 +2940,8 @@ export class ProductsService {
   }): Prisma.ProductWhereInput {
     const where: Prisma.ProductWhereInput = {
       sellInPos: true,
+      // audit-fixes PRODUCTOS-08 — archived products leave the POS catalog.
+      archivedAt: null,
     };
 
     // Search query: across product name, SKU, barcode, brand + variant
@@ -3017,7 +3080,8 @@ export class ProductsService {
    */
   async findOneForPOS(productId: string) {
     const product = await this.tenantPrisma.getClient().product.findFirst({
-      where: { id: productId, sellInPos: true },
+      // audit-fixes PRODUCTOS-08 — archived products leave the POS catalog.
+      where: { id: productId, sellInPos: true, archivedAt: null },
       include: POS_CATALOG_INCLUDE,
     });
 
@@ -3574,6 +3638,12 @@ export class ProductsService {
      */
     ivaRate: QuotationIvaRateClassification;
     chargeProductTaxes: boolean;
+    /**
+     * audit-fixes PRODUCTOS-08 — the product is archived. Read paths
+     * (re-pricing, tax snapshot, validation of existing lines) keep working;
+     * the add-item use cases refuse a NEW line with `PRODUCT_ARCHIVED`.
+     */
+    archived: boolean;
   }> {
     // Fetch product
     const tenantClient = this.tenantPrisma.getClient();
@@ -3653,6 +3723,7 @@ export class ProductsService {
         // both fields come from the already-loaded parent product.
         ivaRate: product.ivaRate as QuotationIvaRateClassification,
         chargeProductTaxes: product.chargeProductTaxes,
+        archived: product.archivedAt != null,
       };
     }
 
@@ -3680,6 +3751,7 @@ export class ProductsService {
       // WU2 (T2.1) — parent-product tax pair for the snapshot pipeline.
       ivaRate: product.ivaRate as QuotationIvaRateClassification,
       chargeProductTaxes: product.chargeProductTaxes,
+      archived: product.archivedAt != null,
     };
   }
 

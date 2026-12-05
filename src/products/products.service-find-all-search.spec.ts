@@ -255,7 +255,7 @@ describe('ProductsService.findAll — search filter (bug fix)', () => {
 
     expect(result).toHaveLength(3);
     const args = findMany.mock.calls[0][0];
-    expect(args.where).toBeUndefined();
+    expect(args.where).toEqual({ archivedAt: null }); // PRODUCTOS-08: archived hidden by default;
   });
 
   it('treats whitespace-only search as no-search', async () => {
@@ -265,7 +265,7 @@ describe('ProductsService.findAll — search filter (bug fix)', () => {
     const result = await service.findAll({ search: '   ' } as any);
 
     expect(result).toHaveLength(3);
-    expect(findMany.mock.calls[0][0].where).toBeUndefined();
+    expect(findMany.mock.calls[0][0].where).toEqual({ archivedAt: null }); // PRODUCTOS-08: archived hidden by default;
   });
 
   // ─── Legacy `q` alias (frontend POS screen sends ?q= alongside ?search=)
@@ -344,7 +344,7 @@ describe('ProductsService.findAll — search filter (bug fix)', () => {
 
     await service.findAll({ search: '', q: '' } as any);
 
-    expect(findMany.mock.calls[0][0].where).toBeUndefined();
+    expect(findMany.mock.calls[0][0].where).toEqual({ archivedAt: null }); // PRODUCTOS-08: archived hidden by default;
   });
 
   it('treats whitespace-only `q` as no-search when `search` is empty', async () => {
@@ -353,7 +353,7 @@ describe('ProductsService.findAll — search filter (bug fix)', () => {
 
     await service.findAll({ search: '', q: '   ' } as any);
 
-    expect(findMany.mock.calls[0][0].where).toBeUndefined();
+    expect(findMany.mock.calls[0][0].where).toEqual({ archivedAt: null }); // PRODUCTOS-08: archived hidden by default;
   });
 });
 
@@ -422,7 +422,7 @@ describe('ProductsService.findAll — backward compatibility (no query)', () => 
     expect(Array.isArray(result)).toBe(true);
     expect(result).toHaveLength(3);
     const args = findMany.mock.calls[0][0];
-    expect(args.where).toBeUndefined();
+    expect(args.where).toEqual({ archivedAt: null }); // PRODUCTOS-08: archived hidden by default;
     // Backward-compat: when no DTO defaults are supplied, no skip/take is sent.
     expect(args.skip).toBeUndefined();
     expect(args.take).toBeUndefined();

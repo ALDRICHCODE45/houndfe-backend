@@ -1768,3 +1768,121 @@ describe('PrismaDeliveryRouteRepository.save — reservation conflict mapping (d
     );
   });
 });
+
+describe('PrismaDeliveryRouteRepository actors (audit-fixes ENVIOS-06)', () => {
+  /** The double plus the one `user.findMany` the read model issues to name
+   *  the persisted actors. */
+  class ActorAwareClient extends FakePrismaTransactionClient {
+    users = [
+      { id: 'mgr-1', name: 'Gerente Uno' },
+      { id: 'drv-1', name: 'Chofer Uno' },
+    ];
+    readonly userReads: Predicate[] = [];
+    readonly user = {
+      findMany: (args: {
+        where: { id: { in: string[] } };
+        select: Record<string, true>;
+      }) => {
+        this.userReads.push(args.where);
+        return Promise.resolve(
+          this.users.filter((row) => args.where.id.in.includes(row.id)),
+        );
+      },
+    };
+  }
+
+  it('Given a check-in and a skip by different users, when committed, then the stop actor columns, skippedAt and the completing user are persisted', async () => {
+    const route = await makeActiveRoute(['sale-1', 'sale-2']);
+    const client = new ActorAwareClient();
+    seed(client, route);
+    const repo = makeRepo(client);
+
+    let expected = captureRouteTransitionExpectation(route);
+    route.checkInStop({
+      stopId: route.stops[0].id,
+      now: LATER,
+      actorUserId: 'mgr-1',
+    });
+    await repo.commitTransition({
+      tx: asTransactionClient(client),
+      tenantId: TENANT_ID,
+      routeId: route.id,
+      expected,
+      next: route,
+    });
+
+    const reloaded = (await repo.findById({
+      tenantId: TENANT_ID,
+      id: route.id,
+    }))!;
+    expected = captureRouteTransitionExpectation(reloaded);
+    reloaded.skipStop({
+      stopId: reloaded.stops[1].id,
+      reason: 'Cliente ausente',
+      now: LATER,
+      actorUserId: 'drv-1',
+    });
+    const outcome = await repo.commitTransition({
+      tx: asTransactionClient(client),
+      tenantId: TENANT_ID,
+      routeId: route.id,
+      expected,
+      next: reloaded,
+    });
+
+    expect(outcome).toEqual({ kind: 'committed' });
+    const [first, second] = [...client.stops].sort(
+      (a, b) => a.sortOrder - b.sortOrder,
+    ) as Array<StopRow & Record<string, unknown>>;
+    expect(first).toMatchObject({ checkedInByUserId: 'mgr-1' });
+    expect(second).toMatchObject({
+      status: 'SKIPPED',
+      skippedByUserId: 'drv-1',
+      skippedAt: LATER,
+    });
+    expect(client.routes[0]).toMatchObject({
+      status: 'COMPLETED',
+      completedByUserId: 'drv-1',
+    });
+  });
+
+  it('Given persisted actors, when the route is read, then the read model names them ({id,name}) and history without actors stays null', async () => {
+    const route = await makeActiveRoute(['sale-1', 'sale-2']);
+    const client = new ActorAwareClient();
+    seed(client, route);
+    const row = client.routes[0] as RouteRow & Record<string, unknown>;
+    row.createdByUserId = 'mgr-1';
+    row.startedByUserId = 'mgr-1';
+    const stop = client.stops[0] as StopRow & Record<string, unknown>;
+    stop.status = 'COMPLETED';
+    stop.checkedInAt = LATER;
+    stop.completedAt = LATER;
+    stop.checkedInByUserId = 'drv-1';
+    const repo = makeRepo(client);
+
+    const read = (await repo.findOneWithStops({
+      tenantId: TENANT_ID,
+      id: route.id,
+    }))!;
+
+    expect(read.actors).toEqual({
+      createdBy: { id: 'mgr-1', name: 'Gerente Uno' },
+      startedBy: { id: 'mgr-1', name: 'Gerente Uno' },
+      completedBy: null,
+      cancelledBy: null,
+    });
+    expect(read.stops[0].checkedInBy).toEqual({
+      id: 'drv-1',
+      name: 'Chofer Uno',
+    });
+    expect(read.stops[1].checkedInBy).toBeNull();
+    expect(read.stops[1].skippedBy).toBeNull();
+    expect(client.userReads).toHaveLength(1);
+
+    const [listed] = await repo.list({ tenantId: TENANT_ID });
+    expect(listed.actors?.createdBy).toEqual({
+      id: 'mgr-1',
+      name: 'Gerente Uno',
+    });
+  });
+});

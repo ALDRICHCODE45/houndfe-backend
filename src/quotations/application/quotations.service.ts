@@ -36,7 +36,6 @@
 import {
   Inject,
   Injectable,
-  Logger,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -170,6 +169,26 @@ interface RecomputeOutcome {
 
 const NO_OUTCOME: RecomputeOutcome = { notices: [] };
 
+/**
+ * audit-fixes D17 (W3b2) — one `quotation_manual_price_audits` row (mirrors
+ * `sale_manual_price_audits`; `kind` is always PRICE_OVERRIDE here).
+ */
+type QuotationManualPriceAuditData = {
+  tenantId: string;
+  quotationId: string;
+  quotationItemId: string;
+  kind: 'PRICE_OVERRIDE';
+  actorUserId: string;
+  approverUserId: string | null;
+  reason: string | null;
+  beforeUnitPriceCents: number;
+  afterUnitPriceCents: number;
+  referencePriceCents: number | null;
+  reductionPercent: number | null;
+  thresholdPercent: number | null;
+  approvalRequired: boolean;
+};
+
 @Injectable()
 export class QuotationsService {
   constructor(
@@ -205,8 +224,6 @@ export class QuotationsService {
     @Inject(MANAGER_APPROVAL)
     private readonly managerApproval?: ManagerApprovalPort,
   ) {}
-
-  private readonly logger = new Logger(QuotationsService.name);
 
   // ──────────────────────────────────────────────────────────────────
   // Use cases
@@ -309,6 +326,13 @@ export class QuotationsService {
       input.productId,
       input.variantId ?? null,
     );
+    // audit-fixes PRODUCTOS-08 — an archived product takes no new line.
+    if (productInfo.archived === true) {
+      throw new BusinessRuleViolationError(
+        `Product ${input.productId} is archived`,
+        'PRODUCT_ARCHIVED',
+      );
+    }
 
     // WU2 (T2.2) — seed the request-local metadata cache with the
     // addItem lookup so the recompute's resnapshot step reuses THIS
@@ -423,7 +447,12 @@ export class QuotationsService {
     }
 
     // audit D17 / COT-07 — authorize at quoting time, BEFORE any mutation.
-    await this.gateManualPrice(draft, itemId, input, actorUserId ?? null);
+    const audit = await this.gateManualPrice(
+      draft,
+      itemId,
+      input,
+      actorUserId ?? null,
+    );
 
     draft.overrideItemPrice(itemId, {
       priceCents: input.unitPriceCents,
@@ -432,7 +461,17 @@ export class QuotationsService {
       customPriceCents: input.unitPriceCents,
     });
 
-    return this.recomputeSaveAndRespond(draft);
+    if (audit === null) return this.recomputeSaveAndRespond(draft);
+    // audit-fixes D17 (W3b2) — the price and its audit row commit together.
+    const outcome = await this.recomputePricingAndPromotions(draft);
+    const persisted = await this.tenantPrisma.runInTransaction(async () => {
+      const saved = await this.quotationRepo.save(draft);
+      await this.tenantPrisma
+        .getClient()
+        .quotationManualPriceAudit.create({ data: audit });
+      return saved;
+    });
+    return this.toResponse(persisted, null, undefined, outcome);
   }
 
   /**
@@ -1445,69 +1484,75 @@ export class QuotationsService {
    * threshold, without threshold, a price increase, or a line nothing can
    * price: no gate; an `approval` sent anyway is ignored.
    *
-   * Audit trail: there is no quotation audit table yet
-   * (`quotation_manual_price_audits` — see handoff 56), so the decision is
-   * logged as one structured line (never the PIN).
+   * Audit trail (W3b2): every manual price change returns ONE row for
+   * `quotation_manual_price_audits` (mirrors `sale_manual_price_audits`:
+   * approver only when the approval was required; `reason` when sent), which
+   * the caller commits in the same transaction as the price. No row when
+   * the port is not wired (legacy constructors) or there is no actor.
    */
   private async gateManualPrice(
     draft: Quotation,
     itemId: string,
     input: OverrideQuotationItemPriceInput,
     actorUserId: string | null,
-  ): Promise<void> {
-    if (!this.managerApproval) return;
+  ): Promise<QuotationManualPriceAuditData | null> {
+    if (!this.managerApproval) return null;
     const item = draft.items.find((i) => i.id === itemId);
-    if (!item) return; // the entity raises QUOTATION_ITEM_NOT_FOUND next.
+    if (!item) return null; // the entity raises QUOTATION_ITEM_NOT_FOUND next.
     const tenantId = this.tenantPrisma.getTenantId();
-    if (!tenantId) return;
+    if (!tenantId) return null;
     const thresholdPercent =
       await this.managerApproval.thresholdPercent(tenantId);
-    if (thresholdPercent === null) return;
     const reference = await this.resolveApprovalReferencePrice(draft, item);
-    if (
-      reference === null ||
-      !exceedsApprovalThreshold(
+    const percent =
+      reference !== null
+        ? reductionPercent(reference, input.unitPriceCents)
+        : null;
+    const approvalRequired =
+      thresholdPercent !== null &&
+      reference !== null &&
+      exceedsApprovalThreshold(
         reference,
         input.unitPriceCents,
         thresholdPercent,
-      )
-    ) {
-      return;
-    }
-    const percent = reductionPercent(reference, input.unitPriceCents);
-    if (!input.approval) {
-      throw new ApprovalRequiredError({
-        requestedReductionPercent: percent,
-        thresholdPercent,
-        referencePriceCents: reference,
-        kind: 'PRICE_OVERRIDE',
-        itemId,
-        itemIds: [itemId],
-      });
-    }
-    const reason = input.reason?.trim();
-    if (!reason) throw new ApprovalReasonRequiredError();
-    await this.managerApproval.verify({
-      tenantId,
-      approverUserId: input.approval.approverUserId,
-      pin: input.approval.pin,
-    });
-    this.logger.log(
-      JSON.stringify({
-        event: 'quotation.manual_price.approved',
+      );
+    const reason = input.reason?.trim() ? input.reason.trim() : null;
+    let approverUserId: string | null = null;
+    if (approvalRequired) {
+      if (!input.approval) {
+        throw new ApprovalRequiredError({
+          requestedReductionPercent: percent!,
+          thresholdPercent,
+          referencePriceCents: reference,
+          kind: 'PRICE_OVERRIDE',
+          itemId,
+          itemIds: [itemId],
+        });
+      }
+      if (reason === null) throw new ApprovalReasonRequiredError();
+      await this.managerApproval.verify({
         tenantId,
-        quotationId: draft.id,
-        quotationItemId: itemId,
-        actorUserId,
         approverUserId: input.approval.approverUserId,
-        reason,
-        beforeUnitPriceCents: item.unitPriceCents,
-        afterUnitPriceCents: input.unitPriceCents,
-        referencePriceCents: reference,
-        reductionPercent: percent,
-        thresholdPercent,
-      }),
-    );
+        pin: input.approval.pin,
+      });
+      approverUserId = input.approval.approverUserId;
+    }
+    if (!actorUserId) return null;
+    return {
+      tenantId,
+      quotationId: draft.id,
+      quotationItemId: itemId,
+      kind: 'PRICE_OVERRIDE',
+      actorUserId,
+      approverUserId,
+      reason,
+      beforeUnitPriceCents: item.unitPriceCents,
+      afterUnitPriceCents: input.unitPriceCents,
+      referencePriceCents: reference,
+      reductionPercent: percent,
+      thresholdPercent,
+      approvalRequired,
+    };
   }
 
   /**

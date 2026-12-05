@@ -53,6 +53,7 @@ import { PrismaDeliveryRouteRepository } from './prisma-delivery-route.repositor
 import { ManualRouteOptimizer } from './manual-route-optimizer';
 import {
   DeliveryRoutesService,
+  captureRouteTransitionExpectation,
   type DeliveryRouteRequestContext,
 } from '../application/delivery-routes.service';
 import { PrismaSaleRepository } from '../../sales/infrastructure/prisma-sale.repository';
@@ -149,6 +150,21 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       data: { id, email, hashedPassword: 'test', name, isActive: true },
     });
     return { id, name, email };
+  }
+
+  /** audit-fixes ENVIOS-06 — a real user row for a request context. */
+  async function seedActor(id: string): Promise<void> {
+    await prisma.user.upsert({
+      where: { id },
+      update: {},
+      create: {
+        id,
+        email: `actor-${id}@test.local`,
+        hashedPassword: 'test',
+        name: 'Gerente Rutas',
+        isActive: true,
+      },
+    });
   }
 
   /** Seed a customer + shipping address (tenant-scoped FK chain). */
@@ -683,6 +699,10 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       userId: randomUUID(),
       ability: { can: () => true },
     } as unknown as DeliveryRouteRequestContext;
+    // audit-fixes ENVIOS-06 — the logged-in actor is persisted (FK to
+    // users), so the request user must exist like a real JWT user (the
+    // afterEach reset wipes users, hence beforeEach).
+    beforeEach(() => seedActor(ctx.userId));
 
     function buildService(
       outboxWriter: OutboxWriterService = new OutboxWriterService(),
@@ -946,6 +966,10 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       userId: randomUUID(),
       ability: { can: () => true },
     } as unknown as DeliveryRouteRequestContext;
+    // audit-fixes ENVIOS-06 — the logged-in actor is persisted (FK to
+    // users), so the request user must exist like a real JWT user (the
+    // afterEach reset wipes users, hence beforeEach).
+    beforeEach(() => seedActor(ctx.userId));
 
     const makeService = () =>
       new DeliveryRoutesService(
@@ -1022,6 +1046,10 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       userId: randomUUID(),
       ability: { can: () => true },
     } as unknown as DeliveryRouteRequestContext;
+    // audit-fixes ENVIOS-06 — the logged-in actor is persisted (FK to
+    // users), so the request user must exist like a real JWT user (the
+    // afterEach reset wipes users, hence beforeEach).
+    beforeEach(() => seedActor(ctx.userId));
 
     const makeService = () =>
       new DeliveryRoutesService(
@@ -1120,6 +1148,10 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       userId: randomUUID(),
       ability: { can: () => true },
     } as unknown as DeliveryRouteRequestContext;
+    // audit-fixes ENVIOS-06 — the logged-in actor is persisted (FK to
+    // users), so the request user must exist like a real JWT user (the
+    // afterEach reset wipes users, hence beforeEach).
+    beforeEach(() => seedActor(raceCtx.userId));
 
     /** Reject a bounded await so a broken race fails instead of hanging. */
     async function withTimeout<T>(
@@ -1508,6 +1540,102 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       );
       expect(markerById.get(draftStop)).toBe(draftRoute);
       expect(markerById.get(activeStop)).toBe(activeRoute);
+    });
+  });
+
+  // ── audit-fixes ENVIOS-06 — per-action actors ─────────────────────────
+
+  describe('actors (ENVIOS-06)', () => {
+    it('persists who created, started, checked in, skipped and completed, and names them on the read model', async () => {
+      const manager = await seedDriver();
+      const driver = await seedDriver();
+      const { customerId, addressId } = await seedCustomerAndAddress();
+      const saleA = await seedEligibleSale({
+        addressId,
+        customerId,
+        folio: `A-202612-${randomUUID().slice(0, 6)}`,
+      });
+      const saleB = await seedEligibleSale({
+        addressId,
+        customerId,
+        folio: `A-202612-${randomUUID().slice(0, 6)}`,
+      });
+      const route = await DeliveryRoute.create({
+        id: randomUUID(),
+        tenantId,
+        driverUserId: driver.id,
+        saleIds: [saleA.id, saleB.id],
+        actorUserId: manager.id,
+        checkSaleEligibility: () =>
+          Promise.resolve({
+            deliveryStatus: 'PENDING',
+            hasShippingAddress: true,
+          }),
+      });
+      await repo.save(route);
+      const loaded = (await repo.findById({ tenantId, id: route.id }))!;
+      loaded.start({ actorUserId: manager.id });
+      await repo.save(loaded);
+
+      // Check-in by the manager, skip by the driver (conditional seam).
+      for (const [index, actor] of [
+        [0, manager.id],
+        [1, driver.id],
+      ] as const) {
+        await repo.runInTransaction(async (tx) => {
+          const before = (await repo.findById({ tenantId, id: route.id }))!;
+          const expected = captureRouteTransitionExpectation(before);
+          const stopId = before.stops[index].id;
+          if (index === 0) {
+            before.checkInStop({ stopId, actorUserId: actor });
+          } else {
+            before.skipStop({
+              stopId,
+              reason: 'Cliente ausente',
+              actorUserId: actor,
+            });
+          }
+          const outcome = await repo.commitTransition({
+            tx,
+            tenantId,
+            routeId: route.id,
+            expected,
+            next: before,
+          });
+          expect(outcome).toEqual({ kind: 'committed' });
+        });
+      }
+
+      const row = await prisma.deliveryRoute.findUniqueOrThrow({
+        where: { id: route.id },
+        include: { stops: { orderBy: { sortOrder: 'asc' } } },
+      });
+      expect(row).toMatchObject({
+        status: 'COMPLETED',
+        createdByUserId: manager.id,
+        startedByUserId: manager.id,
+        completedByUserId: driver.id,
+        cancelledByUserId: null,
+      });
+      expect(row.stops[0].checkedInByUserId).toBe(manager.id);
+      expect(row.stops[1].skippedByUserId).toBe(driver.id);
+      expect(row.stops[1].skippedAt).not.toBeNull();
+
+      const read = (await repo.findOneWithStops({ tenantId, id: route.id }))!;
+      expect(read.actors).toEqual({
+        createdBy: { id: manager.id, name: manager.name },
+        startedBy: { id: manager.id, name: manager.name },
+        completedBy: { id: driver.id, name: driver.name },
+        cancelledBy: null,
+      });
+      expect(read.stops[0].checkedInBy).toEqual({
+        id: manager.id,
+        name: manager.name,
+      });
+      expect(read.stops[1].skippedBy).toEqual({
+        id: driver.id,
+        name: driver.name,
+      });
     });
   });
 });

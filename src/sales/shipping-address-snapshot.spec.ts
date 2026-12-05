@@ -44,6 +44,8 @@ function fixture() {
     },
     customer: { findUnique: jest.fn().mockResolvedValue({ id: 'customer-1' }) },
     customerAddress: { findUnique: findAddress },
+    // audit D9: a $0 charge writes a ZERO_TOTAL approval row in the same tx.
+    saleManualPriceAudit: { create: jest.fn().mockResolvedValue({}) },
   };
   const repo = {
     findById: jest.fn().mockResolvedValue(sale),

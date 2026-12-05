@@ -99,11 +99,14 @@ describe('ProductsService.searchForPOS — inStock filter (S6)', () => {
     await service.searchForPOS({ limit: 25, offset: 0, inStock: false });
 
     for (const call of [0, 1]) {
+      // PRODUCTOS-08 — archived products never reach the POS catalog.
       expect(prisma.product.findMany.mock.calls[call][0].where).toEqual({
         sellInPos: true,
+        archivedAt: null,
       });
       expect(prisma.product.count.mock.calls[call][0].where).toEqual({
         sellInPos: true,
+        archivedAt: null,
       });
     }
   });

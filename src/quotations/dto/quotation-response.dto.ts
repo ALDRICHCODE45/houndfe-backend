@@ -202,6 +202,12 @@ export class QuotationResponseDto {
   /** When the conversion happened. Null unless converted. */
   convertedAt: Date | null;
   /**
+   * audit-fixes COT-16 — when the quotation was sent (`send`); a conversion
+   * of a never-sent quotation stamps it with `convertedAt`. Null while never
+   * sent, and on SENT / CANCELLED quotations sent before this field existed.
+   */
+  sentAt: Date | null;
+  /**
    * audit D16 / D18 — notices of the evaluation THIS request ran (every
    * DRAFT mutation and the DRAFT detail read). `[]` on list rows and on
    * non-DRAFT quotations (never re-evaluated).

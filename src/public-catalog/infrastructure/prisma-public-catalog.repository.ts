@@ -348,6 +348,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
 
     const where: Prisma.ProductWhereInput = {
       includeInOnlineCatalog: true,
+      // audit-fixes PRODUCTOS-08 — archived products leave the store.
+      archivedAt: null,
       type: 'PRODUCT',
       AND: [PUBLICATION_SURVIVORSHIP],
     };
@@ -513,6 +515,7 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
       )}) m
       WHERE p."tenantId" = ${tenantId}
         AND p."includeInOnlineCatalog" = true
+        AND p."archivedAt" IS NULL
         AND p.type = 'PRODUCT'
         AND (${anyMatch})
     `);
@@ -718,6 +721,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     const baseOf = (gates: Prisma.ProductWhereInput[]) => ({
       tenantId,
       includeInOnlineCatalog: true,
+      // audit-fixes PRODUCTOS-08 — archived products leave the store.
+      archivedAt: null,
       type: 'PRODUCT' as const,
       AND: [...gates],
     });
@@ -1131,6 +1136,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
         id: productId,
         tenantId,
         includeInOnlineCatalog: true,
+        // audit-fixes PRODUCTOS-08 — archived products leave the store.
+        archivedAt: null,
         type: 'PRODUCT',
         AND: [
           // Same-tenant publication survivorship (never bypassed).
@@ -1362,6 +1369,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
         name: true,
         type: true,
         includeInOnlineCatalog: true,
+        // audit-fixes PRODUCTOS-08 — folded into `includeInOnlineCatalog`.
+        archivedAt: true,
         hasVariants: true,
         useStock: true,
         quantity: true,
@@ -1411,8 +1420,15 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     // SAFETY: The select shape above matches PublicCartCandidate; this bridges Prisma's conditional query inference.
     // D15 — a requested variant without its own price is priced like its
     // product (the product row above is the selected positive price).
+    // audit-fixes PRODUCTOS-08 — an archived product is out of the store:
+    // the cart validation sees it exactly like `includeInOnlineCatalog =
+    // false` (the column itself never leaves this adapter).
+    const visibleRows = rows.map(({ archivedAt, ...row }) => ({
+      ...row,
+      includeInOnlineCatalog: row.includeInOnlineCatalog && archivedAt == null,
+    }));
     const candidates = await this.withInheritedVariantPrices(
-      rows as unknown as PublicCartCandidate[],
+      visibleRows as unknown as PublicCartCandidate[],
       false,
       tenantId,
     );
@@ -1439,6 +1455,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
 
     const where: Prisma.ProductWhereInput = {
       includeInOnlineCatalog: true,
+      // audit-fixes PRODUCTOS-08 — archived products leave the store.
+      archivedAt: null,
       type: 'PRODUCT',
       AND: [PUBLICATION_SURVIVORSHIP],
     };
@@ -1511,6 +1529,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
       where: {
         id: productId,
         includeInOnlineCatalog: true,
+        // audit-fixes PRODUCTOS-08 — archived products leave the store.
+        archivedAt: null,
         type: 'PRODUCT',
         AND: [PUBLICATION_SURVIVORSHIP],
       },

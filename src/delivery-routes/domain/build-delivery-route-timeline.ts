@@ -17,19 +17,18 @@
  * sort would handle the edge case correctly).
  *
  * **Actor attribution (ENVIOS-06, audit 2026-12-05).** An event's actor is
- * the user who PERFORMED it, and only when that user is persisted. The MVP
- * schema stores no per-action actor ids yet, so every event is `actor: null`
- * until the additive columns exist (`DeliveryRoute.createdByUserId /
- * startedByUserId / completedByUserId / cancelledByUserId`,
- * `DeliveryRouteStop.checkedInByUserId / skippedByUserId`). The previous
- * default — attributing every event to the route's assigned driver — was
- * wrong whenever a manager started/cancelled the route or checked a stop in,
- * and is intentionally gone. The optional `actors` / per-stop actor inputs
- * are the seam those columns plug into.
+ * the user who PERFORMED it, and only when that user is persisted
+ * (`DeliveryRoute.createdByUserId / startedByUserId / completedByUserId /
+ * cancelledByUserId`, `DeliveryRouteStop.checkedInByUserId /
+ * skippedByUserId`, migration 20261213000000). History written before those
+ * columns existed (or whose user was deleted) stays `actor: null`. The
+ * previous default — attributing every event to the route's assigned
+ * driver — was wrong whenever a manager started/cancelled the route or
+ * checked a stop in, and is intentionally gone.
  *
  * **Skipped stops (D25).** A SKIPPED stop emits `STOP_SKIPPED` with its
- * reason at `completedAt` (the stop's resolution instant: delivered or
- * skipped).
+ * reason at `skippedAt`, falling back to `completedAt` (the resolution
+ * instant older rows carry).
  *
  * Spec: design.md §7.3 + spec scenario *DeliveryRoute Timeline
  * Mirrors buildSaleTimeline*.
@@ -57,6 +56,8 @@ export interface BuildDeliveryRouteTimelineInput {
     checkedInAt: Date | null;
     completedAt?: Date | null;
     skippedReason?: string | null;
+    /** ENVIOS-06 — skip instant; older rows only have `completedAt`. */
+    skippedAt?: Date | null;
     checkedInBy?: TimelineActor;
     skippedBy?: TimelineActor;
   }>;
@@ -84,7 +85,7 @@ export function buildDeliveryRouteTimeline(
 
   for (const stop of input.stops) {
     if (stop.status === 'SKIPPED') {
-      const at = stop.completedAt ?? null;
+      const at = stop.skippedAt ?? stop.completedAt ?? null;
       if (!at) continue;
       events.push({
         type: 'STOP_SKIPPED',

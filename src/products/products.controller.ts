@@ -83,6 +83,30 @@ export class ProductsController {
     return this.productsService.remove(id);
   }
 
+  /**
+   * audit-fixes PRODUCTOS-08 — «Archivar» instead of deleting (always
+   * allowed, also with sales). Hidden from the POS catalog, the online store
+   * and the default list; history untouched. Gated by `update:Product`
+   * (reversible edit of the product, like the customer archive routes), not
+   * `delete:Product`. 200 with the detail; idempotent.
+   */
+  @Post(':id/archive')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'Product'])
+  archive(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.productsService.archive(id, user.userId);
+  }
+
+  @Post(':id/restore')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'Product'])
+  restore(@Param('id', ParseUUIDPipe) id: string) {
+    return this.productsService.restore(id);
+  }
+
   // ==================== Variants ====================
 
   @Post(':id/variants')

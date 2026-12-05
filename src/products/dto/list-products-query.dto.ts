@@ -25,6 +25,10 @@
 import { Type } from 'class-transformer';
 import { IsEnum, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 
+/** audit-fixes PRODUCTOS-08 — archived products in `GET /products`. */
+export const PRODUCT_ARCHIVED_FILTERS = ['exclude', 'include', 'only'] as const;
+export type ProductArchivedFilter = (typeof PRODUCT_ARCHIVED_FILTERS)[number];
+
 export class ListProductsQueryDto {
   /**
    * Canonical search term. Matched case-insensitively against the product's
@@ -68,4 +72,12 @@ export class ListProductsQueryDto {
   @IsOptional()
   @IsEnum(['PRODUCT', 'SERVICE'])
   type?: 'PRODUCT' | 'SERVICE';
+
+  /**
+   * audit-fixes PRODUCTOS-08 — `exclude` (default) hides archived products,
+   * `include` lists everyone, `only` lists archived products only.
+   */
+  @IsOptional()
+  @IsEnum(PRODUCT_ARCHIVED_FILTERS)
+  archived?: ProductArchivedFilter;
 }

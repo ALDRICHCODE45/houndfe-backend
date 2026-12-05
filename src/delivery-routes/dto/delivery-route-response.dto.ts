@@ -116,6 +116,9 @@ export interface DeliveryRouteStopDto {
   completedAt: string | null;
   /** D25 — reason given when the stop was skipped; null otherwise. */
   skippedReason: string | null;
+  /** ENVIOS-06 — when the stop was skipped; null otherwise and on stops
+   *  skipped before this field existed (use `completedAt`). */
+  skippedAt: string | null;
   customer: DeliveryRouteCustomerDto | null;
   shippingAddress: DeliveryRouteShippingAddressDto | null;
   /** D24 — null when the sale is not readable. */

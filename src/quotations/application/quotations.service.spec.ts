@@ -1015,6 +1015,33 @@ describe('QuotationsService — WU2', () => {
       expect(repo.save).not.toHaveBeenCalled();
     });
 
+    it('refuses a new line for an archived product (PRODUCTOS-08)', async () => {
+      const draft = makeQuotation();
+      const repo = makeRepo({
+        findById: jest.fn(async (id) => (id === draft.id ? draft : null)),
+        save: jest.fn(),
+      });
+      const prisma = makeTenantPrisma();
+      const productsService = makeProductsService();
+      productsService.getProductInfoForSale.mockResolvedValue({
+        productId: 'prod-1',
+        productName: 'Product 1',
+        variantId: null,
+        variantName: null,
+        unitPriceCents: 1000,
+        imageUrl: null,
+        ivaRate: 'IVA_16',
+        chargeProductTaxes: true,
+        archived: true,
+      });
+      const service = buildService(repo, prisma, productsService);
+
+      await expect(
+        service.addItem(draft.id, { productId: 'prod-1', quantity: 1 }),
+      ).rejects.toMatchObject({ code: 'PRODUCT_ARCHIVED' });
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
     it('rejects non-DRAFT quotations', async () => {
       const sent = makeQuotation({ status: 'SENT' });
       const repo = makeRepo({

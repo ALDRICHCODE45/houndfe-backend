@@ -1457,6 +1457,7 @@ export class PrismaSaleRepository implements ISaleRepository {
   async persistCancellation(
     sale: Sale,
     refunds: PersistedSaleRefundRecord[],
+    options: { cancelNote?: string | null } = {},
   ): Promise<void> {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.requireTenantId();
@@ -1469,6 +1470,10 @@ export class PrismaSaleRepository implements ISaleRepository {
         cancelReason: sale.cancelReason,
         canceledByUserId: sale.canceledByUserId,
         debtCents: sale.paymentStatus === 'CREDIT' ? 0 : sale.debtCents,
+        // audit-fixes D8 — written only when the request carried a note.
+        ...(options.cancelNote !== undefined
+          ? { cancelNote: options.cancelNote }
+          : {}),
       },
     });
 
@@ -3009,6 +3014,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       }),
       canceledAt: sale.canceledAt,
       cancelReason: sale.cancelReason,
+      // audit-fixes D8.
+      cancelNote: sale.cancelNote ?? null,
       canceledBy,
       refunds: (sale.refunds ?? []).map((refund) => ({
         id: refund.id,

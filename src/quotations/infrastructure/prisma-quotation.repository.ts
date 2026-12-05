@@ -120,6 +120,8 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       // conversion CAS; `save` only round-trips the loaded value.
       convertedSaleId: quotation.convertedSaleId,
       convertedAt: quotation.convertedAt,
+      // audit-fixes COT-16 — stamped by `send()`, round-tripped otherwise.
+      sentAt: quotation.sentAt,
     };
 
     const existing = await this.lockRoot(quotation.id, tenantId);
@@ -477,6 +479,7 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       taxRate: data.taxRate,
       convertedSaleId: data.convertedSaleId,
       convertedAt: data.convertedAt,
+      sentAt: data.sentAt ?? null,
       folio: data.folio,
       items: data.items.map((item) => ({
         id: item.id,

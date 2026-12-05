@@ -303,6 +303,8 @@ type ConfirmBotSaleResult = {
 
 type CancelSaleDto = {
   reason: SaleCancelReason;
+  /** audit-fixes D8 — optional free text beside `reason` (already trimmed). */
+  cancelNote?: string;
 };
 
 type CancelSaleResult = {
@@ -729,6 +731,20 @@ export class CustomerArchivedError extends EntityAlreadyExistsError {
         'El cliente está archivado; restáuralo para asignarlo a una venta.',
     });
   }
+}
+
+/**
+ * audit-fixes D9 — Σ line price before any discount or promotion × quantity
+ * (`prePriceCentsBeforeDiscount`, else the charged unit price): the
+ * `beforeUnitPriceCents` of a sale-level ZERO_TOTAL audit row.
+ */
+function grossLinesCents(sale: Sale): number {
+  return sale.items.reduce(
+    (total, item) =>
+      total +
+      (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) * item.quantity,
+    0,
+  );
 }
 
 @Injectable()
@@ -1912,6 +1928,13 @@ export class SalesService {
       dto.productId,
       dto.variantId ?? null,
     );
+    // audit-fixes PRODUCTOS-08 — an archived product takes no new line.
+    if (productInfo.archived === true) {
+      throw new BusinessRuleViolationError(
+        `Product ${dto.productId} is archived`,
+        'PRODUCT_ARCHIVED',
+      );
+    }
 
     // Calculate cumulative quantity if stacking same product+variant
     const existingItem = sale.items.find(
@@ -3185,6 +3208,8 @@ export class SalesService {
       }),
       canceledAt: sale.canceledAt?.toISOString() ?? null,
       cancelReason: sale.cancelReason ?? null,
+      // audit-fixes D8 — free text typed beside the reason (null when none).
+      cancelNote: sale.cancelNote ?? null,
       canceledBy: sale.canceledBy ?? null,
       refunds: (sale.refunds ?? []).map((refund) => ({
         ...refund,
@@ -4834,6 +4859,27 @@ export class SalesService {
             approvedAt: confirmedAt.toISOString(),
           },
         );
+        // audit-fixes D9 (W3b2) — the same approval as a first-class row of
+        // the manual price audit (sale-level: no line), in the SAME ambient
+        // transaction as the confirmation. before = the lines' prices before
+        // any discount or promotion, after = 0.
+        await this.tenantPrisma.getClient().saleManualPriceAudit.create({
+          data: {
+            tenantId,
+            saleId,
+            saleItemId: null,
+            kind: 'ZERO_TOTAL',
+            actorUserId: actorId,
+            approverUserId: zeroTotalApproval.approverUserId,
+            reason: zeroTotalApproval.reason,
+            beforeUnitPriceCents: grossLinesCents(sale),
+            afterUnitPriceCents: 0,
+            referencePriceCents: null,
+            reductionPercent: null,
+            thresholdPercent: null,
+            approvalRequired: true,
+          },
+        });
       }
 
       await this.publishSaleConfirmedEvent({
@@ -5045,6 +5091,9 @@ export class SalesService {
       const payload = await this.applyCancellation(sale, {
         actorId,
         reason: dto.reason,
+        // audit-fixes D8 — not part of the idempotency hash (like the D9
+        // charge reason): a retry with an edited note replays.
+        cancelNote: dto.cancelNote,
         stockActor: {
           kind: options.origin === 'bot' ? 'bot' : 'user',
           userId: actorId,
@@ -5117,6 +5166,8 @@ export class SalesService {
     input: {
       actorId: string;
       reason: SaleCancelReason;
+      /** audit-fixes D8 — optional free text beside `reason`. */
+      cancelNote?: string;
       stockActor: SaleStockActor;
     },
   ): Promise<CancelSaleResult> {
@@ -5156,7 +5207,13 @@ export class SalesService {
             reason,
           );
 
-    await this.saleRepo.persistCancellation(canceledSale, refunds);
+    if (input.cancelNote) {
+      await this.saleRepo.persistCancellation(canceledSale, refunds, {
+        cancelNote: input.cancelNote,
+      });
+    } else {
+      await this.saleRepo.persistCancellation(canceledSale, refunds);
+    }
 
     // pca-2d2 — return every capacity unit this sale claimed, in the same
     // ambient transaction, regardless of the monetary refund amount. A

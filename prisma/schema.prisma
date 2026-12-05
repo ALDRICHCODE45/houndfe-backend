@@ -582,6 +582,8 @@ model Tenant {
   // pos-manager-approval / T1 — POS settings and the manual price audit.
   posSettings               TenantPosSettings?
   saleManualPriceAudits     SaleManualPriceAudit[]
+  // audit-fixes D17 — quotation manual price audit.
+  quotationManualPriceAudits QuotationManualPriceAudit[]
   // pos-manager-approval / T2 — audit of removed / re-applied promotions.
   salePromotionExclusionAudits SalePromotionExclusionAudit[]
       // delivery-routes / WU1 — tenant-scoped delivery routes + per-route stops.
@@ -757,6 +759,13 @@ model Product {
 
   // Has variants flag
   hasVariants Boolean @default(false)
+
+  // audit-fixes PRODUCTOS-08 — «Archivar»: an archived product is hidden
+  // from the POS catalog, the online store and the default `GET /products`
+  // list; sales, quotations, kardex and reports keep it. `archivedBy` is the
+  // user id (no FK, like `customers.archivedBy`).
+  archivedAt DateTime?
+  archivedBy String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1651,6 +1660,8 @@ model Sale {
   canceledAt          DateTime?
   cancelReason        SaleCancelReason?
   canceledByUserId    String?
+  // audit-fixes D8 — optional free-text note typed next to `cancelReason`.
+  cancelNote          String?
   // Delivery metadata — set for bot-created ONLINE sales when dispatched
   carrierName         String?
   trackingRef         String?
@@ -2183,6 +2194,18 @@ model User {
   promotionExclusionAudits    SalePromotionExclusionAudit[] @relation("SalePromotionExclusionAuditActor")
   // global-search T3 (S9) — Ctrl K recents (Cascade: they die with the person).
   searchRecents               SearchRecent[]
+  // audit-fixes ENVIOS-06 — who performed each route / stop action (SetNull:
+  // deleting a User keeps the history, without the actor).
+  deliveryRoutesCreated       DeliveryRoute[]               @relation("DeliveryRouteCreatedBy")
+  deliveryRoutesStarted       DeliveryRoute[]               @relation("DeliveryRouteStartedBy")
+  deliveryRoutesCompleted     DeliveryRoute[]               @relation("DeliveryRouteCompletedBy")
+  deliveryRoutesCancelled     DeliveryRoute[]               @relation("DeliveryRouteCancelledBy")
+  deliveryStopsCheckedIn      DeliveryRouteStop[]           @relation("DeliveryRouteStopCheckedInBy")
+  deliveryStopsSkipped        DeliveryRouteStop[]           @relation("DeliveryRouteStopSkippedBy")
+  // audit-fixes D17 — quotation manual price audit actors (Restrict, like
+  // the sale audit).
+  quotationManualPriceAuditsActed    QuotationManualPriceAudit[] @relation("QuotationManualPriceAuditActor")
+  quotationManualPriceAuditsApproved QuotationManualPriceAudit[] @relation("QuotationManualPriceAuditApprover")
 
   @@map("users")
 }
@@ -2776,6 +2799,9 @@ model Quotation {
   // which the conversion treats as convertible again.
   convertedSaleId        String?                @unique
   convertedAt            DateTime?
+  // audit-fixes COT-16 — when the quotation was sent (`send()`); a
+  // conversion stamps it with `convertedAt` when it was never sent.
+  sentAt                 DateTime?
   // global-search T1 (S5) — human folio `C-YYYYMM-NNNNNN` (owner decision
   // 2026-12-04), per tenant (sucursal) and UTC month like the sale folio.
   // Allocated from `QuotationFolioCounter` inside the insert transaction,
@@ -2795,6 +2821,7 @@ model Quotation {
   items           QuotationItem[]
   promotionVetoes QuotationPromotionVeto[]
   promotionOptIns QuotationPromotionOptIn[]
+  manualPriceAudits QuotationManualPriceAudit[]
 
   @@unique([tenantId, folio])
   @@index([tenantId])
@@ -3286,6 +3313,20 @@ model DeliveryRoute {
   createdAt    DateTime            @default(now())
   updatedAt    DateTime            @updatedAt
 
+  // audit-fixes ENVIOS-06 — the logged-in user who performed each lifecycle
+  // action (never inferred from the assigned driver). Null on rows written
+  // before the columns existed and when the user was deleted (SetNull).
+  // `completedByUserId` = the user whose check-in / skip resolved the last
+  // open stop.
+  createdByUserId   String?
+  startedByUserId   String?
+  completedByUserId String?
+  cancelledByUserId String?
+  createdBy         User?   @relation("DeliveryRouteCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  startedBy         User?   @relation("DeliveryRouteStartedBy", fields: [startedByUserId], references: [id], onDelete: SetNull)
+  completedBy       User?   @relation("DeliveryRouteCompletedBy", fields: [completedByUserId], references: [id], onDelete: SetNull)
+  cancelledBy       User?   @relation("DeliveryRouteCancelledBy", fields: [cancelledByUserId], references: [id], onDelete: SetNull)
+
   stops DeliveryRouteStop[]
 
   @@index([tenantId])
@@ -3313,6 +3354,14 @@ model DeliveryRouteStop {
   // `delivery_route_stops_active_sale_uniq`. Never surfaced on the read
   // model (see design §7.2).
   activeRouteId String?
+  // audit-fixes ENVIOS-06 — who checked the stop in / skipped it (SetNull).
+  // `skippedAt` is the skip instant (a skip also keeps stamping
+  // `completedAt`, the stop's resolution instant, for older readers).
+  checkedInByUserId String?
+  skippedByUserId   String?
+  skippedAt         DateTime?
+  checkedInBy       User?     @relation("DeliveryRouteStopCheckedInBy", fields: [checkedInByUserId], references: [id], onDelete: SetNull)
+  skippedBy         User?     @relation("DeliveryRouteStopSkippedBy", fields: [skippedByUserId], references: [id], onDelete: SetNull)
   createdAt     DateTime                @default(now())
   updatedAt     DateTime                @updatedAt
 
@@ -5364,6 +5413,9 @@ model UserApprovalPin {
 enum SaleManualPriceChangeKind {
   PRICE_OVERRIDE
   DISCOUNT
+  // audit-fixes D9 — a $0.00 charge approved by a manager. Sale-level row:
+  // `saleItemId` null, before = the pre-discount subtotal, after = 0.
+  ZERO_TOTAL
 }
 
 // S2 + L4 — one row per line for EVERY manual price change of a POS draft
@@ -5375,7 +5427,8 @@ model SaleManualPriceAudit {
   id                   String                    @id @default(uuid())
   tenantId             String
   saleId               String
-  saleItemId           String
+  // Null only for sale-level rows (`kind = ZERO_TOTAL`, audit-fixes D9).
+  saleItemId           String?
   kind                 SaleManualPriceChangeKind
   actorUserId          String
   approverUserId       String?
@@ -5397,6 +5450,40 @@ model SaleManualPriceAudit {
   @@index([actorUserId])
   @@index([approverUserId])
   @@map("sale_manual_price_audits")
+}
+
+// audit-fixes D17 — one row per manual price change of a quotation line
+// (`PATCH /quotations/drafts/:id/items/:itemId/price`), with or without a
+// manager approval. Mirrors `sale_manual_price_audits`. `quotationId` is a
+// FK (Cascade: a deleted DRAFT/CANCELLED quotation takes its audit along);
+// `quotationItemId` has no FK because lines are replaced on every save.
+model QuotationManualPriceAudit {
+  id                   String                    @id @default(uuid())
+  tenantId             String
+  quotationId          String
+  quotationItemId      String
+  kind                 SaleManualPriceChangeKind
+  actorUserId          String
+  approverUserId       String?
+  reason               String?
+  beforeUnitPriceCents Int
+  afterUnitPriceCents  Int
+  referencePriceCents  Int?
+  reductionPercent     Decimal?                  @db.Decimal(12, 2)
+  thresholdPercent     Int?
+  approvalRequired     Boolean                   @default(false)
+  createdAt            DateTime                  @default(now())
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  actor     User      @relation("QuotationManualPriceAuditActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  approver  User?     @relation("QuotationManualPriceAuditApprover", fields: [approverUserId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, quotationId, createdAt])
+  @@index([tenantId, createdAt])
+  @@index([actorUserId])
+  @@index([approverUserId])
+  @@map("quotation_manual_price_audits")
 }
 
 // pos-manager-approval / T2 (S4) — what an exclusion audit row records.

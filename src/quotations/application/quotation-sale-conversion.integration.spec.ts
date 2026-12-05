@@ -633,10 +633,15 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
           status: 'CONVERTED_TO_SALE',
           convertedSaleId: saleId,
         });
+        // audit-fixes COT-16 — a never-sent quotation counts as sent at its
+        // conversion.
+        expect(row.convertedAt).not.toBeNull();
+        expect(row.sentAt).toEqual(row.convertedAt);
         const quotationRead = await f.run(() =>
           quotations.findOne(quotationId),
         );
         expect(quotationRead.saleId).toBe(saleId);
+        expect(quotationRead.sentAt).toEqual(row.convertedAt);
         const saleRead = await f.run(() => saleRepo.findById(saleId));
         expect(saleRead?.toResponse().quotationId).toBe(quotationId);
         const persistedItems = await db.saleItem.findMany({
@@ -1398,6 +1403,65 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
         approvalRequired: true,
       });
       expect(rows[0].reductionPercent?.toString()).toBe('38.28');
+    });
+
+    it('audit-fixes D17 (W3b2): an approved quotation manual price is a quotation_manual_price_audits row', async () => {
+      const f = await fixture();
+      await db.priceList.create({
+        data: {
+          tenantId: f.tenantId,
+          productId: f.plain.id,
+          globalPriceListId: f.priceListId,
+          priceCents: 20_000,
+        },
+      });
+      const quotationId = await quotation(f, { status: 'DRAFT' });
+      const line = await db.quotationItem.findFirstOrThrow({
+        where: { quotationId, productId: f.plain.id },
+      });
+      const approval = {
+        thresholdPercent: jest.fn().mockResolvedValue(20),
+        verify: jest.fn().mockResolvedValue(undefined),
+      };
+      const gatedQuotations = new QuotationsService(
+        quotationRepo,
+        tenantPrisma,
+        products,
+        engine,
+        { send: async () => undefined } as never,
+        undefined,
+        approval,
+      );
+
+      await f.run(() =>
+        gatedQuotations.overrideItemPrice(
+          quotationId,
+          line.id,
+          {
+            unitPriceCents: 12_000,
+            reason: 'Precio pactado',
+            approval: { approverUserId: f.sellerId, pin: '1234' },
+          },
+          f.cashierId,
+        ),
+      );
+
+      const rows = await db.quotationManualPriceAudit.findMany({
+        where: { tenantId: f.tenantId, quotationId },
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        quotationItemId: line.id,
+        kind: 'PRICE_OVERRIDE',
+        actorUserId: f.cashierId,
+        approverUserId: f.sellerId,
+        reason: 'Precio pactado',
+        afterUnitPriceCents: 12_000,
+        referencePriceCents: 20_000,
+        thresholdPercent: 20,
+        approvalRequired: true,
+      });
+      expect(rows[0].reductionPercent?.toString()).toBe('40');
     });
   });
 });

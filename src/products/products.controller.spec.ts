@@ -650,3 +650,36 @@ describe('ProductsController — online catalog scalar fields (WU4b2)', () => {
     expect(update).not.toHaveBeenCalled();
   });
 });
+
+// audit-fixes PRODUCTOS-08 — «Archivar» / «Restaurar» are edits of the
+// product (reversible, history untouched): `update:Product`, like the
+// customer archive routes.
+describe('ProductsController — archive / restore (PRODUCTOS-08)', () => {
+  it.each([
+    ['archive', [['update', 'Product']]],
+    ['restore', [['update', 'Product']]],
+  ] as Array<[keyof ProductsController, string[][]]>)(
+    '%s requires exactly %j',
+    (method, expected) => {
+      const handler = ProductsController.prototype[method];
+      expect(handler).toBeDefined();
+      expect(Reflect.getMetadata('required_permissions', handler)).toEqual(
+        expected,
+      );
+    },
+  );
+
+  it('archive passes the logged-in user; restore only the id', async () => {
+    const service = {
+      archive: jest.fn().mockResolvedValue({ id: UUID }),
+      restore: jest.fn().mockResolvedValue({ id: UUID }),
+    };
+    const controller = new ProductsController(service as never);
+
+    await controller.archive(UUID, { userId: 'user-1' } as never);
+    await controller.restore(UUID);
+
+    expect(service.archive).toHaveBeenCalledWith(UUID, 'user-1');
+    expect(service.restore).toHaveBeenCalledWith(UUID);
+  });
+});
