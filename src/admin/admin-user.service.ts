@@ -27,10 +27,7 @@ import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface
 import { User } from '../auth/domain/user.entity';
 import { Email } from '../auth/domain/value-objects/email.value-object';
 import { HashedPassword } from '../auth/domain/value-objects/hashed-password.value-object';
-import {
-  EntityNotFoundError,
-  EntityAlreadyExistsError,
-} from '../shared/domain/domain-error';
+import { EntityNotFoundError } from '../shared/domain/domain-error';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
@@ -257,50 +254,58 @@ export class AdminUserService {
     };
   }
 
+  /**
+   * ADMIN-SISTEMA-01 — creates a NEW user. An email that already exists is a
+   * 409 `EMAIL_ALREADY_EXISTS` (never a silent role attach to someone else);
+   * adding an existing person to a sucursal is
+   * POST /tenants/:tenantId/members. The role must belong to the current
+   * tenant (a global or foreign role would grant privileges cross-tenant).
+   */
   async create(dto: CreateUserDto): Promise<ReturnType<User['toResponse']>> {
     const { tenantId } = this.cls.get();
     const tenantPrisma = this.tenantPrisma.getClient();
     const email = Email.create(dto.email);
 
-    const existing = await this.prisma.user.findUnique({
-      where: { email: email.value },
-    });
-
-    const userId = existing?.id ?? crypto.randomUUID();
-
     if (!dto.roleId) {
       throw new EntityNotFoundError('Role', 'roleId');
     }
 
-    const role = await this.roleRepo.findById(dto.roleId);
+    const existing = await this.prisma.user.findUnique({
+      where: { email: email.value },
+    });
+    if (existing) throw new ConflictException('EMAIL_ALREADY_EXISTS');
+
+    const role = await this.prisma.role.findUnique({
+      where: { id: dto.roleId },
+      select: { id: true, tenantId: true },
+    });
     if (!role) throw new EntityNotFoundError('Role', dto.roleId);
+    if (tenantId && role.tenantId !== tenantId) {
+      throw new BadRequestException('INVALID_TENANT_ROLE_SET');
+    }
 
-    if (!existing) {
-      const hashedPassword = await HashedPassword.fromPlain(dto.password);
+    const userId = crypto.randomUUID();
+    const hashedPassword = await HashedPassword.fromPlain(dto.password);
+    const user = User.create({
+      id: userId,
+      email,
+      hashedPassword,
+      name: dto.name,
+    });
 
-      const user = User.create({
-        id: userId,
-        email,
-        hashedPassword,
-        name: dto.name,
-      });
-
+    try {
       await this.userRepo.save(user);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException('EMAIL_ALREADY_EXISTS');
+      }
+      throw error;
     }
 
     if (tenantId) {
-      const membershipExists = await tenantPrisma.tenantMembership.findFirst({
-        where: { userId, tenantId, roleId: dto.roleId },
-        select: { id: true },
-      });
-
-      if (membershipExists) {
-        throw new EntityAlreadyExistsError(
-          'TenantMembership',
-          `${userId}:${tenantId}:${dto.roleId}`,
-        );
-      }
-
       await tenantPrisma.tenantMembership.create({
         data: {
           userId,
@@ -324,6 +329,23 @@ export class AdminUserService {
   ): Promise<ReturnType<User['toResponse']>> {
     const { tenantId, isSuperAdmin } = actor;
     const changesRoles = dto.roleIds !== undefined;
+    const changesActive = dto.isActive !== undefined;
+    // ADMIN-SISTEMA-03: (re)activation is the inverse of DELETE → same grant.
+    if (changesActive && !ability?.can('delete', 'User')) {
+      throw new ForbiddenException();
+    }
+    if (dto.isActive === false && actor.userId === id) {
+      throw new BadRequestException('CANNOT_DEACTIVATE_SELF');
+    }
+    // Hash before the row lock (bcrypt is slow); policy = user creation.
+    let hashedPassword: string | undefined;
+    if (dto.password !== undefined) {
+      try {
+        hashedPassword = (await HashedPassword.fromPlain(dto.password)).value;
+      } catch {
+        throw new BadRequestException('Password must be at least 8 characters');
+      }
+    }
     // Use the guard's pre-mutation snapshot, including for self-demotion.
     if (
       !ability?.can('update', 'User') ||
@@ -405,11 +427,19 @@ export class AdminUserService {
           if (duplicate && duplicate.id !== id)
             throw new ConflictException('EMAIL_ALREADY_EXISTS');
         }
+        const revokesSessions =
+          hashedPassword !== undefined || dto.isActive === false;
         const updated = await tx.user.update({
           where: { id },
-          data: { name: user.name, ...(email === undefined ? {} : { email }) },
+          data: {
+            name: user.name,
+            ...(email === undefined ? {} : { email }),
+            ...(changesActive ? { isActive: dto.isActive } : {}),
+            ...(hashedPassword === undefined ? {} : { hashedPassword }),
+            ...(revokesSessions ? { hashedRefreshToken: null } : {}),
+          },
         });
-        if (emailChanged) {
+        if (emailChanged || revokesSessions) {
           // Keep history and budgets; delayed delivery cannot activate FAILED.
           await tx.loginOtpChallenge.updateMany({
             where: { userId: id, state: { in: ['PENDING', 'ACTIVE'] } },
@@ -444,9 +474,44 @@ export class AdminUserService {
     }
   }
 
+  /**
+   * Soft delete (deactivation). In a tenant context the target must be a
+   * member of that tenant, and only a super admin may deactivate a globally
+   * privileged account (same predicate as login) — D1 grants delete:User to
+   * the Manager, so this must not reach other sucursales' staff.
+   */
   async deactivate(id: string): Promise<void> {
+    const { tenantId, isSuperAdmin } = this.cls.get();
     const user = await this.userRepo.findById(id);
     if (!user) throw new EntityNotFoundError('User', id);
+
+    if (tenantId) {
+      const membership = await this.tenantPrisma
+        .getClient()
+        .tenantMembership.findFirst({
+          where: { userId: id, tenantId },
+          select: { id: true },
+        });
+      if (!membership) throw new EntityNotFoundError('User', id);
+    }
+    if (!isSuperAdmin) {
+      const privileged = await this.prisma.role.findFirst({
+        where: {
+          tenantId: null,
+          tenantMemberships: { some: { userId: id } },
+          OR: [
+            { isSystem: true, name: 'Super Admin' },
+            {
+              permissions: {
+                some: { permission: { subject: 'all', action: 'manage' } },
+              },
+            },
+          ],
+        },
+        select: { id: true },
+      });
+      if (privileged) throw new ForbiddenException();
+    }
 
     user.deactivate();
     await this.userRepo.save(user);

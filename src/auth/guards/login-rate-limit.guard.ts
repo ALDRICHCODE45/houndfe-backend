@@ -13,7 +13,27 @@ import {
 } from '../infrastructure/prisma-login-otp.repository';
 import { otpRateLimited } from '../login-otp.service';
 
-export type LoginRateAction = 'login' | 'resend' | 'verify';
+export type LoginRateAction =
+  | 'login'
+  | 'resend'
+  | 'verify'
+  // D23 — password recovery (same buckets table, separate keys).
+  | 'password-forgot'
+  | 'password-reset';
+
+/** Source bucket purpose + limit per 15-minute window, per action. */
+const SOURCE_BUDGET: Record<LoginRateAction, [string, number]> = {
+  login: ['source-login', 30],
+  resend: ['source-login', 30],
+  verify: ['source-verify', 60],
+  'password-forgot': ['source-password', 10],
+  'password-reset': ['source-password-reset', 30],
+};
+/** Per-normalized-email bucket (hashed; unknown addresses count the same). */
+const EMAIL_BUDGET: Partial<Record<LoginRateAction, [string, number]>> = {
+  login: ['password-email', 30],
+  'password-forgot': ['password-forgot-email', 5],
+};
 export const LOGIN_RATE_ACTION = 'auth:login-rate-action';
 /** Apply with UseGuards(LoginRateLimitGuard) to each OTP02 route. */
 export const LoginRateLimit = (action: LoginRateAction) =>
@@ -31,7 +51,7 @@ export class LoginRateLimitGuard implements CanActivate {
       LOGIN_RATE_ACTION,
       [context.getHandler(), context.getClass()],
     );
-    if (!['login', 'resend', 'verify'].includes(action)) {
+    if (!action || !Object.hasOwn(SOURCE_BUDGET, action)) {
       throw new ServiceUnavailableException(
         'Authentication rate policy unavailable',
       );
@@ -40,21 +60,20 @@ export class LoginRateLimitGuard implements CanActivate {
     const request = http.getRequest<Request>();
     // There is no trusted-proxy configuration. Never read forwarded headers or req.ip.
     const source = request.socket.remoteAddress ?? 'unknown';
+    const [sourcePurpose, sourceLimit] = SOURCE_BUDGET[action];
     await this.enforce(
-      otpBucketKey(
-        action === 'verify' ? 'source-verify' : 'source-login',
-        source,
-      ),
-      action === 'verify' ? 60 : 30,
+      otpBucketKey(sourcePurpose, source),
+      sourceLimit,
       http.getResponse<Response>(),
     );
-    if (action === 'login') {
+    const emailBudget = EMAIL_BUDGET[action];
+    if (emailBudget) {
       const body = request.body as { email?: unknown } | undefined;
       const email =
         typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
       await this.enforce(
-        otpBucketKey('password-email', email),
-        30,
+        otpBucketKey(emailBudget[0], email),
+        emailBudget[1],
         http.getResponse<Response>(),
       );
     }

@@ -6,6 +6,7 @@
  * apply when a field IS supplied (so a 17-digit CLABE on PATCH still 400s).
  */
 import {
+  IsBoolean,
   IsString,
   IsNotEmpty,
   IsOptional,
@@ -44,4 +45,9 @@ export class UpdatePaymentDetailDto {
     message: 'beneficiary must contain non-whitespace characters',
   })
   beneficiary?: string;
+
+  /** ADMIN-SISTEMA-07 — `true` reactivates a deactivated account. */
+  @IsBoolean()
+  @IsOptional()
+  isActive?: boolean;
 }

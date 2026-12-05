@@ -176,6 +176,19 @@ export class PaymentDetail {
     return this;
   }
 
+  /**
+   * ADMIN-SISTEMA-07 — reactivate an account deactivated by mistake. Bumps
+   * `updatedAt` so the reactivated row becomes the newest active one (the bot
+   * endpoint picks the most recent active account). Idempotent.
+   */
+  activate(): PaymentDetail {
+    if (!this._isActive) {
+      this._isActive = true;
+      this._updatedAt = new Date();
+    }
+    return this;
+  }
+
   // ── Serialization ────────────────────────────────────────────────────
 
   toResponse() {

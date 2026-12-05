@@ -8,9 +8,9 @@
  *     `@RequirePermissions` decorators throw a TS error).
  *   - EXACTLY one row exists: `read:Analytics`.
  *   - `create` / `update` / `delete` / `batch_delete` / `manage` stay out.
- *   - No seeded tenant role array references `permissionKey('Analytics', ...)`,
- *     so the grant is never automatic (decision: no auto-grant to
- *     Manager/Cashier).
+ *   - Seed grants: superseded by owner decision D1 (audit wave 1,
+ *     2026-12-05): the Manager gets `read:Analytics` («Resumen»); the
+ *     Cashier still does not.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -51,12 +51,24 @@ describe('PERMISSION_REGISTRY — Analytics (bas-1)', () => {
     }
   });
 
-  it('is not granted automatically to any seeded tenant role', () => {
+  it('D1 — is granted to the seeded Manager only, never to the Cashier', () => {
     const seedSource = readFileSync(
       join(__dirname, '..', '..', '..', '..', 'prisma', 'seed.ts'),
       'utf8',
     );
+    const block = (name: string) => {
+      const start = seedSource.indexOf(
+        `const ${name}: SeedPermissionKey[] = [`,
+      );
+      expect(start).toBeGreaterThanOrEqual(0);
+      return seedSource.slice(start, seedSource.indexOf('];', start));
+    };
 
-    expect(seedSource).not.toMatch(/permissionKey\(\s*'Analytics'/);
+    expect(block('managerPermissionKeys')).toContain(
+      "permissionKey('Analytics', 'read')",
+    );
+    expect(block('cashierPermissionKeys')).not.toMatch(
+      /permissionKey\(\s*'Analytics'/,
+    );
   });
 });

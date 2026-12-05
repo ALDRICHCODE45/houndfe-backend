@@ -79,6 +79,9 @@ export class AdminPaymentDetailService {
       clabe: dto.clabe,
       accountNumber: dto.accountNumber,
     });
+    // ADMIN-SISTEMA-07 — PATCH can reactivate (or deactivate) the account.
+    if (dto.isActive === true) existing.activate();
+    if (dto.isActive === false) existing.deactivate();
     const saved = await this.repo.update(existing);
     return saved.toResponse();
   }

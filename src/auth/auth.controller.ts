@@ -41,10 +41,23 @@ import {
 } from './guards/login-rate-limit.guard';
 import { VerifyLoginOtpDto } from './dto/verify-login-otp.dto';
 import { ResendLoginOtpDto } from './dto/resend-login-otp.dto';
+import { PasswordService } from './password.service';
+import { ChangePasswordDto } from './dto/change-password.dto';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
+
+/** D23 — the one body POST /auth/password/forgot ever returns. */
+export const PASSWORD_FORGOT_ACCEPTED = {
+  message:
+    'Si el correo está registrado, te enviaremos un enlace para restablecer la contraseña.',
+} as const;
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly passwordService: PasswordService,
+  ) {}
 
   @Post('register')
   @HttpCode(HttpStatus.CREATED)
@@ -148,6 +161,46 @@ export class AuthController {
     @CurrentUser() user: AuthenticatedUser,
   ): Promise<UserPermissionsResponse> {
     return this.authService.getUserPermissions(user);
+  }
+
+  /**
+   * D23a — change the own password (current + new). Revokes every refresh
+   * token issued before and returns fresh tokens for THIS session only.
+   */
+  @Post('password/change')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async changePassword(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ChangePasswordDto,
+  ): Promise<AuthTokens> {
+    await this.passwordService.changePassword(
+      user.userId,
+      dto.currentPassword,
+      dto.newPassword,
+    );
+    return this.authService.reissueSession(user);
+  }
+
+  /** D23b — always 202 with the same body (no user enumeration). */
+  @Post('password/forgot')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @LoginRateLimit('password-forgot')
+  @UseGuards(LoginRateLimitGuard)
+  async forgotPassword(
+    @Body() dto: ForgotPasswordDto,
+  ): Promise<typeof PASSWORD_FORGOT_ACCEPTED> {
+    await this.passwordService.requestReset(dto.email);
+    return PASSWORD_FORGOT_ACCEPTED;
+  }
+
+  /** D23b — consume a reset link token (30 min, single use). */
+  @Post('password/reset')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @LoginRateLimit('password-reset')
+  @UseGuards(LoginRateLimitGuard)
+  async resetPassword(@Body() dto: ResetPasswordDto): Promise<void> {
+    await this.passwordService.resetPassword(dto.token, dto.newPassword);
   }
 
   @Post('logout')

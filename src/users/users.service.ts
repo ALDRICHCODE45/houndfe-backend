@@ -62,7 +62,8 @@ export class UsersService {
           some: { tenantId },
         },
       },
-      select: { id: true, name: true },
+      // ADMIN-SISTEMA-09: the email tells apart people with similar names.
+      select: { id: true, name: true, email: true },
       orderBy: { name: 'asc' },
     });
   }

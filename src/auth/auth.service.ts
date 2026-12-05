@@ -29,6 +29,7 @@ import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import {
   InvalidCredentialsError,
+  UserInactiveError,
   EntityAlreadyExistsError,
   EntityNotFoundError,
 } from '../shared/domain/domain-error';
@@ -98,6 +99,16 @@ export interface UserPermissionsResponse {
   permissionCodes: string[];
 }
 
+/** First membership per tenant id, preserving order (ROLES-08). */
+function uniqueByTenant<T extends { tenant: { id: string } }>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    if (seen.has(row.tenant.id)) return false;
+    seen.add(row.tenant.id);
+    return true;
+  });
+}
+
 /** Bcrypt salt rounds for refresh token hashing. */
 const REFRESH_TOKEN_SALT_ROUNDS = 10;
 
@@ -142,7 +153,9 @@ export class AuthService {
     if (!isPasswordValid) throw new InvalidCredentialsError();
 
     if (!user.isActive) {
-      throw new InvalidCredentialsError(); // Don't reveal account is deactivated
+      // ADMIN-SISTEMA-03: only AFTER the password matched, so a wrong
+      // password never learns whether the account exists or is deactivated.
+      throw new UserInactiveError();
     }
 
     if (this.configService.get<string>('NODE_ENV') === 'development') {
@@ -178,7 +191,10 @@ export class AuthService {
       },
     });
 
-    const activeMemberships = memberships.filter((m) => m.tenant.isActive);
+    // ROLES-08: one membership row per role — collapse to one per sucursal.
+    const activeMemberships = uniqueByTenant(
+      memberships.filter((m) => m.tenant.isActive),
+    );
     const tenants = activeMemberships.map((m) => ({
       id: m.tenant.id,
       name: m.tenant.name,
@@ -440,6 +456,22 @@ export class AuthService {
     return tokens;
   }
 
+  /**
+   * D23a — fresh tokens for the caller's current context after a password
+   * change. Storing the new refresh hash revokes every earlier refresh token.
+   */
+  async reissueSession(currentUser: AuthenticatedUser): Promise<AuthTokens> {
+    const user = await this.userRepo.findById(currentUser.userId);
+    if (!user || !user.isActive) throw new InvalidCredentialsError();
+    const tokens = await this.generateTokens(user.id, user.email.value, {
+      tenantId: currentUser.tenantId,
+      tenantSlug: currentUser.tenantSlug,
+      isSuperAdmin: currentUser.isSuperAdmin,
+    });
+    await this.updateRefreshTokenHash(user.id, tokens.refreshToken);
+    return tokens;
+  }
+
   async logout(userId: string): Promise<void> {
     const user = await this.userRepo.findById(userId);
     if (!user) throw new EntityNotFoundError('User', userId);
@@ -468,13 +500,13 @@ export class AuthService {
       include: { tenant: true },
     });
 
-    const activeMemberships = memberships
-      .filter((membership) => membership.tenant.isActive)
-      .map((membership) => ({
-        id: membership.tenant.id,
-        name: membership.tenant.name,
-        slug: membership.tenant.slug,
-      }));
+    const activeMemberships = uniqueByTenant(
+      memberships.filter((membership) => membership.tenant.isActive),
+    ).map((membership) => ({
+      id: membership.tenant.id,
+      name: membership.tenant.name,
+      slug: membership.tenant.slug,
+    }));
 
     const currentTenant =
       tenantId == null

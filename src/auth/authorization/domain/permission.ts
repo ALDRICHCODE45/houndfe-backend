@@ -795,11 +795,15 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
   {
     subject: 'HumanDecision',
     action: 'read',
+    // ROLES-22: still enforced — the restock / expiration decisions behind
+    // «Solicitudes del chatbot» (GET /human-decisions*).
     description: 'View tenant human-decision requests',
   },
   {
     subject: 'HumanDecision',
     action: 'update',
+    // ROLES-22: still enforced — resolving RESTOCK / EXPIRATION chatbot
+    // requests (chatbot-requests/domain/resolve-permissions.ts).
     description: 'Resolve tenant human-decision requests',
   },
 

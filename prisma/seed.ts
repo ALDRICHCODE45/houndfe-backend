@@ -13,6 +13,7 @@ import {
 import bcrypt from 'bcrypt';
 import { randomUUID } from 'node:crypto';
 import { PERMISSION_REGISTRY } from '../src/auth/authorization/domain/permission';
+import { DEFAULT_TENANT_ROLES } from '../src/auth/authorization/domain/default-roles';
 import { isEditorialPermission } from '../src/catalog-editorial/domain/editorial-permissions';
 import { ingestSatCatalog } from './seed-sat';
 import { seedOnlineCatalogDefaults } from './online-catalog-seed';
@@ -1242,32 +1243,45 @@ async function main() {
 
     const managerRoleByTenant = new Map<string, { id: string }>();
     const cashierRoleByTenant = new Map<string, { id: string }>();
+    const sellerRoleByTenant = new Map<string, { id: string }>();
+    const driverRoleByTenant = new Map<string, { id: string }>();
+
+    // Factory roles (src/auth/authorization/domain/default-roles.ts, ROLES-18):
+    // system rows (not deletable, permissions editable). Matched by name
+    // case-insensitively so a pre-existing «repartidor» is reused, never
+    // duplicated; an existing description is never overwritten.
+    const ensureFactoryRole = async (
+      tenant: SeedTenant,
+      name: 'Manager' | 'Cashier' | 'Vendedor' | 'Repartidor',
+    ) => {
+      const definition = DEFAULT_TENANT_ROLES.find((role) => role.name === name);
+      if (!definition) throw new Error(`Default role ${name} is not defined`);
+      const existing = await tx.role.findFirst({
+        where: { tenantId: tenant.id, name: { equals: name, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      return existing
+        ? tx.role.update({ where: { id: existing.id }, data: { isSystem: true } })
+        : tx.role.create({
+            data: {
+              tenantId: tenant.id,
+              name,
+              description: definition.description,
+              isSystem: true,
+            },
+          });
+    };
 
     for (const tenant of tenants.values()) {
-      const managerRole = await tx.role.upsert({
-        where: { tenantId_name: { tenantId: tenant.id, name: 'Manager' } },
-        update: { description: `Manager role for ${tenant.name}`, isSystem: false },
-        create: {
-          tenantId: tenant.id,
-          name: 'Manager',
-          description: `Manager role for ${tenant.name}`,
-          isSystem: false,
-        },
-      });
-
-      const cashierRole = await tx.role.upsert({
-        where: { tenantId_name: { tenantId: tenant.id, name: 'Cashier' } },
-        update: { description: `Cashier role for ${tenant.name}`, isSystem: false },
-        create: {
-          tenantId: tenant.id,
-          name: 'Cashier',
-          description: `Cashier role for ${tenant.name}`,
-          isSystem: false,
-        },
-      });
+      const managerRole = await ensureFactoryRole(tenant, 'Manager');
+      const cashierRole = await ensureFactoryRole(tenant, 'Cashier');
+      const sellerRole = await ensureFactoryRole(tenant, 'Vendedor');
+      const driverRole = await ensureFactoryRole(tenant, 'Repartidor');
 
       managerRoleByTenant.set(tenant.slug, managerRole);
       cashierRoleByTenant.set(tenant.slug, cashierRole);
+      sellerRoleByTenant.set(tenant.slug, sellerRole);
+      driverRoleByTenant.set(tenant.slug, driverRole);
     }
 
     const superAdminUser = await upsertUser(tx, USERS.superAdmin);
@@ -1307,10 +1321,7 @@ async function main() {
       permissionKey('Customer', 'read'),
       permissionKey('Customer', 'update'),
       permissionKey('Customer', 'delete'),
-      permissionKey('Order', 'create'),
-      permissionKey('Order', 'read'),
-      permissionKey('Order', 'update'),
-      permissionKey('Order', 'delete'),
+      // ROLES-19: no `Order` grants — a dead subject the role editor hides.
       permissionKey('Role', 'read'),
       permissionKey('Brand', 'create'),
       permissionKey('Brand', 'read'),
@@ -1385,6 +1396,38 @@ async function main() {
       // pos-manager-approval / T2 (S4, S5): remove / re-apply an automatic
       // promotion on a POS draft (same ops script for existing databases).
       permissionKey('SalePromotion', 'delete'),
+      // audit wave 1 (owner decisions 2026-12-05; existing databases:
+      // scripts/ops/grant-audit-wave1-permissions.cjs). D1 «Resumen».
+      permissionKey('Analytics', 'read'),
+      // D1 «Usuarios» (AdminUserService keeps every write tenant-scoped).
+      permissionKey('User', 'create'),
+      permissionKey('User', 'read'),
+      permissionKey('User', 'update'),
+      permissionKey('User', 'delete'),
+      // D1 «abrir caja» + the cash supervision of the sucursal.
+      permissionKey('CashRegister', 'create'),
+      permissionKey('CashRegister', 'read'),
+      permissionKey('CashRegister', 'update'),
+      permissionKey('CashSession', 'create'),
+      permissionKey('CashSession', 'read'),
+      permissionKey('CashCount', 'create'),
+      permissionKey('CashIn', 'create'),
+      permissionKey('CashOut', 'create'),
+      permissionKey('CashHandover', 'create'),
+      permissionKey('CashHandover', 'read'),
+      permissionKey('CashHandover', 'update'),
+      permissionKey('CashVerification', 'create'),
+      permissionKey('CashClosing', 'create'),
+      permissionKey('CashClosing', 'read'),
+      permissionKey('CashSessionAudit', 'read'),
+      // D1 «comprobantes» — transfer receipt evidence review.
+      permissionKey('ReceiptEvidence', 'read'),
+      permissionKey('ReceiptEvidence', 'update'),
+      // D5 / VENTAS-12 — comment sales.
+      permissionKey('SaleComment', 'create'),
+      permissionKey('SaleComment', 'read'),
+      permissionKey('SaleComment', 'update'),
+      permissionKey('SaleComment', 'delete'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special
@@ -1393,6 +1436,8 @@ async function main() {
     const cashierPermissionKeys: SeedPermissionKey[] = [
       permissionKey('Sale', 'create'),
       permissionKey('Sale', 'read'),
+      // `update:Sale` adds lines to and charges a POS draft.
+      permissionKey('Sale', 'update'),
       permissionKey('Product', 'read'),
       permissionKey('Customer', 'read'),
       permissionKey('Brand', 'read'),
@@ -1411,7 +1456,56 @@ async function main() {
       // charge adjustment stay with the Manager.
       permissionKey('Shipment', 'read'),
       permissionKey('Shipment', 'create'),
+      // audit wave 1 — operate an open register (cash duties of the role).
+      permissionKey('CashRegister', 'read'),
+      permissionKey('CashSession', 'create'),
+      permissionKey('CashSession', 'read'),
+      permissionKey('CashCount', 'create'),
+      permissionKey('CashIn', 'create'),
+      permissionKey('CashOut', 'create'),
+      permissionKey('CashHandover', 'create'),
+      permissionKey('CashHandover', 'read'),
+      // D5 / VENTAS-12 — comment sales.
+      permissionKey('SaleComment', 'create'),
+      permissionKey('SaleComment', 'read'),
     ];
+
+    // D2 «Vendedor: que pueda vender» — sells, no inventory, no cash.
+    const sellerPermissionKeys: SeedPermissionKey[] = [
+      permissionKey('Product', 'read'),
+      permissionKey('Category', 'read'),
+      permissionKey('Brand', 'read'),
+      permissionKey('Customer', 'read'),
+      permissionKey('Sale', 'create'),
+      permissionKey('Sale', 'read'),
+      permissionKey('Sale', 'update'),
+      permissionKey('GlobalPriceList', 'read'),
+    ];
+
+    // Delivery driver: only its own routes (ownership enforced by the service).
+    const driverPermissionKeys: SeedPermissionKey[] = [
+      permissionKey('DeliveryRoute', 'read'),
+      permissionKey('DeliveryRoute', 'update'),
+    ];
+
+    for (const [roles, roleKeys] of [
+      [sellerRoleByTenant, sellerPermissionKeys],
+      [driverRoleByTenant, driverPermissionKeys],
+    ] as const) {
+      for (const role of roles.values()) {
+        for (const key of roleKeys) {
+          const permission = permissions.get(key);
+          if (!permission) continue;
+          await tx.rolePermission.upsert({
+            where: {
+              roleId_permissionId: { roleId: role.id, permissionId: permission.id },
+            },
+            update: {},
+            create: { roleId: role.id, permissionId: permission.id },
+          });
+        }
+      }
+    }
 
     for (const managerRole of managerRoleByTenant.values()) {
       for (const managerPermissionKey of managerPermissionKeys) {

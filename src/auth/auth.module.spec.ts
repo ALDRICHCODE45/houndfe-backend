@@ -7,6 +7,7 @@ import { AuthModule } from './auth.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { LoginOtpService } from './login-otp.service';
+import { PasswordService } from './password.service';
 import { LoginRateLimitGuard } from './guards/login-rate-limit.guard';
 import { PrismaLoginOtpRepository } from './infrastructure/prisma-login-otp.repository';
 import { MailerModule } from '../notifications/email/mailer.module';
@@ -33,6 +34,7 @@ describe('AuthModule OTP wiring', () => {
       expect.arrayContaining([
         AuthService,
         LoginOtpService,
+        PasswordService,
         PrismaLoginOtpRepository,
         LoginRateLimitGuard,
       ]),
@@ -48,6 +50,7 @@ describe('AuthModule OTP wiring', () => {
       providers: [
         AuthService,
         LoginOtpService,
+        PasswordService,
         LoginRateLimitGuard,
         PrismaLoginOtpRepository,
         {
@@ -65,6 +68,7 @@ describe('AuthModule OTP wiring', () => {
     }).compile();
     expect(module.get(AuthController)).toBeInstanceOf(AuthController);
     expect(module.get(LoginOtpService)).toBeInstanceOf(LoginOtpService);
+    expect(module.get(PasswordService)).toBeInstanceOf(PasswordService);
     expect(module.get(LoginRateLimitGuard)).toBeInstanceOf(LoginRateLimitGuard);
     await module.close();
   });

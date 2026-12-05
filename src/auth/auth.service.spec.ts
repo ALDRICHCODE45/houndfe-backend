@@ -13,7 +13,10 @@ import type { LoginDto } from './dto/login.dto';
 import type { User } from './domain/user.entity';
 import { LoginOtpService, otpRateLimited } from './login-otp.service';
 import * as bcrypt from 'bcrypt';
-import { InvalidCredentialsError } from '../shared/domain/domain-error';
+import {
+  InvalidCredentialsError,
+  UserInactiveError,
+} from '../shared/domain/domain-error';
 
 describe('AuthService - login multi-tenant flow', () => {
   const loginDto: LoginDto = {
@@ -351,8 +354,10 @@ describe('AuthService - login multi-tenant flow', () => {
         },
       });
       userRepo.findByEmail.mockResolvedValue(kind === 'unknown' ? null : user);
+      // ADMIN-SISTEMA-03: a deactivated account with the CORRECT password is
+      // told so (USER_INACTIVE); unknown / wrong password stay generic.
       await expect(service.login(loginDto)).rejects.toBeInstanceOf(
-        InvalidCredentialsError,
+        kind === 'disabled' ? UserInactiveError : InvalidCredentialsError,
       );
       expect(otp.issue).not.toHaveBeenCalled();
       expect(otp.verify).not.toHaveBeenCalled();

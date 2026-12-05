@@ -218,6 +218,37 @@ describe('AdminPaymentDetailService', () => {
       expect(repo.update).toHaveBeenCalledTimes(1);
     });
 
+    it('ADMIN-SISTEMA-07 — isActive: true reactivates a deactivated account', async () => {
+      const repo = makeRepo();
+      repo._store.set('pd-1', makeEntity({ isActive: false }));
+      const service = new AdminPaymentDetailService(
+        repo as unknown as IPaymentDetailRepository,
+        makeCls(),
+      );
+
+      const result = await service.update('pd-1', { isActive: true });
+
+      expect(result.isActive).toBe(true);
+      expect(result.updatedAt).not.toBe('2026-08-24T00:00:00.000Z');
+      expect(repo.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('ADMIN-SISTEMA-07 — isActive: false deactivates; omitted keeps the state', async () => {
+      const repo = makeRepo();
+      repo._store.set('pd-1', makeEntity({ isActive: true }));
+      const service = new AdminPaymentDetailService(
+        repo as unknown as IPaymentDetailRepository,
+        makeCls(),
+      );
+
+      await expect(
+        service.update('pd-1', { beneficiary: 'Otro' }),
+      ).resolves.toMatchObject({ isActive: true });
+      await expect(
+        service.update('pd-1', { isActive: false }),
+      ).resolves.toMatchObject({ isActive: false });
+    });
+
     it('cross-tenant update returns 404', async () => {
       const repo = makeRepo();
       const e = makeEntity({ id: 'pd-1', tenantId: 'tenant-2' });

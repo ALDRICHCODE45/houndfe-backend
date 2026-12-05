@@ -1,3 +1,4 @@
+import * as bcrypt from 'bcrypt';
 import { AdminUserService } from './admin-user.service';
 import { Prisma } from '@prisma/client';
 import { PrismaLoginOtpRepository } from '../auth/infrastructure/prisma-login-otp.repository';
@@ -478,6 +479,11 @@ describe('AdminUserService', () => {
         user: {
           findUnique: jest.fn().mockResolvedValue(null),
         },
+        role: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ id: 'r1', tenantId: 'tenant-1' }),
+        },
       } as any,
       { getClient: jest.fn().mockReturnValue(tenantPrismaClient) } as any,
       {
@@ -499,6 +505,179 @@ describe('AdminUserService', () => {
         data: expect.objectContaining({ tenantId: 'tenant-1', roleId: 'r1' }),
       }),
     );
+  });
+});
+
+describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
+  function setupCreate(opts: {
+    existing?: ReturnType<typeof userFixture> | null;
+    role?: { id: string; tenantId: string | null } | null;
+    saveError?: unknown;
+  }) {
+    const membershipCreate = jest.fn().mockResolvedValue({ id: 'tm-1' });
+    const save = opts.saveError
+      ? jest.fn().mockRejectedValue(opts.saveError)
+      : jest.fn().mockResolvedValue(undefined);
+    const service = new AdminUserService(
+      {
+        save,
+        findById: jest
+          .fn()
+          .mockResolvedValue({ toResponse: () => ({ id: 'new' }) }),
+      } as any,
+      { findById: jest.fn() } as any,
+      {
+        user: {
+          findUnique: jest.fn().mockResolvedValue(opts.existing ?? null),
+        },
+        role: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue(
+              opts.role === undefined
+                ? { id: 'r1', tenantId: 'tenant-1' }
+                : opts.role,
+            ),
+        },
+      } as any,
+      {
+        getClient: jest.fn().mockReturnValue({
+          tenantMembership: {
+            findFirst: jest.fn().mockResolvedValue(null),
+            create: membershipCreate,
+          },
+        }),
+      } as any,
+      {
+        get: jest
+          .fn()
+          .mockReturnValue({ tenantId: 'tenant-1', isSuperAdmin: false }),
+      } as any,
+    );
+    return { service, save, membershipCreate };
+  }
+
+  const dto = {
+    email: ' Existing@Test.com ',
+    password: 'password123',
+    name: 'Nuevo',
+    roleId: 'r1',
+  };
+
+  it('rejects an existing email with 409 EMAIL_ALREADY_EXISTS and attaches nothing', async () => {
+    const { service, save, membershipCreate } = setupCreate({
+      existing: userFixture('u-old', 'existing@test.com', 'Audit Cashier'),
+    });
+    await expect(service.create(dto)).rejects.toMatchObject({
+      status: 409,
+      message: 'EMAIL_ALREADY_EXISTS',
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(membershipCreate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another tenant', { id: 'r1', tenantId: 'tenant-2' }],
+    ['the global scope (Super Admin)', { id: 'r1', tenantId: null }],
+  ])(
+    'rejects a role of %s with 400 INVALID_TENANT_ROLE_SET',
+    async (_label, role) => {
+      const { service, save, membershipCreate } = setupCreate({ role });
+      await expect(service.create(dto)).rejects.toMatchObject({
+        status: 400,
+        message: 'INVALID_TENANT_ROLE_SET',
+      });
+      expect(save).not.toHaveBeenCalled();
+      expect(membershipCreate).not.toHaveBeenCalled();
+    },
+  );
+
+  it('translates a racing duplicate email (P2002) into 409 EMAIL_ALREADY_EXISTS', async () => {
+    const { service, membershipCreate } = setupCreate({
+      saveError: new Prisma.PrismaClientKnownRequestError('dup', {
+        code: 'P2002',
+        clientVersion: 'test',
+      }),
+    });
+    await expect(service.create(dto)).rejects.toMatchObject({
+      status: 409,
+      message: 'EMAIL_ALREADY_EXISTS',
+    });
+    expect(membershipCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe('AdminUserService.deactivate — tenant scoping (D1 grants delete:User to Manager)', () => {
+  function setupDeactivate(opts: {
+    cls: { tenantId: string | null; isSuperAdmin: boolean };
+    membership?: { id: string } | null;
+    privileged?: { id: string } | null;
+  }) {
+    const user = { deactivate: jest.fn() };
+    const save = jest.fn();
+    const membershipFindFirst = jest
+      .fn()
+      .mockResolvedValue(
+        opts.membership === undefined ? { id: 'tm' } : opts.membership,
+      );
+    const roleFindFirst = jest.fn().mockResolvedValue(opts.privileged ?? null);
+    const service = new AdminUserService(
+      { findById: jest.fn().mockResolvedValue(user), save } as any,
+      {} as any,
+      { role: { findFirst: roleFindFirst } } as any,
+      {
+        getClient: jest.fn().mockReturnValue({
+          tenantMembership: { findFirst: membershipFindFirst },
+        }),
+      } as any,
+      { get: jest.fn().mockReturnValue(opts.cls) } as any,
+    );
+    return { service, user, save, membershipFindFirst, roleFindFirst };
+  }
+
+  it('deactivates a member of the current tenant', async () => {
+    const ctx = setupDeactivate({
+      cls: { tenantId: 'tenant-1', isSuperAdmin: false },
+    });
+    await ctx.service.deactivate('u1');
+    expect(ctx.membershipFindFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { userId: 'u1', tenantId: 'tenant-1' },
+      }),
+    );
+    expect(ctx.user.deactivate).toHaveBeenCalled();
+    expect(ctx.save).toHaveBeenCalledWith(ctx.user);
+  });
+
+  it('answers 404 for a user outside the current tenant, without writes', async () => {
+    const ctx = setupDeactivate({
+      cls: { tenantId: 'tenant-1', isSuperAdmin: false },
+      membership: null,
+    });
+    await expect(ctx.service.deactivate('u1')).rejects.toThrow(
+      'User with id "u1" not found',
+    );
+    expect(ctx.save).not.toHaveBeenCalled();
+  });
+
+  it('refuses a globally privileged target to a tenant actor (403)', async () => {
+    const ctx = setupDeactivate({
+      cls: { tenantId: 'tenant-1', isSuperAdmin: false },
+      privileged: { id: 'super' },
+    });
+    await expect(ctx.service.deactivate('u1')).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(ctx.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the global super-admin path unscoped', async () => {
+    const ctx = setupDeactivate({
+      cls: { tenantId: null, isSuperAdmin: true },
+    });
+    await ctx.service.deactivate('u1');
+    expect(ctx.membershipFindFirst).not.toHaveBeenCalled();
+    expect(ctx.save).toHaveBeenCalled();
   });
 });
 
@@ -673,8 +852,93 @@ describe('AdminUserService atomic profile and role editing', () => {
     );
     const update = (dto: UpdateUserDto = { name: 'New' }) =>
       service.update('u1', dto, actor, ability as unknown as AppAbility);
-    return { actor, ability, tx, prisma, repo, update, state: () => state };
+    const updateAs = (dto: UpdateUserDto, actorId = 'admin-1') =>
+      service.update(
+        'u1',
+        dto,
+        { ...actor, userId: actorId },
+        ability as unknown as AppAbility,
+      );
+    return {
+      actor,
+      ability,
+      tx,
+      prisma,
+      repo,
+      update,
+      updateAs,
+      state: () => state,
+    };
   }
+
+  describe('ADMIN-SISTEMA-03 — reactivate and set password', () => {
+    it('isActive: true reactivates (needs delete:User) and keeps sessions', async () => {
+      const s = setup();
+      await expect(
+        s.updateAs({ name: 'Old', isActive: true }),
+      ).resolves.toMatchObject({ isActive: true });
+      expect(s.ability.can).toHaveBeenCalledWith('delete', 'User');
+      expect(s.state().user.hashedRefreshToken).toBe('refresh');
+    });
+
+    it('isActive: false deactivates, revokes the refresh token and fails pending OTPs', async () => {
+      const s = setup();
+      s.state().user.isActive = true;
+      await expect(
+        s.updateAs({ name: 'Old', isActive: false }),
+      ).resolves.toMatchObject({ isActive: false });
+      expect(s.state().user.hashedRefreshToken).toBeNull();
+      expect(s.state().challenge.state).toBe('FAILED');
+    });
+
+    it('changing isActive without delete:User is 403 and writes nothing', async () => {
+      const s = setup();
+      s.ability.can.mockImplementation(
+        (action, subject) => !(action === 'delete' && subject === 'User'),
+      );
+      await expect(
+        s.updateAs({ name: 'Old', isActive: true }),
+      ).rejects.toMatchObject({ status: 403 });
+      expect(s.tx.user.update).not.toHaveBeenCalled();
+    });
+
+    it('an admin cannot deactivate their own account (400 CANNOT_DEACTIVATE_SELF)', async () => {
+      const s = setup();
+      s.state().user.isActive = true;
+      await expect(
+        s.update({ name: 'Old', isActive: false }),
+      ).rejects.toMatchObject({
+        status: 400,
+        message: 'CANNOT_DEACTIVATE_SELF',
+      });
+      expect(s.tx.user.update).not.toHaveBeenCalled();
+    });
+
+    it('password: stores a new bcrypt hash, revokes the refresh token and fails pending OTPs', async () => {
+      const s = setup();
+      await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
+      const stored = s.state().user.hashedPassword;
+      expect(stored).not.toBe('hash');
+      await expect(bcrypt.compare('Nueva1234!', stored)).resolves.toBe(true);
+      expect(s.state().user.hashedRefreshToken).toBeNull();
+      expect(s.state().challenge.state).toBe('FAILED');
+    });
+
+    it('password shorter than 8 is rejected before any write', async () => {
+      const s = setup();
+      await expect(
+        s.updateAs({ name: 'Old', password: 'short' }),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(s.tx.user.update).not.toHaveBeenCalled();
+    });
+
+    it('never returns credentials', async () => {
+      const s = setup();
+      const result = await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
+      expect(result).not.toHaveProperty('hashedPassword');
+      expect(result).not.toHaveProperty('hashedRefreshToken');
+    });
+  });
 
   it('locks first and writes only selected fields without leaking credentials', async () => {
     const s = setup();

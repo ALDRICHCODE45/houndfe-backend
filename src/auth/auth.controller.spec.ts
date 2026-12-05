@@ -14,6 +14,7 @@ import {
 import type { Response } from 'express';
 import { AuthController } from './auth.controller';
 import type { AuthService } from './auth.service';
+import type { PasswordService } from './password.service';
 import {
   LOGIN_RATE_ACTION,
   LoginRateLimitGuard,
@@ -33,7 +34,10 @@ const setup = () => {
     service,
     response,
     setHeader,
-    controller: new AuthController(service as unknown as AuthService),
+    controller: new AuthController(
+      service as unknown as AuthService,
+      {} as unknown as PasswordService,
+    ),
   };
 };
 

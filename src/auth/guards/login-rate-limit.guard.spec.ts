@@ -84,3 +84,33 @@ describe('LoginRateLimitGuard (inert until route wiring)', () => {
     });
   });
 });
+
+describe('LoginRateLimitGuard — D23 password recovery budgets', () => {
+  it('forgot: per source (10) and per normalized email (5), hashed', async () => {
+    const { guard, context, consumeRequestBudget } = setup('password-forgot');
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+    expect(consumeRequestBudget.mock.calls).toEqual([
+      [otpBucketKey('source-password', '192.0.2.1'), 10],
+      [otpBucketKey('password-forgot-email', 'unknown@example.test'), 5],
+    ]);
+    expect(JSON.stringify(consumeRequestBudget.mock.calls)).not.toContain('@');
+  });
+
+  it('reset: per source only (30)', async () => {
+    const { guard, context, consumeRequestBudget } = setup('password-reset');
+    await guard.canActivate(context);
+    expect(consumeRequestBudget.mock.calls).toEqual([
+      [otpBucketKey('source-password-reset', '192.0.2.1'), 30],
+    ]);
+  });
+
+  it('forgot: an exhausted email budget answers 429 with Retry-After', async () => {
+    const { guard, context, consumeRequestBudget, setHeader } =
+      setup('password-forgot');
+    consumeRequestBudget.mockResolvedValueOnce(0).mockResolvedValueOnce(120);
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      response: { statusCode: 429, retryAfter: 120 },
+    });
+    expect(setHeader).toHaveBeenCalledWith('Retry-After', '120');
+  });
+});

@@ -10,10 +10,10 @@ function membership(permissions: Array<{ subject: string; action: string }>) {
 }
 
 describe('UsersService', () => {
-  it('queries assignable active users scoped by tenant membership', async () => {
+  it('queries assignable active users scoped by tenant membership, with email (ADMIN-SISTEMA-09)', async () => {
     const findMany = jest.fn().mockResolvedValue([
-      { id: 'u-1', name: 'Ana Pérez' },
-      { id: 'u-2', name: 'César Flores' },
+      { id: 'u-1', name: 'Ana Pérez', email: 'ana@example.test' },
+      { id: 'u-2', name: 'César Flores', email: 'cesar@example.test' },
     ]);
 
     const tenantPrisma = {
@@ -36,12 +36,12 @@ describe('UsersService', () => {
           some: { tenantId: 'tenant-1' },
         },
       },
-      select: { id: true, name: true },
+      select: { id: true, name: true, email: true },
       orderBy: { name: 'asc' },
     });
     expect(result).toEqual([
-      { id: 'u-1', name: 'Ana Pérez' },
-      { id: 'u-2', name: 'César Flores' },
+      { id: 'u-1', name: 'Ana Pérez', email: 'ana@example.test' },
+      { id: 'u-2', name: 'César Flores', email: 'cesar@example.test' },
     ]);
   });
 

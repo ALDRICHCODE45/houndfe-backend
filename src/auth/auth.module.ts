@@ -32,6 +32,7 @@ import { MailerModule } from '../notifications/email/mailer.module';
 import { LoginOtpService } from './login-otp.service';
 import { PrismaLoginOtpRepository } from './infrastructure/prisma-login-otp.repository';
 import { LoginRateLimitGuard } from './guards/login-rate-limit.guard';
+import { PasswordService } from './password.service';
 
 @Module({
   imports: [
@@ -52,6 +53,7 @@ import { LoginRateLimitGuard } from './guards/login-rate-limit.guard';
   providers: [
     AuthService,
     LoginOtpService,
+    PasswordService,
     PrismaLoginOtpRepository,
     LoginRateLimitGuard,
     JwtStrategy,

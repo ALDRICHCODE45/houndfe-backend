@@ -1,0 +1,186 @@
+/**
+ * Default ("factory") roles of a sucursal — ADMIN-SISTEMA-02, D1, D2, D5,
+ * VENTAS-12, ROLES-18/19.
+ *
+ * One definition for three writers:
+ *   - prisma/seed.ts (its `managerPermissionKeys` / `cashierPermissionKeys` /
+ *     `sellerPermissionKeys` / `driverPermissionKeys` arrays are pinned to
+ *     these lists by default-roles.spec.ts — the seed cannot import app code
+ *     that is not side-effect free, and older pin specs parse its text);
+ *   - TenantsService.create, which seeds them into every new sucursal;
+ *   - scripts/ops/grant-audit-wave1-permissions.cjs, for existing databases
+ *     (its delta lists are pinned by the same spec).
+ *
+ * Authorization is always by permission, never by role name (owner rule S4).
+ * The names only identify the factory rows; they are marked `isSystem` so
+ * they cannot be deleted (permissions stay editable).
+ */
+import type { AppActions, AppSubjects } from './permission';
+
+export type RoleGrant = { subject: AppSubjects; action: AppActions };
+
+export interface DefaultRoleDefinition {
+  name: string;
+  description: string;
+  grants: readonly RoleGrant[];
+}
+
+const g = (subject: AppSubjects, ...actions: AppActions[]): RoleGrant[] =>
+  actions.map((action) => ({ subject, action }));
+
+/** Cash duties of whoever operates an open register (D1 «abrir caja»). */
+const CASH_OPERATION: RoleGrant[] = [
+  ...g('CashRegister', 'read'),
+  ...g('CashSession', 'create', 'read'),
+  ...g('CashCount', 'create'),
+  ...g('CashIn', 'create'),
+  ...g('CashOut', 'create'),
+  ...g('CashHandover', 'create', 'read'),
+];
+
+export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
+  ...g('Product', 'create', 'read', 'update', 'delete'),
+  ...g('ShippingSettings', 'read', 'update'),
+  ...g('Sale', 'create', 'read', 'update', 'delete'),
+  ...g('Customer', 'create', 'read', 'update', 'delete'),
+  ...g('Role', 'read'),
+  ...g('Brand', 'create', 'read', 'update', 'delete'),
+  ...g('Category', 'create', 'read', 'update', 'delete'),
+  ...g('TenantMembership', 'create', 'read', 'update', 'delete'),
+  ...g('File', 'create', 'read', 'delete'),
+  ...g('Employee', 'create', 'read', 'update', 'delete'),
+  ...g('EmployeeSalary', 'create', 'read'),
+  ...g('EmployeeDocument', 'create', 'read', 'delete'),
+  ...g('EmployeeTimeOff', 'create', 'read', 'update', 'delete'),
+  ...g('EmployeeTimeOffMedical', 'read'),
+  ...g('EmployeeEmergencyContact', 'create', 'read', 'update', 'delete'),
+  ...g('GlobalPriceList', 'read'),
+  ...g('SatKey', 'read'),
+  ...g('HumanDecision', 'read', 'update'),
+  ...g('DeliveryZone', 'read', 'validate', 'manage'),
+  ...g('ChatbotRequest', 'read', 'update'),
+  ...g('ChatbotRequestAssignment', 'update'),
+  ...g('ChatbotConversation', 'read'),
+  ...g('ChatbotEscalation', 'read'),
+  ...g('CustomerPhone', 'read'),
+  ...g('ChatbotSettings', 'read', 'update'),
+  ...g('Backorder', 'read', 'update'),
+  // D1 «guías» — carrier shipments / labels.
+  ...g('Shipment', 'read', 'create', 'delete', 'manage'),
+  ...g('ShippingCharge', 'update'),
+  ...g('PosSettings', 'read', 'update'),
+  ...g('PriceOverride', 'validate'),
+  ...g('SalePromotion', 'delete'),
+  // D1 «Resumen».
+  ...g('Analytics', 'read'),
+  // D1 «Usuarios» (tenant-scoped in AdminUserService).
+  ...g('User', 'create', 'read', 'update', 'delete'),
+  // D1 «abrir caja» + the cash supervision the Manager already performs.
+  ...CASH_OPERATION,
+  ...g('CashRegister', 'create', 'update'),
+  ...g('CashHandover', 'update'),
+  ...g('CashVerification', 'create'),
+  ...g('CashClosing', 'create', 'read'),
+  ...g('CashSessionAudit', 'read'),
+  // D1 «comprobantes» — transfer receipt evidence review.
+  ...g('ReceiptEvidence', 'read', 'update'),
+  // D5 / VENTAS-12 — comment sales.
+  ...g('SaleComment', 'create', 'read', 'update', 'delete'),
+];
+
+export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
+  // `update:Sale` is what adds lines and charges a POS draft.
+  ...g('Sale', 'create', 'read', 'update'),
+  ...g('Product', 'read'),
+  ...g('Customer', 'read'),
+  ...g('Brand', 'read'),
+  ...g('Category', 'read'),
+  ...g('GlobalPriceList', 'read'),
+  ...g('HumanDecision', 'read'),
+  ...g('ChatbotRequest', 'read', 'update'),
+  ...g('ChatbotConversation', 'read'),
+  ...g('Backorder', 'read'),
+  ...g('Shipment', 'read', 'create'),
+  ...CASH_OPERATION,
+  // D5 / VENTAS-12 — comment sales.
+  ...g('SaleComment', 'create', 'read'),
+];
+
+/** D2 «Vendedor: que pueda vender» — sells, no inventory, no cash. */
+export const SELLER_DEFAULT_GRANTS: readonly RoleGrant[] = [
+  ...g('Product', 'read'),
+  ...g('Category', 'read'),
+  ...g('Brand', 'read'),
+  ...g('Customer', 'read'),
+  ...g('Sale', 'create', 'read', 'update'),
+  ...g('GlobalPriceList', 'read'),
+];
+
+/** Delivery driver: only its routes (ownership enforced by the service). */
+export const DRIVER_DEFAULT_GRANTS: readonly RoleGrant[] = [
+  ...g('DeliveryRoute', 'read', 'update'),
+];
+
+export const DEFAULT_TENANT_ROLES: readonly DefaultRoleDefinition[] = [
+  {
+    name: 'Manager',
+    description: 'Gerente: acceso completo a la sucursal',
+    grants: MANAGER_DEFAULT_GRANTS,
+  },
+  {
+    name: 'Cashier',
+    description: 'Cajero: ventas, cobros y caja',
+    grants: CASHIER_DEFAULT_GRANTS,
+  },
+  {
+    name: 'Vendedor',
+    description:
+      'Vendedor de mostrador: vende y consulta catálogo, sin inventario ni caja',
+    grants: SELLER_DEFAULT_GRANTS,
+  },
+  {
+    name: 'Repartidor',
+    description: 'Repartidor: rutas y entregas asignadas',
+    grants: DRIVER_DEFAULT_GRANTS,
+  },
+];
+
+/**
+ * Audit wave 1 delta for EXISTING databases (owner decisions D1, D2, D5;
+ * VENTAS-12). Additive only; roles are matched by name, case-insensitively.
+ */
+export const AUDIT_WAVE1_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g('Analytics', 'read'),
+    ...g('User', 'create', 'read', 'update', 'delete'),
+    ...g('CashRegister', 'read'),
+    ...g('CashSession', 'create', 'read'),
+    ...g('CashCount', 'create'),
+    ...g('CashIn', 'create'),
+    ...g('CashOut', 'create'),
+    ...g('Shipment', 'read', 'create', 'delete', 'manage'),
+    ...g('ReceiptEvidence', 'read', 'update'),
+    ...g('SaleComment', 'create', 'read', 'update', 'delete'),
+  ],
+  Cashier: [...g('SaleComment', 'create', 'read')],
+  Vendedor: [...g('Sale', 'create', 'update')],
+};
+
+/**
+ * ROLES-19 — `Order` is a dead subject (no route checks it; the role editor
+ * hides it), yet the old seed granted it to the Manager, so the editor's
+ * counter showed 4 permissions nobody can see or remove.
+ */
+export const OBSOLETE_ROLE_GRANTS: readonly RoleGrant[] = g(
+  'Order',
+  'create',
+  'read',
+  'update',
+  'delete',
+  'manage',
+);
+
+export const grantKey = (grant: RoleGrant): string =>
+  `${grant.subject}:${grant.action}`;
