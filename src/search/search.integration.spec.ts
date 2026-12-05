@@ -1,0 +1,643 @@
+/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return -- supertest bodies are untyped JSON */
+/**
+ * global-search T2 — `GET /search` against REAL PostgreSQL through the real
+ * JWT → tenant → CASL chain and the production validation pipe:
+ *
+ * - accent/case-insensitive hits («croqueta» → «Croquetas», «jose perez»);
+ * - `exact`: SKU (spaces, case), barcode incl. UPC-A ↔ EAN-13, variant
+ *   barcode, full sale `A-` and quotation `C-` folio, digits-only folio when
+ *   unique, tracking number;
+ * - pet match, orders tracking match, DRAFT sales excluded;
+ * - S8 phone rule with / without `read:CustomerPhone`;
+ * - tenant isolation, scopes omitted without permission, `totalCapped`.
+ */
+import type { INestApplication } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import {
+  createZoneTestApp,
+  disconnectWorldPrisma,
+  SKIP_DB_INTEGRATION,
+  worldPrisma,
+  ZoneWorld,
+  type SeededMember,
+} from '../delivery-zones/test-support/delivery-zone-world';
+import { SearchService } from './application/search.service';
+import { CustomerSearchReader } from './infrastructure/customer-search.reader';
+import { ProductSearchReader } from './infrastructure/product-search.reader';
+import { QuotationSearchReader } from './infrastructure/quotation-search.reader';
+import { SaleSearchReader } from './infrastructure/sale-search.reader';
+import { ShipmentSearchReader } from './infrastructure/shipment-search.reader';
+import { SearchController } from './presentation/search.controller';
+
+const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
+
+const ALL = [
+  'Product:read',
+  'Customer:read',
+  'Sale:read',
+  'Quotation:read',
+  'Shipment:read',
+];
+
+describeIfDb('GET /search (PostgreSQL)', () => {
+  const prisma = worldPrisma();
+  const world = new ZoneWorld();
+  const createdPriceListIds: string[] = [];
+  let app: INestApplication;
+  const server = () => app.getHttpServer() as App;
+
+  let tenantA: string;
+  let full: SeededMember;
+  let noPhone: SeededMember;
+  let productsOnly: SeededMember;
+  let memberB: SeededMember;
+  let cappedMember: SeededMember;
+
+  const ids = {
+    croquetas: randomUUID(),
+    arena: randomUUID(),
+    arena10: randomUUID(),
+    arena5: randomUUID(),
+    service: randomUUID(),
+    jose: randomUUID(),
+    ana: randomUUID(),
+    sale45: randomUUID(),
+    order46: randomUUID(),
+    draft: randomUUID(),
+    quote77: randomUUID(),
+    shipment: randomUUID(),
+    productB: randomUUID(),
+  };
+
+  beforeAll(async () => {
+    app = await createZoneTestApp({
+      controllers: [SearchController],
+      providers: [
+        SearchService,
+        ProductSearchReader,
+        CustomerSearchReader,
+        SaleSearchReader,
+        QuotationSearchReader,
+        ShipmentSearchReader,
+      ],
+    });
+
+    let publicListId: string;
+    const existing = await prisma.globalPriceList.findFirst({
+      where: { isDefault: true },
+    });
+    if (existing) {
+      publicListId = existing.id;
+    } else {
+      const created = await prisma.globalPriceList.create({
+        data: { name: `PUBLICO-gs-${randomUUID()}`, isDefault: true },
+      });
+      createdPriceListIds.push(created.id);
+      publicListId = created.id;
+    }
+
+    // ── Tenant A ──
+    tenantA = await world.tenant('Search A');
+    full = await world.member(tenantA, 'Gerente A', [
+      ...ALL,
+      'CustomerPhone:read',
+    ]);
+    noPhone = await world.member(tenantA, 'Cajero A', ALL);
+    productsOnly = await world.member(tenantA, 'Bodega A', ['Product:read']);
+
+    await prisma.product.create({
+      data: {
+        id: ids.croquetas,
+        tenantId: tenantA,
+        name: 'Croquetas Premium Adulto',
+        sku: 'CRQ-001',
+        barcode: '0012345678905',
+        quantity: 5,
+        priceLists: {
+          create: {
+            tenantId: tenantA,
+            globalPriceListId: publicListId,
+            priceCents: 25000,
+          },
+        },
+      },
+    });
+    await prisma.product.create({
+      data: {
+        id: ids.arena,
+        tenantId: tenantA,
+        name: 'Arena Sanitaria',
+        hasVariants: true,
+      },
+    });
+    const arenaList = await prisma.priceList.create({
+      data: {
+        tenantId: tenantA,
+        productId: ids.arena,
+        globalPriceListId: publicListId,
+        priceCents: 0,
+      },
+    });
+    await prisma.variant.create({
+      data: {
+        id: ids.arena10,
+        tenantId: tenantA,
+        productId: ids.arena,
+        name: '10kg',
+        sku: 'ARN-10',
+        barcode: '7501234567890',
+        quantity: 0,
+        variantPrices: {
+          create: {
+            tenantId: tenantA,
+            priceListId: arenaList.id,
+            priceCents: 30000,
+          },
+        },
+      },
+    });
+    await prisma.variant.create({
+      data: {
+        id: ids.arena5,
+        tenantId: tenantA,
+        productId: ids.arena,
+        name: '5kg',
+        sku: 'ARN-5',
+        quantity: 3,
+        variantPrices: {
+          create: {
+            tenantId: tenantA,
+            priceListId: arenaList.id,
+            priceCents: 18000,
+          },
+        },
+      },
+    });
+    await prisma.product.create({
+      data: {
+        id: ids.service,
+        tenantId: tenantA,
+        name: 'Baño y corte',
+        type: 'SERVICE',
+        useStock: false,
+      },
+    });
+
+    await prisma.customer.create({
+      data: {
+        id: ids.jose,
+        tenantId: tenantA,
+        firstName: 'José',
+        lastName: 'Pérez',
+        phoneCountryCode: '52',
+        phone: '5512345678',
+        email: 'jose@example.com',
+        pets: {
+          create: {
+            tenantId: tenantA,
+            name: 'Firulais',
+            nameKey: 'firulais',
+            species: 'DOG',
+            createdVia: 'POS',
+          },
+        },
+      },
+    });
+    await prisma.customer.create({
+      data: {
+        id: ids.ana,
+        tenantId: tenantA,
+        firstName: 'Ana',
+        lastName: 'Gómez',
+      },
+    });
+
+    const confirmedAt = new Date('2026-12-03T18:00:00.000Z');
+    await prisma.sale.create({
+      data: {
+        id: ids.sale45,
+        tenantId: tenantA,
+        userId: full.userId,
+        customerId: ids.jose,
+        status: 'CONFIRMED',
+        folio: 'A-202612-000045',
+        totalCents: 25000,
+        confirmedAt: new Date('2026-12-01T18:00:00.000Z'),
+      },
+    });
+    await prisma.sale.create({
+      data: {
+        id: ids.order46,
+        tenantId: tenantA,
+        userId: full.userId,
+        customerId: ids.jose,
+        status: 'CONFIRMED',
+        folio: 'A-202612-000046',
+        totalCents: 31000,
+        confirmedAt,
+        deliveryMethod: 'CARRIER',
+        fulfillmentMode: 'DELIVERY',
+      },
+    });
+    await prisma.sale.create({
+      data: {
+        id: ids.draft,
+        tenantId: tenantA,
+        userId: full.userId,
+        customerId: ids.jose,
+        status: 'DRAFT',
+      },
+    });
+    await prisma.shipment.create({
+      data: {
+        id: ids.shipment,
+        tenantId: tenantA,
+        saleId: ids.order46,
+        status: 'IN_TRANSIT',
+        provider: 'ENVIOS_PERROS',
+        carrier: 'DHL',
+        service: 'Económica',
+        trackingNumber: 'TRK123456789MX',
+        quotedCostCents: 15000,
+        labelFormat: 'thermal_4x6',
+        cartaPorte: {},
+        package: {},
+        providerRef: {},
+        createdByUserId: full.userId,
+      },
+    });
+    await prisma.quotation.create({
+      data: {
+        id: ids.quote77,
+        tenantId: tenantA,
+        sellerUserId: full.userId,
+        customerId: ids.jose,
+        folio: 'C-202612-000077',
+        totalCents: 9900,
+      },
+    });
+
+    // ── Tenant B (isolation) ──
+    const tenantB = await world.tenant('Search B');
+    memberB = await world.member(tenantB, 'Gerente B', ALL);
+    await prisma.product.create({
+      data: {
+        id: ids.productB,
+        tenantId: tenantB,
+        name: 'Croquetas de la sucursal B',
+        sku: 'CRQ-001',
+      },
+    });
+
+    // ── Tenant C (cap) ──
+    const tenantC = await world.tenant('Search C');
+    cappedMember = await world.member(tenantC, 'Gerente C', ALL);
+    await prisma.customer.createMany({
+      data: Array.from({ length: 105 }, (_, i) => ({
+        tenantId: tenantC,
+        firstName: 'Capped',
+        lastName: `Cliente ${i}`,
+      })),
+    });
+  });
+
+  afterAll(async () => {
+    await world.cleanup();
+    if (createdPriceListIds.length > 0) {
+      await prisma.globalPriceList.deleteMany({
+        where: { id: { in: createdPriceListIds } },
+      });
+    }
+    await app?.close();
+    await disconnectWorldPrisma();
+  });
+
+  const search = (member: SeededMember, query: Record<string, string>) =>
+    request(server())
+      .get('/search')
+      .query(query)
+      .set('Authorization', `Bearer ${member.token}`);
+
+  const group = (body: any, scope: string) =>
+    body.groups.find((g: any) => g.scope === scope);
+
+  it('answers every readable scope in canonical order with the S7 shape', async () => {
+    const res = await search(full, { q: 'croqueta' });
+    expect(res.status).toBe(200);
+    expect(res.body.groups.map((g: any) => g.scope)).toEqual([
+      'products',
+      'customers',
+      'sales',
+      'orders',
+      'quotations',
+      'shipments',
+    ]);
+    const products = group(res.body, 'products');
+    expect(products).toMatchObject({
+      total: 1,
+      totalCapped: false,
+      hasMore: false,
+    });
+    expect(products.items).toEqual([
+      {
+        id: ids.croquetas,
+        title: 'Croquetas Premium Adulto',
+        subtitle: 'CRQ-001',
+        meta: {
+          productId: ids.croquetas,
+          variantId: null,
+          sellInPos: true,
+          stock: 5,
+          addable: true,
+          priceCents: 25000,
+          sku: 'CRQ-001',
+          barcode: '0012345678905',
+          brand: null,
+          isService: false,
+          hasVariants: false,
+        },
+      },
+    ]);
+    expect(res.body.exact).toBeNull();
+  });
+
+  it('is accent- and case-insensitive both ways', async () => {
+    const accented = await search(full, { q: 'CROQUETÁ', scopes: 'products' });
+    expect(group(accented.body, 'products').items[0].id).toBe(ids.croquetas);
+    const customer = await search(full, {
+      q: 'jose perez',
+      scopes: 'customers',
+    });
+    expect(group(customer.body, 'customers').items[0].id).toBe(ids.jose);
+    const service = await search(full, { q: 'bano', scopes: 'products' });
+    expect(group(service.body, 'products').items[0].meta).toMatchObject({
+      productId: ids.service,
+      isService: true,
+      stock: null,
+      addable: true,
+    });
+  });
+
+  it('variant parent rows are not addable; variant rows carry their own stock and price', async () => {
+    const parent = await search(full, { q: 'arena', scopes: 'products' });
+    expect(group(parent.body, 'products').items).toEqual([
+      expect.objectContaining({
+        id: ids.arena,
+        meta: expect.objectContaining({
+          variantId: null,
+          hasVariants: true,
+          addable: false,
+          stock: 3,
+          priceCents: 18000,
+        }),
+      }),
+    ]);
+    const variant = await search(full, { q: 'arena 5kg', scopes: 'products' });
+    expect(group(variant.body, 'products').items).toEqual([
+      expect.objectContaining({
+        id: ids.arena5,
+        title: 'Arena Sanitaria — 5kg',
+        meta: expect.objectContaining({
+          productId: ids.arena,
+          variantId: ids.arena5,
+          stock: 3,
+          addable: true,
+          priceCents: 18000,
+        }),
+      }),
+    ]);
+  });
+
+  it('exact SKU ignores spaces and case and carries the full item', async () => {
+    const res = await search(full, { q: '  crq-001 ' });
+    expect(res.body.exact).toEqual({
+      scope: 'products',
+      item: expect.objectContaining({
+        id: ids.croquetas,
+        match: { field: 'sku', value: 'CRQ-001' },
+        meta: expect.objectContaining({
+          productId: ids.croquetas,
+          addable: true,
+        }),
+      }),
+    });
+  });
+
+  it('exact barcode: UPC-A (12) finds the stored EAN-13 with one leading zero', async () => {
+    const res = await search(full, { q: '012345678905' });
+    expect(res.body.exact?.scope).toBe('products');
+    expect(res.body.exact.item).toMatchObject({
+      id: ids.croquetas,
+      match: { field: 'barcode', value: '0012345678905' },
+    });
+    // Never arbitrary stripping: two leading zeros less is no exact hit.
+    const stripped = await search(full, { q: '12345678905' });
+    expect(stripped.body.exact).toBeNull();
+  });
+
+  it('exact variant barcode → the variant row (out of stock → not addable)', async () => {
+    const res = await search(full, { q: '7501234567890' });
+    expect(res.body.exact).toEqual({
+      scope: 'products',
+      item: expect.objectContaining({
+        id: ids.arena10,
+        meta: expect.objectContaining({
+          productId: ids.arena,
+          variantId: ids.arena10,
+          stock: 0,
+          addable: false,
+          priceCents: 30000,
+        }),
+      }),
+    });
+  });
+
+  it('exact full folio: sale A- and quotation C-', async () => {
+    const sale = await search(full, { q: 'a-202612-000045' });
+    expect(sale.body.exact).toEqual({
+      scope: 'sales',
+      item: {
+        id: ids.sale45,
+        title: 'A-202612-000045',
+        subtitle: 'José Pérez',
+        meta: {
+          saleId: ids.sale45,
+          folio: 'A-202612-000045',
+          status: 'CONFIRMED',
+          totalCents: 25000,
+          createdAt: expect.any(String),
+          customerName: 'José Pérez',
+        },
+      },
+    });
+    const quote = await search(full, { q: 'C-202612-000077' });
+    expect(quote.body.exact).toEqual({
+      scope: 'quotations',
+      item: expect.objectContaining({
+        id: ids.quote77,
+        title: 'C-202612-000077',
+        meta: expect.objectContaining({
+          quotationId: ids.quote77,
+          status: 'DRAFT',
+          totalCents: 9900,
+          expiresAt: null,
+          customerName: 'José Pérez',
+        }),
+      }),
+    });
+  });
+
+  it('digits-only folio is exact only when unique', async () => {
+    const unique = await search(full, { q: '77' });
+    expect(unique.body.exact?.item.id).toBe(ids.quote77);
+    const order = await search(full, { q: '0046' });
+    expect(order.body.exact).toMatchObject({
+      scope: 'orders',
+      item: { id: ids.order46 },
+    });
+  });
+
+  it('exact tracking number → shipment; orders match by tracking number', async () => {
+    const res = await search(full, { q: 'trk123456789mx' });
+    expect(res.body.exact).toEqual({
+      scope: 'shipments',
+      item: {
+        id: ids.shipment,
+        title: 'TRK123456789MX',
+        subtitle: 'DHL · A-202612-000046',
+        meta: {
+          saleId: ids.order46,
+          shipmentId: ids.shipment,
+          carrier: 'DHL',
+          trackingNumber: 'TRK123456789MX',
+          status: 'IN_TRANSIT',
+        },
+      },
+    });
+    const partial = await search(full, { q: 'TRK1234', scopes: 'orders' });
+    expect(group(partial.body, 'orders').items).toEqual([
+      {
+        id: ids.order46,
+        title: 'A-202612-000046',
+        subtitle: 'José Pérez',
+        match: { field: 'trackingNumber', value: 'TRK123456789MX' },
+        meta: expect.objectContaining({
+          saleId: ids.order46,
+          deliveryMethod: 'CARRIER',
+          carrier: 'DHL',
+          trackingNumber: 'TRK123456789MX',
+          shipmentStatus: 'IN_TRANSIT',
+        }),
+      },
+    ]);
+  });
+
+  it('sales vs orders split by delivery method, by customer name; DRAFT excluded', async () => {
+    const res = await search(full, { q: 'Pérez', scopes: 'sales,orders' });
+    expect(group(res.body, 'sales').items.map((i: any) => i.id)).toEqual([
+      ids.sale45,
+    ]);
+    expect(group(res.body, 'orders').items.map((i: any) => i.id)).toEqual([
+      ids.order46,
+    ]);
+  });
+
+  it('pet name match, purchases from confirmed sales', async () => {
+    const res = await search(full, { q: 'firu', scopes: 'customers' });
+    expect(group(res.body, 'customers').items).toEqual([
+      {
+        id: ids.jose,
+        title: 'José Pérez',
+        subtitle: 'jose@example.com',
+        match: { field: 'pet', value: 'Firulais' },
+        meta: {
+          customerId: ids.jose,
+          phone: '+525512345678',
+          petNames: ['Firulais'],
+          purchasesCount: 2,
+          lastPurchaseAt: '2026-12-03T18:00:00.000Z',
+        },
+      },
+    ]);
+  });
+
+  it('S8 phone: full + digits match with read:CustomerPhone; masked and no digits match without', async () => {
+    const withPerm = await search(full, {
+      q: '55 1234 5678',
+      scopes: 'customers',
+    });
+    expect(group(withPerm.body, 'customers').items).toEqual([
+      expect.objectContaining({
+        id: ids.jose,
+        match: { field: 'phone', value: '+525512345678' },
+        meta: expect.objectContaining({ phone: '+525512345678' }),
+      }),
+    ]);
+
+    const digits = await search(noPhone, {
+      q: '5512345678',
+      scopes: 'customers',
+    });
+    expect(group(digits.body, 'customers')).toEqual({
+      scope: 'customers',
+      total: 0,
+      totalCapped: false,
+      hasMore: false,
+      items: [],
+    });
+    const byName = await search(noPhone, { q: 'José', scopes: 'customers' });
+    expect(group(byName.body, 'customers').items[0].meta.phone).toBe(
+      '55 **** 5678',
+    );
+  });
+
+  it('tenant isolation: another sucursal never sees these rows', async () => {
+    const a = await search(full, { q: 'croquetas', scopes: 'products' });
+    expect(group(a.body, 'products').items.map((i: any) => i.id)).toEqual([
+      ids.croquetas,
+    ]);
+    const b = await search(memberB, { q: 'croquetas' });
+    expect(group(b.body, 'products').items.map((i: any) => i.id)).toEqual([
+      ids.productB,
+    ]);
+    expect(group(b.body, 'customers').total).toBe(0);
+    const bExact = await search(memberB, { q: 'A-202612-000045' });
+    expect(bExact.body.exact).toBeNull();
+    const bSku = await search(memberB, { q: 'crq-001' });
+    expect(bSku.body.exact?.item.id).toBe(ids.productB);
+  });
+
+  it('scopes without read permission are omitted (groups and exact)', async () => {
+    const res = await search(productsOnly, { q: 'A-202612-000045' });
+    expect(res.status).toBe(200);
+    expect(res.body.groups.map((g: any) => g.scope)).toEqual(['products']);
+    expect(res.body.exact).toBeNull();
+    const asked = await search(productsOnly, {
+      q: 'jose',
+      scopes: 'customers',
+    });
+    expect(asked.body).toEqual({ groups: [], exact: null });
+  });
+
+  it('total is capped at 100 with totalCapped; hasMore when more than the page', async () => {
+    const res = await search(cappedMember, {
+      q: 'capped',
+      scopes: 'customers',
+      limit: '10',
+    });
+    expect(group(res.body, 'customers')).toMatchObject({
+      total: 100,
+      totalCapped: true,
+      hasMore: true,
+    });
+    expect(group(res.body, 'customers').items).toHaveLength(10);
+  });
+
+  it('validates scopes and limit', async () => {
+    expect((await search(full, { q: 'x', scopes: 'nope' })).status).toBe(400);
+    expect((await search(full, { q: 'x', limit: '11' })).status).toBe(400);
+    expect((await request(server()).get('/search?q=x')).status).toBe(401);
+  });
+});

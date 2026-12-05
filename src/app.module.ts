@@ -112,6 +112,7 @@ import { ReceiptReviewInngestRegistrar } from './receipts/inngest/receipt-review
 import { NotificationsModule } from './notifications/notifications.module';
 import { RealtimeStreamModule } from './realtime/realtime-stream.module';
 import { ChatbotRequestNoticeOutboxModule } from './notifications/outbox/chatbot-request-notice-outbox.module';
+import { SearchModule } from './search/search.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -263,6 +264,8 @@ import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-ord
     NotificationsModule,
     RealtimeStreamModule,
     ChatbotRequestNoticeOutboxModule,
+    // global-search T2 — `GET /search` (Ctrl K palette), read-only.
+    SearchModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +

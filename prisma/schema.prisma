@@ -778,6 +778,9 @@ model Product {
   @@index([tenantId])
   @@index([tenantId, includeInOnlineCatalog, categoryId])
   @@index([tenantId, includeInOnlineCatalog, createdAt(sort: Desc)])
+  // global-search T2 (S3) — exact SKU / barcode lookup of `GET /search`.
+  @@index([tenantId, sku])
+  @@index([tenantId, barcode])
   @@map("products")
 }
 
@@ -1278,6 +1281,9 @@ model Variant {
 
   @@index([tenantId])
   @@index([productId, catalogPublishMode])
+  // global-search T2 (S3) — exact SKU / barcode lookup of `GET /search`.
+  @@index([tenantId, sku])
+  @@index([tenantId, barcode])
   @@map("variants")
 }
 
@@ -1691,6 +1697,8 @@ model Sale {
       @@index([tenantId])
   @@index([tenantId, createdAt])
   @@index([tenantId, openDebtCents])
+  // global-search T2 (S3) — exact folio lookup of `GET /search`.
+  @@index([tenantId, folio])
   // Composite ownership target so `PromotionUsage` can FK on (tenantId, id)
   // and the database itself rejects a cross-tenant usage row.
   @@unique([tenantId, id])
@@ -5253,6 +5261,8 @@ model Shipment {
   @@unique([tenantId, id])
   @@index([tenantId, saleId, createdAt])
   @@index([tenantId, status])
+  /// global-search T2 (S3) — exact tracking-number lookup of `GET /search`.
+  @@index([tenantId, trackingNumber])
   /// T5 — webhook resolution (the payload never names the tenant).
   @@index([provider, providerShipmentId])
   @@index([provider, trackingNumber])
