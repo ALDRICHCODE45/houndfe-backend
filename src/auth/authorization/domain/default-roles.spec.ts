@@ -301,6 +301,10 @@ describe('D-3 — (old seed − obsolete) + ops delta = new defaults', () => {
     const manager = new Set(keys(MANAGER_DEFAULT_GRANTS));
     for (const role of DEFAULT_TENANT_ROLES) {
       for (const key of keys(role.grants)) expect(manager).toContain(key);
+      // Strict rank: the Manager must hold MORE than every role it manages.
+      if (role.name !== 'Manager') {
+        expect(manager.size).toBeGreaterThan(new Set(keys(role.grants)).size);
+      }
     }
   });
 });

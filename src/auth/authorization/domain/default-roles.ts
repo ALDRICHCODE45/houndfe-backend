@@ -75,8 +75,7 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('Analytics', 'read'),
   // D1 «Usuarios» (tenant-scoped in AdminUserService).
   ...g('User', 'create', 'read', 'update', 'delete'),
-  // D1 «abrir caja»: open a shift and count it. Cash in/out and handing
-  // the cash over stay with the Cashier (owner to decide for the Manager).
+  // D1 «abrir caja»: open a shift and count it.
   ...g('CashRegister', 'read'),
   ...g('CashSession', 'create', 'read'),
   ...g('CashCount', 'create'),
@@ -87,9 +86,10 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('CashVerification', 'create'),
   ...g('CashClosing', 'create', 'read'),
   ...g('CashSessionAudit', 'read'),
-  // D-1 rank: the Manager must hold every permission of the roles it
-  // manages (D1 «Usuarios»), so it also gets the Cashier's cash duties
-  // (owner may revisit) and the delivery routes production Managers run.
+  // Strict rank (account-rank.ts): the Manager must hold a STRICT superset
+  // of the roles it manages (D1 «Usuarios»), so it also gets the Cashier's
+  // cash in/out + handover and the delivery routes production Managers run
+  // (owner may revisit the cash duties).
   ...g('CashIn', 'create'),
   ...g('CashOut', 'create'),
   ...g('CashHandover', 'create'),

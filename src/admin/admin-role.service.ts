@@ -26,9 +26,31 @@ import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
 import { AssignPermissionsDto } from './dto/assign-permissions.dto';
 import type {
+  AppAbility,
   AppActions,
   AppSubjects,
 } from '../auth/authorization/domain/permission';
+import {
+  assertGrantsHeld,
+  type RankActor,
+} from '../auth/authorization/account-rank';
+
+type ScopedRoleRow = {
+  id: string;
+  name: string;
+  description: string | null;
+  isSystem: boolean;
+  tenantId: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  permissions: Array<{
+    permission: {
+      subject: string;
+      action: string;
+      description: string | null;
+    };
+  }>;
+};
 
 @Injectable()
 export class AdminRoleService {
@@ -77,28 +99,8 @@ export class AdminRoleService {
   }
 
   async findOne(id: string): Promise<ReturnType<Role['toResponse']>> {
-    const prisma = this.tenantPrisma.getClient();
-    const role = await prisma.role.findUnique({
-      where: { id },
-      include: {
-        permissions: { include: { permission: true } },
-      },
-    });
-    if (!role) throw new EntityNotFoundError('Role', id);
-
-    return Role.fromPersistence({
-      id: role.id,
-      name: role.name,
-      description: role.description,
-      isSystem: role.isSystem,
-      permissions: role.permissions.map((rp) => ({
-        subject: rp.permission.subject as AppSubjects,
-        action: rp.permission.action as AppActions,
-        description: rp.permission.description ?? '',
-      })),
-      createdAt: role.createdAt,
-      updatedAt: role.updatedAt,
-    }).toResponse();
+    const role = await this.loadScoped(id);
+    return this.toDomain(role).toResponse();
   }
 
   async create(dto: CreateRoleDto): Promise<ReturnType<Role['toResponse']>> {
@@ -155,17 +157,21 @@ export class AdminRoleService {
   async update(
     id: string,
     dto: UpdateRoleDto,
+    ability: AppAbility,
   ): Promise<ReturnType<Role['toResponse']>> {
-    const role = await this.roleRepo.findById(id);
-    if (!role) throw new EntityNotFoundError('Role', id);
+    const row = await this.loadScoped(id);
+    this.assertOutranksRole(row, ability);
 
-    // If name is being updated, check uniqueness
-    if (dto.name && dto.name !== role.name) {
-      const existing = await this.roleRepo.findByName(dto.name);
+    // Name uniqueness is per tenant (the DB unique is [tenantId, name]).
+    if (dto.name && dto.name !== row.name) {
+      const existing = await this.tenantPrisma.getClient().role.findFirst({
+        where: { tenantId: row.tenantId, name: dto.name, NOT: { id } },
+        select: { id: true },
+      });
       if (existing) throw new EntityAlreadyExistsError('Role', dto.name);
     }
 
-    // Create updated role with new values (Role is immutable)
+    const role = this.toDomain(row);
     const updatedRole = Role.fromPersistence({
       id: role.id,
       name: dto.name ?? role.name,
@@ -184,30 +190,81 @@ export class AdminRoleService {
   async assignPermissions(
     roleId: string,
     dto: AssignPermissionsDto,
+    ability: AppAbility,
   ): Promise<void> {
-    // Validate role exists
-    const role = await this.roleRepo.findById(roleId);
-    if (!role) throw new EntityNotFoundError('Role', roleId);
+    const row = await this.loadScoped(roleId);
+    this.assertOutranksRole(row, ability);
 
-    // Validate all permissions exist
     const permissions = await this.permissionRepo.findByIds(dto.permissionIds);
     if (permissions.length !== dto.permissionIds.length) {
       throw new EntityNotFoundError('Permission', 'one or more invalid IDs');
     }
+    // Escalation guard: only permissions the actor itself holds.
+    assertGrantsHeld(this.actor(), ability, permissions);
 
     // REPLACE strategy (atomic)
     await this.roleRepo.assignPermissions(roleId, dto.permissionIds);
   }
 
-  async delete(id: string): Promise<void> {
-    const role = await this.roleRepo.findById(id);
-    if (!role) throw new EntityNotFoundError('Role', id);
+  async delete(id: string, ability: AppAbility): Promise<void> {
+    const row = await this.loadScoped(id);
 
     // Protect system roles from deletion
-    if (role.isSystem) {
-      throw new SystemRoleProtectedError(role.name);
+    if (row.isSystem) {
+      throw new SystemRoleProtectedError(row.name);
     }
+    this.assertOutranksRole(row, ability);
 
     await this.roleRepo.delete(id);
+  }
+
+  private actor(): RankActor {
+    const { userId, tenantId, isSuperAdmin } = this.cls.get();
+    return { userId, tenantId, isSuperAdmin };
+  }
+
+  /**
+   * Re-verification #3 — a tenant actor only sees and edits roles of its own
+   * tenant: global (tenantId null) and other tenants' roles answer 404.
+   */
+  private async loadScoped(id: string): Promise<ScopedRoleRow> {
+    const { tenantId, isSuperAdmin } = this.cls.get();
+    const role = await this.tenantPrisma.getClient().role.findUnique({
+      where: { id },
+      include: { permissions: { include: { permission: true } } },
+    });
+    if (!role) throw new EntityNotFoundError('Role', id);
+    if (
+      !isSuperAdmin &&
+      (role.tenantId === null || role.tenantId !== tenantId)
+    ) {
+      throw new EntityNotFoundError('Role', id);
+    }
+    return role;
+  }
+
+  /** Editing a role that holds permissions the actor lacks would demote others. */
+  private assertOutranksRole(row: ScopedRoleRow, ability: AppAbility): void {
+    assertGrantsHeld(
+      this.actor(),
+      ability,
+      row.permissions.map((rp) => rp.permission),
+    );
+  }
+
+  private toDomain(role: ScopedRoleRow): Role {
+    return Role.fromPersistence({
+      id: role.id,
+      name: role.name,
+      description: role.description,
+      isSystem: role.isSystem,
+      permissions: role.permissions.map((rp) => ({
+        subject: rp.permission.subject as AppSubjects,
+        action: rp.permission.action as AppActions,
+        description: rp.permission.description ?? '',
+      })),
+      createdAt: role.createdAt,
+      updatedAt: role.updatedAt,
+    });
   }
 }

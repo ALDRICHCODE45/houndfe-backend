@@ -1,0 +1,312 @@
+/**
+ * Real-PostgreSQL proof of the account / role escalation guards (audit wave 1
+ * D-1, D-2 and the re-verification): cross-branch takeover, self
+ * deactivation, demote-then-takeover, peer reset, assigning a stronger role
+ * (POST /admin/users, PATCH roleIds incl. self, membership create/update)
+ * and cross-tenant role editing. Real CaslAbilityFactory abilities.
+ */
+import { randomUUID } from 'node:crypto';
+import { PrismaClient } from '@prisma/client';
+import * as bcrypt from 'bcrypt';
+import { normalizeTestDatabaseUrl } from '../../test/integration/setup/test-database-url';
+import type { PrismaService } from '../shared/prisma/prisma.service';
+import type { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
+import { CaslAbilityFactory } from '../auth/authorization/casl-ability.factory';
+import { PERMISSION_REGISTRY } from '../auth/authorization/domain/permission';
+import type { AppAbility } from '../auth/authorization/domain/permission';
+import { PrismaUserRepository } from '../auth/infrastructure/prisma-user.repository';
+import { PrismaRoleRepository } from '../auth/authorization/infrastructure/prisma-role.repository';
+import { PrismaPermissionRepository } from '../auth/authorization/infrastructure/prisma-permission.repository';
+import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
+import { PrismaTenantRepository } from '../tenants/infrastructure/prisma-tenant.repository';
+import { PrismaTenantMembershipRepository } from '../tenants/infrastructure/prisma-tenant-membership.repository';
+import { TenantsMembershipService } from '../tenants/tenants-membership.service';
+import { AdminUserService } from './admin-user.service';
+import { AdminRoleService } from './admin-role.service';
+
+const describeDb =
+  process.env.SKIP_DB_INTEGRATION === '1' ? describe.skip : describe;
+
+describeDb('admin account & role escalation guards (PostgreSQL)', () => {
+  let db: PrismaClient;
+  let prisma: PrismaService;
+  let casl: CaslAbilityFactory;
+  const ownedTenants: string[] = [];
+  const ownedUsers: string[] = [];
+  const ownedPermissions: string[] = [];
+
+  beforeAll(async () => {
+    normalizeTestDatabaseUrl(process.env.DATABASE_URL, '[admin-security]');
+    db = new PrismaClient();
+    prisma = db as unknown as PrismaService;
+    casl = new CaslAbilityFactory(prisma);
+    for (const p of PERMISSION_REGISTRY) {
+      const existing = await db.permission.findUnique({
+        where: { subject_action: { subject: p.subject, action: p.action } },
+      });
+      if (!existing) {
+        const created = await db.permission.create({
+          data: {
+            subject: p.subject,
+            action: p.action,
+            description: p.description,
+          },
+        });
+        ownedPermissions.push(created.id);
+      }
+    }
+  });
+
+  afterAll(async () => {
+    await db.tenant.deleteMany({ where: { id: { in: ownedTenants } } });
+    await db.user.deleteMany({ where: { id: { in: ownedUsers } } });
+    await db.permission.deleteMany({ where: { id: { in: ownedPermissions } } });
+    await db.$disconnect();
+  });
+
+  async function tenant() {
+    const slug = `sec-${randomUUID()}`;
+    const t = await new PrismaTenantRepository(prisma).create({
+      name: slug,
+      slug,
+    });
+    ownedTenants.push(t.id);
+    return t.id;
+  }
+
+  async function roleId(tenantId: string, name: string) {
+    return (await db.role.findFirstOrThrow({ where: { tenantId, name } })).id;
+  }
+
+  /** A custom role holding update:Role — stronger than the Manager. */
+  async function ownerRole(tenantId: string) {
+    const role = await db.role.create({
+      data: { tenantId, name: `Dueño-${randomUUID()}` },
+    });
+    const perm = await db.permission.findUniqueOrThrow({
+      where: { subject_action: { subject: 'Role', action: 'update' } },
+    });
+    await db.rolePermission.create({
+      data: { roleId: role.id, permissionId: perm.id },
+    });
+    return role;
+  }
+
+  async function person(memberships: Array<[string, string]>) {
+    const id = randomUUID();
+    ownedUsers.push(id);
+    await db.user.create({
+      data: {
+        id,
+        name: 'Persona',
+        email: `${id}@sec.invalid`,
+        hashedPassword: await bcrypt.hash('Current123!', 4),
+        hashedRefreshToken: 'refresh',
+      },
+    });
+    for (const [tenantId, rid] of memberships) {
+      await db.tenantMembership.create({
+        data: { userId: id, tenantId, roleId: rid },
+      });
+    }
+    return id;
+  }
+
+  async function manager(tenantId: string) {
+    const id = await person([[tenantId, await roleId(tenantId, 'Manager')]]);
+    const ability: AppAbility = await casl.createForUser(id, {
+      tenantId,
+      isSuperAdmin: false,
+    });
+    const actor: AuthenticatedUser = {
+      userId: id,
+      email: `${id}@sec.invalid`,
+      tenantId,
+      tenantSlug: 'x',
+      isSuperAdmin: false,
+    };
+    const cls = { get: () => ({ userId: id, tenantId, isSuperAdmin: false }) };
+    const tenantPrisma = {
+      getClient: () => db,
+    } as unknown as TenantPrismaService;
+    return {
+      actor,
+      ability,
+      users: new AdminUserService(
+        new PrismaUserRepository(prisma),
+        {} as never,
+        prisma,
+        tenantPrisma,
+        cls as never,
+      ),
+      roles: new AdminRoleService(
+        new PrismaRoleRepository(prisma),
+        new PrismaPermissionRepository(prisma),
+        tenantPrisma,
+        cls as never,
+      ),
+      members: new TenantsMembershipService(
+        new PrismaTenantMembershipRepository(prisma),
+        cls as never,
+        casl,
+        tenantPrisma,
+        prisma,
+      ),
+    };
+  }
+
+  const row = (id: string) => db.user.findUniqueOrThrow({ where: { id } });
+
+  it('D-1 — a person who also works in another sucursal: password and DELETE are refused', async () => {
+    const a = await tenant();
+    const b = await tenant();
+    const target = await person([
+      [a, await roleId(a, 'Cashier')],
+      [b, await roleId(b, 'Cashier')],
+    ]);
+    const m = await manager(a);
+    await expect(
+      m.users.update(
+        target,
+        { name: 'Persona', password: 'Nueva1234!' },
+        m.actor,
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ message: 'ACCOUNT_MANAGED_ELSEWHERE' });
+    await expect(
+      m.users.deactivate(target, m.actor, m.ability),
+    ).rejects.toMatchObject({ message: 'ACCOUNT_MANAGED_ELSEWHERE' });
+    expect((await row(target)).isActive).toBe(true);
+  });
+
+  it('D-2 — DELETE yourself is 400 CANNOT_DEACTIVATE_SELF', async () => {
+    const a = await tenant();
+    const m = await manager(a);
+    await expect(
+      m.users.deactivate(m.actor.userId, m.actor, m.ability),
+    ).rejects.toMatchObject({ status: 400, message: 'CANNOT_DEACTIVATE_SELF' });
+    expect((await row(m.actor.userId)).isActive).toBe(true);
+  });
+
+  it('demote-then-takeover — a Manager cannot demote a peer Manager (roles untouched)', async () => {
+    const a = await tenant();
+    const peer = await person([[a, await roleId(a, 'Manager')]]);
+    const m = await manager(a);
+    await expect(
+      m.users.update(
+        peer,
+        { name: 'Persona', roleIds: [await roleId(a, 'Cashier')] },
+        m.actor,
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    const membership = await db.tenantMembership.findFirstOrThrow({
+      where: { userId: peer, tenantId: a },
+    });
+    await expect(
+      m.members.update(a, membership.id, {
+        roleId: await roleId(a, 'Cashier'),
+      }),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    await expect(m.members.remove(a, membership.id)).rejects.toMatchObject({
+      message: 'INSUFFICIENT_RANK',
+    });
+    const roles = await db.tenantMembership.findMany({
+      where: { userId: peer },
+    });
+    expect(roles.map((r) => r.roleId)).toEqual([await roleId(a, 'Manager')]);
+  });
+
+  it('peer reset — a Manager cannot set the password of a peer Manager; can for a Cashier', async () => {
+    const a = await tenant();
+    const peer = await person([[a, await roleId(a, 'Manager')]]);
+    const cashier = await person([[a, await roleId(a, 'Cashier')]]);
+    const m = await manager(a);
+    await expect(
+      m.users.update(
+        peer,
+        { name: 'Persona', password: 'Nueva1234!' },
+        m.actor,
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    await m.users.update(
+      cashier,
+      { name: 'Persona', password: 'Nueva1234!' },
+      m.actor,
+      m.ability,
+    );
+    expect((await row(peer)).hashedRefreshToken).toBe('refresh');
+    expect((await row(cashier)).hashedRefreshToken).toBeNull();
+  });
+
+  it('assign stronger role — POST /admin/users, PATCH roleIds (self) and membership create are 403', async () => {
+    const a = await tenant();
+    const owner = await ownerRole(a);
+    const m = await manager(a);
+    await expect(
+      m.users.create(
+        {
+          email: `${randomUUID()}@sec.invalid`,
+          password: 'Nueva1234!',
+          name: 'Nuevo',
+          roleId: owner.id,
+        },
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+    await expect(
+      m.users.update(
+        m.actor.userId,
+        {
+          name: 'Persona',
+          roleIds: [await roleId(a, 'Manager'), owner.id],
+        },
+        m.actor,
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    const outsider = await person([]);
+    await expect(
+      m.members.create(a, { userId: outsider, roleId: owner.id }),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    const mine = await db.tenantMembership.findMany({
+      where: { userId: m.actor.userId },
+    });
+    expect(mine.map((r) => r.roleId)).toEqual([await roleId(a, 'Manager')]);
+  });
+
+  it('cross-tenant role edit — other tenant / global roles are 404; granting a permission the Manager lacks is 403', async () => {
+    const a = await tenant();
+    const b = await tenant();
+    const m = await manager(a);
+    const foreign = await roleId(b, 'Cashier');
+    await expect(m.roles.findOne(foreign)).rejects.toThrow('not found');
+    await expect(
+      m.roles.update(foreign, { name: 'Hack' }, m.ability),
+    ).rejects.toThrow('not found');
+    const global = await db.role.findFirst({ where: { tenantId: null } });
+    if (global) {
+      await expect(m.roles.findOne(global.id)).rejects.toThrow('not found');
+    }
+    const roleUpdate = await db.permission.findUniqueOrThrow({
+      where: { subject_action: { subject: 'Role', action: 'update' } },
+    });
+    const cashier = await roleId(a, 'Cashier');
+    await expect(
+      m.roles.assignPermissions(
+        cashier,
+        { permissionIds: [roleUpdate.id] },
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+    expect(
+      await db.rolePermission.count({
+        where: { roleId: cashier, permissionId: roleUpdate.id },
+      }),
+    ).toBe(0);
+    expect(
+      (await db.role.findUniqueOrThrow({ where: { id: foreign } })).name,
+    ).toBe('Cashier');
+  });
+});

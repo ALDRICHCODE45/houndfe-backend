@@ -9,17 +9,23 @@ describe('TenantsMembershipService', () => {
   const createService = (options?: {
     isSuperAdmin?: boolean;
     memberships?: Array<{ id: string }>;
-    can?: boolean;
+    can?: boolean | ((action: string, subject: string) => boolean);
+    elsewhere?: boolean;
+    actorGrants?: Array<{ subject: string; action: string }>;
+    targetGrants?: Array<{ subject: string; action: string }>;
+    roleGrants?: Array<{ subject: string; action: string }>;
   }) => {
     const membershipRepo = {
       findByUserAndTenant: jest
         .fn()
         .mockResolvedValue(options?.memberships ?? [{ id: 'm-1' }]),
       create: jest.fn().mockResolvedValue({ id: 'created-membership' }),
-      findByTenant: jest.fn().mockResolvedValue([{ id: 'membership-1' }]),
+      findByTenant: jest
+        .fn()
+        .mockResolvedValue([{ id: 'membership-1', userId: 'u-2' }]),
       update: jest.fn().mockResolvedValue({ id: 'membership-1' }),
       delete: jest.fn().mockResolvedValue(undefined),
-    } as any;
+    };
 
     const cls = {
       get: jest.fn().mockReturnValue({
@@ -28,9 +34,40 @@ describe('TenantsMembershipService', () => {
       }),
     } as any;
 
+    const canOpt = options?.can ?? true;
     const ability = {
-      can: jest.fn().mockReturnValue(options?.can ?? true),
+      can: jest.fn(typeof canOpt === 'function' ? canOpt : () => canOpt),
     };
+    const rank = (grants: Array<{ subject: string; action: string }>) =>
+      Promise.resolve(grants.map((permission) => ({ permission })));
+    const prisma = {
+      tenantMembership: {
+        findFirst: jest
+          .fn()
+          .mockResolvedValue(options?.elsewhere ? { id: 'other' } : null),
+      },
+      rolePermission: {
+        findMany: jest.fn(
+          ({
+            where,
+          }: {
+            where: {
+              roleId?: unknown;
+              role?: { tenantMemberships: { some: { userId: string } } };
+            };
+          }) =>
+            rank(
+              where.roleId
+                ? (options?.roleGrants ?? [])
+                : where.role?.tenantMemberships.some.userId === userId
+                  ? (options?.actorGrants ?? [
+                      { subject: 'TenantMembership', action: 'update' },
+                    ])
+                  : (options?.targetGrants ?? []),
+            ),
+        ),
+      },
+    } as any;
 
     const caslAbilityFactory = {
       createForUser: jest.fn().mockResolvedValue(ability),
@@ -56,6 +93,7 @@ describe('TenantsMembershipService', () => {
       cls,
       caslAbilityFactory,
       tenantPrisma,
+      prisma as unknown as Deps[4],
     );
 
     return {
@@ -281,5 +319,66 @@ describe('TenantsMembershipService', () => {
       data: [],
       meta: { total: 0, page: 1, limit: 20, totalPages: 0 },
     });
+  });
+
+  describe('escalation and takeover guards', () => {
+    const lacksRoleUpdate = (action: string, subject: string) =>
+      !(action === 'update' && subject === 'Role');
+
+    it('create: a role with permissions the actor lacks is 403 INSUFFICIENT_RANK', async () => {
+      const { service, membershipRepo } = createService({
+        can: lacksRoleUpdate,
+        roleGrants: [{ subject: 'Role', action: 'update' }],
+      });
+      await expect(
+        service.create(tenantId, { userId: 'u-2', roleId: 'r-strong' }),
+      ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+      expect(membershipRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('update: assigning a stronger role is 403 INSUFFICIENT_RANK', async () => {
+      const { service, membershipRepo } = createService({
+        can: lacksRoleUpdate,
+        roleGrants: [{ subject: 'Role', action: 'update' }],
+      });
+      await expect(
+        service.update(tenantId, 'membership-1', { roleId: 'r-strong' }),
+      ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+      expect(membershipRepo.update).not.toHaveBeenCalled();
+    });
+
+    it.each(['update', 'remove'] as const)(
+      'demote-then-takeover: %s on a peer (same permissions) is 403 INSUFFICIENT_RANK',
+      async (op) => {
+        const peer = [{ subject: 'TenantMembership', action: 'update' }];
+        const { service, membershipRepo } = createService({
+          actorGrants: peer,
+          targetGrants: peer,
+        });
+        const call =
+          op === 'update'
+            ? service.update(tenantId, 'membership-1', { roleId: 'r-2' })
+            : service.remove(tenantId, 'membership-1');
+        await expect(call).rejects.toMatchObject({
+          message: 'INSUFFICIENT_RANK',
+        });
+        expect(membershipRepo.update).not.toHaveBeenCalled();
+        expect(membershipRepo.delete).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['update', 'remove'] as const)(
+      '%s on a person who also works in another sucursal is 403 ACCOUNT_MANAGED_ELSEWHERE',
+      async (op) => {
+        const { service } = createService({ elsewhere: true });
+        const call =
+          op === 'update'
+            ? service.update(tenantId, 'membership-1', { roleId: 'r-2' })
+            : service.remove(tenantId, 'membership-1');
+        await expect(call).rejects.toMatchObject({
+          message: 'ACCOUNT_MANAGED_ELSEWHERE',
+        });
+      },
+    );
   });
 });

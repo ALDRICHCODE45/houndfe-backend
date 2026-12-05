@@ -50,8 +50,8 @@ export class AdminUserController {
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @RequirePermissions(['create', 'User'])
-  create(@Body() dto: CreateUserDto) {
-    return this.adminUserService.create(dto);
+  create(@Body() dto: CreateUserDto, @Req() request: { ability: AppAbility }) {
+    return this.adminUserService.create(dto, request.ability);
   }
 
   @Patch(':id')

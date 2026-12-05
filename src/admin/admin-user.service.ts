@@ -31,11 +31,11 @@ import { EntityNotFoundError } from '../shared/domain/domain-error';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
-import type {
-  AppAbility,
-  AppActions,
-  AppSubjects,
-} from '../auth/authorization/domain/permission';
+import type { AppAbility } from '../auth/authorization/domain/permission';
+import {
+  assertAccountManageable,
+  assertRolesGrantable,
+} from '../auth/authorization/account-rank';
 import {
   PaginationQueryDto,
   type UserSortField,
@@ -265,8 +265,11 @@ export class AdminUserService {
    * POST /tenants/:tenantId/members. The role must belong to the current
    * tenant (a global or foreign role would grant privileges cross-tenant).
    */
-  async create(dto: CreateUserDto): Promise<ReturnType<User['toResponse']>> {
-    const { tenantId } = this.cls.get();
+  async create(
+    dto: CreateUserDto,
+    ability: AppAbility,
+  ): Promise<ReturnType<User['toResponse']>> {
+    const { tenantId, userId: actorId, isSuperAdmin } = this.cls.get();
     const tenantPrisma = this.tenantPrisma.getClient();
     const email = Email.create(dto.email);
 
@@ -287,6 +290,13 @@ export class AdminUserService {
     if (tenantId && role.tenantId !== tenantId) {
       throw new BadRequestException('INVALID_TENANT_ROLE_SET');
     }
+    // Escalation guard: never hand out permissions the actor does not hold.
+    await assertRolesGrantable(
+      this.prisma,
+      { userId: actorId, tenantId, isSuperAdmin },
+      ability,
+      [dto.roleId],
+    );
 
     const userId = crypto.randomUUID();
     const hashedPassword = await HashedPassword.fromPlain(dto.password);
@@ -340,6 +350,11 @@ export class AdminUserService {
     }
     if (dto.isActive === false && actor.userId === id) {
       throw new BadRequestException('CANNOT_DEACTIVATE_SELF');
+    }
+    // Self-service credentials go through POST /auth/password/change, which
+    // proves the current password; a stolen session cannot reset it here.
+    if (dto.password !== undefined && actor.userId === id) {
+      throw new BadRequestException('USE_PASSWORD_CHANGE');
     }
     // Hash before the row lock (bcrypt is slow); policy = user creation.
     let hashedPassword: string | undefined;
@@ -426,15 +441,28 @@ export class AdminUserService {
         const email =
           dto.email === undefined ? undefined : Email.create(dto.email).value;
         const emailChanged = email !== undefined && email !== stored.email;
-        // D-1: credentials, email and status are account-wide (global); the
-        // name too. Only tenant-scoped data (roles) stays editable for a
-        // person who also works in another sucursal.
-        const touchesAccount =
-          hashedPassword !== undefined || emailChanged || changesActive;
-        if (touchesAccount || user.name !== stored.name) {
-          await this.assertAccountManageable(tx, id, actor, ability, {
-            rank: touchesAccount,
+        if (emailChanged && actor.userId === id) {
+          throw new BadRequestException('SELF_EMAIL_CHANGE_FORBIDDEN');
+        }
+        // D-1 + re-verification: any change to ANOTHER person — credentials,
+        // email, status, name or roles — needs the account to be managed only
+        // here and the actor to strictly outrank them. Runs before any write.
+        if (
+          hashedPassword !== undefined ||
+          emailChanged ||
+          changesActive ||
+          changesRoles ||
+          user.name !== stored.name
+        ) {
+          await assertAccountManageable(tx, actor, ability, id, {
+            elsewhere: true,
+            rank: true,
           });
+        }
+        // Escalation guard (self included): assigned roles must only carry
+        // permissions the actor holds.
+        if (roleIds !== undefined) {
+          await assertRolesGrantable(tx, actor, ability, roleIds);
         }
         if (emailChanged) {
           const duplicate = await tx.user.findUnique({ where: { email } });
@@ -531,53 +559,12 @@ export class AdminUserService {
       });
       if (privileged) throw new ForbiddenException();
     }
-    await this.assertAccountManageable(this.prisma, id, actor, ability, {
+    await assertAccountManageable(this.prisma, actor, ability, id, {
+      elsewhere: true,
       rank: true,
     });
 
     user.deactivate();
     await this.userRepo.save(user);
-  }
-
-  /**
-   * D-1 — accounts are global, so a tenant actor may only touch account-wide
-   * fields (password, email, status, name) of a person who works ONLY in the
-   * actor's sucursal (`ACCOUNT_MANAGED_ELSEWHERE`), and — for password,
-   * email and status — whose permissions in this sucursal the actor also
-   * holds (`INSUFFICIENT_RANK`; a peer with the same permissions is fine).
-   * Global super admins and self-service edits are exempt.
-   */
-  private async assertAccountManageable(
-    client: Pick<
-      Prisma.TransactionClient,
-      'tenantMembership' | 'rolePermission'
-    >,
-    targetId: string,
-    actor: AuthenticatedUser,
-    ability: AppAbility,
-    opts: { rank: boolean },
-  ): Promise<void> {
-    const { tenantId } = actor;
-    if (actor.isSuperAdmin || !tenantId || actor.userId === targetId) return;
-    const elsewhere = await client.tenantMembership.findFirst({
-      where: { userId: targetId, tenantId: { not: tenantId } },
-      select: { id: true },
-    });
-    if (elsewhere) throw new ForbiddenException('ACCOUNT_MANAGED_ELSEWHERE');
-    if (!opts.rank) return;
-    const grants = await client.rolePermission.findMany({
-      where: {
-        role: { tenantMemberships: { some: { userId: targetId, tenantId } } },
-      },
-      select: { permission: { select: { subject: true, action: true } } },
-    });
-    const outranks = grants.some(
-      ({ permission }) =>
-        !ability.can(
-          permission.action as AppActions,
-          permission.subject as AppSubjects,
-        ),
-    );
-    if (outranks) throw new ForbiddenException('INSUFFICIENT_RANK');
   }
 }

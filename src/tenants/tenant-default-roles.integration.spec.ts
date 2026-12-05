@@ -283,21 +283,23 @@ describeDb('default tenant roles (PostgreSQL)', () => {
       ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
     });
 
-    it('allows a same-branch peer Manager and a Cashier of the same sucursal', async () => {
+    it('STRICT — refuses a same-branch peer Manager; allows a Cashier of the same sucursal', async () => {
       const a = await newTenant();
       const peer = await person([[a.id, 'Manager']]);
       const cashier = await person([[a.id, 'Cashier']]);
       const { actor, ability } = await managerOf(a.id);
       const service = serviceFor(a.id);
-      await service.update(
-        peer,
-        { name: 'Persona', password: 'Nueva1234!' },
-        actor,
-        ability,
-      );
+      await expect(
+        service.update(
+          peer,
+          { name: 'Persona', password: 'Nueva1234!' },
+          actor,
+          ability,
+        ),
+      ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
       await service.deactivate(cashier, actor, ability);
       const peerRow = await db.user.findUniqueOrThrow({ where: { id: peer } });
-      expect(peerRow.hashedRefreshToken).toBeNull();
+      expect(peerRow.hashedRefreshToken).toBe('refresh');
       const cashierRow = await db.user.findUniqueOrThrow({
         where: { id: cashier },
       });

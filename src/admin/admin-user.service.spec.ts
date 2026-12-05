@@ -484,6 +484,7 @@ describe('AdminUserService', () => {
             .fn()
             .mockResolvedValue({ id: 'r1', tenantId: 'tenant-1' }),
         },
+        rolePermission: { findMany: jest.fn().mockResolvedValue([]) },
       } as any,
       { getClient: jest.fn().mockReturnValue(tenantPrismaClient) } as any,
       {
@@ -493,12 +494,15 @@ describe('AdminUserService', () => {
       } as any,
     );
 
-    await service.create({
-      email: 'u1@test.com',
-      password: 'password123',
-      name: 'User 1',
-      roleId: 'r1',
-    });
+    await service.create(
+      {
+        email: 'u1@test.com',
+        password: 'password123',
+        name: 'User 1',
+        roleId: 'r1',
+      },
+      { can: () => true } as unknown as AppAbility,
+    );
 
     expect(tenantPrismaClient.tenantMembership.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -513,6 +517,7 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
     existing?: ReturnType<typeof userFixture> | null;
     role?: { id: string; tenantId: string | null } | null;
     saveError?: unknown;
+    roleGrants?: Array<{ subject: string; action: string }>;
   }) {
     const membershipCreate = jest.fn().mockResolvedValue({ id: 'tm-1' });
     const save = opts.saveError
@@ -539,6 +544,13 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
                 : opts.role,
             ),
         },
+        rolePermission: {
+          findMany: jest
+            .fn()
+            .mockResolvedValue(
+              (opts.roleGrants ?? []).map((permission) => ({ permission })),
+            ),
+        },
       } as any,
       {
         getClient: jest.fn().mockReturnValue({
@@ -557,6 +569,7 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
     return { service, save, membershipCreate };
   }
 
+  const allowAll = { can: () => true } as unknown as AppAbility;
   const dto = {
     email: ' Existing@Test.com ',
     password: 'password123',
@@ -568,7 +581,7 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
     const { service, save, membershipCreate } = setupCreate({
       existing: userFixture('u-old', 'existing@test.com', 'Audit Cashier'),
     });
-    await expect(service.create(dto)).rejects.toMatchObject({
+    await expect(service.create(dto, allowAll)).rejects.toMatchObject({
       status: 409,
       message: 'EMAIL_ALREADY_EXISTS',
     });
@@ -583,7 +596,7 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
     'rejects a role of %s with 400 INVALID_TENANT_ROLE_SET',
     async (_label, role) => {
       const { service, save, membershipCreate } = setupCreate({ role });
-      await expect(service.create(dto)).rejects.toMatchObject({
+      await expect(service.create(dto, allowAll)).rejects.toMatchObject({
         status: 400,
         message: 'INVALID_TENANT_ROLE_SET',
       });
@@ -592,6 +605,21 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
     },
   );
 
+  it('escalation — assigning a role with permissions the actor lacks is 403 INSUFFICIENT_RANK', async () => {
+    const { service, save, membershipCreate } = setupCreate({
+      roleGrants: [{ subject: 'Role', action: 'update' }],
+    });
+    const ability = {
+      can: (action: string, subject: string) =>
+        !(action === 'update' && subject === 'Role'),
+    } as unknown as AppAbility;
+    await expect(
+      service.create({ ...dto, email: 'nuevo@test.com' }, ability),
+    ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+    expect(save).not.toHaveBeenCalled();
+    expect(membershipCreate).not.toHaveBeenCalled();
+  });
+
   it('translates a racing duplicate email (P2002) into 409 EMAIL_ALREADY_EXISTS', async () => {
     const { service, membershipCreate } = setupCreate({
       saveError: new Prisma.PrismaClientKnownRequestError('dup', {
@@ -599,7 +627,7 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
         clientVersion: 'test',
       }),
     });
-    await expect(service.create(dto)).rejects.toMatchObject({
+    await expect(service.create(dto, allowAll)).rejects.toMatchObject({
       status: 409,
       message: 'EMAIL_ALREADY_EXISTS',
     });
@@ -615,6 +643,7 @@ describe('AdminUserService.deactivate — tenant scoping, rank and self (D-1, D-
     otherTenant?: boolean;
     privileged?: boolean;
     targetGrants?: Grant[];
+    actorGrants?: Grant[];
     actorLacks?: Grant[];
   }) {
     const actor: AuthenticatedUser = {
@@ -642,13 +671,22 @@ describe('AdminUserService.deactivate — tenant scoping, rank and self (D-1, D-
     const roleFindFirst = jest
       .fn()
       .mockResolvedValue(opts.privileged ? { id: 'super' } : null);
-    const rolePermissionFindMany = jest
-      .fn()
-      .mockResolvedValue(
-        (opts.targetGrants ?? [{ subject: 'Sale', action: 'read' }]).map(
-          (permission) => ({ permission }),
+    const rolePermissionFindMany = jest.fn(
+      ({
+        where,
+      }: {
+        where: { role?: { tenantMemberships: { some: { userId: string } } } };
+      }) =>
+        Promise.resolve(
+          (where.role?.tenantMemberships.some.userId === 'u1'
+            ? (opts.targetGrants ?? [{ subject: 'Sale', action: 'read' }])
+            : (opts.actorGrants ?? [
+                { subject: 'User', action: 'delete' },
+                { subject: 'Sale', action: 'read' },
+              ])
+          ).map((permission) => ({ permission })),
         ),
-      );
+    );
     const lacks = opts.actorLacks ?? [];
     const ability = {
       can: jest.fn(
@@ -715,14 +753,17 @@ describe('AdminUserService.deactivate — tenant scoping, rank and self (D-1, D-
     expect(ctx.save).not.toHaveBeenCalled();
   });
 
-  it('D-1 — a same-branch peer Manager (same permissions) can be deactivated', async () => {
+  it('STRICT — a same-branch peer Manager (same permissions) can NOT be deactivated', async () => {
     const grants = [
       { subject: 'User', action: 'delete' },
       { subject: 'Sale', action: 'delete' },
     ];
-    const ctx = setupDeactivate({ targetGrants: grants });
-    await ctx.run();
-    expect(ctx.save).toHaveBeenCalled();
+    const ctx = setupDeactivate({ targetGrants: grants, actorGrants: grants });
+    await expect(ctx.run()).rejects.toMatchObject({
+      status: 403,
+      message: 'INSUFFICIENT_RANK',
+    });
+    expect(ctx.save).not.toHaveBeenCalled();
   });
 
   it('D-2 — refuses to deactivate yourself (400 CANNOT_DEACTIVATE_SELF)', async () => {
@@ -807,6 +848,12 @@ describe('AdminUserService atomic profile and role editing', () => {
       can: jest.fn<boolean, [string, string]>().mockReturnValue(true),
     };
     let targetGrants: Array<{ subject: string; action: string }> = [];
+    let actorGrants: Array<{ subject: string; action: string }> = [
+      { subject: 'User', action: 'update' },
+      { subject: 'User', action: 'delete' },
+      { subject: 'TenantMembership', action: 'update' },
+    ];
+    let roleGrants: Array<{ subject: string; action: string }> = [];
     const tx = {
       $queryRaw: jest
         .fn<Promise<{ id: string }[]>, [Prisma.Sql]>()
@@ -839,11 +886,23 @@ describe('AdminUserService atomic profile and role editing', () => {
           ),
       },
       rolePermission: {
-        findMany: jest
-          .fn()
-          .mockImplementation(() =>
-            targetGrants.map((permission) => ({ permission })),
-          ),
+        findMany: jest.fn().mockImplementation(
+          ({
+            where,
+          }: {
+            where: {
+              roleId?: unknown;
+              role?: { tenantMemberships: { some: { userId: string } } };
+            };
+          }) => {
+            const grants = where.roleId
+              ? roleGrants
+              : where.role?.tenantMemberships.some.userId === 'u1'
+                ? targetGrants
+                : actorGrants;
+            return grants.map((permission) => ({ permission }));
+          },
+        ),
       },
       tenantMembership: {
         findFirst: jest
@@ -971,6 +1030,19 @@ describe('AdminUserService atomic profile and role editing', () => {
       setTargetGrants: (grants: Array<{ subject: string; action: string }>) => {
         targetGrants = grants;
       },
+      setActorGrants: (grants: Array<{ subject: string; action: string }>) => {
+        actorGrants = grants;
+      },
+      setRoleGrants: (grants: Array<{ subject: string; action: string }>) => {
+        roleGrants = grants;
+      },
+      updateBySuper: (dto: UpdateUserDto) =>
+        service.update(
+          'u1',
+          dto,
+          { ...actor, userId: 'super-1', isSuperAdmin: true },
+          ability as unknown as AppAbility,
+        ),
     };
   }
 
@@ -994,11 +1066,12 @@ describe('AdminUserService atomic profile and role editing', () => {
       },
     );
 
-    it('still allows tenant-scoped role changes on a multi-branch user (name unchanged)', async () => {
+    it('refuses role changes on a multi-branch user too (ACCOUNT_MANAGED_ELSEWHERE)', async () => {
       const s = setup();
       await expect(
         s.updateAs({ name: 'Old', roleIds: [roleA] }),
-      ).resolves.toMatchObject({ name: 'Old' });
+      ).rejects.toMatchObject({ message: 'ACCOUNT_MANAGED_ELSEWHERE' });
+      expect(s.tx.tenantMembership.deleteMany).not.toHaveBeenCalled();
     });
 
     it('refuses password on a target holding permissions the actor lacks (403 INSUFFICIENT_RANK)', async () => {
@@ -1014,15 +1087,83 @@ describe('AdminUserService atomic profile and role editing', () => {
       expect(s.tx.user.update).not.toHaveBeenCalled();
     });
 
-    it('a same-branch peer Manager (same permissions) can set the password', async () => {
+    it('STRICT — a same-branch peer (same permissions) cannot set the password', async () => {
       const s = setup();
       s.singleBranch();
-      s.setTargetGrants([
+      const peer = [
         { subject: 'User', action: 'update' },
         { subject: 'Sale', action: 'delete' },
-      ]);
+      ];
+      s.setTargetGrants(peer);
+      s.setActorGrants(peer);
+      await expect(
+        s.updateAs({ name: 'Old', password: 'Nueva1234!' }),
+      ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+    });
+
+    it('STRICT — a target with a strict subset of the actor permissions can be reset', async () => {
+      const s = setup();
+      s.singleBranch();
+      s.setTargetGrants([{ subject: 'User', action: 'update' }]);
       await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
       expect(s.state().user.hashedRefreshToken).toBeNull();
+    });
+
+    it('demote-then-takeover — role changes on a peer are refused before any membership write', async () => {
+      const s = setup();
+      s.singleBranch();
+      const peer = [{ subject: 'User', action: 'update' }];
+      s.setTargetGrants(peer);
+      s.setActorGrants(peer);
+      await expect(
+        s.updateAs({ name: 'Old', roleIds: [roleB] }),
+      ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+      expect(s.tx.tenantMembership.deleteMany).not.toHaveBeenCalled();
+      expect(s.tx.tenantMembership.createMany).not.toHaveBeenCalled();
+    });
+
+    it('renaming a peer runs the rank check too', async () => {
+      const s = setup();
+      s.singleBranch();
+      const peer = [{ subject: 'User', action: 'update' }];
+      s.setTargetGrants(peer);
+      s.setActorGrants(peer);
+      await expect(s.updateAs({ name: 'Otro Nombre' })).rejects.toMatchObject({
+        message: 'INSUFFICIENT_RANK',
+      });
+    });
+
+    it.each([
+      ['another user', 'admin-1'],
+      ['yourself', 'u1'],
+    ])(
+      'assigning a role with permissions the actor lacks to %s is 403 INSUFFICIENT_RANK',
+      async (_label, actorId) => {
+        const s = setup();
+        s.singleBranch();
+        s.setRoleGrants([{ subject: 'Role', action: 'update' }]);
+        s.ability.can.mockImplementation(
+          (action, subject) => !(action === 'update' && subject === 'Role'),
+        );
+        await expect(
+          s.updateAs({ name: 'Old', roleIds: [roleB] }, actorId),
+        ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+        expect(s.tx.tenantMembership.createMany).not.toHaveBeenCalled();
+      },
+    );
+
+    it('self-edit may not set a password (400 USE_PASSWORD_CHANGE) nor change the email (400 SELF_EMAIL_CHANGE_FORBIDDEN)', async () => {
+      const s = setup();
+      await expect(
+        s.update({ name: 'Old', password: 'Nueva1234!' }),
+      ).rejects.toMatchObject({ status: 400, message: 'USE_PASSWORD_CHANGE' });
+      await expect(
+        s.update({ name: 'Old', email: 'otro@example.com' }),
+      ).rejects.toMatchObject({
+        status: 400,
+        message: 'SELF_EMAIL_CHANGE_FORBIDDEN',
+      });
+      expect(s.tx.user.update).not.toHaveBeenCalled();
     });
 
     it('a global super admin may change a multi-branch user', async () => {
@@ -1110,7 +1251,7 @@ describe('AdminUserService atomic profile and role editing', () => {
   it('locks first and writes only selected fields without leaking credentials', async () => {
     const s = setup();
     const before = structuredClone(s.state());
-    const result = await s.update({
+    const result = await s.updateBySuper({
       name: ' New ',
       email: ' NEW@EXAMPLE.COM ',
       roleIds: [roleA, roleB],
@@ -1174,8 +1315,8 @@ describe('AdminUserService atomic profile and role editing', () => {
     async (state) => {
       const s = setup();
       s.state().challenge.state = state;
-      await s.update({ name: 'New', email: 'new@example.com' });
-      await s.update({ name: 'New', email: 'old@example.com' });
+      await s.updateBySuper({ name: 'New', email: 'new@example.com' });
+      await s.updateBySuper({ name: 'New', email: 'old@example.com' });
       expect(s.state().challenge.state).toBe('FAILED');
       expect(s.tx.loginOtpChallenge.updateMany).toHaveBeenCalledWith({
         where: { userId: 'u1', state: { in: ['PENDING', 'ACTIVE'] } },
@@ -1197,8 +1338,8 @@ describe('AdminUserService atomic profile and role editing', () => {
     const completion = pending.then((accepted) =>
       otp.complete('u1', 'generation', accepted),
     );
-    await s.update({ name: 'New', email: 'new@example.com' });
-    await s.update({ name: 'New', email: 'old@example.com' });
+    await s.updateBySuper({ name: 'New', email: 'new@example.com' });
+    await s.updateBySuper({ name: 'New', email: 'old@example.com' });
     deliver(true);
     await expect(completion).resolves.toBe(false);
     expect(s.tx.loginOtpChallenge.update).not.toHaveBeenCalled();
@@ -1226,7 +1367,7 @@ describe('AdminUserService atomic profile and role editing', () => {
       const s = setup();
       s.state().challenge.state = state;
       const before = structuredClone(s.state().challenge);
-      await s.update({ name: 'New', email: 'new@example.com' });
+      await s.updateBySuper({ name: 'New', email: 'new@example.com' });
       expect(s.state().challenge).toEqual(before);
     },
   );
@@ -1384,7 +1525,11 @@ describe('AdminUserService atomic profile and role editing', () => {
         where.id ? s.state().user : { ...s.state().user, id: 'other' },
     );
     await expect(
-      s.update({ name: 'New', email: ' TAKEN@EXAMPLE.COM ', roleIds: [roleB] }),
+      s.updateBySuper({
+        name: 'New',
+        email: ' TAKEN@EXAMPLE.COM ',
+        roleIds: [roleB],
+      }),
     ).rejects.toMatchObject({ status: 409 });
     expect(s.tx.user.findUnique).toHaveBeenCalledWith({
       where: { email: 'taken@example.com' },
@@ -1402,7 +1547,11 @@ describe('AdminUserService atomic profile and role editing', () => {
       }),
     );
     await expect(
-      s.update({ name: 'New', email: 'new@example.com', roleIds: [roleB] }),
+      s.updateBySuper({
+        name: 'New',
+        email: 'new@example.com',
+        roleIds: [roleB],
+      }),
     ).rejects.toMatchObject({ status: 409 });
     expect(s.state()).toEqual(before);
   });
@@ -1420,7 +1569,7 @@ describe('AdminUserService atomic profile and role editing', () => {
             })
           : new Error('persistence');
       s.tx.tenantMembership.createMany.mockRejectedValue(error);
-      const result = s.update({
+      const result = s.updateBySuper({
         name: 'New',
         email: 'new@example.com',
         roleIds: [roleB],

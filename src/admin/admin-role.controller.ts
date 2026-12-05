@@ -16,6 +16,7 @@ import {
   HttpCode,
   HttpStatus,
   UseGuards,
+  Req,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
@@ -25,6 +26,7 @@ import { AdminRoleService } from './admin-role.service';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
 import { AssignPermissionsDto } from './dto/assign-permissions.dto';
+import type { AppAbility } from '../auth/authorization/domain/permission';
 
 @Controller('admin/roles')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -52,8 +54,12 @@ export class AdminRoleController {
 
   @Patch(':id')
   @RequirePermissions(['update', 'Role'])
-  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateRoleDto) {
-    return this.adminRoleService.update(id, dto);
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateRoleDto,
+    @Req() request: { ability: AppAbility },
+  ) {
+    return this.adminRoleService.update(id, dto, request.ability);
   }
 
   @Patch(':id/permissions')
@@ -61,14 +67,18 @@ export class AdminRoleController {
   assignPermissions(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AssignPermissionsDto,
+    @Req() request: { ability: AppAbility },
   ) {
-    return this.adminRoleService.assignPermissions(id, dto);
+    return this.adminRoleService.assignPermissions(id, dto, request.ability);
   }
 
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermissions(['delete', 'Role'])
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.adminRoleService.delete(id);
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: { ability: AppAbility },
+  ) {
+    return this.adminRoleService.delete(id, request.ability);
   }
 }

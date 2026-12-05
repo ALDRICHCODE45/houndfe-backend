@@ -94,7 +94,7 @@ The response is the same user object as before, with `isActive` updated.
 
 **Login of a deactivated account:** only when the password is **correct**, `POST /auth/login` now answers `401` `{ "error": "USER_INACTIVE", "message": "User account is inactive" }`. The frontend already maps this to «Tu cuenta está desactivada…». An unknown email or a wrong password stays `401` `INVALID_CREDENTIALS`, so a wrong guess learns nothing.
 
-The rules of §4e (`ACCOUNT_MANAGED_ELSEWHERE`, `INSUFFICIENT_RANK`) apply to `password`, `isActive` and `email`.
+The rules of §4e apply to `password`, `isActive`, `email`, `name` and `roleIds` on another person. On yourself, `password` and `email` are refused (§4e).
 
 ## 4c. Bank accounts: reactivate (ADMIN-SISTEMA-07) — changed
 
@@ -104,20 +104,59 @@ The rules of §4e (`ACCOUNT_MANAGED_ELSEWHERE`, `INSUFFICIENT_RANK`) apply to `p
 
 `GET /users/assignable` items are now `{ id, name, email }`. Before, they were `{ id, name }`. Notifications can show the email and search by it. `GET /users/assignable-drivers` is unchanged.
 
-## 4e. Accounts managed elsewhere, and rank (security fix D-1) — changed
+## 4e. Account takeover and privilege escalation guards (security fixes D-1 and re-verification) — changed
 
-Accounts are global: one login works in every sucursal where the person is a member. A tenant admin (anyone who is not a global super admin) gets `403` with one of these codes when changing someone else's **password**, **email** or **isActive**, or calling `DELETE`:
+Code: `src/auth/authorization/account-rank.ts`. Real-PostgreSQL proof: `src/admin/admin-user.security.integration.spec.ts`. **Global super admins bypass every rule below.**
 
-| `message`                   | When                                                                                                                                                |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ACCOUNT_MANAGED_ELSEWHERE` | The person is also a member of **another** sucursal. Changing the **name** is refused too, because the name is also account-wide.                   |
-| `INSUFFICIENT_RANK`         | The person holds, in this sucursal, a permission the actor does not. A peer with the **same** permissions (for example another Manager) is allowed. |
+### Changing another person
 
-- What stays editable for a multi-sucursal person is tenant-scoped data only: their **roles in this sucursal** (`roleIds`, sending the unchanged `name`). Everything else needs a global super admin.
-- A self-edit is exempt, but self-deactivation is still refused.
-- Suggested copy:
-  - `ACCOUNT_MANAGED_ELSEWHERE`: «Esta persona también trabaja en otra sucursal; solo un administrador general puede cambiar su cuenta.»
-  - `INSUFFICIENT_RANK`: «No puedes cambiar la cuenta de alguien con más permisos que tú.»
+A tenant admin gets `403` when, on **another** person, they:
+
+- change `password`, `email`, `isActive`, `name` or `roleIds` in `PATCH /admin/users/:id`;
+- call `DELETE /admin/users/:id`;
+- call `PATCH` or `DELETE /tenants/:tenantId/members/:membershipId`.
+
+| `message`                   | When                                                                                                                                                          |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ACCOUNT_MANAGED_ELSEWHERE` | The person is also a member of **another** sucursal. Accounts are global, so only a global super admin can change them. This now covers their roles here too. |
+| `INSUFFICIENT_RANK`         | **Strict rank.** The person's permissions in this sucursal must be a **strict subset** of the actor's: the actor holds all of them **and** at least one more. |
+
+**Peer Managers can no longer reset, rename, deactivate, demote or remove each other.** Only someone with strictly more permissions, or a global super admin, can. The owner can relax this later.
+
+### Assigning a role (escalation guard; applies to yourself too)
+
+These answer `403` `INSUFFICIENT_RANK` when the role carries any permission the actor does not hold:
+
+- `POST /admin/users` (`roleId`);
+- `PATCH /admin/users/:id` (`roleIds`), including on yourself;
+- `POST` / `PATCH /tenants/:tenantId/members` (`roleId`).
+
+Nothing is written.
+
+### Your own account
+
+In `PATCH /admin/users/{yourself}`:
+
+- `password` → `400` `USE_PASSWORD_CHANGE`. Use `POST /auth/password/change`, which proves the current password.
+- Changing `email` → `400` `SELF_EMAIL_CHANGE_FORBIDDEN`. Ask a super admin.
+- `isActive: false` → `400` `CANNOT_DEACTIVATE_SELF`.
+- `name` can still be edited. Role changes on yourself pass only the escalation guard.
+
+### Role editor (`/admin/roles`)
+
+- A tenant admin only sees and edits roles of their **own** sucursal. `GET`, `PATCH`, `PATCH /permissions` and `DELETE` on a global role (Super Admin) or on another sucursal's role answer `404`.
+- Name uniqueness is checked inside the sucursal.
+- `PATCH /admin/roles/:id/permissions`: every permission granted must be held by the actor (`403` `INSUFFICIENT_RANK`).
+- Editing, renaming or deleting a role that **currently** holds a permission the actor lacks is also `403` `INSUFFICIENT_RANK`.
+- System roles still cannot be deleted.
+
+### Suggested copy
+
+| Code                        | Copy                                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `ACCOUNT_MANAGED_ELSEWHERE` | «Esta persona también trabaja en otra sucursal; solo un administrador general puede cambiar su cuenta.» |
+| `INSUFFICIENT_RANK`         | «No puedes cambiar a alguien con los mismos o más permisos que tú, ni dar permisos que no tienes.»      |
+| `USE_PASSWORD_CHANGE`       | «Cambia tu contraseña desde Mi perfil.»                                                                 |
 
 ## 5. Default roles and permissions (ADMIN-SISTEMA-02, D1, D2, D5, VENTAS-12, ROLES-18/19/22)
 
