@@ -32,6 +32,9 @@ export type AppActions =
 /** All possible subjects (resources) in the application. */
 export type AppSubjects =
   | 'Product'
+  // audit-fixes D3 — purchase cost and margins of a product (read-only
+  // visibility; writing the cost stays under create/update:Product).
+  | 'ProductCost'
   | 'ProcurementSupplier'
   | 'ProcurementPurchaseOrder'
   | 'ProcurementOrderConfirmation'
@@ -227,6 +230,15 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'Product',
     action: 'manage',
     description: 'Full product management',
+  },
+  // audit-fixes D3 (PRODUCTOS-12, ROLES-21) — «Que no los vean; solo
+  // inventario o gerencia.» Without it, product responses omit the purchase
+  // cost and the margins derived from it. Separate subject, so
+  // `manage:Product` does not imply it.
+  {
+    subject: 'ProductCost',
+    action: 'read',
+    description: 'View product purchase cost and margins',
   },
 
   // Provisioning identities only; explicit editorial authority is feature-local.

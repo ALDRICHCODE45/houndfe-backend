@@ -46,6 +46,13 @@ test('grants the wave-1 deltas, matching role names case-insensitively', () => {
     ),
   );
   assert.ok(byRole.Manager.add.some((r) => r.subject === 'Analytics'));
+  // D3 — product cost and margins: Manager only.
+  assert.ok(
+    byRole.Manager.add.some(
+      (r) => r.subject === 'ProductCost' && r.action === 'read',
+    ),
+  );
+  assert.ok(!byRole.Cashier.add.some((r) => r.subject === 'ProductCost'));
   assert.deepEqual(
     byRole.vendedor.add.map((r) => `${r.action}:${r.subject}`),
     ['create:Sale', 'update:Sale'],

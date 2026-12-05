@@ -44,6 +44,8 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'PriceOverride' &&
         // pos-manager-approval / T2: additive remove/re-apply automatic promotions.
         String(p.subject) !== 'SalePromotion' &&
+        // audit-fixes D3: additive read:ProductCost (cost and margins).
+        String(p.subject) !== 'ProductCost' &&
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(String(p.subject) === 'Customer' && String(p.action) === 'export'),
     );

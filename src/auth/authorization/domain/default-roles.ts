@@ -40,6 +40,8 @@ const CASH_OPERATION: RoleGrant[] = [
 
 export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('Product', 'create', 'read', 'update', 'delete'),
+  // D3 — cost and margins: «solo inventario o gerencia».
+  ...g('ProductCost', 'read'),
   ...g('ShippingSettings', 'read', 'update'),
   ...g('Sale', 'create', 'read', 'update', 'delete'),
   ...g('Customer', 'create', 'read', 'update', 'delete'),
@@ -158,7 +160,7 @@ export const DEFAULT_TENANT_ROLES: readonly DefaultRoleDefinition[] = [
 ];
 
 /**
- * Audit wave 1 delta for EXISTING databases (owner decisions D1, D2, D5;
+ * Audit wave 1 delta for EXISTING databases (owner decisions D1, D2, D3, D5;
  * VENTAS-12) = new defaults − the pre-wave-1 seed (pinned by
  * default-roles.spec.ts, D-3). Additive only; roles matched by name,
  * case-insensitively. Production roles that already hold a row skip it.
@@ -185,6 +187,8 @@ export const AUDIT_WAVE1_GRANTS: Readonly<
     ...g('Shipment', 'read', 'create', 'delete', 'manage'),
     ...g('ReceiptEvidence', 'read', 'update'),
     ...g('SaleComment', 'create', 'read', 'update', 'delete'),
+    // D3 — product cost and margins (new permission, nobody holds it yet).
+    ...g('ProductCost', 'read'),
   ],
   Cashier: [
     ...g('Sale', 'update'),

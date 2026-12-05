@@ -167,7 +167,7 @@ In `PATCH /admin/users/{yourself}`:
 | `USE_PASSWORD_CHANGE`       | «Cambia tu contraseña desde Mi perfil.»                                                                 |
 | `ACCOUNT_UNASSIGNED`        | «Esta cuenta no pertenece a ninguna sucursal; pide a un administrador general que la asigne.»           |
 
-## 5. Default roles and permissions (ADMIN-SISTEMA-02, D1, D2, D5, VENTAS-12, ROLES-18/19/22)
+## 5. Default roles and permissions (ADMIN-SISTEMA-02, D1, D2, D3, D5, VENTAS-12, ROLES-18/19/22)
 
 **A new sucursal** (`POST /tenants`) is now created **with four roles**: `Manager`, `Cashier`, `Vendedor`, `Repartidor`. «Agregar miembro» therefore lists roles right away. The roles come with `isSystem: true`, so the list shows «Sistema» and hides «Eliminar…». Their permissions stay editable.
 
@@ -183,6 +183,7 @@ Wave-1 grant delta per role. This is exactly «new defaults − pre-wave-1 seed�
 | Manager    | `read/create/delete/manage:Shipment`                                                                                                    | D1 guías (in the old seed, missing in production)                                                                                                                                                                             |
 | Manager    | `read/update:ReceiptEvidence`                                                                                                           | D1 comprobantes                                                                                                                                                                                                               |
 | Manager    | `create/read/update/delete:SaleComment`                                                                                                 | D5, VENTAS-12                                                                                                                                                                                                                 |
+| Manager    | `read:ProductCost`                                                                                                                      | D3 «solo inventario o gerencia»: product cost and margins (see §5 D3 below)                                                                                                                                                   |
 | Cashier    | `update:Sale`                                                                                                                           | needed to add lines and charge; production Cashiers already have it                                                                                                                                                           |
 | Cashier    | `read:CashRegister`, `create/read:CashSession`, `create:CashCount`, `create:CashIn`, `create:CashOut`, `create/read:CashHandover`       | register operation; production Cashiers already have it                                                                                                                                                                       |
 | Cashier    | `create/read:SaleComment`                                                                                                               | D5, VENTAS-12                                                                                                                                                                                                                 |
@@ -195,7 +196,7 @@ Owner to decide (not granted): Manager `ShippingSupport`, the editorial product 
 - **ROLES-22:** `read:HumanDecision` / `update:HumanDecision` are **still enforced**. `update` is what resolves «reposición» and «caducidad» chatbot requests (`src/chatbot-requests/domain/resolve-permissions.ts`), and `read` gates `GET /human-decisions*`. Keep them in the editor. Their backend descriptions are unchanged, because a registry hash pin in `src/procurement` would break. Suggested label: «Solicitudes de reposición y caducidad» (not «Decisiones pendientes»).
 - **ROLES-18:** role names stay as stored (`Manager`, `Cashier`, `Vendedor`, `Repartidor`). Renaming them is an owner decision (see the report). Show Spanish labels in the UI if wanted. Never gate anything on the name.
 - **VENTAS-02 (not fixed here):** the Cashier still cannot delete its own drafts. `DELETE /sales/drafts/:id` requires `delete:Sale`, and that same permission cancels confirmed sales, so it was **not** granted. It needs a change in `src/sales` (gate draft deletion with `update:Sale`; ownership is already enforced). Until then, hide «Cerrar y descartar» without `delete:Sale`.
-- **D3 (cost / margin):** no cost permission exists yet. Product responses carry the cost in `purchaseCost` (`mode`, `netCents`, `grossCents`, `netDecimal`, `grossDecimal`) and in each variant's `purchaseNetCostCents`. Margin and profit are computed by the frontend from those. Proposal: a new `read:ProductCost` permission (Manager by default; not Cashier or Vendedor). The backend would leave those fields out of product responses without it, and the frontend would hide Costo, Margen and Ganancia. Not built tonight. Until then, the closest gate is `create:InventoryAdjustment` or `update:Product`.
+- **D3 (cost / margin) — built (W3b2b).** New permission **`read:ProductCost`** (subject `ProductCost`, action `read`; backend description «View product purchase cost and margins»). Default grant: **Manager only** (new sucursales, `prisma/seed.ts`, and the §6 ops delta for existing databases). Cashier, Vendedor and Repartidor do not get it; the Manager stays a strict superset of them. No inventory role exists among the defaults: give it by hand in the role editor to whoever does inventory/purchasing («solo inventario o gerencia»). `manage:Product` does **not** imply it (separate subject); Super Admin (`manage:all`) does. Without it, every `/products` response drops the cost and margin keys — contract in `50-audit-productos.md` §11. Role editor: list it under Productos, suggested label «Ver costo y margen». **Rollout:** run the §6 script right after deploying, otherwise existing Managers stop seeing cost until it runs.
 
 ## 6. Ops — existing databases
 
@@ -206,7 +207,7 @@ node scripts/ops/grant-audit-wave1-permissions.cjs [--tenant <slug>] --apply
 
 Run it after the API has booted once with this release. Roles are matched by name, ignoring case. The script:
 
-1. Adds the §5 grants. It only adds and is idempotent.
+1. Adds the §5 grants (including D3 `read:ProductCost` to the Manager). It only adds and is idempotent.
 2. Removes the `Order:*` grants from sucursal roles.
 3. Marks the four factory roles `isSystem`.
 4. Creates the four default roles in any sucursal that has **no** roles, such as «Audit Sucursal» and «Integration Baseline Tenant».

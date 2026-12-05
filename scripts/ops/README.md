@@ -44,7 +44,7 @@ node scripts/ops/load-test-products.cjs --tenant <slug> --actor-email <email> --
 
 ## grant-audit-wave1-permissions.cjs
 
-Audit wave 1 (owner decisions D1, D2, D5; ADMIN-SISTEMA-02, ROLES-18/19) for
+Audit wave 1 (owner decisions D1, D2, D3, D5; ADMIN-SISTEMA-02, ROLES-18/19) for
 databases whose roles predate them. It uses the same definitions as
 `prisma/seed.ts` and new sucursales:
 `src/auth/authorization/domain/default-roles.ts`, pinned by
@@ -56,7 +56,7 @@ node scripts/ops/grant-audit-wave1-permissions.cjs [--tenant <slug>] --apply
 ```
 
 - It only adds grants, matching roles by name and ignoring case:
-  - Manager: Analytics, User, open and operate a register, Shipment, ReceiptEvidence and SaleComment.
+  - Manager: Analytics, User, open and operate a register, Shipment, ReceiptEvidence, SaleComment and (D3) read:ProductCost.
   - Cashier: SaleComment create/read.
   - Vendedor: Sale create/update.
 - It removes the dead `Order:*` grants from sucursal roles.

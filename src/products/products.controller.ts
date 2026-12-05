@@ -29,6 +29,7 @@ import { RequirePermissions } from '../auth/authorization/decorators/require-per
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { ProductsService } from './products.service';
+import { ProductCostVisibilityInterceptor } from './product-cost-visibility';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ListProductsQueryDto } from './dto/list-products-query.dto';
@@ -43,6 +44,8 @@ import {
 
 @Controller('products')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
+// audit-fixes D3 — cost and margins only with read:ProductCost.
+@UseInterceptors(ProductCostVisibilityInterceptor)
 export class ProductsController {
   constructor(private readonly productsService: ProductsService) {}
 

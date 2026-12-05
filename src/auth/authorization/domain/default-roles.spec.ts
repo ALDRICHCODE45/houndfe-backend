@@ -103,6 +103,15 @@ describe('default tenant roles', () => {
     expect(keys(CASHIER_DEFAULT_GRANTS)).toContain('SaleComment:create');
   });
 
+  it('D3 — only the Manager sees product cost and margins (read:ProductCost)', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      expect(keys(role.grants).includes('ProductCost:read')).toBe(
+        role.name === 'Manager',
+      );
+    }
+    expect(keys(AUDIT_WAVE1_GRANTS.Manager)).toContain('ProductCost:read');
+  });
+
   it('Cashier never gets delete:Sale (it also cancels confirmed sales)', () => {
     expect(keys(CASHIER_DEFAULT_GRANTS)).not.toContain('Sale:delete');
   });

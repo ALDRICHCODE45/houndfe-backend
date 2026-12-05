@@ -136,3 +136,22 @@ HTTP/1.1 409 Conflict
 - `saleId: string | null` — set for every movement of a sale group (`SALE` and `SALE_CANCELLATION`); `null` for adjustments, initial stock, removals, backorders.
 - `saleFolio: string | null` — the sale's folio; `null` for non-sale movements, a sale without folio, or a sale no longer readable in the tenant. Folios are read in one tenant-scoped query per page (no N+1).
 - Frontend: show «Venta A-202612-000018» and link to the sale with `saleId`. Additive; no other change. The movement embedded in an adjustment response (`POST /inventory/adjustments`) always has both `null` (a replayed pre-change receipt may omit them).
+
+## 11 · D3 / PRODUCTOS-12 / ROLES-21 — costo y margen solo con `read:ProductCost`
+
+Owner (verbatim): «Que no los vean; solo inventario o gerencia.» New permission **`read:ProductCost`** (grants and ops script: `51-audit-auth-admin.md` §5–§6; default holder: Manager; Super Admin via `manage:all`; `manage:Product` does **not** imply it).
+
+Without `read:ProductCost`, every response of the `/products` controller **omits** (the key is absent, not `null`) these keys at any depth:
+
+| Key | Where it appears |
+|---|---|
+| `purchaseCost` (`mode`, `netCents`, `grossCents`, `netDecimal`, `grossDecimal`) | product detail and write echoes |
+| `purchaseCostMode`, `purchaseNetCostCents`, `purchaseGrossCostCents` | `GET /products` rows; variants (`purchaseNetCostCents`) |
+| `purchaseNetCostDecimal`, `purchaseGrossCostDecimal` | variants |
+| `margin` (`amountCents`, `amountDecimal`, `percent`) | `priceLists[]`, `variantPrices[]` and their `tierPrices[]` |
+
+Routes: `GET /products`, `GET /products/:id`, `GET /products/:id/variants`, `GET /products/:productId/variants/:variantId/prices`, `GET /products/:id/price-lists`, and the responses of `POST /products`, `PATCH /products/:id`, archive/restore, variant create/update, variant price upserts and price-list updates. Everything else in those bodies is unchanged. With the permission the bodies are exactly as before.
+
+- **Writing is unchanged:** `create`/`update:Product` still accept `purchaseCost` and variant `purchaseNetCostCents` (whoever captures purchases types the cost). Without `read:ProductCost` the echo just omits them. Frontend: without the permission hide «Costo», «Margen», «Ganancia» and the cost inputs on edit (send no cost field, so the stored cost is kept) — or show a write-only cost input if the owner wants editors to set it blind.
+- **Detect it** with the permission list in the session (`read:ProductCost` / `manage:all`), not with the absence of keys.
+- **Not affected:** POS catalog (`GET /sales/pos-catalog*`), inventory/kárdex (`/inventory/*`) and the online store/chatbot never carried cost (pinned by `public-catalog.controller.detail.spec.ts`). `GET /procurement/purchase-orders/current-cost` (D30) keeps its own gate (`read:ProcurementPurchaseOrder` + `read:Product`): purchasing inherently needs the cost.

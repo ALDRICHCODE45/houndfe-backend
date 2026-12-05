@@ -45,6 +45,8 @@ describe('purchase-order permission registry', () => {
           'PriceOverride',
           // pos-manager-approval / T2: additive remove/re-apply automatic promotions.
           'SalePromotion',
+          // audit-fixes D3: additive read:ProductCost (cost and margins).
+          'ProductCost',
         ].includes(p.subject) &&
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(p.subject === 'Customer' && p.action === 'export'),

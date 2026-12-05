@@ -14,7 +14,8 @@
 //                   read/create/delete/manage); comprobantes (read/update:
 //                   ReceiptEvidence); D5/VENTAS-12: SaleComment c/r/u/d;
 //                   D-1 rank (Manager ⊇ the roles it manages): create:
-//                   CashIn/CashOut/CashHandover, DeliveryRoute c/r/u/d
+//                   CashIn/CashOut/CashHandover, DeliveryRoute c/r/u/d;
+//                   D3: read:ProductCost (product cost and margins)
 //        Cashier  — update:Sale and register operation (read:CashRegister,
 //                   create/read:CashSession, create:CashCount/CashIn/CashOut,
 //                   create/read:CashHandover), which production Cashiers
@@ -71,6 +72,7 @@ const ROLE_GRANTS = {
     ...g('Shipment', 'read', 'create', 'delete', 'manage'),
     ...g('ReceiptEvidence', 'read', 'update'),
     ...g('SaleComment', 'create', 'read', 'update', 'delete'),
+    ...g('ProductCost', 'read'),
   ],
   Cashier: [
     ...g('Sale', 'update'),
@@ -95,6 +97,7 @@ const DEFAULT_ROLES = [
     description: 'Gerente: acceso completo a la sucursal',
     grants: [
       ...g('Product', 'create', 'read', 'update', 'delete'),
+      ...g('ProductCost', 'read'),
       ...g('ShippingSettings', 'read', 'update'),
       ...g('Sale', 'create', 'read', 'update', 'delete'),
       ...g('Customer', 'create', 'read', 'update', 'delete'),

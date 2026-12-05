@@ -1311,6 +1311,8 @@ async function main() {
       permissionKey('Product', 'read'),
       permissionKey('Product', 'update'),
       permissionKey('Product', 'delete'),
+      // audit-fixes D3 — product cost and margins.
+      permissionKey('ProductCost', 'read'),
       permissionKey('ShippingSettings', 'read'),
       permissionKey('ShippingSettings', 'update'),
       permissionKey('Sale', 'create'),
