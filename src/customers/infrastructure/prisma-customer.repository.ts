@@ -4,6 +4,7 @@ import { Customer } from '../domain/customer.entity';
 import type { ICustomerRepository } from '../domain/customer.repository';
 import { Prisma, type Customer as PrismaCustomer } from '@prisma/client';
 import { CustomerHasActiveBackordersError } from '../domain/customer-has-active-backorders.error';
+import { CustomerHasOpenDebtError } from '../domain/customer-has-open-debt.error';
 
 /** Backorders that still hold a place in the queue or a reservation. */
 const ACTIVE_BACKORDER_STATUSES = ['WAITING', 'RESERVED'] as const;
@@ -119,6 +120,10 @@ export class PrismaCustomerRepository implements ICustomerRepository {
    * slip in after the check nor be missed by it. The business FKs are RESTRICT,
    * hence the explicit delete of the terminal rows first. Lock order:
    * customer → its sale rows → its pets, then the cascades.
+   *
+   * audit-fixes D14: refused first while the customer owes money (Σ
+   * `openDebtCents` of its CONFIRMED sales, the listing metrics definition);
+   * the sale rows are already locked, so a payment cannot race the check.
    */
   async delete(id: string): Promise<void> {
     const tenantId = this.tenantPrisma.getTenantId();
@@ -138,6 +143,13 @@ export class PrismaCustomerRepository implements ICustomerRepository {
       await tx.$queryRaw`
         SELECT id FROM customer_pets WHERE "customerId" = ${id} AND "tenantId" = ${tenantId} ORDER BY id FOR UPDATE
       `;
+      const debt = await tx.sale.aggregate({
+        where: { customerId: id, status: 'CONFIRMED' },
+        _sum: { openDebtCents: true },
+      });
+      if ((debt._sum.openDebtCents ?? 0) > 0) {
+        throw new CustomerHasOpenDebtError();
+      }
       const active = await tx.backorder.findFirst({
         where: {
           customerId: id,

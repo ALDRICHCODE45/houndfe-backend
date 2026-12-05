@@ -35,6 +35,8 @@ interface PageRecord extends Partial<CustomerSalesMetricsRecord> {
   preferredPaymentMethod: string | null;
   isTrusted: boolean;
   createdAt: Date;
+  /** audit-fixes D14 (absent in older unit doubles → null). */
+  archivedAt?: Date | null;
   addressId: string | null;
   addressNeighborhood: string | null;
   addressMunicipality: string | null;
@@ -135,6 +137,7 @@ function toRow(
     preferredPaymentMethod: row.preferredPaymentMethod,
     isTrusted: row.isTrusted,
     createdAt: row.createdAt.toISOString(),
+    archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
     primaryAddress: row.addressId
       ? {
           id: row.addressId,

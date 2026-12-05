@@ -85,6 +85,22 @@ export class CreateAddressDto extends AddressCoordinatesDto {
   @IsOptional()
   @IsIn([...MEXICAN_STATES])
   state?: string;
+
+  // audit-fixes D26 (CLIENTES-19): same limits as the chatbot address DTO.
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  visualReferences?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  carrierPhone?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  label?: string;
 }
 
 export class UpdateAddressDto extends AddressCoordinatesDto {
@@ -126,4 +142,20 @@ export class UpdateAddressDto extends AddressCoordinatesDto {
   @IsOptional()
   @IsIn([...MEXICAN_STATES])
   state?: string | null;
+
+  // audit-fixes D26: absent = unchanged, null or blank = cleared.
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  visualReferences?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  carrierPhone?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  label?: string | null;
 }

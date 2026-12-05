@@ -23,6 +23,7 @@ const row = (id: string, withMetrics: boolean): CustomerListingRow => ({
   preferredPaymentMethod: null,
   isTrusted: false,
   createdAt: '2026-01-01T00:00:00.000Z',
+  archivedAt: null,
   primaryAddress: null,
   activePetsCount: 0,
   petSpecies: [],

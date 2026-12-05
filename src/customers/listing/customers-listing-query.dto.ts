@@ -2,6 +2,7 @@ import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsOptional,
   IsString,
@@ -10,6 +11,10 @@ import {
   registerDecorator,
 } from 'class-validator';
 import { FISCAL_REGIMES } from '../domain/constants';
+import {
+  CUSTOMER_LISTING_ARCHIVED_VALUES,
+  type CustomerListingArchivedFilter,
+} from './customer-listing.types';
 import {
   CsvEnum,
   CsvString,
@@ -310,4 +315,14 @@ export class CustomersListingQueryDto {
   /** At least one `ChatbotRequest` of this customer, any status. */
   @BooleanParam()
   hasChatbotRequests?: boolean;
+
+  // ───────────── audit-fixes D14 — archivados ─────────────
+
+  /**
+   * `exclude` (default when absent): active customers only; `include`:
+   * active and archived; `only`: archived customers only.
+   */
+  @IsOptional()
+  @IsIn(CUSTOMER_LISTING_ARCHIVED_VALUES)
+  archived?: CustomerListingArchivedFilter;
 }

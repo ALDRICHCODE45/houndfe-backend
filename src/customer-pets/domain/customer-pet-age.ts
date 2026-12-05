@@ -35,13 +35,20 @@ const plural = (n: number, one: string, many: string) =>
  * `«menos de 1 mes»`, `«10 meses»`, `«3 años»`, `«1 año 4 meses»`; `«~»` in
  * front when the date is approximate (MONTH or YEAR precision, never the word
  * «aprox»). «menos de 1 mes» already says it is approximate and takes no prefix.
+ *
+ * audit-fixes CLIENTES-08: YEAR precision («Edad aproximada: 3 años», stored as
+ * January 1) reads in whole years only — `«~3 años»`, never «~3 años 11 meses»
+ * — and `«menos de 1 año»` (no prefix) under one year.
  */
 export function petAgeLabel(
   months: number,
   precision: PetBirthDatePrecision,
 ): string {
-  if (months < 1) return 'menos de 1 mes';
   const years = Math.floor(months / 12);
+  if (precision === 'YEAR') {
+    return years < 1 ? 'menos de 1 año' : `~${plural(years, 'año', 'años')}`;
+  }
+  if (months < 1) return 'menos de 1 mes';
   const rest = months % 12;
   let label: string;
   if (years === 0) label = plural(rest, 'mes', 'meses');

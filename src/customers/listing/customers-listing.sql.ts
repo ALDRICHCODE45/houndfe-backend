@@ -19,6 +19,10 @@
 import { Prisma } from '@prisma/client';
 import { petNameKey } from '../../customer-pets/domain/customer-pet-rules';
 import { escapeLike } from '../customers.service';
+import {
+  customerOwnSearchSql,
+  normalizeCustomerSearch,
+} from '../customer-search.sql';
 import { customerSalesMetricsSql } from './customer-sales-metrics.sql';
 import type {
   CustomerListingFilters,
@@ -32,30 +36,24 @@ import {
 
 /** Contract §4.6 / `GET /customers`: trimmed, cut to 100 characters. */
 export function normalizeSearch(search: unknown): string {
-  return typeof search === 'string' ? search.trim().slice(0, 100) : '';
+  return normalizeCustomerSearch(search);
 }
 
 interface SearchParts {
-  /** Every word (max 6) in one of the five own fields. */
+  /** Own fields (`customerOwnSearchSql`, accent-folded, phone as shown). */
   own: Prisma.Sql;
   /** `LIKE` pattern over ACTIVE pets' `nameKey`, or null (no usable key). */
   petPattern: string | null;
 }
 
 /**
- * Reproduces `CustomersService.ownFieldsWhere` + the pet branch of
- * `findAll`: Prisma `contains` + `mode: 'insensitive'` is `ILIKE '%…%'`,
- * plain `contains` is `LIKE '%…%'`; `escapeLike` makes `%`, `_`, `\` literal.
+ * The same matches as `GET /customers?search=` (`CustomersService.findAll`):
+ * own fields through the shared `customerOwnSearchSql` (audit-fixes
+ * CLIENTES-05), plus the pet branch (`nameKey LIKE`, `escapeLike` makes `%`,
+ * `_`, `\` literal).
  */
 function searchParts(term: string): SearchParts {
-  const words = term.split(/\s+/).slice(0, 6);
-  const own = Prisma.join(
-    words.map((word) => {
-      const pattern = `%${escapeLike(word)}%`;
-      return Prisma.sql`(c."firstName" ILIKE ${pattern} OR c."lastName" ILIKE ${pattern} OR c."email" ILIKE ${pattern} OR c."phone" ILIKE ${pattern} OR c."businessName" ILIKE ${pattern})`;
-    }),
-    ' AND ',
-  );
+  const own = customerOwnSearchSql(term, 'c');
   const key = petNameKey(term);
   return { own, petPattern: key ? `%${escapeLike(key)}%` : null };
 }
@@ -399,6 +397,7 @@ const CUSTOMER_COLUMNS = [
   'preferredPaymentMethod',
   'isTrusted',
   'createdAt',
+  'archivedAt',
 ] as const;
 
 const METRIC_COLUMNS = [
@@ -449,6 +448,26 @@ function idConditions(ids: CustomerListingIdConditions | undefined) {
   return conditions;
 }
 
+/**
+ * audit-fixes D14 — archived customers are hidden unless `archived` says
+ * otherwise (`include` = everyone, `only` = archived ones). An explicit id
+ * selection (bulk `ids` mode) is never narrowed: the caller picked those rows.
+ */
+function archivedConditions(
+  filters: CustomerListingFilters,
+  ids: CustomerListingIdConditions | undefined,
+): Prisma.Sql[] {
+  if (ids?.include) return [];
+  switch (filters.archived ?? 'exclude') {
+    case 'include':
+      return [];
+    case 'only':
+      return [Prisma.sql`c."archivedAt" IS NOT NULL`];
+    default:
+      return [Prisma.sql`c."archivedAt" IS NULL`];
+  }
+}
+
 function candidatesCte(
   tenantId: string,
   filters: CustomerListingFilters,
@@ -459,6 +478,7 @@ function candidatesCte(
   );
   const conditions = [
     ...customerFilterConditions(tenantId, filters),
+    ...archivedConditions(filters, ids),
     ...idConditions(ids),
   ];
   return Prisma.sql`c AS (

@@ -29,6 +29,7 @@ function row(over: Partial<CustomerListingRow> = {}): CustomerListingRow {
     preferredPaymentMethod: 'transferencia',
     isTrusted: true,
     createdAt: '2026-03-02T17:04:11.000Z',
+    archivedAt: null,
     primaryAddress: {
       id: 'addr',
       neighborhood: 'Del Valle',

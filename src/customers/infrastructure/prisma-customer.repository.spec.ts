@@ -211,6 +211,13 @@ describe('PrismaCustomerRepository.delete lock order (customer-pets / T3)', () =
     });
     const client = {
       $queryRaw: queryRaw,
+      // audit-fixes D14: the open-debt guard runs after the locks.
+      sale: {
+        aggregate: jest.fn(() => {
+          calls.push('open debt guard');
+          return Promise.resolve({ _sum: { openDebtCents: 0 } });
+        }),
+      },
       backorder: {
         findFirst: jest.fn(() => {
           calls.push('backorder guard');
@@ -251,6 +258,7 @@ describe('PrismaCustomerRepository.delete lock order (customer-pets / T3)', () =
       'lock customer',
       'lock sales',
       'lock pets',
+      'open debt guard',
       'backorder guard',
       'delete terminal backorders',
       'delete customer',

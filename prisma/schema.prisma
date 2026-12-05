@@ -2307,6 +2307,13 @@ model Customer {
   isTrusted              Boolean @default(false)
   tenantId               String
 
+  // audit-fixes D14 / CLIENTES-01 (20261210000000_customer_archive): an
+  // archived customer is hidden from the default listing, GET /customers and
+  // the POS pickers; its sales, debt and pets are untouched. `archivedBy` is
+  // the acting user's id (plain text, no FK).
+  archivedAt DateTime?
+  archivedBy String?
+
   tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   sales      Sale[]
   quotations Quotation[]

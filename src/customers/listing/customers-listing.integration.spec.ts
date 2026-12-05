@@ -66,6 +66,7 @@ const ROW_KEYS = [
   'preferredPaymentMethod',
   'isTrusted',
   'createdAt',
+  'archivedAt', // audit-fixes D14
   'primaryAddress',
   'activePetsCount',
   'petSpecies',

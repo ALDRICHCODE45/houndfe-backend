@@ -44,6 +44,8 @@ export interface CustomerListingRow {
   preferredPaymentMethod: string | null;
   isTrusted: boolean;
   createdAt: string;
+  /** audit-fixes D14: ISO instant when archived, null when active. */
+  archivedAt: string | null;
   primaryAddress: CustomerListingPrimaryAddress | null;
   activePetsCount: number;
   petSpecies: string[];
@@ -108,7 +110,18 @@ export interface CustomerListingFilters {
   hasEmail?: boolean;
   hasPhone?: boolean;
   hasChatbotRequests?: boolean;
+  /** audit-fixes D14 — absent = `exclude` (archived customers hidden). */
+  archived?: CustomerListingArchivedFilter;
 }
+
+/** audit-fixes D14 — `?archived=` of the listing. */
+export const CUSTOMER_LISTING_ARCHIVED_VALUES = [
+  'exclude',
+  'include',
+  'only',
+] as const;
+export type CustomerListingArchivedFilter =
+  (typeof CUSTOMER_LISTING_ARCHIVED_VALUES)[number];
 
 /** Every key of `CustomerListingFilters`, in contract order. */
 export const CUSTOMER_LISTING_FILTER_KEYS = [
@@ -150,6 +163,7 @@ export const CUSTOMER_LISTING_FILTER_KEYS = [
   'hasEmail',
   'hasPhone',
   'hasChatbotRequests',
+  'archived',
 ] as const satisfies ReadonlyArray<keyof CustomerListingFilters>;
 
 export type CustomersListingSortOrder = 'asc' | 'desc';

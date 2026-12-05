@@ -29,6 +29,7 @@ const ROW = {
   preferredPaymentMethod: null,
   isTrusted: false,
   createdAt: '2026-03-02T17:04:11.000Z',
+  archivedAt: null,
   primaryAddress: null,
   activePetsCount: 0,
   petSpecies: [],

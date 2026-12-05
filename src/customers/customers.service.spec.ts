@@ -33,6 +33,8 @@ function makeCustomerRecord(id: string) {
 
 function makeService() {
   const tenantClient = {
+    // audit-fixes CLIENTES-05: own-field search ids (raw, folded SQL).
+    $queryRaw: jest.fn().mockResolvedValue([]),
     customer: {
       findMany: jest.fn(),
       findUnique: jest.fn(),
@@ -393,7 +395,7 @@ describe('CustomersService pets (customer-pets / T1)', () => {
   });
 
   describe('findAll', () => {
-    it('without search: no filter, newest first, same include, matchedPetName null', async () => {
+    it('without search: only active customers, newest first, same include, matchedPetName null', async () => {
       const { service, tenantClient } = makeService();
       tenantClient.customer.findMany.mockResolvedValue([baseRow('cust-1')]);
 
@@ -401,6 +403,7 @@ describe('CustomersService pets (customer-pets / T1)', () => {
 
       expect(tenantClient.customer.findMany).toHaveBeenCalledTimes(1);
       expect(tenantClient.customer.findMany).toHaveBeenCalledWith({
+        where: { archivedAt: null },
         orderBy: { createdAt: 'desc' },
         include: {
           globalPriceList: { select: { id: true, name: true } },
@@ -426,7 +429,8 @@ describe('CustomersService pets (customer-pets / T1)', () => {
         const [args] = tenantClient.customer.findMany.mock.calls[0] as [
           Record<string, unknown>,
         ];
-        expect(args).not.toHaveProperty('where');
+        expect(args.where).toEqual({ archivedAt: null });
+        expect(tenantClient.$queryRaw).not.toHaveBeenCalled();
         expect(result[0].matchedPetName).toBeNull();
       },
     );
@@ -464,14 +468,16 @@ describe('CustomersService pets (customer-pets / T1)', () => {
 
     it('matchedPetName is the pet name when only a pet matched, null when the customer matched itself', async () => {
       const { service, tenantClient } = makeService();
-      tenantClient.customer.findMany
-        .mockResolvedValueOnce([
-          baseRow('via-pet', { pets: [{ name: 'Bruno' }] }),
-          baseRow('via-own', { pets: [{ name: 'Bruno' }] }),
-          baseRow('no-pets', { pets: [] }),
-        ])
-        // second query: which of those match through their own fields
-        .mockResolvedValueOnce([{ id: 'via-own' }, { id: 'no-pets' }]);
+      // own-field matches (folded raw SQL) come first
+      tenantClient.$queryRaw.mockResolvedValueOnce([
+        { id: 'via-own' },
+        { id: 'no-pets' },
+      ]);
+      tenantClient.customer.findMany.mockResolvedValueOnce([
+        baseRow('via-pet', { pets: [{ name: 'Bruno' }] }),
+        baseRow('via-own', { pets: [{ name: 'Bruno' }] }),
+        baseRow('no-pets', { pets: [] }),
+      ]);
 
       const result = await service.findAll('bruno');
 
@@ -550,9 +556,9 @@ describe('CustomersService isTrusted (customers-listing T4, contract §6, §6.1)
     const [plain] = await service.findAll();
     expect(Object.keys(plain).sort()).toEqual(LIST_ITEM_KEYS);
 
-    tenantClient.customer.findMany
-      .mockResolvedValueOnce([row({ pets: [{ name: 'Bruno' }] })])
-      .mockResolvedValueOnce([]);
+    tenantClient.customer.findMany.mockResolvedValueOnce([
+      row({ pets: [{ name: 'Bruno' }] }),
+    ]);
     const [viaPet] = await service.findAll('bruno');
     expect(Object.keys(viaPet).sort()).toEqual(LIST_ITEM_KEYS);
   });
@@ -610,4 +616,201 @@ describe('CustomersService isTrusted (customers-listing T4, contract §6, §6.1)
     expect(data.isTrusted).toBe(false);
     expect(created).toMatchObject({ isTrusted: false });
   });
+});
+
+describe('CustomersService D26 — address references, carrier phone, label', () => {
+  it('addAddress persists the three fields trimmed (blank → null)', async () => {
+    const { service, customerRepo, prisma } = makeService();
+    customerRepo.findById.mockResolvedValue(makeCustomerRecord('cust-1'));
+    prisma.customerAddress.create.mockResolvedValue({});
+
+    await service.addAddress('cust-1', {
+      street: 'Main St',
+      visualReferences: '  Portón verde ',
+      carrierPhone: ' 55 1234 9901 ',
+      label: ' Casa ',
+    });
+    await service.addAddress('cust-1', { street: 'Main St', label: '   ' });
+
+    expect(prisma.customerAddress.create.mock.calls).toMatchObject([
+      [
+        {
+          data: {
+            visualReferences: 'Portón verde',
+            carrierPhone: '55 1234 9901',
+            label: 'Casa',
+          },
+        },
+      ],
+      [{ data: { visualReferences: null, carrierPhone: null, label: null } }],
+    ]);
+  });
+
+  it('create persists the three fields on nested addresses', async () => {
+    const { service, prisma, tenantClient } = makeService();
+    tenantClient.customer.findUnique.mockResolvedValue({
+      ...makeCustomerRecord('cust-1'),
+      globalPriceList: null,
+      addresses: [],
+    });
+    await service.create({
+      firstName: 'Ada',
+      addresses: [
+        {
+          street: 'Main St',
+          visualReferences: 'Portón verde',
+          carrierPhone: '5512349901',
+          label: 'Trabajo',
+        },
+      ],
+    });
+    expect(prisma.customerAddress.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          visualReferences: 'Portón verde',
+          carrierPhone: '5512349901',
+          label: 'Trabajo',
+        }),
+      ],
+    });
+  });
+
+  it('updateAddress sets, clears and leaves the three fields alone when omitted', async () => {
+    const { service, tenantClient, prisma } = makeService();
+    tenantClient.customerAddress.findFirst.mockResolvedValue({
+      id: 'addr-1',
+      customerId: 'cust-1',
+    });
+    prisma.customerAddress.update.mockResolvedValue({});
+
+    await service.updateAddress('cust-1', 'addr-1', {
+      visualReferences: ' Reja negra ',
+      carrierPhone: '5599112201',
+      label: 'Casa',
+    });
+    await service.updateAddress('cust-1', 'addr-1', {
+      visualReferences: null,
+      carrierPhone: '',
+      label: null,
+    });
+    await service.updateAddress('cust-1', 'addr-1', { city: 'CDMX' });
+
+    expect(prisma.customerAddress.update).toHaveBeenNthCalledWith(1, {
+      where: { id: 'addr-1' },
+      data: {
+        visualReferences: 'Reja negra',
+        carrierPhone: '5599112201',
+        label: 'Casa',
+      },
+    });
+    expect(prisma.customerAddress.update).toHaveBeenNthCalledWith(2, {
+      where: { id: 'addr-1' },
+      data: { visualReferences: null, carrierPhone: null, label: null },
+    });
+    expect(prisma.customerAddress.update).toHaveBeenNthCalledWith(3, {
+      where: { id: 'addr-1' },
+      data: { city: 'CDMX' },
+    });
+  });
+});
+
+describe('CustomersService D14 — archive / restore', () => {
+  const row = (over: Record<string, unknown> = {}) => ({
+    ...makeCustomerRecord('cust-1'),
+    preferredPaymentMethod: null,
+    isTrusted: false,
+    archivedAt: null,
+    archivedBy: null,
+    globalPriceList: null,
+    addresses: [],
+    ...over,
+  });
+
+  function withUpdateMany() {
+    const harness = makeService();
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    (
+      harness.tenantClient.customer as unknown as Record<string, unknown>
+    ).updateMany = updateMany;
+    return { ...harness, updateMany };
+  }
+
+  it('archive stamps archivedAt/archivedBy only on an active customer and returns the detail', async () => {
+    const { service, customerRepo, tenantClient, updateMany } =
+      withUpdateMany();
+    customerRepo.findById.mockResolvedValue(makeCustomerRecord('cust-1'));
+    const archivedAt = new Date('2026-12-05T18:00:00.000Z');
+    tenantClient.customer.findUnique.mockResolvedValue(
+      row({ archivedAt, archivedBy: 'user-1', _count: { pets: 0 } }),
+    );
+
+    const result = await service.archive('cust-1', 'user-1');
+
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { id: 'cust-1', archivedAt: null },
+      data: { archivedAt: expect.any(Date) as Date, archivedBy: 'user-1' },
+    });
+    expect(result).toMatchObject({
+      id: 'cust-1',
+      archivedAt: archivedAt.toISOString(),
+      archivedBy: 'user-1',
+    });
+  });
+
+  it('restore clears both columns and returns archivedAt null', async () => {
+    const { service, customerRepo, tenantClient, updateMany } =
+      withUpdateMany();
+    customerRepo.findById.mockResolvedValue(makeCustomerRecord('cust-1'));
+    tenantClient.customer.findUnique.mockResolvedValue(
+      row({ _count: { pets: 0 } }),
+    );
+
+    const result = await service.restore('cust-1');
+
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { id: 'cust-1', archivedAt: { not: null } },
+      data: { archivedAt: null, archivedBy: null },
+    });
+    expect(result).toMatchObject({ archivedAt: null, archivedBy: null });
+  });
+
+  it.each(['archive', 'restore'] as const)(
+    '%s of an unknown customer is 404 and writes nothing',
+    async (action) => {
+      const { service, customerRepo, updateMany } = withUpdateMany();
+      customerRepo.findById.mockResolvedValue(null);
+      const run = () =>
+        action === 'archive'
+          ? service.archive('nope', 'user-1')
+          : service.restore('nope');
+      await expect(run()).rejects.toMatchObject({
+        code: 'ENTITY_NOT_FOUND',
+      });
+      expect(updateMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it('GET /customers/:id exposes archivedAt/archivedBy (null when active)', async () => {
+    const { service, tenantClient } = makeService();
+    tenantClient.customer.findUnique.mockResolvedValue(
+      row({ _count: { pets: 0 } }),
+    );
+    await expect(service.findOne('cust-1')).resolves.toMatchObject({
+      archivedAt: null,
+      archivedBy: null,
+    });
+  });
+
+  it.each([undefined, 'ada'])(
+    'GET /customers (POS picker) hides archived customers (search %p)',
+    async (search) => {
+      const { service, tenantClient } = makeService();
+      tenantClient.customer.findMany.mockResolvedValue([]);
+      await service.findAll(search);
+      const [args] = tenantClient.customer.findMany.mock.calls[0] as [
+        { where: unknown },
+      ];
+      expect(JSON.stringify(args.where)).toContain('"archivedAt":null');
+    },
+  );
 });

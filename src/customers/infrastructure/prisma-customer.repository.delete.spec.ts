@@ -16,6 +16,13 @@ function makeRepo(activeBackorder: { id: string } | null) {
         return Promise.resolve([{ id: 'cust-1' }]);
       },
     ),
+    // audit-fixes D14: the open-debt guard (no debt here) runs after the locks.
+    sale: {
+      aggregate: jest.fn(() => {
+        calls.push('debtGuard');
+        return Promise.resolve({ _sum: { openDebtCents: 0 } });
+      }),
+    },
     backorder: {
       findFirst: jest.fn(() => {
         calls.push('findActive');
@@ -63,6 +70,7 @@ describe('PrismaCustomerRepository.delete — backorders (T1b)', () => {
       'lock',
       'lock',
       'lock',
+      'debtGuard',
       'findActive',
       'deleteTerminal',
       'deleteCustomer',

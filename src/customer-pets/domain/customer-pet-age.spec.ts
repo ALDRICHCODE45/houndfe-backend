@@ -23,19 +23,34 @@ describe('petAgeLabel (contract §1.2)', () => {
     expect(petAgeLabel(months, 'EXACT')).toBe(label);
   });
 
-  it.each(['MONTH', 'YEAR'] as const)(
-    'prefixes «~» (never «aprox») for %s precision',
-    (precision) => {
-      expect(petAgeLabel(10, precision)).toBe('~10 meses');
-      expect(petAgeLabel(36, precision)).toBe('~3 años');
-      expect(petAgeLabel(16, precision)).toBe('~1 año 4 meses');
-      expect(petAgeLabel(10, precision)).not.toMatch(/aprox/i);
-    },
-  );
+  it('prefixes «~» (never «aprox») for MONTH precision', () => {
+    expect(petAgeLabel(10, 'MONTH')).toBe('~10 meses');
+    expect(petAgeLabel(36, 'MONTH')).toBe('~3 años');
+    expect(petAgeLabel(16, 'MONTH')).toBe('~1 año 4 meses');
+    expect(petAgeLabel(10, 'MONTH')).not.toMatch(/aprox/i);
+  });
+
+  // audit-fixes CLIENTES-08: «Edad aproximada: 3 años» is stored as January 1
+  // of (year − 3) with YEAR precision; the label must stay in whole years
+  // («~3 años»), never «~3 años 11 meses» in December.
+  it.each([
+    [12, '~1 año'],
+    [16, '~1 año'],
+    [36, '~3 años'],
+    [47, '~3 años'],
+    [180, '~15 años'],
+  ])('YEAR precision: %i months → «%s» (whole years only)', (months, label) => {
+    expect(petAgeLabel(months, 'YEAR')).toBe(label);
+  });
+
+  it('YEAR precision under one year is «menos de 1 año» (no months, no «~»)', () => {
+    expect(petAgeLabel(0, 'YEAR')).toBe('menos de 1 año');
+    expect(petAgeLabel(11, 'YEAR')).toBe('menos de 1 año');
+  });
 
   it('never prefixes «menos de 1 mes»', () => {
     expect(petAgeLabel(0, 'MONTH')).toBe('menos de 1 mes');
-    expect(petAgeLabel(0, 'YEAR')).toBe('menos de 1 mes');
+    expect(petAgeLabel(0, 'EXACT')).toBe('menos de 1 mes');
   });
 });
 
@@ -125,6 +140,13 @@ describe('approxAgeToBirth (contract §1.2 table)', () => {
       birthDate: '2026-01-01',
       birthDatePrecision: 'YEAR',
     });
+  });
+
+  it('CLIENTES-08: { years: 3 } entered in December reads «~3 años»', () => {
+    const y = approxAgeToBirth({ years: 3 }, '2026-12-05');
+    expect(
+      derivePetAge(y.birthDate, y.birthDatePrecision, '2026-12-05'),
+    ).toEqual({ ageMonths: 47, ageLabel: '~3 años' });
   });
 
   it('round-trips: the converted date yields the age that was asked for', () => {

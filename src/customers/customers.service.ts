@@ -14,12 +14,26 @@ import { PrismaService } from '../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import { Prisma } from '@prisma/client';
 import { petNameKey } from '../customer-pets/domain/customer-pet-rules';
+import {
+  customerOwnSearchSql,
+  normalizeCustomerSearch,
+} from './customer-search.sql';
 
 /**
  * Prisma passes `contains` to `LIKE` as is, so `%`, `_` and `\` in a search
  * term would act as wildcards; escape them to match literally.
  */
 export const escapeLike = (term: string) => term.replace(/[\\%_]/g, '\\$&');
+
+/** Trimmed text, `null` when absent, null or blank. */
+const textOrNull = (value: string | null | undefined) => value?.trim() || null;
+
+/** audit-fixes D26 — the three delivery fields of a new address. */
+const addressExtras = (dto: CreateAddressDto) => ({
+  visualReferences: textOrNull(dto.visualReferences),
+  carrierPhone: textOrNull(dto.carrierPhone),
+  label: textOrNull(dto.label),
+});
 
 @Injectable()
 export class CustomersService {
@@ -79,6 +93,7 @@ export class CustomersService {
             state: addr.state ?? null,
             latitude: addr.latitude ?? null,
             longitude: addr.longitude ?? null,
+            ...addressExtras(addr),
             tenantId,
           })),
         });
@@ -89,10 +104,12 @@ export class CustomersService {
   }
 
   /**
-   * Customer list, newest first. With `search` (customer-pets / T1, contract
-   * §5) a customer matches through its own fields (name, e-mail, phone,
-   * business name; every word must match) or through the name of one of its
-   * ACTIVE pets (`nameKey`, accent-insensitive). Every item carries
+   * Customer list (POS pickers), newest first. Archived customers are never
+   * listed (audit-fixes D14). With `search` (customer-pets / T1, contract §5)
+   * a customer matches through its own fields (`customerOwnSearchSql`: every
+   * word in name, e-mail, phone or business name, accent-insensitive, or the
+   * phone as displayed — audit-fixes CLIENTES-05) or through the name of one
+   * of its ACTIVE pets (`nameKey`, accent-insensitive). Every item carries
    * `matchedPetName`: the pet's name when the match came only through a pet,
    * `null` when the customer matched on its own fields or there is no search.
    */
@@ -102,27 +119,33 @@ export class CustomersService {
       globalPriceList: { select: { id: true, name: true } },
       addresses: { orderBy: { createdAt: 'asc' } },
     } satisfies Prisma.CustomerInclude;
+    const active = { archivedAt: null } satisfies Prisma.CustomerWhereInput;
 
     // `?search=a&search=b` arrives as an array: not a usable term.
-    const term = typeof search === 'string' ? search.trim().slice(0, 100) : '';
+    const term = normalizeCustomerSearch(search);
     if (!term) {
       const customers = await prisma.customer.findMany({
+        where: active,
         orderBy: { createdAt: 'desc' },
         include,
       });
       return customers.map((c) => this.toListItem(c, null));
     }
 
-    const ownWhere = this.ownFieldsWhere(term);
+    const ownIds = await this.ownMatchIds(term);
+    const ownWhere: Prisma.CustomerWhereInput = { id: { in: [...ownIds] } };
     const petKey = petNameKey(term);
     const petMatch: Prisma.CustomerPetWhereInput = {
       status: 'ACTIVE',
       nameKey: { contains: escapeLike(petKey) },
     };
     const customers = await prisma.customer.findMany({
-      where: petKey
-        ? { OR: [ownWhere, { pets: { some: petMatch } }] }
-        : ownWhere,
+      where: {
+        ...active,
+        ...(petKey
+          ? { OR: [ownWhere, { pets: { some: petMatch } }] }
+          : ownWhere),
+      },
       orderBy: { createdAt: 'desc' },
       include: {
         ...include,
@@ -134,16 +157,6 @@ export class CustomersService {
         },
       },
     });
-
-    const withPet = customers.filter((c) => c.pets.length > 0);
-    const ownIds = new Set<string>();
-    if (withPet.length > 0) {
-      const own = await prisma.customer.findMany({
-        where: { AND: [{ id: { in: withPet.map((c) => c.id) } }, ownWhere] },
-        select: { id: true },
-      });
-      for (const row of own) ownIds.add(row.id);
-    }
 
     return customers.map((c) => {
       const { pets, ...rest } = c;
@@ -215,10 +228,40 @@ export class CustomersService {
     return this.buildFullResponse(id);
   }
 
+  /**
+   * 409 `CUSTOMER_HAS_OPEN_DEBT` while the customer owes money (audit-fixes
+   * D14, checked inside the repository's delete transaction).
+   */
   async remove(id: string): Promise<void> {
     const customer = await this.customerRepo.findById(id);
     if (!customer) throw new EntityNotFoundError('Customer', id);
     await this.customerRepo.delete(id);
+  }
+
+  /**
+   * audit-fixes D14 — hide the customer from `GET /customers`, the default
+   * listing and the POS pickers. Sales, debt, pets and addresses are not
+   * touched. Archiving an archived customer keeps the first stamp.
+   */
+  async archive(id: string, userId: string) {
+    const customer = await this.customerRepo.findById(id);
+    if (!customer) throw new EntityNotFoundError('Customer', id);
+    await this.tenantPrisma.getClient().customer.updateMany({
+      where: { id, archivedAt: null },
+      data: { archivedAt: new Date(), archivedBy: userId },
+    });
+    return this.buildFullResponse(id, { withPetCount: true });
+  }
+
+  /** audit-fixes D14 — back to the lists; restoring an active one is a no-op. */
+  async restore(id: string) {
+    const customer = await this.customerRepo.findById(id);
+    if (!customer) throw new EntityNotFoundError('Customer', id);
+    await this.tenantPrisma.getClient().customer.updateMany({
+      where: { id, archivedAt: { not: null } },
+      data: { archivedAt: null, archivedBy: null },
+    });
+    return this.buildFullResponse(id, { withPetCount: true });
   }
 
   // ==================== Addresses ====================
@@ -241,6 +284,7 @@ export class CustomersService {
         state: dto.state ?? null,
         latitude: dto.latitude ?? null,
         longitude: dto.longitude ?? null,
+        ...addressExtras(dto),
         tenantId,
       },
     });
@@ -292,6 +336,14 @@ export class CustomersService {
         ...(dto.latitude !== undefined
           ? { latitude: dto.latitude, longitude: dto.longitude }
           : {}),
+        // audit-fixes D26: absent = unchanged, null or blank = cleared.
+        ...(dto.visualReferences !== undefined
+          ? { visualReferences: textOrNull(dto.visualReferences) }
+          : {}),
+        ...(dto.carrierPhone !== undefined
+          ? { carrierPhone: textOrNull(dto.carrierPhone) }
+          : {}),
+        ...(dto.label !== undefined ? { label: textOrNull(dto.label) } : {}),
       },
     });
   }
@@ -307,26 +359,21 @@ export class CustomersService {
 
   // ==================== Helpers ====================
 
-  /** Every word of `term` must appear in one of the customer's own text fields. */
-  private ownFieldsWhere(term: string): Prisma.CustomerWhereInput {
-    const contains = (word: string) => ({
-      contains: escapeLike(word),
-      mode: 'insensitive' as const,
-    });
-    return {
-      AND: term
-        .split(/\s+/)
-        .slice(0, 6)
-        .map((word) => ({
-          OR: [
-            { firstName: contains(word) },
-            { lastName: contains(word) },
-            { email: contains(word) },
-            { phone: contains(word) },
-            { businessName: contains(word) },
-          ],
-        })),
-    };
+  /**
+   * Ids of the tenant's active customers matching `term` through their own
+   * fields — the same SQL as `GET /customers/listing` (raw SQL is not
+   * tenant-scoped by the Prisma extension: the tenant is explicit).
+   */
+  private async ownMatchIds(term: string): Promise<Set<string>> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const rows = await this.tenantPrisma.getClient().$queryRaw<
+      Array<{ id: string }>
+    >(Prisma.sql`
+      SELECT c."id" FROM "customers" c
+      WHERE c."tenantId" = ${tenantId}
+        AND c."archivedAt" IS NULL
+        AND ${customerOwnSearchSql(term, 'c')}`);
+    return new Set(rows.map((row) => row.id));
   }
 
   private toListItem(
@@ -421,6 +468,9 @@ export class CustomersService {
       ...customer.toResponse(),
       globalPriceList: data.globalPriceList ?? null,
       addresses: data.addresses,
+      // audit-fixes D14: null while active.
+      archivedAt: data.archivedAt ? data.archivedAt.toISOString() : null,
+      archivedBy: data.archivedBy ?? null,
       // customer-pets / T1: only the detail read (`GET /customers/:id`) adds it.
       ...(options.withPetCount
         ? { activePetsCount: data._count?.pets ?? 0 }

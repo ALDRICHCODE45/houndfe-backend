@@ -68,3 +68,46 @@ describe('customer address coordinate transport', () => {
     ).resolves.toMatchObject({ street: '  ' });
   });
 });
+
+describe('D26 — references, carrier phone and label on POS addresses', () => {
+  const extras = {
+    visualReferences: 'Portón verde junto a la farmacia',
+    carrierPhone: '55 1234 9901',
+    label: 'Casa',
+  };
+
+  it('accepts the three fields on create, on nested create and on PATCH', async () => {
+    await expect(
+      validateBody({ street: 'Main St', ...extras }, CreateAddressDto),
+    ).resolves.toMatchObject(extras);
+    await expect(
+      validateBody(
+        { firstName: 'Ada', addresses: [{ street: 'Main St', ...extras }] },
+        CreateCustomerDto,
+      ),
+    ).resolves.toMatchObject({ addresses: [extras] });
+    await expect(validateBody(extras, UpdateAddressDto)).resolves.toMatchObject(
+      extras,
+    );
+  });
+
+  it('PATCH accepts null to clear each field', async () => {
+    const cleared = { visualReferences: null, carrierPhone: null, label: null };
+    await expect(
+      validateBody(cleared, UpdateAddressDto),
+    ).resolves.toMatchObject(cleared);
+  });
+
+  it.each([
+    ['visualReferences', 'x'.repeat(501)],
+    ['carrierPhone', '1'.repeat(21)],
+    ['label', 'x'.repeat(101)],
+    ['label', 7],
+  ])('rejects %s = %p', async (field, value) => {
+    for (const dto of [CreateAddressDto, UpdateAddressDto]) {
+      await expect(
+        validateBody({ street: 'Main St', [field]: value }, dto),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+  });
+});

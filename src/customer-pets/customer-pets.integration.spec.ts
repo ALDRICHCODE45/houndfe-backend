@@ -267,7 +267,8 @@ describeIfDb('customer pets POS routes (PostgreSQL)', () => {
       }).expect(201);
       expect(years.body.birthDate).toMatch(/^\d{4}-01-01$/);
       expect(years.body.birthDatePrecision).toBe('YEAR');
-      expect(years.body.ageLabel).toMatch(/^~\d+ años?( \d+ meses?)?$/);
+      // audit-fixes CLIENTES-08: YEAR precision reads in whole years only.
+      expect(years.body.ageLabel).toBe('~3 años');
 
       const exact = await post(b.member, c, {
         name: 'B',
