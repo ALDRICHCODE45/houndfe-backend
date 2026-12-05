@@ -110,6 +110,42 @@ describe('T3 (D2) — quoted promotion kept as its line application', () => {
     ]);
   });
 
+  it('audit D16 — a kept quoted REWARD matches only the same whole-line reward', () => {
+    const rewardExpected = [
+      {
+        itemId: 'i-1',
+        promotionId: 'p',
+        unitPriceCents: 6_900,
+        discountAmountCents: 3_450,
+        isReward: true,
+      },
+    ];
+    const reward = (overrides: Record<string, unknown> = {}) =>
+      line({
+        unitPriceCents: 6_900,
+        discountAmountCents: 3_450,
+        isReward: true,
+        ...overrides,
+      });
+    expect(
+      keptQuotedPromotionMismatches([reward()], rewardExpected, kept),
+    ).toEqual([]);
+    expect(
+      keptQuotedPromotionMismatches(
+        [reward({ discountAmountCents: 3_000 })],
+        rewardExpected,
+        kept,
+      ),
+    ).toEqual(['p']);
+    expect(
+      keptQuotedPromotionMismatches(
+        [reward({ isReward: false })],
+        rewardExpected,
+        kept,
+      ),
+    ).toEqual(['p']);
+  });
+
   it('flags the kept promotion when it lands on a line that did not quote it', () => {
     expect(
       keptQuotedPromotionMismatches(

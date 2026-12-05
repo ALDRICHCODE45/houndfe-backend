@@ -16,14 +16,22 @@
  *     re-evaluated on the quotation (opt-ins / vetoes are copied by the
  *     service). If it does not re-apply it is reported as dropped.
  *   - BUY_X_GET_Y / ADVANCED whole-line reward and the sale-level ORDER
- *     promotion → NOT representable on a quotation; reported as dropped.
+ *     promotion → re-evaluated on the quotation like every promotion
+ *     (audit D16: quotations apply them like the POS); reported as dropped
+ *     only when the quotation did not reproduce them.
  *
  * Quotation → sale DRAFT (S5: quoted prices and discounts kept):
  *   - every line becomes a sticky `custom` sale line priced at the quoted
- *     gross unit price (`unitPriceCents + discountAmountCents`).
+ *     gross unit price (`unitPriceCents + discountAmountCents`, or the
+ *     full `unitPriceCents` of a whole-line reward line).
  *   - a quoted per-unit discount becomes a MANUAL sale discount
  *     (`promotionId = null`) with the exact quoted cents, so the sale
  *     recompute never strips or re-prices it.
+ *   - audit D16 — a quoted whole-line reward (`rewardKind` set) is mapped
+ *     the same way as its FALLBACK: a manual per-unit discount
+ *     `floor(R / quantity)` (exact whenever R divides by the quantity). The
+ *     sale opening first tries to keep the reward as the promotion's own
+ *     application (`openDraftFromQuotation`), which is exact.
  */
 import type { SaleItemProps } from '../../sales/domain/sale-item.entity';
 
@@ -77,9 +85,11 @@ export interface QuotedLineSnapshot {
   unitPriceCents: number;
   discountType: 'amount' | 'percentage' | null;
   discountValue: number | null;
-  /** Per-unit discount in cents (0 when none). */
+  /** Per-unit discount in cents (0 when none); whole-line on a reward line. */
   discountAmountCents: number;
   promotionId: string | null;
+  /** audit D16 / D18 — set on a whole-line reward line (unit price FULL). */
+  rewardKind?: 'BUY_X_GET_Y' | 'ADVANCED' | 'CAPPED_DISCOUNT' | null;
 }
 
 /** Fallback title for a quoted discount whose promotion no longer exists. */
@@ -158,12 +168,19 @@ export function computeDroppedSaleAdjustments(input: {
     variantId: string | null;
     promotionId: string | null;
   }>;
+  /** audit D16 — the ORDER promotion the quotation applies (null = none). */
+  quotationOrderPromotionId?: string | null;
 }): DroppedSaleAdjustment[] {
   const dropped: DroppedSaleAdjustment[] = [];
 
   if (
     input.appliedOrderPromotion &&
-    input.appliedOrderPromotion.discountAmountCents > 0
+    input.appliedOrderPromotion.discountAmountCents > 0 &&
+    !(
+      input.quotationOrderPromotionId != null &&
+      input.quotationOrderPromotionId ===
+        input.appliedOrderPromotion.promotionId
+    )
   ) {
     dropped.push({
       kind: 'ORDER_PROMOTION',
@@ -187,21 +204,25 @@ export function computeDroppedSaleAdjustments(input: {
       promotionId: line.promotionId,
       title: line.discountTitle,
     };
-    if (isRewardLine(line)) {
-      dropped.push({
-        kind: 'REWARD_PROMOTION',
-        ...base,
-        // Whole-line reward R rides `discountAmountCents` verbatim.
-        discountCents: line.discountAmountCents ?? 0,
-      });
-      continue;
-    }
     const reapplied = input.quotationLines.some(
       (q) =>
         q.productId === line.productId &&
         q.variantId === line.variantId &&
         q.promotionId === line.promotionId,
     );
+    if (isRewardLine(line)) {
+      // audit D16 — the quotation applies rewards too; dropped only when it
+      // did not reproduce this one.
+      if (!reapplied) {
+        dropped.push({
+          kind: 'REWARD_PROMOTION',
+          ...base,
+          // Whole-line reward R rides `discountAmountCents` verbatim.
+          discountCents: line.discountAmountCents ?? 0,
+        });
+      }
+      continue;
+    }
     if (!reapplied) {
       dropped.push({
         kind: 'LINE_PROMOTION',
@@ -227,8 +248,16 @@ export function mapQuotationLineToSaleLine(
     now: Date;
   },
 ): ConvertedSaleLine {
-  const discountCents = Math.max(0, line.discountAmountCents);
-  const grossCents = line.unitPriceCents + discountCents;
+  // audit D16 — a whole-line reward keeps the unit price FULL; its manual
+  // fallback is the per-unit share of R (exact when R divides).
+  const isReward = (line.rewardKind ?? null) !== null;
+  const discountCents = isReward
+    ? Math.floor(Math.max(0, line.discountAmountCents) / line.quantity)
+    : Math.max(0, line.discountAmountCents);
+  const grossCents = isReward
+    ? line.unitPriceCents
+    : line.unitPriceCents + discountCents;
+  const netUnitCents = grossCents - discountCents;
   const hasDiscount = discountCents > 0;
 
   return {
@@ -238,15 +267,23 @@ export function mapQuotationLineToSaleLine(
     variantName: ctx.variantName,
     imageUrl: ctx.imageUrl,
     quantity: line.quantity,
-    unitPriceCents: line.unitPriceCents,
+    unitPriceCents: netUnitCents,
     unitPriceCurrency: 'MXN',
     // Sticky: the sale reprice step never touches `custom` lines (S5).
     priceSource: 'custom',
     customPriceCents: grossCents,
     appliedPriceListId: null,
     originalPriceCents: null,
-    discountType: hasDiscount ? (line.discountType ?? 'amount') : null,
-    discountValue: hasDiscount ? (line.discountValue ?? discountCents) : null,
+    discountType: hasDiscount
+      ? isReward
+        ? 'amount'
+        : (line.discountType ?? 'amount')
+      : null,
+    discountValue: hasDiscount
+      ? isReward
+        ? discountCents
+        : (line.discountValue ?? discountCents)
+      : null,
     discountAmountCents: hasDiscount ? discountCents : null,
     prePriceCentsBeforeDiscount: hasDiscount ? grossCents : null,
     discountTitle: hasDiscount

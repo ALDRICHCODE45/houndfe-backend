@@ -55,6 +55,21 @@ export type QuotationCancelReason =
   | 'EXPIRED'
   | 'OTHER';
 
+/**
+ * audit-fixes D16 / COT-02 — the ORDER_DISCOUNT a quotation applies, like
+ * the POS sale's `appliedOrderPromotion` (same fields). Persisted in
+ * `quotation_promotion_applied`; recomputed with the DRAFT, frozen once
+ * SENT. `discountAmountCents` is computed on the subtotal net of every line
+ * discount.
+ */
+export interface QuotationAppliedOrderPromotion {
+  promotionId: string | null;
+  discountType: 'amount' | 'percentage' | null;
+  discountValue: number | null;
+  discountAmountCents: number;
+  discountTitle: string | null;
+}
+
 export interface CreateQuotationProps {
   id: string;
   sellerUserId: string;
@@ -99,6 +114,8 @@ export interface QuotationFromPersistenceProps {
    * before the backfill migration ran.
    */
   folio?: string | null;
+  /** audit-fixes D16 — the applied ORDER promotion (null = none). */
+  appliedOrderPromotion?: QuotationAppliedOrderPromotion | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -136,6 +153,7 @@ export class Quotation {
   private _convertedAt: Date | null;
   private _folio: string | null;
   private _sentAt: Date | null;
+  private _appliedOrderPromotion: QuotationAppliedOrderPromotion | null;
 
   private constructor(
     public readonly id: string,
@@ -162,8 +180,12 @@ export class Quotation {
     convertedAt: Date | null = null,
     folio: string | null = null,
     sentAt: Date | null = null,
+    appliedOrderPromotion: QuotationAppliedOrderPromotion | null = null,
   ) {
     this._sentAt = sentAt;
+    this._appliedOrderPromotion = appliedOrderPromotion
+      ? { ...appliedOrderPromotion }
+      : null;
     this._items = items;
     this._sellerUserId = sellerUserId;
     this._customerId = customerId;
@@ -238,6 +260,7 @@ export class Quotation {
       props.convertedAt ?? null,
       props.folio ?? null,
       props.sentAt ?? null,
+      props.appliedOrderPromotion ?? null,
     );
   }
 
@@ -312,6 +335,31 @@ export class Quotation {
    */
   get folio(): string | null {
     return this._folio;
+  }
+
+  /** audit-fixes D16 — the ORDER promotion this quotation applies. */
+  get appliedOrderPromotion(): QuotationAppliedOrderPromotion | null {
+    return this._appliedOrderPromotion
+      ? { ...this._appliedOrderPromotion }
+      : null;
+  }
+
+  /** audit-fixes D16 — set by the DRAFT recompute (engine ORDER winner). */
+  setAppliedOrderPromotion(snapshot: QuotationAppliedOrderPromotion): void {
+    this.ensureDraft();
+    if (
+      !Number.isInteger(snapshot.discountAmountCents) ||
+      snapshot.discountAmountCents < 0
+    ) {
+      throw new InvalidArgumentError('QUOTATION_ORDER_PROMOTION_INVALID');
+    }
+    this._appliedOrderPromotion = { ...snapshot };
+  }
+
+  /** audit-fixes D16 — cleared by the DRAFT recompute when nothing applies. */
+  clearAppliedOrderPromotion(): void {
+    this.ensureDraft();
+    this._appliedOrderPromotion = null;
   }
 
   /** Add a new line or stack the quantity on a matching product+variant. */
@@ -629,6 +677,7 @@ export class Quotation {
       this._folio,
       // audit-fixes COT-16.
       sentAt,
+      this._appliedOrderPromotion,
     );
   }
 
@@ -681,6 +730,7 @@ export class Quotation {
       this._convertedAt,
       this._folio,
       this._sentAt,
+      this._appliedOrderPromotion,
     );
   }
 
@@ -753,6 +803,7 @@ export class Quotation {
       // audit-fixes COT-16 — a never-sent quotation counts as sent when it
       // becomes a sale.
       this._sentAt ?? convertedAt,
+      this._appliedOrderPromotion,
     );
   }
 
@@ -781,18 +832,76 @@ export class Quotation {
     discountCents: number;
     totalCents: number;
   } {
+    // audit-fixes D16 — gross = pre-discount lines (a reward line keeps its
+    // unit price full); net = what each line costs after its own discount
+    // (per-unit or whole-line reward); the ORDER promotion comes off last.
     const subtotalCents = this._items.reduce(
-      (sum, item) =>
-        sum +
-        (item.unitPriceCents + (item.discountAmountCents ?? 0)) * item.quantity,
+      (sum, item) => sum + item.grossUnitPriceCents * item.quantity,
       0,
     );
-    const totalCents = this._items.reduce(
-      (sum, item) => sum + item.unitPriceCents * item.quantity,
+    const netLinesCents = this._items.reduce(
+      (sum, item) => sum + item.lineNetCents,
       0,
     );
+    const orderDiscountCents =
+      this._appliedOrderPromotion?.discountAmountCents ?? 0;
+    const totalCents = Math.max(0, netLinesCents - orderDiscountCents);
     const discountCents = Math.max(0, subtotalCents - totalCents);
     return { subtotalCents, discountCents, totalCents };
+  }
+
+  /**
+   * audit-fixes D16 — share of the ORDER promotion carried by each line,
+   * proportional to the line's NET amount (largest remainder, ties to the
+   * earlier line), so the included IVA follows the discounted total. Pure
+   * function of persisted facts: the recompute and every later read agree.
+   */
+  orderDiscountShares(): Map<string, number> {
+    const shares = new Map<string, number>();
+    const nets = this._items.map((item) => ({
+      id: item.id,
+      net: Math.max(0, item.lineNetCents),
+    }));
+    const totalNet = nets.reduce((sum, line) => sum + line.net, 0);
+    const discount = Math.min(
+      this._appliedOrderPromotion?.discountAmountCents ?? 0,
+      totalNet,
+    );
+    if (discount <= 0 || totalNet <= 0) return shares;
+    let allocated = 0;
+    const remainders = nets.map((line, index) => {
+      const exact = (discount * line.net) / totalNet;
+      const floor = Math.floor(exact);
+      allocated += floor;
+      shares.set(line.id, floor);
+      return { id: line.id, index, remainder: exact - floor };
+    });
+    remainders.sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+    for (let i = 0; allocated < discount && i < remainders.length; i++) {
+      const id = remainders[i].id;
+      shares.set(id, (shares.get(id) ?? 0) + 1);
+      allocated++;
+    }
+    return shares;
+  }
+
+  /**
+   * WU2 (T2.2) + audit-fixes D16 — re-derive the taxable base of every line
+   * with a complete classification pair from its final NET amount minus its
+   * share of the ORDER promotion. Legacy lines without a pair are left
+   * untouched (no fabricated base).
+   */
+  recomputeTaxableBases(): void {
+    const shares = this.orderDiscountShares();
+    for (const item of this._items) {
+      if (
+        item.ivaRateClassification === null ||
+        item.chargeProductTaxesSnapshot === null
+      ) {
+        continue;
+      }
+      item.recomputeTaxableBase(shares.get(item.id) ?? 0);
+    }
   }
 
   toResponse() {
@@ -815,6 +924,8 @@ export class Quotation {
       manuallyEnded: this.manuallyEnded,
       items: this._items.map((item) => item.toResponse()),
       appliedPromotions: this.computeAppliedPromotions(),
+      // audit-fixes D16 — the ORDER promotion (null = none).
+      appliedOrderPromotion: this.appliedOrderPromotion,
       vetoedPromotionIds: [...this._vetoedPromotionIds],
       optedInManualPromotionIds: [...this._optedInManualPromotionIds],
       customerNotes: this._customerNotes,
@@ -861,9 +972,12 @@ export class Quotation {
     }
 
     const buckets = new Map<QuotationIvaClassification, number>();
+    const shares = this.orderDiscountShares();
     for (const item of this._items) {
       const classification = item.effectiveIvaClassification!;
-      const included = item.includedIvaCents!;
+      const included = item.includedIvaCentsAfterOrderDiscount(
+        shares.get(item.id) ?? 0,
+      )!;
       const existing = buckets.get(classification);
       buckets.set(classification, (existing ?? 0) + included);
     }
@@ -889,7 +1003,8 @@ export class Quotation {
     for (const item of this._items) {
       if (!item.promotionId) continue;
       const existing = byPromo.get(item.promotionId);
-      const lineDiscountCents = item.discountAmountCents * item.quantity;
+      // audit-fixes D16 — a reward line already carries the whole-line cents.
+      const lineDiscountCents = item.lineDiscountCents;
       if (existing) {
         existing.discountCents += lineDiscountCents;
       } else {
@@ -899,11 +1014,21 @@ export class Quotation {
         });
       }
     }
-    return Array.from(byPromo.entries()).map(([promotionId, v]) => ({
+    const applied = Array.from(byPromo.entries()).map(([promotionId, v]) => ({
       promotionId,
       title: v.title,
       discountCents: v.discountCents,
     }));
+    // audit-fixes D16 — the ORDER promotion is an applied promotion too.
+    const order = this._appliedOrderPromotion;
+    if (order && order.promotionId && order.discountAmountCents > 0) {
+      applied.push({
+        promotionId: order.promotionId,
+        title: order.discountTitle ?? order.promotionId,
+        discountCents: order.discountAmountCents,
+      });
+    }
+    return applied;
   }
 
   // ── Internal ─────────────────────────────────────────────────────────

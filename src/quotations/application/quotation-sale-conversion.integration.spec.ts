@@ -418,7 +418,8 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
       expect(result.quotation.ivaBreakdown).toEqual([
         { classification: 'IVA_16', amountCents: expect.any(Number) },
       ]);
-      // The sale-level ORDER promotion cannot be represented → reported.
+      // The sale-level ORDER promotion (its promotion is gone) is not
+      // reproduced by the quotation → reported.
       expect(result.droppedAdjustments).toEqual([
         expect.objectContaining({
           kind: 'ORDER_PROMOTION',

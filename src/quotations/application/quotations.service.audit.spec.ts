@@ -352,8 +352,8 @@ describe('QuotationsService — audit fixes (D16–D19, COT-05/06/14)', () => {
     });
   });
 
-  describe('D16 — promotions the POS applies but a quotation cannot carry yet', () => {
-    it('surfaces BUY_X_GET_Y / ADVANCED rewards and the ORDER promotion as notices with their saving', async () => {
+  describe('D16 — the quotation applies ADVANCED / BUY_X_GET_Y / ORDER promotions like the POS', () => {
+    it('applies the ADVANCED reward on the line and the ORDER promotion on the total; no NOT_QUOTABLE notice', async () => {
       const ctx = setup({
         q: quotation({ items: [item()] }),
         engineResult: {
@@ -381,48 +381,158 @@ describe('QuotationsService — audit fixes (D16–D19, COT-05/06/14)', () => {
 
       const wire = await ctx.service.findOne(ctx.current.id);
 
-      expect(wire.promotionNotices).toEqual([
+      expect(wire.promotionNotices).toEqual([]);
+      // 2 × 6900 = 13800 − 3950 (reward) − 5000 (order) = 4850
+      expect(wire.subtotalCents).toBe(13800);
+      expect(wire.discountCents).toBe(8950);
+      expect(wire.totalCents).toBe(4850);
+      expect(wire.items[0]).toMatchObject({
+        unitPriceCents: 6900,
+        discountAmountCents: 3950,
+        lineDiscountCents: 3950,
+        subtotalCents: 9850,
+        rewardKind: 'ADVANCED',
+        rewardDiscountPercent: 50,
+        rewardUnitCount: 1,
+        promotionId: 'promo-adv',
+      });
+      expect(wire.appliedOrderPromotion).toEqual({
+        promotionId: 'promo-order',
+        discountType: 'amount',
+        discountValue: 5000,
+        discountAmountCents: 5000,
+        discountTitle: '$50 desde $300',
+      });
+      expect(wire.appliedPromotions).toEqual([
         {
-          code: 'PROMOTION_NOT_QUOTABLE',
           promotionId: 'promo-adv',
           title: 'Plato → Premios 50%',
-          kind: 'ADVANCED',
           discountCents: 3950,
-          remainingUnits: null,
         },
         {
-          code: 'PROMOTION_NOT_QUOTABLE',
           promotionId: 'promo-order',
           title: '$50 desde $300',
-          kind: 'ORDER_DISCOUNT',
           discountCents: 5000,
-          remainingUnits: null,
         },
       ]);
-      // Nothing is silently applied as a wrong per-unit price.
-      expect(wire.totalCents).toBe(13800);
+      // The draft changed on read (COT-14): persisted with the promotions.
+      expect(wire.pricingRefreshed).toBe(true);
+      expect(ctx.current.appliedOrderPromotion?.promotionId).toBe(
+        'promo-order',
+      );
     });
 
-    it('is empty on a SENT quotation (not re-evaluated)', async () => {
-      const sent = quotation({ status: 'SENT', items: [item()] });
+    it('drops the ORDER promotion when the engine no longer applies it', async () => {
+      const q = quotation({
+        items: [item()],
+        appliedOrderPromotion: {
+          promotionId: 'promo-order',
+          discountType: 'amount',
+          discountValue: 5000,
+          discountAmountCents: 5000,
+          discountTitle: '$50 desde $300',
+        },
+      });
+      const ctx = setup({ q });
+      const wire = await ctx.service.findOne(q.id);
+      expect(wire.appliedOrderPromotion).toBeNull();
+      expect(wire.totalCents).toBe(13800);
+      expect(wire.pricingRefreshed).toBe(true);
+    });
+
+    it('is empty on a SENT quotation (not re-evaluated) and keeps its frozen order promotion', async () => {
+      const sent = quotation({
+        status: 'SENT',
+        items: [item()],
+        appliedOrderPromotion: {
+          promotionId: 'promo-order',
+          discountType: 'amount',
+          discountValue: 5000,
+          discountAmountCents: 5000,
+          discountTitle: '$50 desde $300',
+        },
+      });
       const { service } = setup({ q: sent });
-      expect((await service.findOne(sent.id)).promotionNotices).toEqual([]);
+      const wire = await service.findOne(sent.id);
+      expect(wire.promotionNotices).toEqual([]);
+      expect(wire.totalCents).toBe(8800);
     });
   });
 
   describe('D18 — promotion capacity short', () => {
+    it('applies the discount to the units left and warns (PROMOTION_CAPACITY_PARTIAL)', async () => {
+      const ctx = setup({
+        q: quotation({ items: [item({ quantity: 5 })] }),
+        engineResult: {
+          lines: [
+            {
+              kind: 'capped',
+              itemId: 'item-1',
+              promotionId: 'promo-cap',
+              discountTitle: 'Audit Promo Producto 20%',
+              discountType: 'percentage',
+              discountValue: 20,
+              perUnitDiscountCents: 1380,
+              discountedUnitCount: 3,
+              lineDiscountCents: 4140,
+              cappedUnits: 2,
+            },
+          ],
+          cappedPromotions: [
+            {
+              promotionId: 'promo-cap',
+              title: 'Audit Promo Producto 20%',
+              remainingUnits: 3,
+              requestedUnits: 5,
+              appliedUnits: 3,
+            },
+          ],
+        },
+      });
+
+      const wire = await ctx.service.updateItemQuantity(
+        ctx.current.id,
+        'item-1',
+        { quantity: 5 },
+      );
+
+      expect(wire.promotionNotices).toEqual([
+        {
+          code: 'PROMOTION_CAPACITY_PARTIAL',
+          promotionId: 'promo-cap',
+          title: 'Audit Promo Producto 20%',
+          kind: 'PRODUCT_DISCOUNT',
+          discountCents: 4140,
+          remainingUnits: 3,
+          requestedUnits: 5,
+          appliedUnits: 3,
+        },
+      ]);
+      expect(wire.items[0]).toMatchObject({
+        unitPriceCents: 6900,
+        rewardKind: 'CAPPED_DISCOUNT',
+        rewardDiscountPercent: 20,
+        rewardUnitCount: 3,
+        cappedUnits: 2,
+        lineDiscountCents: 4140,
+        subtotalCents: 30360,
+      });
+      expect(wire.totalCents).toBe(30360);
+    });
+
     it('reports a capacity-excluded promotion with the remaining units', async () => {
       const ctx = setup({
         q: quotation({ items: [item({ quantity: 5 })] }),
-        engineResult: { capacityExcludedPromotionIds: ['promo-cap'] },
-        promotions: [
-          {
-            id: 'promo-cap',
-            title: 'Audit Promo Producto 20%',
-            maxProductUnits: 3,
-            consumedProductUnits: 0,
-          },
-        ],
+        engineResult: {
+          capacityExcludedPromotionIds: ['promo-cap'],
+          capacityExcludedPromotions: [
+            {
+              promotionId: 'promo-cap',
+              title: 'Audit Promo Producto 20%',
+              remainingUnits: 0,
+            },
+          ],
+        },
       });
 
       const wire = await ctx.service.updateItemQuantity(
@@ -438,7 +548,9 @@ describe('QuotationsService — audit fixes (D16–D19, COT-05/06/14)', () => {
           title: 'Audit Promo Producto 20%',
           kind: null,
           discountCents: null,
-          remainingUnits: 3,
+          remainingUnits: 0,
+          requestedUnits: null,
+          appliedUnits: null,
         },
       ]);
     });

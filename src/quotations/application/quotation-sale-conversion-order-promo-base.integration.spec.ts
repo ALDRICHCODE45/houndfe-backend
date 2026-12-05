@@ -6,9 +6,11 @@
  * FE live numbers (L4): one $689.00 item, a 10% line promotion on it and a
  * 10% ORDER promotion ("Buen Fin").
  *   - normal sale: 689.00 − 68.90 = 620.10; − 62.01 = 558.09.
- *   - converted sale opens at the quoted 620.10 exactly (order promotion
- *     suppressed); re-enabling the order promotion must give 558.09, not
- *     551.20 (order discount computed on the gross 689.00).
+ *   - audit D16: the quotation applies the order promotion like the POS
+ *     (558.09) and the converted sale keeps it ONCE (558.09);
+ *   - a quote without the order promotion opens at 620.10 exactly; enabling
+ *     the order promotion must give 558.09, not 551.20 (order discount
+ *     computed on the gross 689.00).
  *   - order-promo-base-net-of-manual (S2): a normal sale with a cashier
  *     MANUAL line discount computes the order promotion on the subtotal
  *     net of that manual discount too (558.09, no longer 551.20), and an
@@ -216,10 +218,10 @@ describeDb(
       expect(sale.totalCents).toBe(NORMAL_TOTAL_WITH_BOTH);
     });
 
-    it('converted sale opens at the quoted 620.10 exactly and re-enabling the order promotion gives 558.09 like a normal sale', async () => {
+    it('audit D16 — the quotation applies the order promotion like the POS (558.09) and the converted sale keeps it once (558.09, not applied twice)', async () => {
       const f = await fixture();
-      // Normal sale → quotation (FE flow): the quote keeps the line
-      // promotion (620.10) and drops the order promotion.
+      // Normal sale → quotation (FE flow): the quote now keeps BOTH the line
+      // promotion and the (opted-in) order promotion, like the POS.
       const sourceSaleId = await f.draftSale();
       await f.run(() =>
         sales.applyManualPromotion(
@@ -228,23 +230,69 @@ describeDb(
           f.orderPromotionId,
         ),
       );
-      const { quotation } = await f.run(() =>
+      const { quotation, droppedAdjustments } = await f.run(() =>
         conversion.createFromSaleDraft(sourceSaleId, f.cashierId, {}, 'q-1'),
       );
-      expect(quotation.totalCents).toBe(QUOTED_TOTAL);
+      expect(quotation.totalCents).toBe(NORMAL_TOTAL_WITH_BOTH);
+      expect(quotation.appliedOrderPromotion).toMatchObject({
+        promotionId: f.orderPromotionId,
+        discountAmountCents: 6_201,
+      });
+      expect(droppedAdjustments).toEqual([]);
 
-      // S8 — opens at the exact quoted total.
+      // S8 + D16 — opens at the exact quoted total with the SAME order
+      // promotion applied once; nothing suppressed.
       const { sale, suppressedPromotions } = await f.run(() =>
         conversion.convertToSale(quotation.id, f.cashierId, 's-1'),
       );
-      expect(sale.totalCents).toBe(QUOTED_TOTAL);
-      expect(suppressedPromotions.map((p) => p.promotionId)).toEqual([
-        f.orderPromotionId,
-      ]);
+      expect(sale.totalCents).toBe(NORMAL_TOTAL_WITH_BOTH);
+      expect(suppressedPromotions).toEqual([]);
       const reread = await f.run(() => saleRepo.findById(sale.id));
-      expect(reread?.toResponse().totalCents).toBe(QUOTED_TOTAL);
+      expect(reread?.toResponse().totalCents).toBe(NORMAL_TOTAL_WITH_BOTH);
+      expect(reread?.appliedOrderPromotion).toMatchObject({
+        promotionId: f.orderPromotionId,
+        discountAmountCents: 6_201,
+      });
+      // The quoted line promotion is the promotion's own application (not a
+      // manual copy that the order promotion would stack on).
+      expect(reread?.items[0]).toMatchObject({
+        promotionId: f.linePromotionId,
+        unitPriceCents: QUOTED_TOTAL,
+      });
 
-      // D2 — cashier re-enables the order promotion.
+      // Re-applying the order promotion is idempotent (no double discount).
+      const again = await f.run(() =>
+        sales.applyManualPromotion(sale.id, f.cashierId, f.orderPromotionId),
+      );
+      expect(again.totalCents).toBe(NORMAL_TOTAL_WITH_BOTH);
+    });
+
+    it('S8 — a quotation that vetoed the order promotion opens at its exact quote (620.10); re-enabling gives 558.09 like a normal sale', async () => {
+      const f = await fixture();
+      const sourceSaleId = await f.draftSale();
+      // The cashier removed the order promotion on the sale (veto) — the
+      // veto travels to the quotation.
+      await f.run(() =>
+        sales.removeAppliedPromotion(
+          sourceSaleId,
+          f.cashierId,
+          f.orderPromotionId,
+          { reason: 'Cliente no aplica', canExcludeAutomatic: true },
+        ),
+      );
+      const { quotation } = await f.run(() =>
+        conversion.createFromSaleDraft(sourceSaleId, f.cashierId, {}, 'q-2'),
+      );
+      // The order promotion is vetoed on the quote: 620.10.
+      expect(quotation.totalCents).toBe(QUOTED_TOTAL);
+      expect(quotation.appliedOrderPromotion).toBeNull();
+
+      const { sale } = await f.run(() =>
+        conversion.convertToSale(quotation.id, f.cashierId, 's-2'),
+      );
+      expect(sale.totalCents).toBe(QUOTED_TOTAL);
+
+      // D2 — cashier enables the order promotion on the sale.
       const reEnabled = await f.run(() =>
         sales.applyManualPromotion(sale.id, f.cashierId, f.orderPromotionId),
       );

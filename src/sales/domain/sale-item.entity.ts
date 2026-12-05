@@ -136,8 +136,11 @@ export interface ApplyBuyXGetYRewardInput {
    * Exact `getDiscountPercent` (0..100; 100=free, 50=half) of the applied
    * BUY_X_GET_Y promotion. Stored verbatim (never derived from cents) so the
    * reward line can expose the true percent end-to-end.
+   *
+   * audit-fixes D18 — a capped PRODUCT_DISCOUNT rides this rail too: its
+   * percentage (or `null` for a FIXED amount discount).
    */
-  getDiscountPercent: number;
+  getDiscountPercent: number | null;
   /**
    * Slice 2 / WU5 — D4 wire discriminator. Defaults to `'buy_x_get_y'` when
    * omitted, preserving the BXGY contract for every existing call site

@@ -422,6 +422,23 @@ function sortUniquePromotionIds(ids: string[]): string[] {
   });
 }
 
+/**
+ * audit-fixes D18 — whole-line saving of each promotion applied to the
+ * draft lines (per-unit discounts × quantity; reward / capped lines carry
+ * the whole-line cents already).
+ */
+function promotionLineSavings(sale: Sale): Map<string, number> {
+  const savings = new Map<string, number>();
+  for (const item of sale.items) {
+    if (!item.promotionId) continue;
+    const cents = item.isBuyXGetYReward()
+      ? (item.discountAmountCents ?? 0)
+      : (item.discountAmountCents ?? 0) * item.quantity;
+    savings.set(item.promotionId, (savings.get(item.promotionId) ?? 0) + cents);
+  }
+  return savings;
+}
+
 function chargeValidationError(
   code:
     | 'INVALID_CREDIT_CHARGE'
@@ -924,6 +941,11 @@ export class SalesService {
   ): Promise<{
     promotionCapacityDemands: PromotionCapacityClaim[];
     capacityExcludedPromotionIds: string[];
+    /**
+     * audit-fixes D18 — promotions applied only up to their capacity
+     * (optional so stubbed recomputes in older callers stay valid).
+     */
+    cappedPromotionIds?: string[];
   }> {
     sale.ensureDraft();
 
@@ -1002,6 +1024,26 @@ export class SalesService {
         });
         continue;
       }
+      if (lineResult.kind === 'capped') {
+        // audit-fixes D18 / COT-13 — «Descuento parcial hasta el cupo»: the
+        // promotion's remaining capacity covers only part of the line, so
+        // the per-unit discount on `discountedUnitCount` units rides the
+        // whole-line reward rail (unit price stays full, R on
+        // `discountAmountCents`, per-unit cents on `discountValue`, the
+        // percentage — null for FIXED — on `rewardDiscountPercent`).
+        item.applyBuyXGetYReward({
+          lineDiscountCents: lineResult.lineDiscountCents,
+          perUnitRewardCents: lineResult.perUnitDiscountCents,
+          discountedUnitCount: lineResult.discountedUnitCount,
+          discountTitle: lineResult.discountTitle,
+          promotionId: lineResult.promotionId,
+          getDiscountPercent:
+            lineResult.discountType === 'percentage'
+              ? lineResult.discountValue
+              : null,
+        });
+        continue;
+      }
       item.applyDiscount({
         type: lineResult.discountType,
         amountCents:
@@ -1016,6 +1058,27 @@ export class SalesService {
         promotionId: lineResult.promotionId,
       });
     }
+
+    // audit-fixes D18 — the «aviso»: promotions limited by their capacity in
+    // THIS recompute (partially applied, or left out).
+    sale.setPromotionNotices([
+      ...(result.cappedPromotions ?? []).map((capped) => ({
+        code: 'PROMOTION_CAPACITY_PARTIAL' as const,
+        promotionId: capped.promotionId,
+        title: capped.title,
+        remainingUnits: capped.remainingUnits,
+        requestedUnits: capped.requestedUnits,
+        appliedUnits: capped.appliedUnits,
+      })),
+      ...(result.capacityExcludedPromotions ?? []).map((excluded) => ({
+        code: 'PROMOTION_CAPACITY_INSUFFICIENT' as const,
+        promotionId: excluded.promotionId,
+        title: excluded.title,
+        remainingUnits: excluded.remainingUnits,
+        requestedUnits: null,
+        appliedUnits: null,
+      })),
+    ]);
 
     // (5) Set or clear the sale-level ORDER_DISCOUNT snapshot.
     if (result.order) {
@@ -1081,6 +1144,9 @@ export class SalesService {
     return {
       promotionCapacityDemands: result.promotionCapacityDemands,
       capacityExcludedPromotionIds: result.capacityExcludedPromotionIds,
+      cappedPromotionIds: (result.cappedPromotions ?? []).map(
+        (capped) => capped.promotionId,
+      ),
     };
   }
 
@@ -2370,6 +2436,16 @@ export class SalesService {
    * ended, lands on another line, ...) falls back to the T2 manual quoted
    * discount; the opened total must equal the all-manual quoted total or
    * every line falls back. Each retry shrinks the kept set, so it ends.
+   *
+   * audit-fixes D16 — quotations now carry whole-line rewards (BUY_X_GET_Y /
+   * ADVANCED / D18 capped discount) and the ORDER promotion. A quoted reward
+   * (`quotedRewardDiscountCents`) is kept as the promotion's own reward when
+   * the engine reproduces the same R on that line (never double-applied:
+   * the line opens at the full price without the manual fallback); the
+   * quoted ORDER promotion (`quotedOrderPromotion`) is kept when the engine
+   * applies the same promotion for the same cents. Expected total = the
+   * all-manual lines − the kept order discount. A mismatch drops it from the
+   * kept set (fallback: manual line discount / order vetoed).
    */
   async openDraftFromQuotation(input: {
     userId: string;
@@ -2386,8 +2462,24 @@ export class SalesService {
         sourceLineId?: string;
         /** pos-manager-approval / L8 — the quotation line had a custom price. */
         manualQuotedPrice?: boolean;
+        /**
+         * audit-fixes D16 — whole-line reward R of the quoted line (its
+         * `quotedPromotionId`); null / absent on plain and per-unit lines.
+         */
+        quotedRewardDiscountCents?: number | null;
       }
     >;
+    /**
+     * audit-fixes D16 — the quotation's MANUAL opt-ins: a KEPT quoted
+     * promotion that is MANUAL is opted in on the sale too (the engine only
+     * applies an opted-in MANUAL promotion).
+     */
+    optedInManualPromotionIds?: ReadonlyArray<string>;
+    /** audit-fixes D16 — the quotation's ORDER promotion (null = none). */
+    quotedOrderPromotion?: {
+      promotionId: string | null;
+      discountAmountCents: number;
+    } | null;
     /**
      * pos-manager-approval / L8 — manual price gate of the conversion.
      * Absent = no gate, no audit (legacy callers).
@@ -2400,20 +2492,49 @@ export class SalesService {
   }): Promise<Sale> {
     const saleId = randomUUID();
     const lines = input.lines.map(
-      ({ quotedPromotionId, sourceLineId, manualQuotedPrice, ...props }) => ({
+      ({
+        quotedPromotionId,
+        sourceLineId,
+        manualQuotedPrice,
+        quotedRewardDiscountCents,
+        ...props
+      }) => ({
         id: randomUUID(),
         props,
         quotedPromotionId: quotedPromotionId ?? null,
         sourceLineId: sourceLineId ?? null,
         manualQuotedPrice: manualQuotedPrice === true,
+        quotedRewardDiscountCents:
+          quotedRewardDiscountCents != null && quotedRewardDiscountCents > 0
+            ? quotedRewardDiscountCents
+            : null,
       }),
     );
     const saveOpened = (sale: Sale) =>
       this.saveOpenedQuotationDraft(sale, lines, input.approvalInput);
-    const keptLines: KeptQuotedPromotionLine[] = lines.flatMap((line) =>
-      line.quotedPromotionId !== null &&
-      (line.props.discountAmountCents ?? 0) > 0 &&
-      !input.vetoedPromotionIds.includes(line.quotedPromotionId)
+    const keptLines: KeptQuotedPromotionLine[] = lines.flatMap((line) => {
+      if (
+        line.quotedPromotionId === null ||
+        input.vetoedPromotionIds.includes(line.quotedPromotionId)
+      ) {
+        return [];
+      }
+      // audit-fixes D16 — a quoted whole-line reward: the sale line must
+      // carry the same R at the full (gross) unit price.
+      if (line.quotedRewardDiscountCents !== null) {
+        return [
+          {
+            itemId: line.id,
+            promotionId: line.quotedPromotionId,
+            unitPriceCents:
+              line.props.prePriceCentsBeforeDiscount ??
+              line.props.unitPriceCents,
+            discountAmountCents: line.quotedRewardDiscountCents,
+            isReward: true,
+          },
+        ];
+      }
+      return (line.props.discountAmountCents ?? 0) > 0
         ? [
             {
               itemId: line.id,
@@ -2422,9 +2543,20 @@ export class SalesService {
               discountAmountCents: line.props.discountAmountCents!,
             },
           ]
-        : [],
-    );
+        : [];
+    });
     const kept = new Set(keptLines.map((line) => line.promotionId));
+    // audit-fixes D16 — the quoted ORDER promotion is kept like a line one.
+    const quotedOrder =
+      input.quotedOrderPromotion?.promotionId &&
+      input.quotedOrderPromotion.discountAmountCents > 0 &&
+      !input.vetoedPromotionIds.includes(input.quotedOrderPromotion.promotionId)
+        ? {
+            promotionId: input.quotedOrderPromotion.promotionId,
+            discountAmountCents: input.quotedOrderPromotion.discountAmountCents,
+          }
+        : null;
+    if (quotedOrder) kept.add(quotedOrder.promotionId);
 
     const build = (keep: ReadonlySet<string>): Sale => {
       const sale = Sale.create({ id: saleId, userId: input.userId });
@@ -2441,6 +2573,10 @@ export class SalesService {
       for (const promotionId of input.vetoedPromotionIds) {
         sale.addVetoedPromotion(promotionId);
       }
+      // audit-fixes D16 — kept MANUAL promotions stay opted in.
+      for (const promotionId of input.optedInManualPromotionIds ?? []) {
+        if (keep.has(promotionId)) sale.optInManualPromotion(promotionId);
+      }
       for (const line of lines) {
         const keepLine =
           line.quotedPromotionId !== null &&
@@ -2455,8 +2591,13 @@ export class SalesService {
       return sale;
     };
 
-    // The all-manual build (T2 lines, no promotions) IS the quote.
-    const exactTotalCents = build(new Set()).previewTotals().totalCents;
+    // The all-manual build (T2 lines, no promotions) IS the quote — minus
+    // the quoted ORDER promotion while it is kept (audit-fixes D16).
+    const allManualTotalCents = build(new Set()).previewTotals().totalCents;
+    const expectedTotalCents = (): number =>
+      quotedOrder && kept.has(quotedOrder.promotionId)
+        ? Math.max(0, allManualTotalCents - quotedOrder.discountAmountCents)
+        : allManualTotalCents;
 
     for (;;) {
       const sale = build(kept);
@@ -2492,7 +2633,18 @@ export class SalesService {
         for (const id of mismatched) kept.delete(id);
         continue;
       }
-      if (sale.previewTotals().totalCents !== exactTotalCents) {
+      // audit-fixes D16 — the kept ORDER promotion must reproduce the quote.
+      if (
+        quotedOrder &&
+        kept.has(quotedOrder.promotionId) &&
+        (sale.appliedOrderPromotion?.promotionId !== quotedOrder.promotionId ||
+          sale.appliedOrderPromotion?.discountAmountCents !==
+            quotedOrder.discountAmountCents)
+      ) {
+        kept.delete(quotedOrder.promotionId);
+        continue;
+      }
+      if (sale.previewTotals().totalCents !== expectedTotalCents()) {
         kept.clear();
         continue;
       }
@@ -4594,8 +4746,15 @@ export class SalesService {
           ? [sale.appliedOrderPromotion.promotionId]
           : []),
       ]);
-      const { promotionCapacityDemands, capacityExcludedPromotionIds } =
-        await this.recomputePricingAndPromotions(sale);
+      // audit-fixes D18 — the line saving of every applied promotion before
+      // the recompute, so a promotion the charge recompute caps harder than
+      // the preview the cashier saw is caught below.
+      const preRecomputeSavings = promotionLineSavings(sale);
+      const {
+        promotionCapacityDemands,
+        capacityExcludedPromotionIds,
+        cappedPromotionIds,
+      } = await this.recomputePricingAndPromotions(sale);
 
       // pca-2c2 — a stale preview must not silently charge: intersect the
       // excluded ids with the snapshot the cashier committed.
@@ -4603,13 +4762,26 @@ export class SalesService {
       const staleIntersection = preRecomputeAppliedIds.filter((id) =>
         excludedSet.has(id),
       );
-      if (staleIntersection.length > 0) {
+      // audit-fixes D18 — same rule for a partial application: a capped
+      // promotion that now saves LESS than in the committed preview.
+      const postRecomputeSavings = promotionLineSavings(sale);
+      const staleCapped = sortUniquePromotionIds(
+        (cappedPromotionIds ?? []).filter(
+          (id) =>
+            (postRecomputeSavings.get(id) ?? 0) <
+            (preRecomputeSavings.get(id) ?? 0),
+        ),
+      );
+      if (staleIntersection.length > 0 || staleCapped.length > 0) {
         throw new BusinessRuleViolationError(
           'Promotion capacity changed during charge — re-quote required',
           'PROMO_CAPACITY_RE_QUOTE',
           {
             appliedPromotionIds: preRecomputeAppliedIds,
             excludedPromotionIds: staleIntersection,
+            ...(staleCapped.length > 0
+              ? { cappedPromotionIds: staleCapped }
+              : {}),
           },
         );
       }

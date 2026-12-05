@@ -73,6 +73,14 @@ describe('search SQL builders', () => {
     expect(sql).toContain('UNION ALL');
   });
 
+  it('products: archived products (archivedAt set) are excluded from every branch', () => {
+    const hits = flat(buildProductHitsSql(TENANT, term, 3));
+    // product branch + variant branch
+    expect(hits.match(/p\."archivedAt" IS NULL/g)?.length).toBe(2);
+    const exact = flat(buildProductExactSql(TENANT, 'SKU-1'));
+    expect(exact.match(/p\."archivedAt" IS NULL/g)?.length).toBe(2);
+  });
+
   it('product exact: barcode twins + lowercased trimmed SKU, max 2', () => {
     const sql = buildProductExactSql(TENANT, ' 012345678905 ');
     expect(sql.values).toContainEqual(['012345678905', '0012345678905']);

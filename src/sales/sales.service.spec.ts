@@ -5265,6 +5265,124 @@ describe('SalesService', () => {
       expect(outboxWriter.publish).not.toHaveBeenCalled();
     });
 
+    describe('audit-fixes D18 — a promotion capped harder at charge than in the preview', () => {
+      const cappedEngine = (units: number) => ({
+        lines: [
+          {
+            kind: 'capped',
+            itemId: 'item-cap',
+            promotionId: 'promo-cap',
+            discountTitle: '20%',
+            discountType: 'percentage',
+            discountValue: 20,
+            perUnitDiscountCents: 200,
+            discountedUnitCount: units,
+            lineDiscountCents: 200 * units,
+            cappedUnits: 5 - units,
+          },
+        ],
+        order: null,
+        availableManualPromotions: [],
+        targetableManualPromotionIds: [],
+        promotionCapacityDemands: [{ promotionId: 'promo-cap', units }],
+        capacityExcludedPromotionIds: [],
+        capacityExcludedPromotions: [],
+        cappedPromotions: [
+          {
+            promotionId: 'promo-cap',
+            title: '20%',
+            remainingUnits: units,
+            requestedUnits: 5,
+            appliedUnits: units,
+          },
+        ],
+      });
+      const draftWith = (item: Record<string, unknown>) =>
+        Sale.fromPersistence({
+          id: 'sale-pca-2c2',
+          userId: 'user-1',
+          customerId: 'customer-1',
+          status: 'DRAFT',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          items: [
+            {
+              id: 'item-cap',
+              saleId: 'sale-pca-2c2',
+              productId: 'prod-1',
+              variantId: null,
+              productName: 'Peine',
+              variantName: null,
+              quantity: 5,
+              unitPriceCents: 1000,
+              unitPriceCurrency: 'MXN',
+              ...item,
+            } as never,
+          ],
+        });
+
+      beforeEach(() => {
+        setupChargePath();
+      });
+
+      it('throws PROMO_CAPACITY_RE_QUOTE (cappedPromotionIds) when the preview discounted every unit', async () => {
+        saleRepo.findByIdForUpdate.mockResolvedValue(
+          draftWith({
+            unitPriceCents: 800,
+            prePriceCentsBeforeDiscount: 1000,
+            discountType: 'percentage',
+            discountValue: 20,
+            discountAmountCents: 200,
+            promotionId: 'promo-cap',
+          }),
+        );
+        (
+          posEvaluateUseCase as PosEvaluateUseCaseMock
+        ).evaluate.mockResolvedValue(cappedEngine(3));
+        await expect(
+          service.chargeDraft(
+            'sale-pca-2c2',
+            'user-1',
+            { method: 'cash', amountCents: 5000 } as never,
+            'idem-d18',
+          ),
+        ).rejects.toMatchObject({
+          code: 'PROMO_CAPACITY_RE_QUOTE',
+          details: expect.objectContaining({
+            excludedPromotionIds: [],
+            cappedPromotionIds: ['promo-cap'],
+          }),
+        });
+        expect(promotionUsageRepo.claimForSale.mock.calls).toHaveLength(0);
+      });
+
+      it('charges when the preview already showed the same partial discount', async () => {
+        saleRepo.findByIdForUpdate.mockResolvedValue(
+          draftWith({
+            prePriceCentsBeforeDiscount: 1000,
+            discountType: 'amount',
+            discountValue: 200,
+            discountAmountCents: 600,
+            promotionId: 'promo-cap',
+            rewardKind: 'buy_x_get_y',
+          }),
+        );
+        (
+          posEvaluateUseCase as PosEvaluateUseCaseMock
+        ).evaluate.mockResolvedValue(cappedEngine(3));
+        await service.chargeDraft(
+          'sale-pca-2c2',
+          'user-1',
+          { method: 'cash', amountCents: 5000 } as never,
+          'idem-d18-ok',
+        );
+        expect(promotionUsageRepo.claimForSale.mock.calls).toContainEqual([
+          'sale-pca-2c2',
+          [{ promotionId: 'promo-cap', units: 3 }],
+        ]);
+      });
+    });
+
     it('chargeDraft does NOT throw when an unrelated id is excluded (zero overlap)', async () => {
       setupChargePath({
         demands: [
@@ -12218,6 +12336,134 @@ describe('SalesService', () => {
       });
       return sale;
     }
+
+    it('audit-fixes D18: a capped PRODUCT_DISCOUNT discounts only the remaining units and the draft carries the aviso', async () => {
+      const saleId = 'sale-capped-apply';
+      const itemId = 'item-capped-apply';
+      saleRepo.findById.mockResolvedValue(
+        buildFreshDraftWithItem(saleId, itemId, 'prod-1', 6900, 5),
+      );
+      productsService.checkStockAvailability.mockResolvedValue({
+        available: true,
+        currentStock: 100,
+      });
+      posEvaluateUseCase.evaluate.mockImplementation((input) =>
+        Promise.resolve({
+          lines: [
+            {
+              kind: 'capped',
+              itemId: input.lines[0].itemId,
+              promotionId: 'promo-peine',
+              discountTitle: 'Audit Promo Producto 20%',
+              discountType: 'percentage',
+              discountValue: 20,
+              perUnitDiscountCents: 1380,
+              discountedUnitCount: 3,
+              lineDiscountCents: 4140,
+              cappedUnits: 2,
+            },
+          ],
+          order: null,
+          availableManualPromotions: [],
+          targetableManualPromotionIds: [],
+          promotionCapacityDemands: [{ promotionId: 'promo-peine', units: 3 }],
+          capacityExcludedPromotionIds: [],
+          capacityExcludedPromotions: [],
+          cappedPromotions: [
+            {
+              promotionId: 'promo-peine',
+              title: 'Audit Promo Producto 20%',
+              remainingUnits: 3,
+              requestedUnits: 5,
+              appliedUnits: 3,
+            },
+          ],
+        }),
+      );
+
+      const response = await service.updateItemQuantity(
+        saleId,
+        'user-1',
+        itemId,
+        { quantity: 5 },
+      );
+
+      const savedSale = saleRepo.saveDraftItems.mock.calls.at(-1)?.[0] as Sale;
+      const item = savedSale.items[0];
+      // 3 of 5 units at −13.80: whole-line saving on the reward rail.
+      expect(item.unitPriceCents).toBe(6900);
+      expect(item.discountAmountCents).toBe(4140);
+      expect(item.discountValue).toBe(1380);
+      expect(item.promotionId).toBe('promo-peine');
+      expect(item.rewardDiscountPercent).toBe(20);
+      expect(savedSale.previewTotals()).toEqual({
+        subtotalCents: 34500,
+        discountCents: 4140,
+        totalCents: 30360,
+      });
+      expect(
+        (response as unknown as { promotionNotices: unknown[] })
+          .promotionNotices,
+      ).toEqual([
+        {
+          code: 'PROMOTION_CAPACITY_PARTIAL',
+          promotionId: 'promo-peine',
+          title: 'Audit Promo Producto 20%',
+          remainingUnits: 3,
+          requestedUnits: 5,
+          appliedUnits: 3,
+        },
+      ]);
+    });
+
+    it('audit-fixes D18 regression: capacity not exceeded → per-unit discount unchanged, no aviso', async () => {
+      const saleId = 'sale-capped-regression';
+      const itemId = 'item-capped-regression';
+      saleRepo.findById.mockResolvedValue(
+        buildFreshDraftWithItem(saleId, itemId, 'prod-1', 6900, 3),
+      );
+      productsService.checkStockAvailability.mockResolvedValue({
+        available: true,
+        currentStock: 100,
+      });
+      posEvaluateUseCase.evaluate.mockImplementation((input) =>
+        Promise.resolve({
+          lines: [
+            {
+              itemId: input.lines[0].itemId,
+              promotionId: 'promo-peine',
+              discountType: 'percentage',
+              discountValue: 20,
+              discountTitle: 'Audit Promo Producto 20%',
+            },
+          ],
+          order: null,
+          availableManualPromotions: [],
+          targetableManualPromotionIds: [],
+          promotionCapacityDemands: [{ promotionId: 'promo-peine', units: 3 }],
+          capacityExcludedPromotionIds: [],
+          capacityExcludedPromotions: [],
+          cappedPromotions: [],
+        }),
+      );
+
+      const response = await service.updateItemQuantity(
+        saleId,
+        'user-1',
+        itemId,
+        { quantity: 3 },
+      );
+
+      const item = (saleRepo.saveDraftItems.mock.calls.at(-1)?.[0] as Sale)
+        .items[0];
+      expect(item.unitPriceCents).toBe(5520);
+      expect(item.discountAmountCents).toBe(1380);
+      expect(item.isBuyXGetYReward()).toBe(false);
+      expect(
+        (response as unknown as { promotionNotices: unknown[] })
+          .promotionNotices,
+      ).toEqual([]);
+    });
 
     it('recomputePromotions routes a BXGY line result to applyBuyXGetYReward (4.1, spec.md:112-115)', async () => {
       // spec.md:112-115 — an AUTOMATIC BXGY on a matching line (qty 6,

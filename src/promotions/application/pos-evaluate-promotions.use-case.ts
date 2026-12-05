@@ -35,8 +35,17 @@ import type {
   PosEvalOrderResult,
   PosEvalResult,
   PosEvalManualCandidate,
+  PosEvalCappedPromotion,
   PromotionCapacityDemand,
 } from './ports/pos-evaluate-promotions.port';
+
+/**
+ * audit-fixes D18 — how many partial-vs-exclusion capacity decisions are
+ * explored as a branch (each branch re-runs the selection). Beyond it the
+ * remaining overruns fall back to the pca-2b1 exclusion. A cart rarely has
+ * more than one or two capped promotions over their capacity at once.
+ */
+const MAX_CAPACITY_BRANCH_DEPTH = 4;
 
 // ============================================================
 // Pure helpers — exported only for testing (W3 clamp invariant)
@@ -370,8 +379,13 @@ export function computePromotionCapacityDemands(
   };
 
   for (const result of lineResults) {
-    if (result.kind === 'buy-x-get-y' || result.kind === 'advanced') {
+    if (
+      result.kind === 'buy-x-get-y' ||
+      result.kind === 'advanced' ||
+      result.kind === 'capped'
+    ) {
       // Rewarded GET units only — never the BUY units that unlocked them.
+      // audit-fixes D18 — a capped discount counts only its discounted units.
       add(result.promotionId, result.discountedUnitCount);
       continue;
     }
@@ -432,6 +446,16 @@ interface EvaluationPassOutcome {
   remainingProductUnitsById: Map<string, number | null>;
 }
 
+/**
+ * audit-fixes D18 — the capacity decisions of one evaluation: promotions
+ * left out entirely (pca-2b1) and promotions applied only up to their
+ * remaining units (`promotionId → remaining units`).
+ */
+interface CapacityPlan {
+  excluded: ReadonlySet<string>;
+  partial: ReadonlyMap<string, number>;
+}
+
 @Injectable()
 export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCase {
   private readonly businessWeekday: Intl.DateTimeFormat;
@@ -466,28 +490,226 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       ? data.filter((promotion) => promotion.botEligible)
       : data;
 
-    // pca-2b1 — deterministic capacity fallback over the fixed snapshot: each
-    // retry re-runs the whole selection pass from clean state with the
-    // accumulated capacity-excluded ids removed. Termination: a pass can only
-    // overrun on a not-yet-excluded promotion, so every iteration adds at least
-    // one id and the loop is bounded by `loadedCandidates.length`.
-    const capacityExcludedPromotionIds = new Set<string>();
+    // pca-2b1 + audit-fixes D18 — capacity resolution over the fixed
+    // snapshot (see `resolveCapacityPlan`), then ONE final pass with the
+    // manual-availability surface on the chosen plan.
+    const plan = this.resolveCapacityPlan(
+      input,
+      loadedCandidates,
+      { excluded: new Set<string>(), partial: new Map<string, number>() },
+      0,
+    );
+    return this.runEvaluationPass(
+      input,
+      loadedCandidates,
+      plan.excluded,
+      plan.partial,
+    ).result;
+  }
+
+  /**
+   * pca-2b1 + audit-fixes D18 («Descuento parcial hasta el cupo, con
+   * aviso») — deterministic capacity resolution. Each step re-runs the
+   * whole selection from clean state with the plan so far and takes the
+   * lowest overrunning promotion id:
+   *
+   *   - ORDER_DISCOUNT (whole order — no partial), nothing left, or the
+   *     branch budget spent → excluded entirely (pca-2b1 fallback);
+   *   - a LINE promotion with units left → BOTH outcomes are resolved
+   *     recursively — applied to the remaining units only, or excluded so
+   *     the next-best winners take its lines — and the one where the
+   *     customer saves MORE wins (best-wins, like every other choice of the
+   *     engine). A tie keeps the exclusion (the previous behavior, and no
+   *     capacity is consumed for nothing).
+   *
+   * Termination: every step adds one promotion id to the plan (an id in
+   * `partial` can no longer overrun: its demand is capped to what is left),
+   * so the depth is bounded by the snapshot size and branching by
+   * MAX_CAPACITY_BRANCH_DEPTH. Decision passes skip the manual surface.
+   */
+  private resolveCapacityPlan(
+    input: PosEvalInput,
+    loadedCandidates: ReadonlyArray<Promotion>,
+    start: CapacityPlan,
+    depth: number,
+  ): CapacityPlan {
+    let plan = start;
     for (;;) {
       const pass = this.runEvaluationPass(
         input,
         loadedCandidates,
-        capacityExcludedPromotionIds,
+        plan.excluded,
+        plan.partial,
+        false,
       );
       const overrunIds = this.findCapacityOverrunIds(pass);
-      if (overrunIds.length === 0) return pass.result;
-      for (const id of overrunIds) capacityExcludedPromotionIds.add(id);
+      if (overrunIds.length === 0) return plan;
+
+      const id = [...overrunIds].sort(comparePromotionIdsAsc)[0];
+      const promo = loadedCandidates.find((p) => p.id === id);
+      const remaining = pass.remainingProductUnitsById.get(id) ?? 0;
+      const excludedPlan: CapacityPlan = {
+        excluded: new Set([...plan.excluded, id]),
+        partial: plan.partial,
+      };
+      if (
+        !promo ||
+        promo.type === 'ORDER_DISCOUNT' ||
+        remaining <= 0 ||
+        depth >= MAX_CAPACITY_BRANCH_DEPTH
+      ) {
+        plan = excludedPlan;
+        continue;
+      }
+
+      const partialPlan = this.resolveCapacityPlan(
+        input,
+        loadedCandidates,
+        {
+          excluded: plan.excluded,
+          partial: new Map([...plan.partial, [id, remaining]]),
+        },
+        depth + 1,
+      );
+      const fallbackPlan = this.resolveCapacityPlan(
+        input,
+        loadedCandidates,
+        excludedPlan,
+        depth + 1,
+      );
+      const saving = (candidate: CapacityPlan): number =>
+        this.totalSavingCents(
+          input,
+          this.runEvaluationPass(
+            input,
+            loadedCandidates,
+            candidate.excluded,
+            candidate.partial,
+            false,
+          ).result,
+        );
+      return saving(partialPlan) > saving(fallbackPlan)
+        ? partialPlan
+        : fallbackPlan;
     }
+  }
+
+  /** audit-fixes D18 — what the customer saves with a result (lines + order). */
+  private totalSavingCents(input: PosEvalInput, result: PosEvalResult): number {
+    let total = result.order?.discountAmountCents ?? 0;
+    for (const lineResult of result.lines) {
+      const line = input.lines.find((l) => l.itemId === lineResult.itemId);
+      if (!line) continue;
+      total += this.existingLineResultTotalCents(line, lineResult);
+    }
+    return total;
+  }
+
+  /**
+   * audit-fixes D18 — apply the partial plan to the final line winners:
+   * a capped promotion's units are handed out to its lines in `itemId`
+   * order up to the remaining capacity. A line that keeps every unit is left
+   * untouched; a line that keeps some units becomes a `capped` result
+   * (per-unit discount on part of the line) or a reward with fewer
+   * discounted units; a line that keeps none loses the promotion. Returns
+   * the «aviso» of every promotion actually cut (sorted by id).
+   */
+  private applyPartialCapacity(
+    lines: ReadonlyArray<PosEvalLine>,
+    lineResults: PosEvalLineResult[],
+    partial: ReadonlyMap<string, number>,
+    candidates: ReadonlyArray<Promotion>,
+  ): PosEvalCappedPromotion[] {
+    const notices: PosEvalCappedPromotion[] = [];
+    const ids = [...partial.keys()].sort(comparePromotionIdsAsc);
+    for (const promotionId of ids) {
+      const remaining = partial.get(promotionId) ?? 0;
+      const entries = lineResults
+        .map((result, index) => ({ result, index }))
+        .filter(({ result }) => result.promotionId === promotionId)
+        .sort((a, b) =>
+          comparePromotionIdsAsc(a.result.itemId, b.result.itemId),
+        );
+      const unitsOf = (result: PosEvalLineResult): number => {
+        if (
+          result.kind === 'buy-x-get-y' ||
+          result.kind === 'advanced' ||
+          result.kind === 'capped'
+        ) {
+          return result.discountedUnitCount;
+        }
+        return lines.find((l) => l.itemId === result.itemId)?.quantity ?? 0;
+      };
+      const requested = entries.reduce(
+        (sum, { result }) => sum + unitsOf(result),
+        0,
+      );
+      if (requested <= remaining) continue;
+
+      let left = remaining;
+      const removed: number[] = [];
+      for (const { result, index } of entries) {
+        const units = unitsOf(result);
+        const take = Math.min(units, left);
+        left -= take;
+        if (take === units) continue;
+        const line = lines.find((l) => l.itemId === result.itemId);
+        if (take === 0 || !line) {
+          removed.push(index);
+          continue;
+        }
+        if (result.kind === 'buy-x-get-y' || result.kind === 'advanced') {
+          lineResults[index] = {
+            ...result,
+            discountedUnitCount: take,
+            lineDiscountCents: take * result.perUnitRewardCents,
+            cappedUnits: (result.cappedUnits ?? 0) + (units - take),
+          };
+          continue;
+        }
+        if (result.kind === 'capped') continue; // never produced before this step
+        const perUnitDiscountCents = this.computeAppliedDiscountCents(
+          line,
+          result,
+        );
+        if (perUnitDiscountCents <= 0) {
+          removed.push(index);
+          continue;
+        }
+        lineResults[index] = {
+          kind: 'capped',
+          itemId: result.itemId,
+          promotionId: result.promotionId,
+          discountTitle: result.discountTitle,
+          discountType: result.discountType,
+          discountValue: result.discountValue,
+          perUnitDiscountCents,
+          discountedUnitCount: take,
+          lineDiscountCents: take * perUnitDiscountCents,
+          cappedUnits: line.quantity - take,
+        };
+      }
+      for (const index of removed.sort((a, b) => b - a)) {
+        lineResults.splice(index, 1);
+      }
+      notices.push({
+        promotionId,
+        title:
+          candidates.find((p) => p.id === promotionId)?.title ?? promotionId,
+        remainingUnits: remaining,
+        requestedUnits: requested,
+        appliedUnits: remaining - left,
+      });
+    }
+    return notices;
   }
 
   private runEvaluationPass(
     input: PosEvalInput,
     loadedCandidates: ReadonlyArray<Promotion>,
     capacityExcludedPromotionIds: ReadonlySet<string>,
+    /** audit-fixes D18 — promotions applied up to their remaining units. */
+    partialCapacity: ReadonlyMap<string, number>,
     /**
      * pca-2b2 — internal mode. `false` makes this a nested availability
      * simulation: both manual surface loops iterate an empty pool, so no
@@ -569,6 +791,16 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
     //     carrying the whole-line reward R. No stacking: one result
     //     per line.
     this.evaluateAdvancedPass(input.lines, candidates, input, lineResults);
+
+    // 3d. audit-fixes D18 — a promotion of the partial plan keeps only the
+    //     units its capacity has left (before the ORDER pass, so the order
+    //     base is net of the capped saving).
+    const cappedPromotions = this.applyPartialCapacity(
+      input.lines,
+      lineResults,
+      partialCapacity,
+      candidates,
+    );
 
     // 4. Sale-level ORDER_DISCOUNT best-wins.
     //    Subtotal after EVERY per-line discount: the engine-applied
@@ -708,13 +940,21 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       // win, so a candidate that loses some matching lines still reports its
       // true demand. Zero selected demand preserves prior availability;
       // exact fit and unlimited candidates stay visible.
+      //
+      // audit-fixes D18 — a LINE candidate with units left applies partially
+      // (up to the cap), so it stays offered; only ORDER_DISCOUNT (no
+      // partial) and an exhausted capacity keep the demand check.
       const remainingProductUnits = promo.remainingProductUnits;
-      if (remainingProductUnits !== null) {
+      if (
+        remainingProductUnits !== null &&
+        (remainingProductUnits <= 0 || promo.type === 'ORDER_DISCOUNT')
+      ) {
         const selectedDemand = this.computeManualCandidateSelectedDemand(
           promo.id,
           input,
           loadedCandidates,
           capacityExcludedPromotionIds,
+          partialCapacity,
         );
         if (selectedDemand > remainingProductUnits) continue;
       }
@@ -833,6 +1073,18 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
         capacityExcludedPromotionIds: [...capacityExcludedPromotionIds].sort(
           comparePromotionIdsAsc,
         ),
+        capacityExcludedPromotions: [...capacityExcludedPromotionIds]
+          .sort(comparePromotionIdsAsc)
+          .map((promotionId) => {
+            const promo = loadedCandidates.find((p) => p.id === promotionId);
+            return {
+              promotionId,
+              title: promo?.title ?? promotionId,
+              remainingUnits: promo ? promo.remainingProductUnits : null,
+            };
+          }),
+        // audit-fixes D18 — the «aviso» of every promotion applied partially.
+        cappedPromotions,
       },
       remainingProductUnitsById,
     };
@@ -872,6 +1124,7 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
     input: PosEvalInput,
     loadedCandidates: ReadonlyArray<Promotion>,
     capacityExcludedPromotionIds: ReadonlySet<string>,
+    partialCapacity: ReadonlyMap<string, number>,
   ): number {
     const nestedPass = this.runEvaluationPass(
       {
@@ -883,6 +1136,7 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       },
       loadedCandidates,
       capacityExcludedPromotionIds,
+      partialCapacity,
       false,
     );
     const demand = nestedPass.result.promotionCapacityDemands.find(
@@ -1668,7 +1922,11 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
     existing: PosEvalLineResult | null,
   ): number {
     if (existing === null) return 0;
-    if (existing.kind === 'buy-x-get-y' || existing.kind === 'advanced') {
+    if (
+      existing.kind === 'buy-x-get-y' ||
+      existing.kind === 'advanced' ||
+      existing.kind === 'capped'
+    ) {
       // Whole-line reward — no multiplication needed.
       return existing.lineDiscountCents;
     }
@@ -1696,8 +1954,13 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
     line: PosEvalLine,
     result: PosEvalLineResult,
   ): number {
-    if (result.kind === 'buy-x-get-y' || result.kind === 'advanced') {
+    if (
+      result.kind === 'buy-x-get-y' ||
+      result.kind === 'advanced' ||
+      result.kind === 'capped'
+    ) {
       // BXGY / ADVANCED: `lineDiscountCents` IS the per-line total reward R.
+      // audit-fixes D18 — a capped discount too (only its discounted units).
       // Both discriminated shapes share the same line-total reward
       // shape (design.md Decision 1 + WU2). The wire `rewardKind`
       // discriminator ('buy_x_get_y' vs 'advanced') is added in

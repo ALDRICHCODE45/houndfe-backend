@@ -236,15 +236,42 @@ describe('PosEvaluatePromotionsUseCase — capacity fallback (pca-2b1)', () => {
   it('chains exclusions until a fitting candidate wins and sorts ids ascending', async () => {
     const result = await run(
       [
+        promotion({ id: 'promo-z', discountValue: 20, ...capped(1) }),
+        promotion({ id: 'promo-a', discountValue: 15, ...capped(1) }),
+        promotion({ id: 'promo-m', discountValue: 10 }),
+      ],
+      { lines: [line({ quantity: 3 })] },
+    );
+    // audit-fixes D18 — partial z (200) and partial a (150) both save less
+    // than promo-m on every unit (300), so both are excluded.
+    expect(winnerIds(result)).toEqual(['promo-m']);
+    // Discovery order is promo-z then promo-a; the emitted list is sorted.
+    expect(result.capacityExcludedPromotionIds).toEqual(['promo-a', 'promo-z']);
+  });
+
+  it('audit-fixes D18: a stronger capped winner applies partially instead of being chained out', async () => {
+    const result = await run(
+      [
         promotion({ id: 'promo-z', discountValue: 50, ...capped(1) }),
         promotion({ id: 'promo-a', discountValue: 30, ...capped(1) }),
         promotion({ id: 'promo-m', discountValue: 10 }),
       ],
       { lines: [line({ quantity: 3 })] },
     );
-    expect(winnerIds(result)).toEqual(['promo-m']);
-    // Discovery order is promo-z then promo-a; the emitted list is sorted.
-    expect(result.capacityExcludedPromotionIds).toEqual(['promo-a', 'promo-z']);
+    // 50 % on 1 unit (500) beats every fallback (≤ 300).
+    expect(result.lines).toEqual([
+      expect.objectContaining({
+        kind: 'capped',
+        promotionId: 'promo-z',
+        discountedUnitCount: 1,
+        lineDiscountCents: 500,
+        cappedUnits: 2,
+      }),
+    ]);
+    expect(result.capacityExcludedPromotionIds).toEqual([]);
+    expect(result.cappedPromotions).toEqual([
+      expect.objectContaining({ promotionId: 'promo-z', remainingUnits: 1 }),
+    ]);
   });
 
   it('keeps fitting MANUAL opt-in/veto semantics and excludes an insufficient MANUAL winner', async () => {

@@ -146,6 +146,12 @@ export interface PosEvalBuyXGetYLineResult {
    * odd sub-$1 prices).
    */
   getDiscountPercent: number;
+  /**
+   * audit-fixes D18 — present only when the promotion's remaining capacity
+   * cut the reward: get-units that would have been discounted but were not
+   * (`discountedUnitCount` already counts only the discounted ones).
+   */
+  cappedUnits?: number;
 }
 
 /**
@@ -186,6 +192,38 @@ export interface PosEvalAdvancedLineResult {
    * odd sub-$1 prices).
    */
   getDiscountPercent: number;
+  /** audit-fixes D18 — see `PosEvalBuyXGetYLineResult.cappedUnits`. */
+  cappedUnits?: number;
+}
+
+/**
+ * audit-fixes D18 / COT-13 («Descuento parcial hasta el cupo, con aviso») —
+ * a PRODUCT_DISCOUNT whose remaining capacity covers only PART of the
+ * line: the per-unit discount applies to `discountedUnitCount` units and
+ * the other `cappedUnits` units stay at full price. A per-unit result
+ * cannot express that, so the saving rides the whole-line reward shape
+ * (`lineDiscountCents = perUnitDiscountCents × discountedUnitCount`), the
+ * same rail BUY_X_GET_Y / ADVANCED use (`SaleItem.applyBuyXGetYReward`).
+ *
+ * Invariant: `0 < discountedUnitCount < line.quantity`,
+ * `cappedUnits = line.quantity − discountedUnitCount`.
+ */
+export interface PosEvalCappedLineResult {
+  kind: 'capped';
+  itemId: string;
+  promotionId: string;
+  discountTitle: string;
+  /** The promotion's own discount shape (as a per-unit result would carry). */
+  discountType: 'amount' | 'percentage';
+  discountValue: number;
+  /** Per-unit cents the discount takes off each discounted unit. */
+  perUnitDiscountCents: number;
+  /** Units that received the discount (= what was left of the capacity). */
+  discountedUnitCount: number;
+  /** Whole-line saving: `perUnitDiscountCents × discountedUnitCount`. */
+  lineDiscountCents: number;
+  /** Units of the line left at full price by the capacity. */
+  cappedUnits: number;
 }
 
 /**
@@ -199,7 +237,8 @@ export interface PosEvalAdvancedLineResult {
 export type PosEvalLineResult =
   | PosEvalPerUnitLineResult
   | PosEvalBuyXGetYLineResult
-  | PosEvalAdvancedLineResult;
+  | PosEvalAdvancedLineResult
+  | PosEvalCappedLineResult;
 
 export interface PosEvalOrderResult {
   promotionId: string;
@@ -270,6 +309,28 @@ export interface PromotionCapacityDemand {
   units: number;
 }
 
+/** audit-fixes D18 — a promotion left out by its capacity (see result). */
+export interface PosEvalCapacityExcludedPromotion {
+  promotionId: string;
+  title: string;
+  remainingUnits: number | null;
+}
+
+/**
+ * audit-fixes D18 — the warning («con aviso») of a promotion applied only
+ * up to its remaining capacity.
+ */
+export interface PosEvalCappedPromotion {
+  promotionId: string;
+  title: string;
+  /** Units the capacity had left (`maxProductUnits − consumedProductUnits`). */
+  remainingUnits: number;
+  /** Units the promotion would have discounted without the cap. */
+  requestedUnits: number;
+  /** Units actually discounted (= `remainingUnits`). */
+  appliedUnits: number;
+}
+
 export interface PosEvalResult {
   /** Best AUTO PRODUCT promo per eligible line; manual lines and order-level promos do NOT appear here. */
   lines: PosEvalLineResult[];
@@ -336,8 +397,27 @@ export interface PosEvalResult {
    * ever names promotions that actually won a pass and were found
    * insufficient — never every capped candidate. Sorted ascending with a
    * locale-independent comparison. Empty when no selected promotion overran.
+   *
+   * audit-fixes D18 — a LINE promotion (PRODUCT_DISCOUNT / BUY_X_GET_Y /
+   * ADVANCED) with units left is applied partially instead (see
+   * `cappedPromotions`); it is excluded only when nothing is left, when it is
+   * an ORDER_DISCOUNT (whole order — no partial), or when excluding it lets
+   * the customer save more (best-wins against the fallback winners; a tie
+   * keeps the exclusion).
    */
   capacityExcludedPromotionIds: string[];
+  /**
+   * audit-fixes D18 — `capacityExcludedPromotionIds` with the title and the
+   * units left (`null` = unlimited / unknown), same order, for the «aviso».
+   */
+  capacityExcludedPromotions?: PosEvalCapacityExcludedPromotion[];
+  /**
+   * audit-fixes D18 / COT-13 — promotions applied only up to their remaining
+   * capacity (the «aviso»), sorted by `promotionId` ascending. Empty when no
+   * promotion was capped. Always set by the engine; optional on the type so
+   * hand-built results (tests, legacy callers) stay valid.
+   */
+  cappedPromotions?: PosEvalCappedPromotion[];
 }
 
 export interface IPosEvaluatePromotionsUseCase {

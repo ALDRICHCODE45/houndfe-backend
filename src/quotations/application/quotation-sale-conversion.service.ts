@@ -246,6 +246,9 @@ export class QuotationSaleConversionService {
         saleLines: sale.items,
         appliedOrderPromotion: sale.appliedOrderPromotion,
         quotationLines: persisted.items,
+        // audit-fixes D16 — the quotation applies ORDER promotions too.
+        quotationOrderPromotionId:
+          persisted.appliedOrderPromotion?.promotionId ?? null,
       });
 
       // S3 — discard the draft (tenant-qualified, re-checks DRAFT under the
@@ -329,6 +332,10 @@ export class QuotationSaleConversionService {
         globalPriceListId: quotation.globalPriceListId,
         priceListExplicitlySet: quotation.priceListExplicitlySet,
         vetoedPromotionIds: quotation.vetoedPromotionIds,
+        // audit-fixes D16 — the quoted ORDER promotion, kept on the sale when
+        // the engine reproduces it (never applied twice).
+        quotedOrderPromotion: quotation.appliedOrderPromotion,
+        optedInManualPromotionIds: quotation.optedInManualPromotionIds,
         // pos-manager-approval / L8 — quoted custom prices (and manual
         // discounts carried to the sale) go through the manual price gate
         // against the SALE's reference; audited on the new sale.
@@ -352,6 +359,11 @@ export class QuotationSaleConversionService {
             // T3 (D2) — kept as this promotion's line application when
             // the sale engine reproduces the quoted discount exactly.
             quotedPromotionId: item.promotionId,
+            // audit-fixes D16 — a whole-line reward (BXGY / ADVANCED / D18
+            // capped) is kept as the same reward on the sale.
+            quotedRewardDiscountCents: item.isReward
+              ? item.discountAmountCents
+              : null,
             // pos-manager-approval / L8 — gate identity of the line.
             sourceLineId: item.id,
             manualQuotedPrice: item.priceSource === 'CUSTOM',

@@ -25,13 +25,14 @@
  *
  * The recompute pipeline mirrors `SalesService.recomputePricingAndPromotions`
  * exactly (clear → reprice → eval → apply) — see sales.service.ts:484 for
- * the full design contract. The two divergences are:
- *   1. The eval call passes `context: 'QUOTATION'`.
- *   2. Quotes don't carry BXGY/ADVANCED whole-line cents rewards in this
- *      slice (the engine only emits `per-unit` results for the
- *      `Quotation` aggregate — the wire discriminator is the same
- *      `kind?: 'per-unit'` default, so existing engine consumer code
- *      routes identically).
+ * the full design contract. The eval call passes `context: 'QUOTATION'`
+ * (treated like the POS by the engine).
+ *
+ * audit-fixes D16 / COT-02 («Que las apliquen igual que la caja») — every
+ * engine result is applied like the POS applies it: per-unit discounts,
+ * BUY_X_GET_Y / ADVANCED whole-line rewards and the ORDER_DISCOUNT
+ * snapshot; D18 / COT-13 — a promotion short of capacity applies to the
+ * units left (whole-line `CAPPED_DISCOUNT`) with a notice.
  */
 import {
   Inject,
@@ -101,6 +102,7 @@ import {
 } from '../../sales/approval/manual-price-approval';
 import type { QuotationPromotionNoticeDto } from '../dto/quotation-response.dto';
 import { resolveQuotationExpiry } from '../domain/quotation-expiry';
+import { toQuotationPdfView } from '../domain/quotation-pdf-view';
 import { PdfGenerationService } from '../../pdf-generation/pdf-generation.service';
 import {
   QuotationEmail,
@@ -914,10 +916,15 @@ export class QuotationsService {
         item.discountValue,
         item.discountAmountCents,
         item.promotionId,
+        item.rewardKind,
+        item.rewardDiscountPercent,
+        item.rewardUnitCount,
+        item.cappedUnits,
         item.taxableBaseCents,
         item.ivaRateClassification,
         item.chargeProductTaxesSnapshot,
       ]),
+      order: quotation.appliedOrderPromotion,
       optIns: quotation.optedInManualPromotionIds,
     });
   }
@@ -1094,8 +1101,9 @@ export class QuotationsService {
     // Step 5: render the PDF in-memory. Failure here surfaces as a
     // 500 (InternalServerErrorException inside PdfGenerationService).
     // The entity is NOT yet touched, so the status stays DRAFT.
+    // audit-fixes D16 / D18 — reward lines split into exact printable lines.
     const pdfBuffer = await this.pdfService.renderQuotationPdfToBuffer(
-      wireDto,
+      toQuotationPdfView(wireDto),
       'quotation-a4',
     );
 
@@ -1272,11 +1280,10 @@ export class QuotationsService {
    *      `context: 'QUOTATION'` so the engine sees the new forward-
    *      looking discriminant.
    *   4. Call the engine (`posEvaluatePromotions.evaluate(input)`).
-   *   5. Apply each per-line engine result via `item.applyDiscount`.
-   *      BXGY/ADVANCED whole-line rewards are not on the quotation
-   *      surface in this slice (the engine emits identical per-unit
-   *      results for both contexts), so the WU3 path routes ALL
-   *      `lineResults` through the per-unit `applyDiscount` branch.
+   *   5. Apply each per-line engine result like the POS (audit D16):
+   *      per-unit → `item.applyDiscount`; BXGY / ADVANCED / capped (D18)
+   *      → whole-line `item.applyReward`; the ORDER winner → the
+   *      quotation's `appliedOrderPromotion`.
    *
    * Idempotency: called twice in a row with no mutations between
    * yields byte-identical items, totals, and applied state. The
@@ -1329,20 +1336,32 @@ export class QuotationsService {
     // (3) Build the engine input + (4) call the engine.
     const result = await this.evaluatePromotions(draft);
 
-    // (5) Apply each per-line result. WU3 narrows the engine's
-    //     discriminated union to the per-unit branch only — BXGY and
-    //     ADVANCED whole-line rewards are not on the quotation surface
-    //     in this slice.
+    // (5) Apply each per-line result exactly like the POS (audit D16):
+    //     per-unit → `applyDiscount`; BXGY / ADVANCED / capped (D18) →
+    //     whole-line `applyReward`.
     for (const lineResult of result.lines) {
       const item = draft.items.find((i) => i.id === lineResult.itemId);
       if (!item) continue;
       this.applyLineResultToItem(item, lineResult);
     }
 
+    // (5b) audit D16 — the sale-level ORDER_DISCOUNT, like the POS
+    //      `sale.setAppliedOrderPromotion` (computed by the engine on the
+    //      subtotal net of every line discount).
+    if (result.order) {
+      draft.setAppliedOrderPromotion({
+        promotionId: result.order.promotionId,
+        discountType: result.order.discountType,
+        discountValue: result.order.discountValue,
+        discountAmountCents: result.order.discountAmountCents,
+        discountTitle: result.order.discountTitle,
+      });
+    } else {
+      draft.clearAppliedOrderPromotion();
+    }
+
     // (6) Self-heal: prune opted-in MANUAL promos whose target is gone
-    //     (mirrors Sale's sales.service.ts:621 Layer B fix). Quotes
-    //     don't have a sale-level ORDER_DISCOUNT snapshot, so the
-    //     pruning is the only post-apply mutation.
+    //     (mirrors Sale's sales.service.ts:621 Layer B fix).
     const targetableSet = new Set(result.targetableManualPromotionIds);
     const currentOptIns = draft.optedInManualPromotionIds;
     for (const promotionId of currentOptIns) {
@@ -1355,106 +1374,76 @@ export class QuotationsService {
     //     base for EVERY line carrying a non-null classification pair
     //     (PRICE_LIST and sticky CUSTOM alike) from its final
     //     post-discount inclusive amount. Legacy rows with a null pair
-    //     are left untouched (no fabricated base).
-    for (const item of draft.items) {
-      if (
-        item.ivaRateClassification === null ||
-        item.chargeProductTaxesSnapshot === null
-      ) {
-        continue;
-      }
-      item.recomputeTaxableBase();
-    }
+    //     are left untouched (no fabricated base). audit D16 — the base
+    //     follows the line's NET amount minus its share of the ORDER
+    //     promotion.
+    draft.recomputeTaxableBases();
 
-    // (8) audit D16 / D18 — what the POS would apply that this quotation
-    //     cannot carry (yet), and promotions short of capacity.
-    return { notices: await this.buildPromotionNotices(result) };
+    // (8) audit D18 — promotions limited by their capacity.
+    return { notices: this.buildPromotionNotices(result) };
   }
 
   /**
-   * audit D16 (COT-02) — the engine runs the SAME evaluation as the POS
-   * (BUY_X_GET_Y / ADVANCED / ORDER_DISCOUNT included), but the quotation
-   * line can only persist a per-unit discount: a whole-line reward or an
-   * order promotion cannot be stored without a schema change (reported in
-   * docs/frontend-handoff/56-audit-cotizaciones.md). Instead of silently
-   * quoting a higher price, each one is reported with its exact saving.
-   *
-   * audit D18 (COT-13) — a promotion the engine excluded because the cart
-   * demand exceeds its remaining capacity is reported with the remaining
-   * units (the partial discount itself is an engine change).
+   * audit D18 (COT-13) — «con aviso»: every promotion the engine limited by
+   * its remaining capacity in THIS evaluation:
+   *   - `PROMOTION_CAPACITY_PARTIAL`: applied to the units left
+   *     (`appliedUnits` of `requestedUnits`; `discountCents` = the saving
+   *     actually quoted);
+   *   - `PROMOTION_CAPACITY_INSUFFICIENT`: left out (nothing left, an
+   *     ORDER_DISCOUNT over its capacity, or a better fallback won).
+   * audit D16 — `PROMOTION_NOT_QUOTABLE` is no longer emitted: BUY_X_GET_Y,
+   * ADVANCED and ORDER_DISCOUNT now apply on the quotation like the POS.
    */
-  private async buildPromotionNotices(
+  private buildPromotionNotices(
     result: Awaited<ReturnType<IPosEvaluatePromotionsUseCase['evaluate']>>,
-  ): Promise<QuotationPromotionNoticeDto[]> {
+  ): QuotationPromotionNoticeDto[] {
     const notices: QuotationPromotionNoticeDto[] = [];
-    const rewards = new Map<
-      string,
-      { title: string; kind: 'BUY_X_GET_Y' | 'ADVANCED'; cents: number }
-    >();
-    for (const line of result.lines) {
-      if (line.kind !== 'buy-x-get-y' && line.kind !== 'advanced') continue;
-      const existing = rewards.get(line.promotionId);
-      if (existing) {
-        existing.cents += line.lineDiscountCents;
-      } else {
-        rewards.set(line.promotionId, {
-          title: line.discountTitle,
-          kind: line.kind === 'advanced' ? 'ADVANCED' : 'BUY_X_GET_Y',
-          cents: line.lineDiscountCents,
-        });
-      }
-    }
-    for (const [promotionId, reward] of rewards) {
+    for (const capped of result.cappedPromotions ?? []) {
+      const lines = result.lines.filter(
+        (line) => line.promotionId === capped.promotionId,
+      );
+      const first = lines[0];
+      const kind: QuotationPromotionNoticeDto['kind'] =
+        first?.kind === 'buy-x-get-y'
+          ? 'BUY_X_GET_Y'
+          : first?.kind === 'advanced'
+            ? 'ADVANCED'
+            : 'PRODUCT_DISCOUNT';
+      const discountCents = lines.reduce((sum, line) => {
+        if (
+          line.kind === 'buy-x-get-y' ||
+          line.kind === 'advanced' ||
+          line.kind === 'capped'
+        ) {
+          return sum + line.lineDiscountCents;
+        }
+        return sum;
+      }, 0);
       notices.push({
-        code: 'PROMOTION_NOT_QUOTABLE',
-        promotionId,
-        title: reward.title,
-        kind: reward.kind,
-        discountCents: reward.cents,
-        remainingUnits: null,
+        code: 'PROMOTION_CAPACITY_PARTIAL',
+        promotionId: capped.promotionId,
+        title: capped.title,
+        kind,
+        discountCents,
+        remainingUnits: capped.remainingUnits,
+        requestedUnits: capped.requestedUnits,
+        appliedUnits: capped.appliedUnits,
       });
     }
-    if (result.order && result.order.discountAmountCents > 0) {
+    for (const excluded of result.capacityExcludedPromotions ?? []) {
       notices.push({
-        code: 'PROMOTION_NOT_QUOTABLE',
-        promotionId: result.order.promotionId,
-        title: result.order.discountTitle,
-        kind: 'ORDER_DISCOUNT',
-        discountCents: result.order.discountAmountCents,
-        remainingUnits: null,
+        code: 'PROMOTION_CAPACITY_INSUFFICIENT',
+        promotionId: excluded.promotionId,
+        title: excluded.title,
+        kind: null,
+        discountCents: null,
+        remainingUnits:
+          excluded.remainingUnits === null
+            ? null
+            : Math.max(0, excluded.remainingUnits),
+        requestedUnits: null,
+        appliedUnits: null,
       });
-    }
-    const excluded = result.capacityExcludedPromotionIds ?? [];
-    if (excluded.length > 0) {
-      const rows = (await this.tenantPrisma.getClient().promotion.findMany({
-        where: { id: { in: [...excluded] } },
-        select: {
-          id: true,
-          title: true,
-          maxProductUnits: true,
-          consumedProductUnits: true,
-        },
-      })) as Array<{
-        id: string;
-        title: string;
-        maxProductUnits: number | null;
-        consumedProductUnits: number;
-      }>;
-      const byId = new Map(rows.map((row) => [row.id, row]));
-      for (const promotionId of excluded) {
-        const row = byId.get(promotionId);
-        notices.push({
-          code: 'PROMOTION_CAPACITY_INSUFFICIENT',
-          promotionId,
-          title: row?.title ?? promotionId,
-          kind: null,
-          discountCents: null,
-          remainingUnits:
-            row && row.maxProductUnits !== null
-              ? Math.max(0, row.maxProductUnits - row.consumedProductUnits)
-              : null,
-        });
-      }
     }
     return notices;
   }
@@ -1870,22 +1859,45 @@ export class QuotationsService {
   }
 
   /**
-   * WU3 — Per-line result applier. The engine emits a discriminated
-   * union; for the QUOTATION context we only consume the per-unit
-   * `PRODUCT_DISCOUNT` shape (BXGY/ADVANCED whole-line rewards are not
-   * on the quotation surface in this slice). The discriminated
-   * `kind?: 'per-unit'` default keeps the existing engine consumer
-   * working without changing the engine.
+   * WU3 + audit D16 / D18 — per-line result applier, routed on the
+   * engine's discriminated union exactly like `SalesService`:
+   * per-unit → `applyDiscount`; BUY_X_GET_Y / ADVANCED / capped →
+   * whole-line `applyReward`.
    */
   private applyLineResultToItem(
     item: QuotationItem,
     lineResult: PosEvalLineResult,
   ): void {
     if (lineResult.kind === 'buy-x-get-y' || lineResult.kind === 'advanced') {
-      // BXGY/ADVANCED emissions are not on the QUOTATION surface in this
-      // slice. The engine still emits the same shape (the QUOTATION
-      // context is a forward-looking gate) — silently skip rather than
-      // throw to keep the recompute idempotent.
+      // audit D16 — the whole-line reward, exactly like the POS
+      // (`SaleItem.applyBuyXGetYReward`): unit price stays full.
+      item.applyReward({
+        kind: lineResult.kind === 'advanced' ? 'ADVANCED' : 'BUY_X_GET_Y',
+        lineDiscountCents: lineResult.lineDiscountCents,
+        perUnitRewardCents: lineResult.perUnitRewardCents,
+        discountedUnitCount: lineResult.discountedUnitCount,
+        discountPercent: lineResult.getDiscountPercent,
+        cappedUnits: lineResult.cappedUnits ?? null,
+        discountTitle: lineResult.discountTitle,
+        promotionId: lineResult.promotionId,
+      });
+      return;
+    }
+    if (lineResult.kind === 'capped') {
+      // audit D18 — the discount on the units the capacity still covers.
+      item.applyReward({
+        kind: 'CAPPED_DISCOUNT',
+        lineDiscountCents: lineResult.lineDiscountCents,
+        perUnitRewardCents: lineResult.perUnitDiscountCents,
+        discountedUnitCount: lineResult.discountedUnitCount,
+        discountPercent:
+          lineResult.discountType === 'percentage'
+            ? lineResult.discountValue
+            : null,
+        cappedUnits: lineResult.cappedUnits,
+        discountTitle: lineResult.discountTitle,
+        promotionId: lineResult.promotionId,
+      });
       return;
     }
     item.applyDiscount({

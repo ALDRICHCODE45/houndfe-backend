@@ -62,6 +62,7 @@ import { SetQuotationExpiryDto } from '../dto/set-quotation-expiry.dto';
 import { SetQuotationNotesDto } from '../dto/set-notes.dto';
 import { SetQuotationTaxRateDto } from '../dto/set-tax-rate.dto';
 import { CancelQuotationDto } from '../dto/cancel-quotation.dto';
+import { toQuotationPdfView } from '../domain/quotation-pdf-view';
 
 const QUOTATION_PDF_FORMAT = 'quotation-a4' as const;
 
@@ -460,8 +461,10 @@ export class QuotationsController {
       throw err;
     }
 
+    // audit-fixes D16 / D18 — reward lines are split into exact printable
+    // lines (see `toQuotationPdfView`).
     const { stream, folio } = await this.pdfService.renderQuotationPdf(
-      quotation,
+      toQuotationPdfView(quotation),
       resolvedFormat,
     );
 

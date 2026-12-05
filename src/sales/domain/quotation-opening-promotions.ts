@@ -69,8 +69,14 @@ export interface KeptQuotedPromotionLine {
   promotionId: string;
   /** Quoted NET unit price. */
   unitPriceCents: number;
-  /** Quoted per-unit discount. */
+  /** Quoted per-unit discount (whole-line R when `isReward`). */
   discountAmountCents: number;
+  /**
+   * audit D16 — the quoted line carried a whole-line reward (BUY_X_GET_Y /
+   * ADVANCED / capped discount): `unitPriceCents` is the FULL unit price
+   * and the sale line must carry the same reward (same R) to match.
+   */
+  isReward?: boolean;
 }
 
 export interface OpenedSaleLine {
@@ -99,7 +105,7 @@ export function keptQuotedPromotionMismatches(
     const item = items.find((i) => i.id === line.itemId);
     if (
       !item ||
-      item.isReward ||
+      item.isReward !== (line.isReward ?? false) ||
       item.promotionId !== line.promotionId ||
       item.unitPriceCents !== line.unitPriceCents ||
       item.discountAmountCents !== line.discountAmountCents

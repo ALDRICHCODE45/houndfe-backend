@@ -2,7 +2,9 @@
  * global-search T2 — `products` scope (S2, S3, S4, S7).
  *
  * Population = the POS catalog's (`ProductsService.buildPosCatalogWhere`:
- * `sellInPos = true`, every product type). Searchable: product name / SKU /
+ * `sellInPos = true`, every product type), minus ARCHIVED products
+ * (`archivedAt` set — audit-fixes PRODUCTOS-08 «Archivar» hides them from the
+ * catalog, so the global search never offers them either). Searchable: product name / SKU /
  * barcode, and variant name / SKU / barcode (variant rows).
  *
  * Rows:
@@ -53,7 +55,7 @@ export function buildProductHitsSql(
   const productName = foldCol('p."name"');
   const product = rankedBranch({
     id: Prisma.sql`p."id"`,
-    from: Prisma.sql`FROM "products" p WHERE p."tenantId" = ${tenantId} AND p."sellInPos" = true`,
+    from: Prisma.sql`FROM "products" p WHERE p."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."archivedAt" IS NULL`,
     fields: [
       ['name', rankSql(productName, term, { words: true })],
       ['sku', rankSql(foldCol('p."sku"'), term)],
@@ -67,7 +69,7 @@ export function buildProductHitsSql(
     subId: Prisma.sql`v."id"`,
     from: Prisma.sql`FROM "variants" v
       JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = ${tenantId}
-      WHERE v."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."hasVariants" = true`,
+      WHERE v."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."archivedAt" IS NULL AND p."hasVariants" = true`,
     fields: [
       [
         'name',
@@ -95,14 +97,14 @@ export function buildProductExactSql(
   return Prisma.sql`SELECT p."id", NULL::text AS "subId",
         CASE WHEN p."barcode" = ANY(${codes}::text[]) THEN 'barcode' ELSE 'sku' END AS "hitField"
       FROM "products" p
-      WHERE p."tenantId" = ${tenantId} AND p."sellInPos" = true
+      WHERE p."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."archivedAt" IS NULL
         AND (p."barcode" = ANY(${codes}::text[]) OR lower(btrim(p."sku")) = ${lower})
     UNION ALL
     SELECT p."id", v."id" AS "subId",
         CASE WHEN v."barcode" = ANY(${codes}::text[]) THEN 'barcode' ELSE 'sku' END AS "hitField"
       FROM "variants" v
       JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = ${tenantId}
-      WHERE v."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."hasVariants" = true
+      WHERE v."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."archivedAt" IS NULL AND p."hasVariants" = true
         AND (v."barcode" = ANY(${codes}::text[]) OR lower(btrim(v."sku")) = ${lower})
     LIMIT 2`;
 }

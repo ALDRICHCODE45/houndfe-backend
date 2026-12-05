@@ -145,12 +145,20 @@ describe('PosEvaluatePromotionsUseCase — manual capacity (pca-2b2a)', () => {
     expect(ids(exactFit)).toEqual(['promo-order']);
   });
 
-  it('hides an insufficient capped PRODUCT candidate but keeps unlimited ones', async () => {
+  it('keeps a capped PRODUCT candidate with units left (D18 partial), hides an exhausted one, keeps unlimited ones', async () => {
+    // audit-fixes D18 — 1 unit left of 3 demanded: it applies partially, so
+    // the seller can still opt in.
     const insufficient = await run(
       [promotion(manualProduct({ discountValue: 10, ...capped(1) }))],
       { lines: [line({ quantity: 3 })] },
     );
-    expect(insufficient.availableManualPromotions).toEqual([]);
+    expect(ids(insufficient)).toEqual(['promo-manual']);
+
+    const exhausted = await run(
+      [promotion(manualProduct({ discountValue: 10, ...capped(1, 1) }))],
+      { lines: [line({ quantity: 3 })] },
+    );
+    expect(exhausted.availableManualPromotions).toEqual([]);
 
     const unlimited = await run(
       [promotion(manualProduct({ discountValue: 10 }))],

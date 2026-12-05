@@ -294,3 +294,11 @@ Array<{
 | 400    | Unknown `kind`; `refId` missing or not a UUID for `product`/`customer`/`sale`/`quotation`; a `refId` sent with `query`; `refId` longer than 200 characters; `label` missing, blank or longer than 120 characters after trimming; an unknown field. |
 | 401    | No token or an invalid token.                                                                                                                                                                                                                      |
 | 403    | A super admin with no sucursal selected.                                                                                                                                                                                                           |
+
+## 8. Audit fixes (2026-12-05) — archived products are not searched (changed)
+
+Branch `feat/audit-fixes-backend` (no deploy, no push).
+
+- **`products` scope and `exact`** leave out **archived** products (`archivedAt` set — «Archivar», handoff 50 PRODUCTOS-08), with all their variants. Before, an archived product still appeared in the palette and a scan of its barcode / SKU could return it as `exact`.
+- Restoring the product (`POST /products/:id/restore`) makes it searchable again at once.
+- No shape change. Recents (`/me/search-recents`) are untouched: a recent of a product archived later stays listed (it still exists) — opening it shows the archived product.

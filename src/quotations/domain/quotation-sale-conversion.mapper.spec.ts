@@ -205,6 +205,37 @@ describe('computeDroppedSaleAdjustments', () => {
     ]);
   });
 
+  it('audit D16 — a reward / ORDER promotion the quotation reproduced is not dropped', () => {
+    expect(
+      computeDroppedSaleAdjustments({
+        saleLines: [
+          saleLine({
+            id: 'adv-line',
+            productId: 'prod-raton',
+            quantity: 1,
+            prePriceCentsBeforeDiscount: 6_900,
+            unitPriceCents: 6_900,
+            discountType: 'amount',
+            discountValue: 3_450,
+            discountAmountCents: 3_450,
+            discountTitle: 'Complemento 50%',
+            promotionId: 'adv-1',
+            rewardKind: 'advanced',
+          }),
+        ],
+        appliedOrderPromotion: {
+          promotionId: 'order-1',
+          discountAmountCents: 5_000,
+          discountTitle: '$50 desde $300',
+        },
+        quotationLines: [
+          { productId: 'prod-raton', variantId: null, promotionId: 'adv-1' },
+        ],
+        quotationOrderPromotionId: 'order-1',
+      }),
+    ).toEqual([]);
+  });
+
   it('returns [] when nothing was lost', () => {
     expect(
       computeDroppedSaleAdjustments({
@@ -337,6 +368,37 @@ describe('mapQuotationLineToSaleLine (quotation → sale DRAFT, S5)', () => {
     expect(
       mapped.reduce((sum, l) => sum + l.unitPriceCents * l.quantity, 0),
     ).toBe(quotedTotal);
+  });
+
+  it('audit D16 — a quoted whole-line reward opens at the FULL unit price with an exact per-unit fallback', () => {
+    // 2x1 on 2 units: 1 free unit (R = 6 900 on a 6 900 unit price).
+    const line = mapQuotationLineToSaleLine(
+      {
+        productId: 'prod-1',
+        variantId: null,
+        quantity: 2,
+        unitPriceCents: 6_900,
+        discountType: 'amount',
+        discountValue: 6_900,
+        discountAmountCents: 6_900,
+        promotionId: 'promo-2x1',
+        rewardKind: 'BUY_X_GET_Y',
+      },
+      { ...catalog, variantName: null, promotionTitle: '2x1', now },
+    );
+    expect(line).toMatchObject({
+      priceSource: 'custom',
+      customPriceCents: 6_900,
+      prePriceCentsBeforeDiscount: 6_900,
+      // Manual fallback: 6 900 / 2 = 3 450 per unit → line 6 900 exactly.
+      unitPriceCents: 3_450,
+      discountType: 'amount',
+      discountValue: 3_450,
+      discountAmountCents: 3_450,
+      discountTitle: '2x1',
+      promotionId: null,
+    });
+    expect(line.unitPriceCents * line.quantity).toBe(6_900);
   });
 
   it('falls back to a generic title when the promotion no longer exists', () => {

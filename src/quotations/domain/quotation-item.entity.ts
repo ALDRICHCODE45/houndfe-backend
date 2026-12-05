@@ -10,6 +10,34 @@ export type QuotationItemPriceSource = 'PRICE_LIST' | 'CUSTOM';
 
 export type QuotationItemDiscountType = 'amount' | 'percentage';
 
+/**
+ * audit-fixes D16 / D18 — whole-line promotion reward of a line (mirrors
+ * `SaleItem.rewardKind`): BUY_X_GET_Y / ADVANCED rewards, and
+ * CAPPED_DISCOUNT = a PRODUCT_DISCOUNT applied only to the units its
+ * remaining capacity covers.
+ */
+export type QuotationItemRewardKind =
+  | 'BUY_X_GET_Y'
+  | 'ADVANCED'
+  | 'CAPPED_DISCOUNT';
+
+/** audit-fixes D16 / D18 — input of `QuotationItem.applyReward`. */
+export interface ApplyQuotationRewardInput {
+  kind: QuotationItemRewardKind;
+  /** R — whole-line saving in cents (`perUnitRewardCents × discountedUnitCount`). */
+  lineDiscountCents: number;
+  /** Saving of each discounted unit. */
+  perUnitRewardCents: number;
+  /** Units that receive the saving. */
+  discountedUnitCount: number;
+  /** Reward / discount percent (null for a FIXED capped discount). */
+  discountPercent: number | null;
+  /** D18 — units left at full price by the promotion's capacity (null = none). */
+  cappedUnits: number | null;
+  discountTitle: string;
+  promotionId: string;
+}
+
 export interface QuotationItemProps {
   id: string;
   quotationId: string;
@@ -58,6 +86,14 @@ export interface QuotationItemProps {
   taxableBaseCents?: number | null;
   ivaRateClassification?: QuotationIvaRateClassification | null;
   chargeProductTaxesSnapshot?: boolean | null;
+  /**
+   * audit-fixes D16 / D18 — whole-line reward state (see
+   * `applyReward`). Null on plain / per-unit lines and legacy rows.
+   */
+  rewardKind?: QuotationItemRewardKind | null;
+  rewardDiscountPercent?: number | null;
+  rewardUnitCount?: number | null;
+  cappedUnits?: number | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -83,6 +119,12 @@ export class QuotationItem {
    * lines. Mirrors `SaleItem.discountTitle`.
    */
   private _discountTitle: string | null = null;
+
+  /** audit-fixes D16 / D18 — whole-line reward state (null = none). */
+  private _rewardKind: QuotationItemRewardKind | null = null;
+  private _rewardDiscountPercent: number | null = null;
+  private _rewardUnitCount: number | null = null;
+  private _cappedUnits: number | null = null;
 
   private constructor(
     public readonly id: string,
@@ -125,33 +167,15 @@ export class QuotationItem {
       throw new InvalidArgumentError('Unit price cannot be negative');
     }
 
-    return new QuotationItem(
-      props.id,
-      props.quotationId,
-      props.productId,
-      props.variantId ?? null,
-      props.productName,
-      props.variantName ?? null,
-      props.quantity,
-      props.unitPriceCents,
-      props.unitPriceCurrency ?? 'MXN',
-      props.priceSource ?? 'PRICE_LIST',
-      props.appliedPriceListId ?? null,
-      props.customPriceCents ?? null,
-      props.discountType ?? null,
-      props.discountValue ?? null,
-      props.discountAmountCents ?? 0,
-      props.promotionId ?? null,
-      props.taxableBaseCents ?? null,
-      props.ivaRateClassification ?? null,
-      props.chargeProductTaxesSnapshot ?? null,
-      props.createdAt,
-      props.updatedAt,
-    );
+    return QuotationItem.build(props);
   }
 
   static fromPersistence(props: QuotationItemProps): QuotationItem {
-    return new QuotationItem(
+    return QuotationItem.build(props);
+  }
+
+  private static build(props: QuotationItemProps): QuotationItem {
+    const item = new QuotationItem(
       props.id,
       props.quotationId,
       props.productId,
@@ -174,6 +198,11 @@ export class QuotationItem {
       props.createdAt,
       props.updatedAt,
     );
+    item._rewardKind = props.rewardKind ?? null;
+    item._rewardDiscountPercent = props.rewardDiscountPercent ?? null;
+    item._rewardUnitCount = props.rewardUnitCount ?? null;
+    item._cappedUnits = props.cappedUnits ?? null;
+    return item;
   }
 
   // ── Getters ──────────────────────────────────────────────────────────
@@ -186,9 +215,54 @@ export class QuotationItem {
     return this._unitPriceCents;
   }
 
-  /** Gross per-line subtotal (pre-discount). Equals `unitPriceCents × qty`. */
+  /**
+   * `unitPriceCents × qty`: the gross line for a reward line (whose unit
+   * price stays full), the NET line for a per-unit discounted line.
+   */
   get subtotalCents(): number {
     return this._unitPriceCents * this._quantity;
+  }
+
+  /** audit-fixes D16 / D18 — true when the line carries a whole-line reward. */
+  get isReward(): boolean {
+    return this._rewardKind !== null;
+  }
+
+  /** NET line amount the customer pays (before any order promotion). */
+  get lineNetCents(): number {
+    return this.isReward
+      ? this.subtotalCents - this._discountAmountCents
+      : this.subtotalCents;
+  }
+
+  /** Whole-line saving of the line's promotion / discount. */
+  get lineDiscountCents(): number {
+    return this.isReward
+      ? this._discountAmountCents
+      : this._discountAmountCents * this._quantity;
+  }
+
+  /** Pre-discount unit price. */
+  get grossUnitPriceCents(): number {
+    return this.isReward
+      ? this._unitPriceCents
+      : this._unitPriceCents + this._discountAmountCents;
+  }
+
+  get rewardKind(): QuotationItemRewardKind | null {
+    return this._rewardKind;
+  }
+
+  get rewardDiscountPercent(): number | null {
+    return this._rewardDiscountPercent;
+  }
+
+  get rewardUnitCount(): number | null {
+    return this._rewardUnitCount;
+  }
+
+  get cappedUnits(): number | null {
+    return this._cappedUnits;
   }
 
   get priceSource(): QuotationItemPriceSource {
@@ -281,8 +355,17 @@ export class QuotationItem {
    * inclusive total), or `null` when the snapshot is incomplete.
    */
   get includedIvaCents(): number | null {
+    return this.includedIvaCentsAfterOrderDiscount(0);
+  }
+
+  /**
+   * audit-fixes D16 — included IVA of the line once its share of the
+   * quotation's ORDER promotion (`orderShareCents`, allocated by the
+   * aggregate) is taken off: `(lineNet − share) − taxableBaseCents`.
+   */
+  includedIvaCentsAfterOrderDiscount(orderShareCents: number): number | null {
     if (!this.hasCompleteTaxSnapshot) return null;
-    return this.unitPriceCents * this._quantity - this._taxableBaseCents!;
+    return this.lineNetCents - orderShareCents - this._taxableBaseCents!;
   }
 
   // ── Mutators ─────────────────────────────────────────────────────────
@@ -383,7 +466,10 @@ export class QuotationItem {
     }
 
     const baseline = this._unitPriceCents;
-    const discountAmountCents = this.computeDiscountAmountCents(input, baseline);
+    const discountAmountCents = this.computeDiscountAmountCents(
+      input,
+      baseline,
+    );
     if (baseline - discountAmountCents < 1) {
       throw new InvalidArgumentError('DISCOUNT_AMOUNT_INVALID');
     }
@@ -404,10 +490,43 @@ export class QuotationItem {
    * (sales/domain/sale-item.entity.ts:430).
    */
   removeDiscount(): void {
-    if (this._discountAmountCents > 0) {
+    // A whole-line reward never touched the unit price (audit D16).
+    if (this._discountAmountCents > 0 && !this.isReward) {
       this._unitPriceCents += this._discountAmountCents;
     }
     this.clearDiscountFields();
+  }
+
+  /**
+   * audit-fixes D16 / D18 — apply a whole-line promotion reward exactly
+   * like the POS (`SaleItem.applyBuyXGetYReward`): the unit price stays
+   * FULL, `discountAmountCents` is the WHOLE-line saving R and
+   * `discountValue` the per-unit saving of the `discountedUnitCount`
+   * discounted units. Guard: `0 < R <= unitPriceCents × quantity`.
+   */
+  applyReward(input: ApplyQuotationRewardInput): void {
+    if (
+      !Number.isInteger(input.lineDiscountCents) ||
+      input.lineDiscountCents <= 0 ||
+      input.lineDiscountCents > this._unitPriceCents * this._quantity
+    ) {
+      throw new InvalidArgumentError('QUOTATION_REWARD_INVALID');
+    }
+    if (!input.promotionId) {
+      throw new InvalidArgumentError('QUOTATION_REWARD_INVALID');
+    }
+    this._discountType = 'amount';
+    this._discountValue = input.perUnitRewardCents;
+    this._discountAmountCents = input.lineDiscountCents;
+    this._discountTitle = input.discountTitle;
+    this._promotionId = input.promotionId;
+    this._rewardKind = input.kind;
+    this._rewardDiscountPercent = input.discountPercent;
+    this._rewardUnitCount = input.discountedUnitCount;
+    this._cappedUnits =
+      input.cappedUnits !== null && input.cappedUnits > 0
+        ? input.cappedUnits
+        : null;
   }
 
   private clearDiscountFields(): void {
@@ -415,6 +534,10 @@ export class QuotationItem {
     this._discountValue = null;
     this._discountAmountCents = 0;
     this._promotionId = null;
+    this._rewardKind = null;
+    this._rewardDiscountPercent = null;
+    this._rewardUnitCount = null;
+    this._cappedUnits = null;
   }
 
   private computeDiscountAmountCents(
@@ -468,14 +591,16 @@ export class QuotationItem {
    * ever touching a float rate multiplier. Throws on an incomplete
    * snapshot so a legacy row can never silently produce a fake base.
    */
-  recomputeTaxableBase(): void {
+  recomputeTaxableBase(orderShareCents = 0): void {
     if (
       this._ivaRateClassification === null ||
       this._chargeProductTaxesSnapshot === null
     ) {
       throw new InvalidArgumentError('TAX_SNAPSHOT_INCOMPLETE');
     }
-    const inclusiveLineCents = this.unitPriceCents * this._quantity;
+    // audit-fixes D16 — the NET line (whole-line reward off) minus its share
+    // of the quotation's ORDER promotion.
+    const inclusiveLineCents = this.lineNetCents - orderShareCents;
     if (!Number.isInteger(inclusiveLineCents) || inclusiveLineCents < 0) {
       throw new InvalidArgumentError('INVALID_INCLUSIVE_LINE_CENTS');
     }
@@ -507,8 +632,14 @@ export class QuotationItem {
       discountAmountCents: this._discountAmountCents,
       // audit COT-06 / COT-09 — the whole-line saving and the pre-discount
       // unit price, so a card / PDF line can show «2 × $29.00 − $8.70».
-      lineDiscountCents: this._discountAmountCents * this._quantity,
-      grossUnitPriceCents: this._unitPriceCents + this._discountAmountCents,
+      // audit-fixes D16 / D18 — a reward line keeps its unit price full and
+      // carries the whole-line saving on `discountAmountCents`.
+      lineDiscountCents: this.lineDiscountCents,
+      grossUnitPriceCents: this.grossUnitPriceCents,
+      rewardKind: this._rewardKind,
+      rewardDiscountPercent: this._rewardDiscountPercent,
+      rewardUnitCount: this._rewardUnitCount,
+      cappedUnits: this._cappedUnits,
       // WU4 — surface the per-line discount title on the wire so the
       // PDF template + email body can render the discount column
       // verbatim (matches the Sale item contract).
@@ -517,7 +648,7 @@ export class QuotationItem {
       /** NET per-line subtotal. For WU1, equals `unitPrice × qty` because no
        *  per-line discount has been applied yet. WU3 widens this once the
        *  recompute path lands. */
-      subtotalCents: this.subtotalCents,
+      subtotalCents: this.lineNetCents,
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };

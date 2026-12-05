@@ -37,6 +37,8 @@ const QUOTATION_INCLUDE = {
   items: true,
   promotionVetoes: { select: { promotionId: true } },
   promotionOptIns: { select: { promotionId: true } },
+  // audit-fixes D16 — the applied ORDER promotion (0..1 row).
+  appliedOrderPromotion: true,
 } satisfies Prisma.QuotationInclude;
 
 type QuotationWithRelations = Prisma.QuotationGetPayload<{
@@ -216,6 +218,11 @@ export class PrismaQuotationRepository implements IQuotationRepository {
           discountValue: item.discountValue,
           discountAmountCents: item.discountAmountCents,
           promotionId: item.promotionId,
+          // audit-fixes D16 / D18 — whole-line reward state.
+          rewardKind: item.rewardKind,
+          rewardDiscountPercent: item.rewardDiscountPercent,
+          rewardUnitCount: item.rewardUnitCount,
+          cappedUnits: item.cappedUnits,
           // WU1 — round-trip the parent-product IVA snapshot verbatim.
           // Nulls stay nulls: historic (pre-migration) rows must never
           // gain a fabricated snapshot.
@@ -247,6 +254,30 @@ export class PrismaQuotationRepository implements IQuotationRepository {
     }
 
     // Delete-then-createMany for opt-in rows (mirrors SalePromotionOptIn).
+    // audit-fixes D16 — the applied ORDER promotion: upsert on the unique
+    // quotationId when set, delete when cleared (mirrors the sale repo's
+    // `sale_promotion_applied` write). tenantId is explicit: the model is
+    // not in the tenant auto-scope allowlist.
+    const order = quotation.appliedOrderPromotion;
+    if (order) {
+      const data = {
+        promotionId: order.promotionId,
+        discountType: order.discountType,
+        discountValue: order.discountValue,
+        discountAmountCents: order.discountAmountCents,
+        discountTitle: order.discountTitle,
+      };
+      await prisma.quotationPromotionApplied.upsert({
+        where: { quotationId: quotation.id },
+        create: { quotationId: quotation.id, tenantId, ...data },
+        update: data,
+      });
+    } else {
+      await prisma.quotationPromotionApplied.deleteMany({
+        where: { quotationId: quotation.id, tenantId },
+      });
+    }
+
     await prisma.quotationPromotionOptIn.deleteMany({
       where: { quotationId: quotation.id, tenantId },
     });
@@ -506,11 +537,32 @@ export class PrismaQuotationRepository implements IQuotationRepository {
         ivaRateClassification:
           item.ivaRateClassification as QuotationIvaRateClassification | null,
         chargeProductTaxesSnapshot: item.chargeProductTaxesSnapshot,
+        // audit-fixes D16 / D18 — whole-line reward state.
+        rewardKind: item.rewardKind as
+          | 'BUY_X_GET_Y'
+          | 'ADVANCED'
+          | 'CAPPED_DISCOUNT'
+          | null,
+        rewardDiscountPercent: item.rewardDiscountPercent,
+        rewardUnitCount: item.rewardUnitCount,
+        cappedUnits: item.cappedUnits,
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
       })),
       vetoedPromotionIds: data.promotionVetoes.map((v) => v.promotionId),
       optedInManualPromotionIds: data.promotionOptIns.map((o) => o.promotionId),
+      appliedOrderPromotion: data.appliedOrderPromotion
+        ? {
+            promotionId: data.appliedOrderPromotion.promotionId,
+            discountType: data.appliedOrderPromotion.discountType as
+              | 'amount'
+              | 'percentage'
+              | null,
+            discountValue: data.appliedOrderPromotion.discountValue,
+            discountAmountCents: data.appliedOrderPromotion.discountAmountCents,
+            discountTitle: data.appliedOrderPromotion.discountTitle,
+          }
+        : null,
       createdAt: data.createdAt,
       updatedAt: data.updatedAt,
     });

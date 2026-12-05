@@ -171,6 +171,25 @@ export interface PromotionExclusion {
 export type PromotionExclusionDetail = Omit<PromotionExclusion, 'promotionId'>;
 
 /**
+ * audit-fixes D18 / COT-13 («Descuento parcial hasta el cupo, con aviso») —
+ * a promotion of the LAST recompute limited by its remaining capacity:
+ *   - `PROMOTION_CAPACITY_PARTIAL`: applied to `appliedUnits` of the
+ *     `requestedUnits` it would discount (= `remainingUnits`);
+ *   - `PROMOTION_CAPACITY_INSUFFICIENT`: left out (nothing left, an
+ *     ORDER_DISCOUNT over its capacity, or a better fallback won);
+ *     `requestedUnits` / `appliedUnits` are null.
+ * Not persisted: computed by the recompute of the request that answers.
+ */
+export interface SalePromotionNotice {
+  code: 'PROMOTION_CAPACITY_PARTIAL' | 'PROMOTION_CAPACITY_INSUFFICIENT';
+  promotionId: string;
+  title: string;
+  remainingUnits: number | null;
+  requestedUnits: number | null;
+  appliedUnits: number | null;
+}
+
+/**
  * Sale-level ORDER_DISCOUNT snapshot. Mirrors the columns on
  * `sale_promotion_applied`. `promotionId` may be null when the underlying
  * Promotion row was deleted (SetNull on the FK).
@@ -231,6 +250,8 @@ export class Sale {
   private _vetoedPromotionIds: string[];
   // pos-manager-approval / T2 — detail of each veto, keyed by promotion id.
   private _exclusionDetails = new Map<string, PromotionExclusionDetail>();
+  /** audit-fixes D18 — notices of the last recompute (never persisted). */
+  private _promotionNotices: SalePromotionNotice[] = [];
   private _optedInManualPromotionIds: string[];
   // WU1 — sale-level price list binding.
   private _globalPriceListId: string | null;
@@ -576,6 +597,16 @@ export class Sale {
   /** Sale-level ORDER_DISCOUNT snapshot (null = none). */
   get appliedOrderPromotion(): AppliedOrderPromotionSnapshot | null {
     return this._appliedOrderPromotion;
+  }
+
+  /** audit-fixes D18 — capacity notices of the last recompute. */
+  get promotionNotices(): SalePromotionNotice[] {
+    return this._promotionNotices.map((notice) => ({ ...notice }));
+  }
+
+  /** audit-fixes D18 — set by the promotions recompute (replaces). */
+  setPromotionNotices(notices: ReadonlyArray<SalePromotionNotice>): void {
+    this._promotionNotices = notices.map((notice) => ({ ...notice }));
   }
 
   /** Promotion ids the seller has dismissed on this draft. */
@@ -1278,6 +1309,11 @@ export class Sale {
      * DRAFT sales.
      */
     excludedPromotions?: PromotionExclusion[];
+    /**
+     * audit-fixes D18 — capacity notices of the recompute this request ran
+     * (`[]` when none / not recomputed). Only present for DRAFT sales.
+     */
+    promotionNotices?: SalePromotionNotice[];
   } {
     const base = {
       id: this.id,
@@ -1341,6 +1377,7 @@ export class Sale {
         ...this.previewTotals(),
         ...this.discountAttribution(),
         excludedPromotions: this.promotionExclusions,
+        promotionNotices: this.promotionNotices,
       };
     }
     return base;

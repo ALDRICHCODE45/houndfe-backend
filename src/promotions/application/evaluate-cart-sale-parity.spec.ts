@@ -310,12 +310,13 @@ describe('Bot preview / confirmation parity through the same SalesService', () =
         shares: [0, 2000],
       },
       {
-        name: 'insufficient capacity',
+        // audit-fixes D18 — 1 unit left: the reward applies to 1 get-unit.
+        name: 'insufficient capacity applies the reward partially',
         buy: 4,
         get: 2,
         capacity: 3,
         consumed: 2,
-        shares: [0, 0],
+        shares: [0, 1000],
       },
       {
         name: 'exhausted capacity',
@@ -558,13 +559,23 @@ describe('Bot preview / confirmation parity through the same SalesService', () =
         shares: [2000, 0],
       },
       {
-        name: 'insufficient capacity falls back to product discount',
+        // audit-fixes D18 — 1 free unit (1000) beats 10 % on 6 units (600).
+        name: 'insufficient capacity applies the reward partially when it saves more',
         quantity: 6,
         capacity: 3,
         consumed: 2,
         productPercent: 10,
+        shares: [1000, 0],
+      },
+      {
+        // audit-fixes D18 — 1 free unit (1000) loses to 20 % on 6 (1200).
+        name: 'insufficient capacity falls back to product discount when it saves more',
+        quantity: 6,
+        capacity: 3,
+        consumed: 2,
+        productPercent: 20,
         productWins: true,
-        shares: [600, 0],
+        shares: [1200, 0],
       },
       {
         name: 'exhausted capacity omits reward',

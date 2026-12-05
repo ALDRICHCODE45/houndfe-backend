@@ -39,23 +39,48 @@ export interface AppliedPromotionDto {
 }
 
 /**
- * audit D16 / D18 — a promotion fact of the CURRENT evaluation that the
- * quotation does not (fully) reflect in its prices:
- *   - `PROMOTION_NOT_QUOTABLE` (D16 / COT-02): the POS would apply it
- *     (`kind` BUY_X_GET_Y / ADVANCED whole-line reward, or ORDER_DISCOUNT)
- *     but a quotation cannot store it yet; `discountCents` is the exact
- *     saving the customer would get at the counter.
- *   - `PROMOTION_CAPACITY_INSUFFICIENT` (D18 / COT-13): the promotion was
- *     left out because the quoted units exceed its remaining capacity;
- *     `remainingUnits` = what is left (null when unknown / unlimited).
+ * audit D18 / COT-13 — a promotion of the CURRENT evaluation limited by its
+ * remaining capacity («Descuento parcial hasta el cupo, con aviso»):
+ *   - `PROMOTION_CAPACITY_PARTIAL`: applied only to the units left —
+ *     `appliedUnits` of the `requestedUnits` it would discount
+ *     (`appliedUnits === remainingUnits`); `discountCents` = the saving
+ *     actually quoted; `kind` = the promotion type.
+ *   - `PROMOTION_CAPACITY_INSUFFICIENT`: left out — nothing left
+ *     (`remainingUnits: 0`), an ORDER_DISCOUNT over its capacity, or a
+ *     better fallback promotion won; units / cents null.
+ *   - `PROMOTION_NOT_QUOTABLE`: NO LONGER EMITTED (audit D16 — BUY_X_GET_Y,
+ *     ADVANCED and ORDER_DISCOUNT now apply on the quotation like the POS).
+ *     Kept in the union only so older readers keep compiling.
  */
 export interface QuotationPromotionNoticeDto {
-  code: 'PROMOTION_NOT_QUOTABLE' | 'PROMOTION_CAPACITY_INSUFFICIENT';
+  code:
+    | 'PROMOTION_CAPACITY_PARTIAL'
+    | 'PROMOTION_CAPACITY_INSUFFICIENT'
+    | 'PROMOTION_NOT_QUOTABLE';
   promotionId: string;
   title: string;
-  kind: 'BUY_X_GET_Y' | 'ADVANCED' | 'ORDER_DISCOUNT' | null;
+  kind:
+    | 'PRODUCT_DISCOUNT'
+    | 'BUY_X_GET_Y'
+    | 'ADVANCED'
+    | 'ORDER_DISCOUNT'
+    | null;
   discountCents: number | null;
   remainingUnits: number | null;
+  /** PARTIAL only: units the promotion would discount without the cap. */
+  requestedUnits: number | null;
+  /** PARTIAL only: units actually discounted. */
+  appliedUnits: number | null;
+}
+
+/** audit D16 — the ORDER_DISCOUNT the quotation applies (null = none). */
+export interface QuotationAppliedOrderPromotionDto {
+  promotionId: string | null;
+  discountType: 'amount' | 'percentage' | null;
+  discountValue: number | null;
+  /** Saving of the order promotion (on the subtotal net of line discounts). */
+  discountAmountCents: number;
+  discountTitle: string | null;
 }
 
 export interface QuotationItemResponseDto {
@@ -72,19 +97,39 @@ export interface QuotationItemResponseDto {
   appliedPriceListId: string | null;
   customPriceCents: number | null;
   discountType: 'amount' | 'percentage' | null;
+  /**
+   * Per-unit discount value (cents for amount, 1..99 for percentage). On a
+   * reward line (`rewardKind` set): the saving of EACH discounted unit.
+   */
   discountValue: number | null;
-  /** Per-UNIT discount in cents (0 when none). */
+  /**
+   * Per-UNIT discount in cents (0 when none). audit D16 — on a reward line
+   * (`rewardKind` set) it is the WHOLE-line saving (like the POS sale).
+   */
   discountAmountCents: number;
   /**
-   * audit COT-06 — whole-line saving: `discountAmountCents × quantity`.
-   * This is what a promotion card / the PDF shows, never the single unit.
+   * audit COT-06 — whole-line saving (`discountAmountCents × quantity`, or
+   * `discountAmountCents` on a reward line). What a card / the PDF shows.
    */
   lineDiscountCents: number;
   /**
-   * audit COT-09 — pre-discount unit price
-   * (`unitPriceCents + discountAmountCents`); `unitPriceCents` is NET.
+   * audit COT-09 — pre-discount unit price. `unitPriceCents` is NET on a
+   * per-unit discounted line and stays FULL on a reward line.
    */
   grossUnitPriceCents: number;
+  /**
+   * audit D16 / D18 — whole-line reward: `BUY_X_GET_Y` / `ADVANCED`
+   * («compra X lleva Y»), or `CAPPED_DISCOUNT` (a product discount applied
+   * only to the units the promotion's capacity still covers). Null on plain
+   * and per-unit discounted lines.
+   */
+  rewardKind: 'BUY_X_GET_Y' | 'ADVANCED' | 'CAPPED_DISCOUNT' | null;
+  /** Reward percent (100 = free); null for a FIXED capped discount. */
+  rewardDiscountPercent: number | null;
+  /** Units that received the reward / capped discount. */
+  rewardUnitCount: number | null;
+  /** D18 — units left at full price by the promotion's capacity. */
+  cappedUnits: number | null;
   /**
    * WU4 — Human-readable discount title (e.g. "Cliente frecuente",
    * "Promo 2x1"). Mirrors `SaleDetailItemDto.discountTitle` so the
@@ -93,6 +138,7 @@ export interface QuotationItemResponseDto {
    */
   discountTitle: string | null;
   promotionId: string | null;
+  /** NET line amount (after the line's own discount / reward). */
   subtotalCents: number;
   createdAt?: Date;
   updatedAt?: Date;
@@ -142,8 +188,17 @@ export class QuotationResponseDto {
   totalCents: number;
   manuallyEnded: boolean;
   items: QuotationItemResponseDto[];
-  /** Promotions currently applied to items, deduplicated by promotionId. */
+  /**
+   * Promotions currently applied, deduplicated by promotionId — line
+   * promotions and (audit D16) the ORDER promotion.
+   */
   appliedPromotions: AppliedPromotionDto[];
+  /**
+   * audit D16 — the ORDER_DISCOUNT the quotation applies, like the POS
+   * sale's order promotion. Null when none. Already in `discountCents` /
+   * `totalCents`.
+   */
+  appliedOrderPromotion: QuotationAppliedOrderPromotionDto | null;
   customerNotes: string | null;
   /**
    * WU2 (T2.3) — activated wire contract. `ivaBreakdown[]` contains

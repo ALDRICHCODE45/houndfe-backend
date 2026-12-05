@@ -351,6 +351,16 @@ enum QuotationItemDiscountType {
   percentage
 }
 
+// audit-fixes D16 / D18 — whole-line promotion reward on a quotation line
+// (mirrors `SaleItemRewardKind`): BUY_X_GET_Y / ADVANCED rewards, and a
+// PRODUCT_DISCOUNT applied only up to the promotion's remaining capacity
+// (CAPPED_DISCOUNT). Null = plain line or a per-unit discount.
+enum QuotationItemRewardKind {
+  BUY_X_GET_Y
+  ADVANCED
+  CAPPED_DISCOUNT
+}
+
 enum OutboxEventStatus {
   PENDING
   PUBLISHED
@@ -534,6 +544,7 @@ model Tenant {
   quotationItems            QuotationItem[]
   quotationPromotionVetoes  QuotationPromotionVeto[]
   quotationPromotionOptIns  QuotationPromotionOptIn[]
+  quotationPromotionApplied QuotationPromotionApplied[]
   outboxEvents              OutboxEvent[]
   customers                 Customer[]
   customerAddresses         CustomerAddress[]
@@ -2544,6 +2555,7 @@ model Promotion {
   saleVetoes            SalePromotionVeto[]
   saleOptIns            SalePromotionOptIn[]
   appliedQuotationItems QuotationItem[]
+  appliedQuotations     QuotationPromotionApplied[]
   quotationVetoes       QuotationPromotionVeto[]
   quotationOptIns       QuotationPromotionOptIn[]
   usages                PromotionUsage[]
@@ -2822,6 +2834,8 @@ model Quotation {
   promotionVetoes QuotationPromotionVeto[]
   promotionOptIns QuotationPromotionOptIn[]
   manualPriceAudits QuotationManualPriceAudit[]
+  // audit-fixes D16 — the ORDER_DISCOUNT the quotation applies (0..1 row).
+  appliedOrderPromotion QuotationPromotionApplied?
 
   @@unique([tenantId, folio])
   @@index([tenantId])
@@ -2871,6 +2885,17 @@ model QuotationItem {
   // Promotion back-reference (audit). SetNull preserves the item row if
   // the Promotion is later deleted.
   promotionId         String?
+  // audit-fixes D16 / D18 — whole-line reward (mirrors SaleItem.rewardKind /
+  // rewardDiscountPercent). When set, `unitPriceCents` stays the FULL unit
+  // price, `discountAmountCents` is the WHOLE-line saving and
+  // `discountValue` the per-unit saving of each of the `rewardUnitCount`
+  // discounted units. `cappedUnits` = units a promotion would have
+  // discounted but its remaining capacity did not cover (D18). All null on
+  // plain / per-unit lines and on rows written before the migration.
+  rewardKind            QuotationItemRewardKind?
+  rewardDiscountPercent Int?
+  rewardUnitCount       Int?
+  cappedUnits           Int?
   // WU1 — parent-product IVA snapshot. All three nullable: legacy rows
   // created before the migration stay NULL (no backfill). NOT_TAXABLE
   // is never stored — `chargeProductTaxesSnapshot=false` carries that
@@ -2893,6 +2918,32 @@ model QuotationItem {
   @@index([tenantId])
   @@index([promotionId])
   @@map("quotation_items")
+}
+
+// audit-fixes D16 / COT-02 — the ORDER_DISCOUNT applied to a quotation
+// («que las apliquen igual que la caja»). Mirrors `SalePromotionApplied`
+// exactly: one row per quotation, recomputed with the draft, frozen with it
+// once SENT. SetNull keeps the snapshot if the promotion is deleted.
+model QuotationPromotionApplied {
+  id                  String                     @id @default(uuid())
+  tenantId            String
+  quotationId         String
+  promotionId         String?
+  discountType        QuotationItemDiscountType?
+  discountValue       Int?
+  discountAmountCents Int
+  discountTitle       String?
+  createdAt           DateTime                   @default(now())
+  updatedAt           DateTime                   @updatedAt
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  quotation Quotation  @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  promotion Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+
+  @@unique([quotationId])
+  @@index([tenantId])
+  @@index([promotionId])
+  @@map("quotation_promotion_applied")
 }
 
 // Per-draft veto set: a (quotation, promotion) pair the seller has
