@@ -777,6 +777,10 @@ const NESTED_SALE_SELECT = {
   id: true,
   tenantId: true,
   folio: true,
+  // D24 — money state for the driver.
+  totalCents: true,
+  paidCents: true,
+  openDebtCents: true,
   customer: {
     select: {
       id: true,
@@ -784,6 +788,9 @@ const NESTED_SALE_SELECT = {
       firstName: true,
       lastName: true,
       email: true,
+      // D24 — phone parts, serialized by the service (toStaffPhone).
+      phoneCountryCode: true,
+      phone: true,
     },
   },
   shippingAddressId: true,
@@ -1029,6 +1036,8 @@ describe.each(READ_METHODS)(
         id: 'customer-1',
         name: 'Ada Lovelace',
         email: 'ada@example.com',
+        phoneCountryCode: null,
+        phone: null,
       });
       expect(stop.shippingAddress).toBeNull();
     });
@@ -1078,6 +1087,8 @@ describe.each(READ_METHODS)(
         id: 'customer-1',
         name: 'Ada Lovelace',
         email: 'ada@example.com',
+        phoneCountryCode: null,
+        phone: null,
       });
       expect(stop.shippingAddress).toEqual(EXPECTED_ADDRESS);
       expect(Object.keys(stop.shippingAddress ?? {}).sort()).toEqual(
@@ -1264,6 +1275,41 @@ describe('PrismaDeliveryRouteRepository.commitTransition (delivery-routes / ODD 
         status: { in: ['PENDING', 'IN_PROGRESS'] },
       },
     ]);
+  });
+
+  it('Given a skipped stop (D25), when the transition is committed, then the stop row persists SKIPPED, its reason, the resolution instant and the released reservation', async () => {
+    const route = await makeActiveRoute(['sale-1', 'sale-2']);
+    const client = new FakePrismaTransactionClient();
+    seed(client, route);
+    const repo = makeRepo(client);
+
+    const expected = captureRouteTransitionExpectation(route);
+    route.skipStop({
+      stopId: route.stops[0].id,
+      reason: 'Cliente ausente',
+      now: LATER,
+    });
+
+    const outcome = await repo.commitTransition({
+      tx: asTransactionClient(client),
+      tenantId: TENANT_ID,
+      routeId: route.id,
+      expected,
+      next: route,
+    });
+
+    expect(outcome).toEqual({ kind: 'committed' });
+    const persisted = client.stops.find(
+      (stop) => stop.id === route.stops[0].id,
+    );
+    expect(persisted).toMatchObject({
+      status: 'SKIPPED',
+      skippedReason: 'Cliente ausente',
+      completedAt: LATER,
+      checkedInAt: null,
+      activeRouteId: null,
+    });
+    expect(client.routes[0].status).toBe('ACTIVE');
   });
 
   it('Given a competing check-in of the same stop, when an already-COMPLETED replay commits, then no stop row is written (so no duplicate next-stop side effect can follow)', async () => {

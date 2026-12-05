@@ -200,6 +200,19 @@ export class DeliveryRouteStop {
   }
 
   /**
+   * D25 — PENDING/IN_PROGRESS → SKIPPED with its reason. `completedAt`
+   * records when the stop was resolved; `checkedInAt` stays null (nobody
+   * checked in). Validation lives in the aggregate.
+   */
+  markSkipped(reason: string, now: Date): DeliveryRouteStop {
+    this._status = 'SKIPPED';
+    this._skippedReason = reason;
+    this._completedAt = now;
+    this._updatedAt = now;
+    return this;
+  }
+
+  /**
    * Set the ADR-7 / S2 reservation marker. Called by the aggregate on
    * `create` / `addStop` (arms the DRAFT reservation) and on
    * `start()` / `cancel()` / `checkInStop()` (preserve or release it).

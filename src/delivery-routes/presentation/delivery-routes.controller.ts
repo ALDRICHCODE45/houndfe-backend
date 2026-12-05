@@ -8,7 +8,8 @@
  *   - `@RequirePermissions([action, 'DeliveryRoute'])` per route.
  *   - No admin/driver branching — ownership decisions live in the CASL
  *     ability + the `request.ability` filter the service uses (design
- *     ADR-5).
+ *     ADR-5). ENVIOS-01: every route-scoped use case also re-checks the
+ *     instance (assigned driver or route manager) in the service.
  *
  * Routes (design §8.1):
  *   POST   /delivery-routes                            → create:DeliveryRoute
@@ -20,6 +21,7 @@
  *   POST   /delivery-routes/:id/cancel                 → update:DeliveryRoute
  *   POST   /delivery-routes/:id/stops                  → update:DeliveryRoute
  *   POST   /delivery-routes/:id/stops/:stopId/check-in → update:DeliveryRoute
+ *   POST   /delivery-routes/:id/stops/:stopId/skip     → update:DeliveryRoute (D25)
  *   POST   /delivery-routes/:routeId/stops/:stopId/transfer
  *                                                      → update:DeliveryRoute
  *   PUT    /delivery-routes/:id/stops/reorder          → update:DeliveryRoute
@@ -55,6 +57,7 @@ import {
 import { CreateDeliveryRouteDto } from '../dto/create-delivery-route.dto';
 import { AddStopDto } from '../dto/add-stop.dto';
 import { TransferStopDto } from '../dto/transfer-stop.dto';
+import { SkipStopDto } from '../dto/skip-stop.dto';
 import { ReorderStopsDto } from '../dto/reorder-stops.dto';
 import { UpdateDeliveryRouteDto } from '../dto/update-delivery-route.dto';
 import { ListDeliveryRoutesQueryDto } from '../dto/list-delivery-routes-query.dto';
@@ -195,6 +198,25 @@ export class DeliveryRoutesController {
       this.context(user, req),
       id,
       stopId,
+    );
+  }
+
+  /** D25 — «no entregada / omitida» with a mandatory reason. */
+  @Post(':id/stops/:stopId/skip')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'DeliveryRoute'])
+  skipStop(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Param('stopId', new ParseUUIDPipe()) stopId: string,
+    @Body() dto: SkipStopDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Req() req: RequestWithAbility,
+  ): Promise<DeliveryRouteResponseDto> {
+    return this.deliveryRoutesService.skipStop(
+      this.context(user, req),
+      id,
+      stopId,
+      dto,
     );
   }
 

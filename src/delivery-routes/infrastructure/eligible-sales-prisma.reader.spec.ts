@@ -87,6 +87,8 @@ describe('PrismaEligibleSalesReader — tenant defenses', () => {
       status: 'DRAFT',
       tenantId: 't1',
       driverUserId: 'driver-1',
+      createdAt: new Date('2026-12-05T15:00:00.000Z'),
+      driver: { name: 'Luis Hernández' },
     };
     const base = {
       folio: '000001',
@@ -146,6 +148,9 @@ describe('PrismaEligibleSalesReader — tenant defenses', () => {
             routeId: 'route-1',
             routeStatus: 'DRAFT',
             routeDriverUserId: 'driver-1',
+            // ENVIOS-27
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         },
       ],

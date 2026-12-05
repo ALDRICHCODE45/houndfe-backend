@@ -64,6 +64,8 @@ interface EligibleSalesQueryRow extends SnapshotRow {
       status: string;
       tenantId: string;
       driverUserId: string;
+      createdAt: Date;
+      driver: { name: string } | null;
     };
   }[];
 }
@@ -150,6 +152,9 @@ export class PrismaEligibleSalesReader implements IEligibleSalesReader {
                   status: true,
                   tenantId: true,
                   driverUserId: true,
+                  // ENVIOS-27 — «Reservada en Ruta del 5 dic · <repartidor>».
+                  createdAt: true,
+                  driver: { select: { name: true } },
                 },
               },
             },
@@ -258,6 +263,8 @@ export class PrismaEligibleSalesReader implements IEligibleSalesReader {
       routeId: chosen.route.id,
       routeStatus: chosen.route.status,
       routeDriverUserId: chosen.route.driverUserId,
+      routeCreatedAt: chosen.route.createdAt,
+      routeDriverName: chosen.route.driver?.name ?? null,
     };
   }
 }

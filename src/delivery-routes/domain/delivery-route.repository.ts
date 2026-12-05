@@ -106,7 +106,28 @@ export interface DeliveryRouteReadModel {
     status: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'SKIPPED';
     checkedInAt: Date | null;
     completedAt: Date | null;
-    customer: { id: string; name: string; email: string | null } | null;
+    /** D25 — reason recorded when the stop was skipped; null otherwise. */
+    skippedReason: string | null;
+    /**
+     * D24 — raw phone parts; the service serializes them through
+     * `toStaffPhone` (masked without `read:CustomerPhone`). Never on the
+     * wire as is.
+     */
+    customer: {
+      id: string;
+      name: string;
+      email: string | null;
+      phoneCountryCode: string | null;
+      phone: string | null;
+    } | null;
+    /** D24 — the sale's money state (cents); null when the sale is not
+     *  readable in this tenant. `debtCents` is the OPEN debt (0 once the
+     *  sale is canceled). */
+    balance: {
+      totalCents: number;
+      paidCents: number;
+      debtCents: number;
+    } | null;
     /** Sale-time snapshot view shared with `/sales`; null without a snapshot. */
     shippingAddress: SaleShippingAddressView | null;
   }>;

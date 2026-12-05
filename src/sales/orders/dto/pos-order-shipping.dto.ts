@@ -77,6 +77,15 @@ export class QuoteShippingDto {
   /** 3–200 chars when packageOverride is sent (checked by the service). */
   @Allow()
   packageOverrideReason?: unknown;
+
+  /**
+   * ENVIOS-18 — price only the own route (zone charge): no packaging, no
+   * origin, no provider call. 422 DELIVERY_METHOD_NOT_ALLOWED without an own
+   * route for the zone.
+   */
+  @IsOptional()
+  @IsBoolean()
+  ownRouteOnly?: boolean;
 }
 
 export class InsuranceSelectionDto {

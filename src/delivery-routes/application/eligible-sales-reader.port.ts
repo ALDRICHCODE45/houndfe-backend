@@ -47,6 +47,10 @@ export interface EligibleSaleOccupancyProjection {
   routeId: string;
   routeStatus: string;
   routeDriverUserId: string;
+  /** ENVIOS-27 — the UI names routes by creation day («Ruta del 5 dic»). */
+  routeCreatedAt: Date;
+  /** ENVIOS-27 — assigned driver's display name. */
+  routeDriverName: string | null;
 }
 
 export interface EligibleSaleRowProjection {

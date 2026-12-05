@@ -380,7 +380,12 @@ export function computeSelectionCharge(
 }
 
 export interface PosQuotePackage {
-  source: 'BOX' | 'OVERRIDE';
+  /**
+   * `NONE` (ENVIOS-02 / ENVIOS-18): an own-route-only quote — no parcel was
+   * built (all dimensions 0) and no carrier option exists on it. Like an
+   * OVERRIDE it is never re-boxed by the freshness check.
+   */
+  source: 'BOX' | 'OVERRIDE' | 'NONE';
   boxId: string | null;
   lengthCm: number;
   widthCm: number;

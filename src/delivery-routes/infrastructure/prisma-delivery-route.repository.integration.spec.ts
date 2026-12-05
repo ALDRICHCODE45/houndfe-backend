@@ -389,6 +389,19 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
         id: customerId,
         name: 'María Gómez',
         email: 'maria@test.local',
+        // D24 — raw phone parts (the service serializes them).
+        phoneCountryCode: null,
+        phone: null,
+      });
+      // D24 — the sale money state reads from the real generated column.
+      const money = await prisma.sale.findUniqueOrThrow({
+        where: { id: firstStop!.saleId },
+        select: { totalCents: true, paidCents: true, openDebtCents: true },
+      });
+      expect(firstStop?.balance).toEqual({
+        totalCents: money.totalCents,
+        paidCents: money.paidCents,
+        debtCents: money.openDebtCents,
       });
 
       // Shipping address projection — all wire fields.
@@ -830,6 +843,58 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
       expect(await deliveryStatusOf(saleIds[0])).toEqual({
         deliveryStatus: 'PENDING',
       });
+    });
+
+    it('D25 — skipping a stop persists SKIPPED + reason, releases its sale (still PENDING, not delivered), queues no notification and the detail exposes it with the D24 balance', async () => {
+      const service = buildService();
+      const { route, saleIds, stopIds } = await seedActiveRoute();
+
+      const detail = await service.skipStop(ctx, route.id, stopIds[0], {
+        reason: '  Cliente ausente ',
+      });
+
+      const row = await prisma.deliveryRouteStop.findUnique({
+        where: { id: stopIds[0] },
+        select: {
+          status: true,
+          skippedReason: true,
+          completedAt: true,
+          checkedInAt: true,
+          activeRouteId: true,
+        },
+      });
+      expect(row).toMatchObject({
+        status: 'SKIPPED',
+        skippedReason: 'Cliente ausente',
+        checkedInAt: null,
+        activeRouteId: null,
+      });
+      expect(row?.completedAt).toBeInstanceOf(Date);
+      expect(await outboxRowsForRoute(route.id)).toHaveLength(0);
+      expect(await deliveryStatusOf(saleIds[0])).toEqual({
+        deliveryStatus: 'PENDING',
+      });
+      const sale = await prisma.sale.findUniqueOrThrow({
+        where: { id: saleIds[0] },
+        select: { totalCents: true, paidCents: true, openDebtCents: true },
+      });
+      expect(detail.status).toBe('ACTIVE');
+      expect(detail.stops[0]).toMatchObject({
+        status: 'SKIPPED',
+        skippedReason: 'Cliente ausente',
+        balance: {
+          totalCents: sale.totalCents,
+          paidCents: sale.paidCents,
+          debtCents: sale.openDebtCents,
+        },
+      });
+      expect(detail.timeline.map((event) => event.type)).toContain(
+        'STOP_SKIPPED',
+      );
+
+      // The last open stop completes the route like a check-in would.
+      const completed = await service.checkInStop(ctx, route.id, stopIds[1]);
+      expect(completed.status).toBe('COMPLETED');
     });
 
     it('rejects a check-in on a cancelled route and writes nothing', async () => {

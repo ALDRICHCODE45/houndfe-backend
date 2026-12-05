@@ -129,6 +129,10 @@ const STOP_SALE_SELECT = {
   id: true,
   tenantId: true,
   folio: true,
+  // D24 — the driver sees what is still owed at the door.
+  totalCents: true,
+  paidCents: true,
+  openDebtCents: true,
   customer: {
     select: {
       id: true,
@@ -136,6 +140,9 @@ const STOP_SALE_SELECT = {
       firstName: true,
       lastName: true,
       email: true,
+      // D24 — serialized by the service through `toStaffPhone`.
+      phoneCountryCode: true,
+      phone: true,
     },
   },
   shippingAddressId: true,
@@ -155,6 +162,7 @@ type RouteReadStopProjection = {
   status: DeliveryRouteReadModel['stops'][number]['status'];
   checkedInAt: Date | null;
   completedAt: Date | null;
+  skippedReason: string | null;
   sale: StopSaleProjection | null;
 };
 
@@ -193,11 +201,21 @@ function mapRouteStopReadModel(
     status: stop.status,
     checkedInAt: stop.checkedInAt,
     completedAt: stop.completedAt,
+    skippedReason: stop.skippedReason ?? null,
     customer: customer
       ? {
           id: customer.id,
           name: `${customer.firstName}${customer.lastName ? ' ' + customer.lastName : ''}`,
           email: customer.email ?? null,
+          phoneCountryCode: customer.phoneCountryCode ?? null,
+          phone: customer.phone ?? null,
+        }
+      : null,
+    balance: sale
+      ? {
+          totalCents: sale.totalCents,
+          paidCents: sale.paidCents,
+          debtCents: sale.openDebtCents,
         }
       : null,
     shippingAddress: sale
@@ -452,6 +470,8 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
           status: data.status,
           checkedInAt: data.checkedInAt,
           completedAt: data.completedAt,
+          // D25 — a skip transition carries its reason.
+          skippedReason: data.skippedReason,
           activeRouteId: data.activeRouteId,
           updatedAt: data.updatedAt,
         },

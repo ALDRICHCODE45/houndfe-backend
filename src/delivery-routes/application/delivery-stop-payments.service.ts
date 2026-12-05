@@ -1,0 +1,131 @@
+/**
+ * APPLICATION SERVICE: DeliveryStopPaymentsService — D24 / ENVIOS-05.
+ *
+ * `POST /delivery-routes/:id/stops/:stopId/payments` — the driver collects
+ * the open balance of a stop at the door (owner, 2026-12-05: «Sí ve los dos
+ * y sí cobra; el cobro queda registrado.»).
+ *
+ * Authorization is permission-based, never by role name:
+ *   - the route-level `update:DeliveryRoute` permission (the driver
+ *     permission) gates the endpoint;
+ *   - the instance check (ENVIOS-01) admits only the route's assigned driver
+ *     or a route manager (unconditional DeliveryRoute rules).
+ *
+ * The money effect goes through the ONE sale collection core
+ * (`SalesService.addPayment`): same tenders, Idempotency-Key replay, optional
+ * cash-session binding and `SalePayment.userId = <logged-in user>` — which is
+ * how the collection «queda registrado» with who collected it. `addPayment`
+ * already lets any staff member collect a CONFIRMED POS order
+ * (`deliveryMethod` set); a legacy sale without a delivery method still
+ * follows its owner rule (404 SALE_NOT_FOUND).
+ */
+import { Inject, Injectable } from '@nestjs/common';
+import { subject as caslSubject } from '@casl/ability';
+import { InsufficientPermissionsError } from '../../shared/domain/domain-error';
+import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { SalesService } from '../../sales/sales.service';
+import type { AddSalePaymentDto } from '../../sales/dto/add-sale-payment.dto';
+import type {
+  AppAbility,
+  AppSubjects,
+} from '../../auth/authorization/domain/permission';
+import {
+  DELIVERY_ROUTE_REPOSITORY,
+  type IDeliveryRouteRepository,
+} from '../domain/delivery-route.repository';
+import {
+  DeliveryRouteInvalidTransitionError,
+  DeliveryRouteNotFoundError,
+} from '../domain/delivery-route.errors';
+import type { DeliveryRouteRequestContext } from './delivery-routes.service';
+
+export type DeliveryStopPaymentInput = Pick<
+  AddSalePaymentDto,
+  | 'method'
+  | 'amountCents'
+  | 'reference'
+  | 'paymentMethodId'
+  | 'payments'
+  | 'cashSessionId'
+>;
+
+export interface DeliveryStopPaymentResult {
+  routeId: string;
+  stopId: string;
+  saleId: string;
+  paidCents: number;
+  debtCents: number;
+  totalCents: number;
+  paymentStatus: string;
+  paymentIds: string[];
+}
+
+/** A stop's balance is collectable while the route runs, and after it
+ *  completed (the last stop is collected right after its check-in). */
+const COLLECTABLE_ROUTE_STATUSES = new Set(['ACTIVE', 'COMPLETED']);
+
+@Injectable()
+export class DeliveryStopPaymentsService {
+  constructor(
+    @Inject(DELIVERY_ROUTE_REPOSITORY)
+    private readonly repo: Pick<IDeliveryRouteRepository, 'findById'>,
+    // Concrete classes (not `Pick<>`): Nest resolves DI from the emitted
+    // constructor metadata.
+    private readonly sales: SalesService,
+    private readonly tenantPrisma: TenantPrismaService,
+  ) {}
+
+  async collect(
+    ctx: DeliveryRouteRequestContext,
+    routeId: string,
+    stopId: string,
+    dto: DeliveryStopPaymentInput,
+    idempotencyKey: string,
+  ): Promise<DeliveryStopPaymentResult> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const route = await this.repo.findById({ tenantId, id: routeId });
+    if (!route) throw new DeliveryRouteNotFoundError(routeId);
+    assertRouteOwnership(ctx.ability, route.driverUserId);
+
+    if (!COLLECTABLE_ROUTE_STATUSES.has(route.status)) {
+      throw new DeliveryRouteInvalidTransitionError(
+        `Cannot collect on a route in status "${route.status}"`,
+        { reason: 'PAYMENT_ROUTE_NOT_ACTIVE', currentStatus: route.status },
+      );
+    }
+    const stop = route.stops.find((candidate) => candidate.id === stopId);
+    if (!stop) {
+      throw new DeliveryRouteInvalidTransitionError(
+        `Stop "${stopId}" does not belong to this route`,
+        { reason: 'UNKNOWN_STOP_ID', stopId },
+      );
+    }
+    if (stop.status === 'SKIPPED') {
+      throw new DeliveryRouteInvalidTransitionError(
+        'A skipped stop was not delivered; collect it on its next delivery',
+        { reason: 'STOP_SKIPPED', stopId },
+      );
+    }
+
+    // SAFETY: `addPayment` returns either the fresh payload or, on an
+    // Idempotency-Key replay, the SAME payload object it stored for that key
+    // (`markPaymentIdempotencySucceeded`), typed loosely by the repository.
+    const payload = (await this.sales.addPayment(
+      stop.saleId,
+      ctx.userId,
+      dto,
+      idempotencyKey,
+    )) as Omit<DeliveryStopPaymentResult, 'routeId' | 'stopId'>;
+    return { routeId: route.id, stopId: stop.id, ...payload };
+  }
+}
+
+function assertRouteOwnership(ability: AppAbility, driverUserId: string): void {
+  const instance = caslSubject('DeliveryRoute', { driverUserId });
+  // SAFETY: type-only bridge — CASL's `can` types the subject as
+  // `AppSubjects`; the runtime matcher only needs the tag `subject()` adds.
+  const typed = instance as unknown as AppSubjects;
+  if (!ability.can('read', typed) || !ability.can('update', typed)) {
+    throw new InsufficientPermissionsError();
+  }
+}

@@ -35,6 +35,10 @@ export type EligibleSaleRouteStatusDto = 'DRAFT' | 'ACTIVE';
 export interface EligibleSaleOccupiedRouteDto {
   id: string;
   status: EligibleSaleRouteStatusDto;
+  /** ENVIOS-27 — ISO creation instant (the UI shows «Ruta del 5 dic»). */
+  createdAt: string;
+  /** ENVIOS-27 — the route's assigned driver (name null if unavailable). */
+  driver: { id: string; name: string | null };
 }
 
 export type EligibleSaleAvailabilityDto =

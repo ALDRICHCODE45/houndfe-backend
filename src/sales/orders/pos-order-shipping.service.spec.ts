@@ -874,6 +874,92 @@ describe('PosOrderShippingService', () => {
       });
     });
 
+    describe('ENVIOS-02 / ENVIOS-18 — own route does not depend on the package or the carriers', () => {
+      it('Given a FREE zone and products without packaging, when quoting, then the own route is priced (carriers marked blocked) instead of 422 PACKAGING_DATA_MISSING', async () => {
+        const { service, store, epQuote } = setup({
+          zone: zone('FREE'),
+          packaged: false,
+        });
+        store.row!.deliveryMethod = 'OWN_ROUTE';
+
+        const result = await service.quote(SALE_ID, {}, ctx);
+
+        expect(result).toMatchObject({
+          zoneStatus: 'FREE',
+          ownRoute: { costCents: 0, customerChargeCents: 0 },
+          options: [],
+          package: { source: 'NONE', boxId: null },
+          carrierBlocked: {
+            code: 'PACKAGING_DATA_MISSING',
+            details: {
+              items: [
+                expect.objectContaining({
+                  productId: 'p1',
+                  missing: ['weight', 'length', 'width', 'height'],
+                }),
+              ],
+            },
+          },
+        });
+        // No parcel ⇒ no carrier can be asked.
+        expect(epQuote).not.toHaveBeenCalled();
+      });
+
+      it('Given that blocked-carrier quote, when the own route is selected, then the draft takes the zone charge', async () => {
+        const { service, store } = setup({
+          zone: zone('SURCHARGE', 4500),
+          packaged: false,
+        });
+        store.row!.deliveryMethod = 'OWN_ROUTE';
+        const quote = await service.quote(SALE_ID, {}, ctx);
+
+        const view = await service.select(SALE_ID, CASHIER, {
+          quoteId: quote.quoteId,
+          ownRoute: true,
+        });
+
+        expect(view).toMatchObject({
+          deliveryMethod: 'OWN_ROUTE',
+          selectedOptionId: 'own_route',
+        });
+      });
+
+      it('Given a SURCHARGE zone, when quoting with ownRouteOnly, then the fixed zone charge returns without packaging, origin or any provider call', async () => {
+        const { service, store, epQuote } = setup({
+          zone: zone('SURCHARGE', 4500),
+        });
+        store.row!.deliveryMethod = 'OWN_ROUTE';
+        store.origin = null;
+
+        const result = await service.quote(
+          SALE_ID,
+          { ownRouteOnly: true },
+          ctx,
+        );
+
+        expect(epQuote).not.toHaveBeenCalled();
+        expect(result).toMatchObject({
+          zoneStatus: 'SURCHARGE',
+          ownRoute: { costCents: 4500 },
+          options: [],
+          unavailableProviders: [],
+          package: { source: 'NONE' },
+          carrierBlocked: null,
+        });
+      });
+
+      it('Given a CARRIER_ONLY zone, when quoting with ownRouteOnly, then 422 DELIVERY_METHOD_NOT_ALLOWED', async () => {
+        const { service, epQuote } = setup({ zone: zone('CARRIER_ONLY') });
+        expect(
+          await failure(service.quote(SALE_ID, { ownRouteOnly: true }, ctx)),
+        ).toMatchObject({
+          status: 422,
+          body: { code: 'DELIVERY_METHOD_NOT_ALLOWED' },
+        });
+        expect(epQuote).not.toHaveBeenCalled();
+      });
+    });
+
     it('422 SHIPPING_ORIGIN_NOT_CONFIGURED', async () => {
       const { service, store } = setup();
       store.origin = null;

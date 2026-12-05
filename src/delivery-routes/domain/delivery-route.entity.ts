@@ -32,6 +32,7 @@ import {
   DeliveryRouteInvalidTransitionError,
   DeliveryRouteSaleNotEligibleError,
 } from './delivery-route.errors';
+import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import {
   DeliveryRouteStop,
   type DeliveryRouteStopProps,
@@ -143,6 +144,23 @@ export interface CheckInStopInput {
 
 export interface CancelInput {
   now?: Date;
+}
+
+/** D25 — «no entregada / omitida» needs a reason (3–500 chars, trimmed). */
+export interface SkipStopInput {
+  stopId: string;
+  reason: string;
+  now?: Date;
+}
+
+export const SKIP_REASON_MIN_LENGTH = 3;
+export const SKIP_REASON_MAX_LENGTH = 500;
+
+export interface SkipStopResult {
+  route: DeliveryRoute;
+  skippedStop: DeliveryRouteStop;
+  /** Next open stop, or null when this skip completed the route. */
+  nextStop: DeliveryRouteStop | null;
 }
 
 export interface DeleteInput {
@@ -627,6 +645,64 @@ export class DeliveryRoute {
     }
 
     return { route: this, completedStop: stop, nextStop };
+  }
+
+  /**
+   * D25 / ENVIOS-17 — mark an open stop of an ACTIVE route as SKIPPED
+   * («no entregada / omitida») with a mandatory reason. The stop is resolved
+   * at `now` (stored in `completedAt`, the stop's resolution instant) and
+   * its sale reservation is released at once, so the sale can be put on
+   * another route. The sale is NOT marked delivered. When no open stop
+   * remains the route auto-completes exactly like the last check-in.
+   */
+  skipStop(input: SkipStopInput): SkipStopResult {
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+    if (
+      reason.length < SKIP_REASON_MIN_LENGTH ||
+      reason.length > SKIP_REASON_MAX_LENGTH
+    ) {
+      throw new InvalidArgumentError(
+        `A skipped stop needs a reason of ${SKIP_REASON_MIN_LENGTH}-${SKIP_REASON_MAX_LENGTH} characters`,
+        'SKIP_REASON_REQUIRED',
+      );
+    }
+    const stop = this._stops.find((s) => s.id === input.stopId);
+    if (!stop) {
+      throw new DeliveryRouteInvalidTransitionError(
+        `Stop "${input.stopId}" does not belong to this route`,
+        { reason: 'UNKNOWN_STOP_ID', stopId: input.stopId },
+      );
+    }
+    if (this._status !== 'ACTIVE') {
+      throw new DeliveryRouteInvalidTransitionError(
+        `Cannot skip a stop on a route in status "${this._status}"`,
+        { reason: 'SKIP_NOT_ACTIVE', currentStatus: this._status },
+      );
+    }
+    if (stop.status !== 'PENDING' && stop.status !== 'IN_PROGRESS') {
+      throw new DeliveryRouteInvalidTransitionError(
+        `Stop "${input.stopId}" cannot be skipped from status "${stop.status}"`,
+        {
+          reason: 'STOP_INVALID_TRANSITION',
+          stopId: input.stopId,
+          currentStatus: stop.status,
+        },
+      );
+    }
+    const now = input.now ?? new Date();
+    stop.markSkipped(reason, now);
+    stop.setActiveRouteId(null);
+
+    const nextStop = this.nextPendingStop();
+    if (!nextStop) {
+      for (const s of this._stops) {
+        s.setActiveRouteId(null);
+      }
+      this._status = 'COMPLETED';
+      this._completedAt = now;
+    }
+    this._updatedAt = now;
+    return { route: this, skippedStop: stop, nextStop };
   }
 
   /**

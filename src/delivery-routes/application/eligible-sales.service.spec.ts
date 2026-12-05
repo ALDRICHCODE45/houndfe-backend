@@ -226,6 +226,8 @@ describe('EligibleSalesService.list', () => {
             routeId: 'route-9',
             routeStatus: 'ACTIVE',
             routeDriverUserId: 'driver-9',
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         }),
       ],
@@ -237,7 +239,13 @@ describe('EligibleSalesService.list', () => {
     expect(response.data[0].availability).toEqual({
       state: 'OCCUPIED',
       reason: 'RESERVED_BY_ROUTE',
-      occupiedRoute: { id: 'route-9', status: 'ACTIVE' },
+      occupiedRoute: {
+        id: 'route-9',
+        status: 'ACTIVE',
+        // ENVIOS-27 — enough to say «Reservada en Ruta del 5 dic · Luis».
+        createdAt: '2026-12-05T15:00:00.000Z',
+        driver: { id: 'driver-9', name: 'Luis Hernández' },
+      },
     });
   });
 
@@ -249,6 +257,8 @@ describe('EligibleSalesService.list', () => {
             routeId: 'route-9',
             routeStatus: 'DRAFT',
             routeDriverUserId: 'other-driver',
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         }),
       ],
@@ -281,6 +291,8 @@ describe('EligibleSalesService.list', () => {
             routeId: 'route-9',
             routeStatus: 'COMPLETED',
             routeDriverUserId: 'driver-9',
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         }),
       ],
@@ -331,6 +343,8 @@ describe('EligibleSalesService.list', () => {
             routeId: 'route-9',
             routeStatus: 'ACTIVE',
             routeDriverUserId: 'driver-9',
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         }),
       ],
@@ -428,6 +442,8 @@ describe('EligibleSalesService.list', () => {
             routeId: 'route-live',
             routeStatus: 'DRAFT',
             routeDriverUserId: 'driver-9',
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         }),
       ],
@@ -448,7 +464,12 @@ describe('EligibleSalesService.list', () => {
     expect(response.data[0].availability).toEqual({
       state: 'OCCUPIED',
       reason: 'RESERVED_BY_ROUTE',
-      occupiedRoute: { id: 'route-live', status: 'DRAFT' },
+      occupiedRoute: {
+        id: 'route-live',
+        status: 'DRAFT',
+        createdAt: '2026-12-05T15:00:00.000Z',
+        driver: { id: 'driver-9', name: 'Luis Hernández' },
+      },
     });
   });
 
@@ -484,6 +505,8 @@ describe('EligibleSalesService.list', () => {
             routeId: 'route-9',
             routeStatus: 'ACTIVE',
             routeDriverUserId: 'driver-9',
+            routeCreatedAt: new Date('2026-12-05T15:00:00.000Z'),
+            routeDriverName: 'Luis Hernández',
           },
         }),
       ],

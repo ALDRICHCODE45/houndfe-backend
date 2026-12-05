@@ -244,7 +244,16 @@ export class EligibleSalesService {
         state: 'OCCUPIED',
         reason: 'RESERVED_BY_ROUTE',
         occupiedRoute: exposable
-          ? { id: row.occupancy.routeId, status: exposableStatus }
+          ? {
+              id: row.occupancy.routeId,
+              status: exposableStatus,
+              // ENVIOS-27 — which route and whose, only when readable.
+              createdAt: row.occupancy.routeCreatedAt.toISOString(),
+              driver: {
+                id: row.occupancy.routeDriverUserId,
+                name: row.occupancy.routeDriverName,
+              },
+            }
           : null,
       };
     }

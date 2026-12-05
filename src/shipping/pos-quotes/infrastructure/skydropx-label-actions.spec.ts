@@ -331,6 +331,29 @@ describe('SkydropxLabelProvider.requestPickup', () => {
     ).toHaveLength(0);
   });
 
+  // ENVIOS-16 — the audit saw `502 PROVIDER_ERROR` with `details.message:
+  // null`: the provider's own reason must travel to the POS.
+  it('coverage failing with a provider reason → PROVIDER_ERROR carrying that reason', async () => {
+    const { provider } = setup({
+      coverage: () =>
+        json(500, { message: 'La paquetería no ofrece recolección' }),
+    });
+    await expect(provider.requestPickup(PICKUP)).rejects.toMatchObject({
+      code: 'PROVIDER_ERROR',
+      providerMessage: 'La paquetería no ofrece recolección',
+    });
+  });
+
+  it('pickup refused with a 4xx and a reason → PROVIDER_ERROR carrying that reason', async () => {
+    const { provider } = setup({
+      pickup: () => json(404, { error: 'Envío sin recolección disponible' }),
+    });
+    await expect(provider.requestPickup(PICKUP)).rejects.toMatchObject({
+      code: 'PROVIDER_ERROR',
+      providerMessage: 'Envío sin recolección disponible',
+    });
+  });
+
   it('422 / an error_reason → PROVIDER_VALIDATION (definite)', async () => {
     await expect(
       setup({

@@ -114,8 +114,10 @@ const readModelFor = (route: DeliveryRoute): DeliveryRouteReadModel => ({
     status: stop.status,
     checkedInAt: stop.checkedInAt,
     completedAt: stop.completedAt,
+    skippedReason: stop.skippedReason,
     customer: null,
     shippingAddress: null,
+    balance: null,
   })),
 });
 
@@ -253,8 +255,11 @@ const makeService = (
   return { service, repo, saleRepo, cls, tx, txPrisma, outboxWriter };
 };
 
+// ENVIOS-01 — route-scoped use cases now enforce instance ownership, so the
+// default caller is a route manager (every instance check passes). Specs
+// that exercise driver-only scoping pass their own `can`.
 const makeCtx = (
-  can: jest.Mock = jest.fn(() => false),
+  can: jest.Mock = jest.fn(() => true),
 ): DeliveryRouteRequestContext => ({
   userId: USER_ID,
   ability: { can } as unknown as AppAbility,
@@ -490,8 +495,10 @@ class InMemoryDeliveryRouteStore {
           status: stop.status,
           checkedInAt: stop.checkedInAt,
           completedAt: stop.completedAt,
+          skippedReason: stop.skippedReason,
           customer: null,
           shippingAddress: null,
+          balance: null,
         })),
     };
   }

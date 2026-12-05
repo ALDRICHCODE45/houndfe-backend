@@ -43,7 +43,13 @@
  *     `OPTION_CHANGE` with a reason (`details: { previous, new }`). The
  *     label purchase compares the price against the ORIGINAL quoted cost.
  */
-import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  HttpException,
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   DELIVERY_ZONE_REPOSITORY,
@@ -152,6 +158,22 @@ export interface QuoteInput {
     weightGrams: number;
   } | null;
   packageOverrideReason?: unknown;
+  /**
+   * ENVIOS-18 — price ONLY the own route (FREE / SURCHARGE zone charge):
+   * no packaging, no shipping origin, no provider call. 422
+   * DELIVERY_METHOD_NOT_ALLOWED when the zone has no own route.
+   */
+  ownRouteOnly?: boolean;
+}
+
+/**
+ * ENVIOS-02 — why the carriers could not be quoted while the own route still
+ * was (missing packaging data / no box fits). Null when carriers were quoted
+ * or deliberately skipped (`ownRouteOnly`).
+ */
+export interface CarrierBlocked {
+  code: 'PACKAGING_DATA_MISSING' | 'NO_SHIPPING_BOX_FITS';
+  details: Record<string, unknown>;
 }
 
 export interface SelectionInput {
@@ -543,17 +565,6 @@ export class PosOrderShippingService {
       : await this.refreshAddressCopy(saleId, context);
     const destination = this.requireCompleteDestination(refreshed);
     const lines = this.creditLines(sale);
-    const pkg = input.packageOverride
-      ? overridePackage(input.packageOverride)
-      : await this.boxPackage(sale);
-    const origin = await this.store.findOrigin();
-    if (!origin) {
-      throw err(
-        HttpStatus.UNPROCESSABLE_ENTITY,
-        'SHIPPING_ORIGIN_NOT_CONFIGURED',
-        'The sucursal has no shipping origin; set it before quoting by carrier',
-      );
-    }
     const zoneRecord = await this.zones.findByZipCode(destination.zipCode);
     const zone = toPosZone(zoneRecord);
     const { zoneStatus } = resolveZoneMethods(zone);
@@ -565,6 +576,36 @@ export class PosOrderShippingService {
     };
     // L18 — a confirmed carrier order cannot switch to own route.
     const ownRoute = confirmed ? null : ownRouteCharge(zone, support);
+
+    // ENVIOS-02 / ENVIOS-18 — the own route costs the zone charge (0 or the
+    // fixed surcharge): it never needs the package or a provider. With
+    // `ownRouteOnly` the carriers are skipped outright; otherwise a package
+    // the catalog cannot build blocks ONLY the carriers when an own route
+    // exists (the error stays a 422 when it does not).
+    let pkg: ResolvedPackage;
+    let carrierBlocked: CarrierBlocked | null = null;
+    if (input.ownRouteOnly === true) {
+      if (!ownRoute) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'DELIVERY_METHOD_NOT_ALLOWED',
+          'This delivery method is not allowed for the destination zone',
+          { method: 'OWN_ROUTE', zoneStatus },
+        );
+      }
+      pkg = noPackage();
+    } else if (input.packageOverride) {
+      pkg = overridePackage(input.packageOverride);
+    } else {
+      try {
+        pkg = await this.boxPackage(sale);
+      } catch (error) {
+        const blocked = ownRoute ? carrierBlockedFrom(error) : null;
+        if (!blocked) throw error;
+        pkg = noPackage();
+        carrierBlocked = blocked;
+      }
+    }
     // T6 (L21) — on a confirmed order an absent declared value reuses the
     // order quote's (the charge-time quote, or the one a later option
     // change selected, itself defaulted the same way); an explicit value or
@@ -576,39 +617,54 @@ export class PosOrderShippingService {
           ? await this.orderDeclaredValue(row)
           : null;
 
-    let fanOut: Awaited<ReturnType<typeof quoteAllProviders>>;
-    try {
-      fanOut = await quoteAllProviders(
-        this.providers,
-        {
-          tenantId: this.store.tenantId(),
-          origin: { ...origin },
-          destination: {
-            postalCode: destination.zipCode,
-            state: destination.state,
-            municipality: destination.municipality,
-            neighborhood: destination.neighborhood,
-          },
-          parcel: {
-            weightG: pkg.weightGrams,
-            lengthCm: pkg.lengthCm,
-            widthCm: pkg.widthCm,
-            heightCm: pkg.heightCm,
-          },
-          declaredValueCents,
-        },
-        {
-          timeoutMs: this.options.providerTimeoutMs,
-          nodeEnv: this.options.nodeEnv,
-          allowProductionReads: this.options.allowProductionReads,
-          signal: context.signal,
-        },
-      );
-    } catch (error) {
-      if (error instanceof QuoteAbortedError) {
-        this.logger.log(`POS quote of sale ${saleId} aborted by the client`);
+    // Carriers need a parcel and an origin; the own-route-only paths above
+    // (`noPackage`) never ask a provider (ENVIOS-18: no ~10–30 s wait).
+    let fanOut: Awaited<ReturnType<typeof quoteAllProviders>> = {
+      rates: [],
+      unavailable: [],
+    };
+    if (pkg.source !== 'NONE') {
+      const origin = await this.store.findOrigin();
+      if (!origin) {
+        throw err(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'SHIPPING_ORIGIN_NOT_CONFIGURED',
+          'The sucursal has no shipping origin; set it before quoting by carrier',
+        );
       }
-      throw error;
+      try {
+        fanOut = await quoteAllProviders(
+          this.providers,
+          {
+            tenantId: this.store.tenantId(),
+            origin: { ...origin },
+            destination: {
+              postalCode: destination.zipCode,
+              state: destination.state,
+              municipality: destination.municipality,
+              neighborhood: destination.neighborhood,
+            },
+            parcel: {
+              weightG: pkg.weightGrams,
+              lengthCm: pkg.lengthCm,
+              widthCm: pkg.widthCm,
+              heightCm: pkg.heightCm,
+            },
+            declaredValueCents,
+          },
+          {
+            timeoutMs: this.options.providerTimeoutMs,
+            nodeEnv: this.options.nodeEnv,
+            allowProductionReads: this.options.allowProductionReads,
+            signal: context.signal,
+          },
+        );
+      } catch (error) {
+        if (error instanceof QuoteAbortedError) {
+          this.logger.log(`POS quote of sale ${saleId} aborted by the client`);
+        }
+        throw error;
+      }
     }
     const now = this.clock();
     const options = buildPosOptions(fanOut.rates, support, now);
@@ -745,6 +801,7 @@ export class PosOrderShippingService {
       ownRoute: ownRoute && publicCharge(ownRoute),
       options: options.map(publicOption),
       unavailableProviders: fanOut.unavailable,
+      carrierBlocked,
     };
   }
 
@@ -1683,6 +1740,41 @@ function optionNotFound() {
     'SHIPPING_OPTION_NOT_FOUND',
     'The option is not part of this quote',
   );
+}
+
+/**
+ * ENVIOS-02 / ENVIOS-18 — the own route needs no parcel. Stored as source
+ * `NONE` (all zeros) so the freshness check never re-boxes it and no carrier
+ * option can exist on that quote.
+ */
+function noPackage(): ResolvedPackage {
+  return {
+    source: 'NONE',
+    boxId: null,
+    boxName: null,
+    lengthCm: 0,
+    widthCm: 0,
+    heightCm: 0,
+    weightGrams: 0,
+    contentWeightG: null,
+    boxSnapshot: null,
+  };
+}
+
+/** ENVIOS-02 — the packaging 422s that only block the carriers. */
+function carrierBlockedFrom(error: unknown): CarrierBlocked | null {
+  if (!(error instanceof HttpException)) return null;
+  const body = error.getResponse() as {
+    code?: unknown;
+    details?: Record<string, unknown>;
+  };
+  if (
+    body?.code === 'PACKAGING_DATA_MISSING' ||
+    body?.code === 'NO_SHIPPING_BOX_FITS'
+  ) {
+    return { code: body.code, details: body.details ?? {} };
+  }
+  return null;
 }
 
 function overridePackage(

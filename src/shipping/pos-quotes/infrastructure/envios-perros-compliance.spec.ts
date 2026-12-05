@@ -243,6 +243,28 @@ describe('EP item 4 — POST /v3/labels field limits', () => {
     ).toBe('Mercancía');
   });
 
+  // ENVIOS-28 — the printed PaqueteExpress label said «VAL. DECLARADO $0.00»
+  // on an insured shipment. Our side: the insured purchase DOES send the
+  // declared value (pesos) as `package.contentValue` next to the insurance
+  // block; the label PDF is rendered by Envíos Perros / the carrier.
+  it('an insured purchase sends the declared value as package.contentValue (pesos) with the insurance block', () => {
+    const body = toEnviosPerrosLabelRequest({
+      ...PURCHASE,
+      insurance: {
+        declaredValueCents: 149900,
+        commodityId: 42,
+        commodityDescription: 'FORRAJES Y/O ALIMENTO PARA ANIMALES',
+        beneficiary: 'sender',
+        condition: 'new',
+        nationality: null,
+      },
+    });
+    expect(body.package.contentValue).toBe(1499);
+    expect(body).toMatchObject({
+      insurance: { commodityId: 42, beneficiary: 'sender', condition: 'new' },
+    });
+  });
+
   it('validatePurchase: a phone that is not 10 digits → CONTACT_PHONE_INVALID {party}', () => {
     const provider = new EnviosPerrosLabelProvider(
       { locations: jest.fn(), rates: jest.fn() },

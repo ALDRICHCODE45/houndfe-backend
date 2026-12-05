@@ -67,6 +67,7 @@ import {
   type DeliveryThankYouEventPayload,
 } from '../inngest/delivery-thank-you.event';
 import { buildDeliveryRouteTimeline } from '../domain/build-delivery-route-timeline';
+import { toStaffPhone } from '../../shared/phone/staff-phone';
 import type {
   AppAbility,
   AppSubjects,
@@ -80,6 +81,7 @@ import { ROUTE_OPTIMIZER } from '../domain/ports/route-optimizer.port';
 import type { CreateDeliveryRouteDto } from '../dto/create-delivery-route.dto';
 import type { AddStopDto } from '../dto/add-stop.dto';
 import type { TransferStopDto } from '../dto/transfer-stop.dto';
+import type { SkipStopDto } from '../dto/skip-stop.dto';
 import type { ReorderStopsDto } from '../dto/reorder-stops.dto';
 import type { UpdateDeliveryRouteDto } from '../dto/update-delivery-route.dto';
 import type { ListDeliveryRoutesQueryDto } from '../dto/list-delivery-routes-query.dto';
@@ -185,6 +187,7 @@ export class DeliveryRoutesService {
     const saved = await this.repo.save(route);
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: saved.id }),
+      ctx.ability,
     );
   }
 
@@ -197,11 +200,11 @@ export class DeliveryRoutesService {
     dto: AddStopDto,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
-    void ctx;
     // Lock + reload inside one transaction so a concurrent transfer / start /
     // cancel cannot be overwritten by this stop append's full save.
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
+      this.assertInstancePermission(ctx.ability, existing.driverUserId);
       await existing.addStop({
         saleId: dto.saleId,
         checkSaleEligibility: (saleId) =>
@@ -211,6 +214,7 @@ export class DeliveryRoutesService {
     });
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
     );
   }
 
@@ -224,14 +228,15 @@ export class DeliveryRoutesService {
     dto: ReorderStopsDto,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
-    void ctx;
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
+      this.assertInstancePermission(ctx.ability, existing.driverUserId);
       existing.reorderStops({ orderedStopIds: dto.orderedStopIds });
       await this.repo.save(existing);
     });
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
     );
   }
 
@@ -299,8 +304,8 @@ export class DeliveryRoutesService {
     );
 
     return {
-      originRoute: this.toResponseDto(originRow),
-      destinationRoute: this.toResponseDto(destinationRow),
+      originRoute: this.toResponseDto(originRow, ctx.ability),
+      destinationRoute: this.toResponseDto(destinationRow, ctx.ability),
     };
   }
 
@@ -315,9 +320,9 @@ export class DeliveryRoutesService {
     dto: UpdateDeliveryRouteDto,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
-    void ctx;
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
+      this.assertInstancePermission(ctx.ability, existing.driverUserId);
       if (dto.driverUserId !== undefined) {
         existing.assignDriver({ driverUserId: dto.driverUserId });
       }
@@ -328,6 +333,7 @@ export class DeliveryRoutesService {
     });
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
     );
   }
 
@@ -342,18 +348,19 @@ export class DeliveryRoutesService {
     routeId: string,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
-    void ctx;
     // The DRAFT→ACTIVE transition is a full-replacement save, so it must run
     // under the same route lock as every other writer: without it a transfer
     // that committed after this request loaded its snapshot would be undone
     // by the start write.
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
+      this.assertInstancePermission(ctx.ability, existing.driverUserId);
       existing.start({});
       await this.repo.save(existing);
     });
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
     );
   }
 
@@ -370,11 +377,11 @@ export class DeliveryRoutesService {
     routeId: string,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
-    void ctx;
     await this.runTransitionWithStaleRetry(
       tenantId,
       routeId,
       async (tx, before) => {
+        this.assertInstancePermission(ctx.ability, before.driverUserId);
         const expected = captureRouteTransitionExpectation(before);
         before.cancel({});
         const outcome = await this.repo.commitTransition({
@@ -389,6 +396,7 @@ export class DeliveryRoutesService {
     );
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
     );
   }
 
@@ -450,7 +458,7 @@ export class DeliveryRoutesService {
    * no second outbox row.
    */
   async checkInStop(
-    _ctx: DeliveryRouteRequestContext,
+    ctx: DeliveryRouteRequestContext,
     routeId: string,
     stopId: string,
   ): Promise<DeliveryRouteResponseDto> {
@@ -459,6 +467,9 @@ export class DeliveryRoutesService {
       tenantId,
       routeId,
       async (tx, before) => {
+        // ENVIOS-01 — only the assigned driver (or a route manager) may
+        // check in; denied before any route, sale or outbox write.
+        this.assertInstancePermission(ctx.ability, before.driverUserId);
         // Capture the snapshot identity BEFORE mutating the aggregate —
         // the conditional commit compares exactly this expected state.
         const expected = captureRouteTransitionExpectation(before);
@@ -562,6 +573,49 @@ export class DeliveryRoutesService {
 
     return this.toResponseDto(
       await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
+    );
+  }
+
+  /**
+   * `POST /delivery-routes/:id/stops/:stopId/skip` (D25 / ENVIOS-17) — mark
+   * an open stop «no entregada / omitida» with a mandatory reason.
+   *
+   * Same conditional-commit choreography as check-in (bounded stale
+   * retries, one transaction per attempt), with three deliberate
+   * differences: the sale is NOT marked delivered (it stays PENDING and its
+   * reservation is released so it can join another route), and no outbox
+   * row is written (no next-stop or thank-you notification for a stop the
+   * customer did not receive). Ownership (ENVIOS-01) is checked before any
+   * write: only the assigned driver or a route manager.
+   */
+  async skipStop(
+    ctx: DeliveryRouteRequestContext,
+    routeId: string,
+    stopId: string,
+    dto: SkipStopDto,
+  ): Promise<DeliveryRouteResponseDto> {
+    const tenantId = this.requireTenantId();
+    await this.runTransitionWithStaleRetry(
+      tenantId,
+      routeId,
+      async (tx, before) => {
+        this.assertInstancePermission(ctx.ability, before.driverUserId);
+        const expected = captureRouteTransitionExpectation(before);
+        before.skipStop({ stopId, reason: dto.reason });
+        const outcome = await this.repo.commitTransition({
+          tx,
+          tenantId,
+          routeId,
+          expected,
+          next: before,
+        });
+        this.assertTransitionCommitted(outcome, routeId);
+      },
+    );
+    return this.toResponseDto(
+      await this.requireReadModel({ tenantId, id: routeId }),
+      ctx.ability,
     );
   }
 
@@ -583,7 +637,7 @@ export class DeliveryRoutesService {
       status,
     };
     const rows = await this.repo.list(input);
-    return rows.map((row) => this.toResponseDto(row));
+    return rows.map((row) => this.toResponseDto(row, ctx.ability));
   }
 
   /**
@@ -591,7 +645,7 @@ export class DeliveryRoutesService {
    * miss → 404 (`DeliveryRouteNotFoundError`).
    */
   async getById(
-    _ctx: DeliveryRouteRequestContext,
+    ctx: DeliveryRouteRequestContext,
     routeId: string,
   ): Promise<DeliveryRouteResponseDto> {
     const tenantId = this.requireTenantId();
@@ -599,7 +653,9 @@ export class DeliveryRoutesService {
     if (!row) {
       throw new DeliveryRouteNotFoundError(routeId);
     }
-    return this.toResponseDto(row);
+    // ENVIOS-01 — a driver-only caller reads only their own routes.
+    this.assertReadPermission(ctx.ability, row.driverUserId);
+    return this.toResponseDto(row, ctx.ability);
   }
 
   /**
@@ -612,9 +668,9 @@ export class DeliveryRoutesService {
     routeId: string,
   ): Promise<void> {
     const tenantId = this.requireTenantId();
-    void ctx;
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
+      this.assertInstancePermission(ctx.ability, existing.driverUserId);
       if (!existing.canDelete()) {
         throw new BusinessRuleViolationError(
           'DeliveryRoute can only be deleted when DRAFT with no stops',
@@ -717,6 +773,18 @@ export class DeliveryRoutesService {
       !ability.can('read', typedInstance) ||
       !ability.can('update', typedInstance)
     ) {
+      throw new InsufficientPermissionsError();
+    }
+  }
+
+  /** ENVIOS-01 — instance-level `read` check (detail endpoint). */
+  private assertReadPermission(
+    ability: AppAbility,
+    driverUserId: string,
+  ): void {
+    const instance = caslSubject('DeliveryRoute', { driverUserId });
+    // SAFETY: same type-only bridge as `assertInstancePermission`.
+    if (!ability.can('read', instance as unknown as AppSubjects)) {
       throw new InsufficientPermissionsError();
     }
   }
@@ -830,7 +898,10 @@ export class DeliveryRoutesService {
 
   /** Map a read model into the wire DTO. ISO-string the dates; attach the
    *  timeline from `buildDeliveryRouteTimeline` (WU3). */
-  private toResponseDto(row: DeliveryRouteReadModel): DeliveryRouteResponseDto {
+  private toResponseDto(
+    row: DeliveryRouteReadModel,
+    ability: AppAbility,
+  ): DeliveryRouteResponseDto {
     return {
       id: row.id,
       status: row.status,
@@ -847,21 +918,40 @@ export class DeliveryRoutesService {
         status: stop.status,
         checkedInAt: stop.checkedInAt ? stop.checkedInAt.toISOString() : null,
         completedAt: stop.completedAt ? stop.completedAt.toISOString() : null,
-        customer: stop.customer,
+        skippedReason: stop.skippedReason ?? null,
+        customer: stop.customer
+          ? {
+              id: stop.customer.id,
+              name: stop.customer.name,
+              email: stop.customer.email,
+              // D24 — one staff phone serializer: masked without
+              // `read:CustomerPhone` (the driver permission does not
+              // unmask it by itself).
+              phone: toStaffPhone(
+                {
+                  countryCode: stop.customer.phoneCountryCode ?? null,
+                  phone: stop.customer.phone ?? null,
+                },
+                ability,
+              ),
+            }
+          : null,
         shippingAddress: stop.shippingAddress,
+        balance: stop.balance ?? null,
       })),
+      // ENVIOS-06 — no actor is inferred from the assigned driver.
       timeline: buildDeliveryRouteTimeline({
         createdAt: row.createdAt,
         startedAt: row.startedAt,
         completedAt: row.completedAt,
         cancelledAt: row.cancelledAt,
-        driver: row.driver
-          ? { id: row.driver.id, name: row.driver.name }
-          : null,
         stops: row.stops.map((stop) => ({
           id: stop.id,
           sortOrder: stop.sortOrder,
+          status: stop.status,
           checkedInAt: stop.checkedInAt,
+          completedAt: stop.completedAt,
+          skippedReason: stop.skippedReason ?? null,
         })),
       }),
     };

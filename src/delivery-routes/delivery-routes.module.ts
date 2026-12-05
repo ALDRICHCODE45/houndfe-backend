@@ -40,6 +40,8 @@ import { EligibleSalesService } from './application/eligible-sales.service';
 import { ELIGIBLE_SALES_READER } from './application/eligible-sales-reader.port';
 import { PrismaEligibleSalesReader } from './infrastructure/eligible-sales-prisma.reader';
 import { DeliveryRoutesService } from './application/delivery-routes.service';
+import { DeliveryStopPaymentsService } from './application/delivery-stop-payments.service';
+import { DeliveryStopPaymentsController } from './presentation/delivery-stop-payments.controller';
 import { PrismaDeliveryRouteRepository } from './infrastructure/prisma-delivery-route.repository';
 import { ManualRouteOptimizer } from './infrastructure/manual-route-optimizer';
 import { PrismaSaleCustomerEmailRepository } from './infrastructure/prisma-sale-customer-email.repository';
@@ -67,7 +69,7 @@ const DELIVERY_ROUTE_SUBJECT_RESOLVER = Symbol.for(
 );
 
 @Injectable()
-class DeliveryRouteSubjectResolverRegistrar implements OnApplicationBootstrap {
+export class DeliveryRouteSubjectResolverRegistrar implements OnApplicationBootstrap {
   constructor(
     @Inject(DELIVERY_ROUTE_REPOSITORY)
     private readonly repo: PrismaDeliveryRouteRepository,
@@ -75,18 +77,24 @@ class DeliveryRouteSubjectResolverRegistrar implements OnApplicationBootstrap {
   ) {}
 
   onApplicationBootstrap(): void {
+    // ENVIOS-01 — capture the registrar's dependencies in a closure. The
+    // previous object-literal method read `this.tenantPrisma` with `this`
+    // bound to the resolver object, threw, was swallowed by the catch below
+    // and returned null: the guard then deferred on EVERY request and a
+    // driver could open/act on another driver's route.
+    const { repo, tenantPrisma } = this;
     const resolver: SubjectInstanceResolver = {
-      async resolveSubject(req) {
+      resolveSubject: async (req) => {
         const params = (req?.params ?? {}) as { id?: unknown };
         const id = typeof params.id === 'string' ? params.id : null;
         if (!id) return null;
         let tenantId: string;
         try {
-          tenantId = this.tenantPrisma.getTenantId();
+          tenantId = tenantPrisma.getTenantId();
         } catch {
           return null;
         }
-        return this.repo.findDriverUserIdById({ tenantId, id });
+        return repo.findDriverUserIdById({ tenantId, id });
       },
     };
     SubjectInstanceResolverRegistry.register('DeliveryRoute', resolver);
@@ -96,9 +104,15 @@ class DeliveryRouteSubjectResolverRegistrar implements OnApplicationBootstrap {
 @Module({
   imports: [AuthModule, SalesModule, OutboxModule],
   // Register the literal selector route before DeliveryRoutesController's :id.
-  controllers: [EligibleSalesController, DeliveryRoutesController],
+  controllers: [
+    EligibleSalesController,
+    DeliveryRoutesController,
+    // D24 — driver collects a stop balance.
+    DeliveryStopPaymentsController,
+  ],
   providers: [
     DeliveryRoutesService,
+    DeliveryStopPaymentsService,
     EligibleSalesService,
     {
       provide: ELIGIBLE_SALES_READER,

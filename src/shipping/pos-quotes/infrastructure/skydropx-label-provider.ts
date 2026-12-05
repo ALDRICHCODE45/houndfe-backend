@@ -527,6 +527,25 @@ const PICKUP_COVERAGE_PATH = '/api/v1/pickups/coverage';
 const PICKUPS_PATH = '/api/v1/pickups/';
 const ACTION_TIMEOUT_MS = 20_000;
 
+/**
+ * ENVIOS-16 — the provider's own reason in a non-2xx answer (`message`,
+ * `error`, or the first `errors` entry), or null. Surfaced to the POS as
+ * `details.message` so «Skydropx respondió con un error» can say why.
+ */
+export function skydropxFailureReason(error: unknown): string | null {
+  if (!(error instanceof SkydropxError)) return null;
+  const root = obj(error.body);
+  if (!root) return null;
+  const errors = root.errors;
+  return (
+    text(root.message) ??
+    text(root.error) ??
+    (typeof errors === 'string'
+      ? text(errors)
+      : (Object.values(fieldsOf(errors)).flat()[0] ?? null))
+  );
+}
+
 /** Status codes / transport failures of a cancel or pickup call. */
 function actionFailure(error: unknown, label: string): Error {
   if (error instanceof SkydropxError && error.status !== null) {
@@ -541,6 +560,7 @@ function actionFailure(error: unknown, label: string): Error {
       return new ProviderActionRejectedError(
         'PROVIDER_ERROR',
         `${label} refused (${status})`,
+        skydropxFailureReason(error),
       );
     }
   }
@@ -892,6 +912,7 @@ export class SkydropxLabelProvider
         : new ProviderActionRejectedError(
             'PROVIDER_ERROR',
             'Skydropx pickup coverage failed',
+            skydropxFailureReason(error),
           );
     }
     if (coverage.length === 0) {

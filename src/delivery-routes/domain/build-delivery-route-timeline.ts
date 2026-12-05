@@ -16,89 +16,113 @@
  * a stop check-in after the route completes is not possible, but the
  * sort would handle the edge case correctly).
  *
- * **Actor attribution default.** The MVP persists no per-action actor
- * ids (`createdByUserId`, `startedByUserId`, `cancelledByUserId`,
- * `checkedInByUserId`). The route's assigned `driver` is the single
- * available actor identity and is used for all driver-attributable
- * events; `ROUTE_CREATED` uses `null` (no creator is tracked). If a
- * future change needs precise per-action actors, those columns are
- * additive.
+ * **Actor attribution (ENVIOS-06, audit 2026-12-05).** An event's actor is
+ * the user who PERFORMED it, and only when that user is persisted. The MVP
+ * schema stores no per-action actor ids yet, so every event is `actor: null`
+ * until the additive columns exist (`DeliveryRoute.createdByUserId /
+ * startedByUserId / completedByUserId / cancelledByUserId`,
+ * `DeliveryRouteStop.checkedInByUserId / skippedByUserId`). The previous
+ * default — attributing every event to the route's assigned driver — was
+ * wrong whenever a manager started/cancelled the route or checked a stop in,
+ * and is intentionally gone. The optional `actors` / per-stop actor inputs
+ * are the seam those columns plug into.
+ *
+ * **Skipped stops (D25).** A SKIPPED stop emits `STOP_SKIPPED` with its
+ * reason at `completedAt` (the stop's resolution instant: delivered or
+ * skipped).
  *
  * Spec: design.md §7.3 + spec scenario *DeliveryRoute Timeline
  * Mirrors buildSaleTimeline*.
  */
 import type { DeliveryRouteTimelineEventDto } from '../dto/delivery-route-response.dto';
 
+type TimelineActor = { id: string; name: string } | null;
+
 export interface BuildDeliveryRouteTimelineInput {
   createdAt: Date;
   startedAt: Date | null;
   completedAt: Date | null;
   cancelledAt: Date | null;
-  driver: { id: string; name: string } | null;
+  /** ENVIOS-06 — persisted per-action actors; omitted ⇒ null. */
+  actors?: {
+    createdBy?: TimelineActor;
+    startedBy?: TimelineActor;
+    completedBy?: TimelineActor;
+    cancelledBy?: TimelineActor;
+  };
   stops: ReadonlyArray<{
     id: string;
     sortOrder: number;
+    status?: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'SKIPPED';
     checkedInAt: Date | null;
+    completedAt?: Date | null;
+    skippedReason?: string | null;
+    checkedInBy?: TimelineActor;
+    skippedBy?: TimelineActor;
   }>;
 }
 
 export function buildDeliveryRouteTimeline(
   input: BuildDeliveryRouteTimelineInput,
 ): DeliveryRouteTimelineEventDto[] {
-  const driverActor = input.driver
-    ? { id: input.driver.id, name: input.driver.name }
-    : null;
-
+  const actors = input.actors ?? {};
   const events: DeliveryRouteTimelineEventDto[] = [];
 
-  // 1. Always emit ROUTE_CREATED at createdAt with actor=null (no
-  //    creator is tracked in MVP).
   events.push({
     type: 'ROUTE_CREATED',
     at: input.createdAt.toISOString(),
-    actor: null,
+    actor: actors.createdBy ?? null,
   });
 
-  // 2. ROUTE_STARTED at startedAt (actor = driver).
   if (input.startedAt) {
     events.push({
       type: 'ROUTE_STARTED',
       at: input.startedAt.toISOString(),
-      actor: driverActor,
+      actor: actors.startedBy ?? null,
     });
   }
 
-  // 3. STOP_CHECKED_IN per stop with non-null checkedInAt (actor = driver).
   for (const stop of input.stops) {
+    if (stop.status === 'SKIPPED') {
+      const at = stop.completedAt ?? null;
+      if (!at) continue;
+      events.push({
+        type: 'STOP_SKIPPED',
+        at: at.toISOString(),
+        stopId: stop.id,
+        sortOrder: stop.sortOrder,
+        reason: stop.skippedReason ?? null,
+        actor: stop.skippedBy ?? null,
+      });
+      continue;
+    }
     if (!stop.checkedInAt) continue;
     events.push({
       type: 'STOP_CHECKED_IN',
       at: stop.checkedInAt.toISOString(),
       stopId: stop.id,
       sortOrder: stop.sortOrder,
-      actor: driverActor,
+      actor: stop.checkedInBy ?? null,
     });
   }
 
-  // 4. ROUTE_COMPLETED at completedAt OR ROUTE_CANCELLED at cancelledAt
-  //    (mutually exclusive; the aggregate lifecycle prevents both).
+  // ROUTE_COMPLETED / ROUTE_CANCELLED are mutually exclusive (aggregate).
   if (input.completedAt) {
     events.push({
       type: 'ROUTE_COMPLETED',
       at: input.completedAt.toISOString(),
-      actor: driverActor,
+      actor: actors.completedBy ?? null,
     });
   }
   if (input.cancelledAt) {
     events.push({
       type: 'ROUTE_CANCELLED',
       at: input.cancelledAt.toISOString(),
-      actor: driverActor,
+      actor: actors.cancelledBy ?? null,
     });
   }
 
-  // 5. Sort ascending by `at`. Same locale-aware compare as the sale
-  //    timeline builder — ISO-8601 strings sort lexicographically.
+  // ISO-8601 strings sort lexicographically.
   events.sort((a, b) => a.at.localeCompare(b.at));
   return events;
 }

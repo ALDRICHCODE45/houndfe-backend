@@ -57,6 +57,15 @@ export type DeliveryRouteTimelineEventDto =
       actor: DeliveryRouteTimelineActorDto | null;
     }
   | {
+      /** D25 — stop marked «no entregada / omitida» with its reason. */
+      type: 'STOP_SKIPPED';
+      at: string;
+      stopId: string;
+      sortOrder: number;
+      reason: string | null;
+      actor: DeliveryRouteTimelineActorDto | null;
+    }
+  | {
       type: 'ROUTE_COMPLETED';
       at: string;
       actor: DeliveryRouteTimelineActorDto | null;
@@ -77,6 +86,20 @@ export interface DeliveryRouteCustomerDto {
   id: string;
   name: string;
   email: string | null;
+  /**
+   * D24 — `toStaffPhone`: full E.164 (`+525512345678`) with
+   * `read:CustomerPhone`, masked (`55 **** 5678`) without it; null when the
+   * customer has no phone.
+   */
+  phone: string | null;
+}
+
+/** D24 — the sale's money state at read time (cents). */
+export interface DeliveryRouteStopBalanceDto {
+  totalCents: number;
+  paidCents: number;
+  /** Open balance to collect at the door (0 when fully paid). */
+  debtCents: number;
 }
 
 /** Same shape as `/sales` and eligible sales (one FE schema). */
@@ -89,9 +112,14 @@ export interface DeliveryRouteStopDto {
   sortOrder: number;
   status: DeliveryRouteStopStatusDto;
   checkedInAt: string | null;
+  /** When the stop was resolved: delivered (COMPLETED) or skipped (SKIPPED). */
   completedAt: string | null;
+  /** D25 — reason given when the stop was skipped; null otherwise. */
+  skippedReason: string | null;
   customer: DeliveryRouteCustomerDto | null;
   shippingAddress: DeliveryRouteShippingAddressDto | null;
+  /** D24 — null when the sale is not readable. */
+  balance: DeliveryRouteStopBalanceDto | null;
 }
 
 export interface DeliveryRouteResponseDto {

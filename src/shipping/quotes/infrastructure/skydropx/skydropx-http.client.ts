@@ -52,6 +52,9 @@ export class SkydropxError extends Error {
   constructor(
     message: string,
     readonly status: number | null,
+    /** ENVIOS-16 — parsed answer body of a non-2xx response (null if none),
+     *  so callers can surface the provider's own reason. */
+    readonly body: unknown = null,
   ) {
     super(message);
   }
@@ -200,6 +203,7 @@ export class SkydropxHttpClient implements SkydropxRequester {
       throw new SkydropxError(
         `Skydropx ${method} ${path} answered ${response.status}`,
         response.status,
+        response.body,
       );
     }
     return response;
