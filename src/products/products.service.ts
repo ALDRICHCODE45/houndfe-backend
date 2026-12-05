@@ -49,6 +49,14 @@ import {
 import type { IvaRateValue } from './domain/value-objects/iva-rate.value-object';
 import type { IepsRateValue } from './domain/value-objects/ieps-rate.value-object';
 import type { PurchaseCostModeValue } from './domain/value-objects/purchase-cost.value-object';
+import {
+  computeNetPriceMargin,
+  priceIvaMultiplier,
+} from './domain/price-margin';
+import {
+  ProductInUseError,
+  productInUseCodeFromFkMeta,
+} from './domain/product-in-use.error';
 import type { ProductType, UnitOfMeasure } from './domain/product.entity';
 import {
   Prisma,
@@ -1217,11 +1225,49 @@ export class ProductsService {
   async remove(id: string): Promise<void> {
     const product = await this.productRepo.findById(id);
     if (!product) throw new EntityNotFoundError('Product', id);
-    await this.tenantPrisma.runInTransaction(async () => {
-      // Stock leaves through REMOVAL movements; the journal outlives the rows.
-      await this.stockJournal.removeProductStock(id, 'PRODUCT_DELETED');
-      await this.productRepo.delete(id);
-    });
+    try {
+      await this.tenantPrisma.runInTransaction(async () => {
+        // PRODUCTOS-08 — refuse before journaling anything.
+        await this.assertProductNotReferenced(id);
+        // Stock leaves through REMOVAL movements; the journal outlives the rows.
+        await this.stockJournal.removeProductStock(id, 'PRODUCT_DELETED');
+        await this.productRepo.delete(id);
+      });
+    } catch (error) {
+      // A reference created after the probe still trips the RESTRICT FK.
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2003'
+      ) {
+        throw new ProductInUseError(productInUseCodeFromFkMeta(error.meta));
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * PRODUCTOS-08 — the RESTRICT relations that keep a product row alive
+   * (sale/quotation/order lines, backorders, editorial state). One bounded
+   * existence probe per relation, tenant-scoped; sales are reported first.
+   */
+  private async assertProductNotReferenced(productId: string): Promise<void> {
+    const tx = this.tenantPrisma.getClient();
+    const where = { tenantId: this.tenantPrisma.getTenantId(), productId };
+    const [sale, quotation, order, backorder, editorial] = await Promise.all([
+      tx.saleItem.findFirst({ where, select: { id: true } }),
+      tx.quotationItem.findFirst({ where, select: { id: true } }),
+      tx.orderItem.findFirst({ where, select: { id: true } }),
+      tx.backorder.findFirst({ where, select: { id: true } }),
+      tx.catalogEditorialState.findFirst({
+        where,
+        select: { productId: true },
+      }),
+    ]);
+    if (sale) throw new ProductInUseError('PRODUCT_HAS_SALES');
+    if (quotation) throw new ProductInUseError('PRODUCT_HAS_QUOTATIONS');
+    if (order) throw new ProductInUseError('PRODUCT_HAS_ORDERS');
+    if (backorder) throw new ProductInUseError('PRODUCT_HAS_BACKORDERS');
+    if (editorial) throw new ProductInUseError('PRODUCT_HAS_EDITORIAL_CONTENT');
   }
 
   // ==================== Variants ====================
@@ -2426,7 +2472,8 @@ export class ProductsService {
   ) {
     const netCostCents =
       variantPurchaseNetCostCents ?? product.purchaseCost.netCents;
-    const marginCents = variantPrice.priceCents - netCostCents;
+    // D7 — margins are computed on the price WITHOUT IVA.
+    const ivaMultiplier = priceIvaMultiplier(product);
 
     return {
       id: variantPrice.id,
@@ -2435,30 +2482,20 @@ export class ProductsService {
       priceListName: variantPrice.priceList.globalPriceList.name,
       priceCents: variantPrice.priceCents,
       priceDecimal: variantPrice.priceCents / 100,
-      margin: {
-        amountCents: marginCents,
-        amountDecimal: marginCents / 100,
-        percent:
-          variantPrice.priceCents > 0
-            ? Math.round((marginCents / variantPrice.priceCents) * 100)
-            : 0,
-      },
-      tierPrices: variantPrice.tierPrices.map((tier) => {
-        const tierMarginCents = tier.priceCents - netCostCents;
-
-        return {
-          ...tier,
-          priceDecimal: tier.priceCents / 100,
-          margin: {
-            amountCents: tierMarginCents,
-            amountDecimal: tierMarginCents / 100,
-            percent:
-              tier.priceCents > 0
-                ? Math.round((tierMarginCents / tier.priceCents) * 100)
-                : 0,
-          },
-        };
-      }),
+      margin: computeNetPriceMargin(
+        variantPrice.priceCents,
+        netCostCents,
+        ivaMultiplier,
+      ),
+      tierPrices: variantPrice.tierPrices.map((tier) => ({
+        ...tier,
+        priceDecimal: tier.priceCents / 100,
+        margin: computeNetPriceMargin(
+          tier.priceCents,
+          netCostCents,
+          ivaMultiplier,
+        ),
+      })),
     };
   }
 
@@ -2618,31 +2655,26 @@ export class ProductsService {
     product: Product,
   ) {
     const netCostCents = product.purchaseCost.netCents;
-    const salePriceCents = priceList.priceCents;
-    const marginCents = salePriceCents - netCostCents;
-    const marginPercent =
-      salePriceCents > 0 ? Math.round((marginCents / salePriceCents) * 100) : 0;
+    // D7 — margins are computed on the price WITHOUT IVA.
+    const ivaMultiplier = priceIvaMultiplier(product);
 
     return {
       ...priceList,
       name: priceList.globalPriceList.name,
       priceDecimal: priceList.priceCents / 100,
-      margin: {
-        amountCents: marginCents,
-        amountDecimal: marginCents / 100,
-        percent: marginPercent,
-      },
+      margin: computeNetPriceMargin(
+        priceList.priceCents,
+        netCostCents,
+        ivaMultiplier,
+      ),
       tierPrices: priceList.tierPrices.map((t) => ({
         ...t,
         priceDecimal: t.priceCents / 100,
-        margin: {
-          amountCents: t.priceCents - netCostCents,
-          amountDecimal: (t.priceCents - netCostCents) / 100,
-          percent:
-            t.priceCents > 0
-              ? Math.round(((t.priceCents - netCostCents) / t.priceCents) * 100)
-              : 0,
-        },
+        margin: computeNetPriceMargin(
+          t.priceCents,
+          netCostCents,
+          ivaMultiplier,
+        ),
       })),
     };
   }

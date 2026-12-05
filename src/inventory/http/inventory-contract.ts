@@ -80,6 +80,10 @@ export interface MovementView {
   note: string | null;
   removalCause: StockRemovalCause | null;
   group: { type: StockMovementGroupType; id: string };
+  /** PRODUCTOS-10 — the sale behind a SALE-group movement (else null). */
+  saleId: string | null;
+  /** Folio of that sale; null for non-sale movements or a sale without folio. */
+  saleFolio: string | null;
   actor: { displayName: string };
   createdAt: string;
 }

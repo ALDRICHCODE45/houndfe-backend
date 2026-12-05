@@ -1,0 +1,104 @@
+/**
+ * PRODUCTOS-10 — kardex movements that come from a sale (`groupType SALE`,
+ * `groupId` = saleId: SALE and SALE_CANCELLATION rows) expose `saleId` and
+ * `saleFolio`. The folios are read in ONE tenant-scoped batch per page.
+ */
+import type { StockMovement } from '@prisma/client';
+import { loadSaleFolios } from './inventory-sale-refs';
+import { toMovementView } from './inventory-views';
+
+const TENANT = 'tenant-1';
+
+function row(overrides: Partial<StockMovement>): StockMovement {
+  return {
+    id: 'm-1',
+    tenantId: TENANT,
+    productId: 'p-1',
+    variantId: null,
+    lotId: null,
+    productName: 'Audit Producto 1',
+    variantLabel: null,
+    lotNumber: null,
+    bucketKind: 'PRODUCT_UNTRACKED',
+    type: 'ADJUSTMENT',
+    reason: 'DAMAGE',
+    note: null,
+    removalCause: null,
+    delta: -1,
+    balanceAfter: 9,
+    productBalanceAfter: 9,
+    groupType: 'ADJUSTMENT',
+    groupId: 'adj-1',
+    actorId: null,
+    actorDisplayName: 'Ana',
+    createdAt: new Date('2026-12-05T15:39:00.000Z'),
+    ...overrides,
+  } as StockMovement;
+}
+
+const saleRow = (id: string, saleId: string, type = 'SALE') =>
+  row({
+    id,
+    type: type as StockMovement['type'],
+    reason: null,
+    groupType: 'SALE',
+    groupId: saleId,
+  });
+
+describe('loadSaleFolios (PRODUCTOS-10)', () => {
+  it('reads every distinct sale of the page in one tenant-scoped query', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      { id: 's-1', folio: 'A-202612-000018' },
+      { id: 's-2', folio: null },
+    ]);
+    const folios = await loadSaleFolios({ sale: { findMany } }, TENANT, [
+      saleRow('m-1', 's-1'),
+      saleRow('m-2', 's-1', 'SALE_CANCELLATION'),
+      saleRow('m-3', 's-2'),
+      row({ id: 'm-4' }),
+    ]);
+
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findMany).toHaveBeenCalledWith({
+      where: { tenantId: TENANT, id: { in: ['s-1', 's-2'] } },
+      select: { id: true, folio: true },
+    });
+    expect(folios.get('s-1')).toBe('A-202612-000018');
+    expect(folios.get('s-2')).toBeNull();
+  });
+
+  it('a page without sale movements does not query', async () => {
+    const findMany = jest.fn();
+    const folios = await loadSaleFolios({ sale: { findMany } }, TENANT, [
+      row({}),
+    ]);
+    expect(findMany).not.toHaveBeenCalled();
+    expect(folios.size).toBe(0);
+  });
+});
+
+describe('toMovementView sale reference (PRODUCTOS-10)', () => {
+  it('a sale movement carries saleId and saleFolio', () => {
+    const folios = new Map([['s-1', 'A-202612-000018']]);
+    expect(toMovementView(saleRow('m-1', 's-1'), folios)).toMatchObject({
+      type: 'SALE',
+      group: { type: 'SALE', id: 's-1' },
+      saleId: 's-1',
+      saleFolio: 'A-202612-000018',
+    });
+  });
+
+  it('a sale whose row is gone (or has no folio) keeps saleId, folio null', () => {
+    expect(toMovementView(saleRow('m-1', 's-9'), new Map())).toMatchObject({
+      saleId: 's-9',
+      saleFolio: null,
+    });
+  });
+
+  it('non-sale movements answer null for both', () => {
+    expect(toMovementView(row({}))).toMatchObject({
+      saleId: null,
+      saleFolio: null,
+    });
+  });
+});

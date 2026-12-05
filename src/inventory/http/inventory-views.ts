@@ -80,7 +80,15 @@ export function buildStockSnapshot(
   };
 }
 
-export function toMovementView(row: StockMovement): MovementView {
+/**
+ * `saleFolios` (PRODUCTOS-10): folios of the page's sales, batch-read by
+ * `loadSaleFolios`; SALE-group rows (`groupId` = saleId) expose the sale.
+ */
+export function toMovementView(
+  row: StockMovement,
+  saleFolios: ReadonlyMap<string, string | null> = new Map(),
+): MovementView {
+  const saleId = row.groupType === 'SALE' ? row.groupId : null;
   return {
     id: row.id,
     type: row.type,
@@ -100,6 +108,8 @@ export function toMovementView(row: StockMovement): MovementView {
     note: row.note,
     removalCause: row.removalCause,
     group: { type: row.groupType, id: row.groupId },
+    saleId,
+    saleFolio: saleId === null ? null : (saleFolios.get(saleId) ?? null),
     actor: { displayName: row.actorDisplayName },
     createdAt: row.createdAt.toISOString(),
   };

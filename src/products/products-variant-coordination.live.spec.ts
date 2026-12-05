@@ -31,6 +31,9 @@ type Latch = {
   release(failure?: Error): void;
 };
 
+/** D7 — seeded products are IVA 16 %: margins use the price without IVA. */
+const netOfIva = (priceCents: number) => Math.round(priceCents / 1.16);
+
 function unused<T>(label: string): T {
   // Test-only collaborator: every property access fails, never a silent no-op.
   return new Proxy(
@@ -495,9 +498,9 @@ describe('live Variant membership and stock coordination', () => {
   ];
   function upsertResponse(seed: EditorialFixture, name: string, price: number) {
     const margin = (value: number) => ({
-      amountCents: value - 100,
-      amountDecimal: (value - 100) / 100,
-      percent: Math.round(((value - 100) / value) * 100),
+      amountCents: netOfIva(value) - 100,
+      amountDecimal: (netOfIva(value) - 100) / 100,
+      percent: Math.round(((netOfIva(value) - 100) / netOfIva(value)) * 100),
     });
     return {
       id: seed.ids.variantPriceId,
@@ -2488,9 +2491,13 @@ describe('live Variant membership and stock coordination', () => {
       result?.find((r) => r.priceListId === seed.ids.priceListId),
     ).toMatchObject({
       priceCents: 700,
-      margin: { amountCents: 367 },
+      margin: { amountCents: netOfIva(700) - 333 },
       tierPrices: [
-        { minQuantity: 2, priceCents: 500, margin: { amountCents: 167 } },
+        {
+          minQuantity: 2,
+          priceCents: 500,
+          margin: { amountCents: netOfIva(500) - 333 },
+        },
       ],
     });
     expect(result?.find((r) => r.priceListId === newList)).toMatchObject({
@@ -2742,12 +2749,12 @@ describe('live Variant membership and stock coordination', () => {
       });
       await expect(update).resolves.toMatchObject({
         priceCents: 1000,
-        margin: { amountCents: 1000 - (variantCost ?? 700) },
+        margin: { amountCents: netOfIva(1000) - (variantCost ?? 700) },
         tierPrices: [
           {
             minQuantity: 2,
             priceCents: 500,
-            margin: { amountCents: 500 - (variantCost ?? 700) },
+            margin: { amountCents: netOfIva(500) - (variantCost ?? 700) },
           },
         ],
       });
@@ -2941,7 +2948,7 @@ describe('live Variant membership and stock coordination', () => {
     await expect(holding).resolves.toBeUndefined();
     await expect(update).resolves.toMatchObject({
       priceCents: 1500,
-      margin: { amountCents: 1000, percent: 67 },
+      margin: { amountCents: netOfIva(1500) - 500, percent: 61 },
     });
   });
 

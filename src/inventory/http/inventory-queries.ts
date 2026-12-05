@@ -17,6 +17,7 @@ import {
 } from './inventory-contract';
 import { InventoryCursor } from './inventory-cursor';
 import { InventoryStockReader } from './inventory-stock-reader';
+import { loadSaleFolios } from './inventory-sale-refs';
 import { toMovementView } from './inventory-views';
 
 @Injectable()
@@ -67,7 +68,14 @@ export class InventoryQueries {
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: query.limit + 1,
         });
-        const items = rows.slice(0, query.limit).map(toMovementView);
+        const page = rows.slice(0, query.limit);
+        // PRODUCTOS-10 — one batched, tenant-scoped folio read per page.
+        const folios = await loadSaleFolios(
+          this.db.getClient(),
+          tenantId,
+          page,
+        );
+        const items = page.map((row) => toMovementView(row, folios));
         const last = items.at(-1);
         return {
           items,

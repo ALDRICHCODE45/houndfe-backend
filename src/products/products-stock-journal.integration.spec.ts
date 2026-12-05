@@ -646,6 +646,24 @@ describeIfDb('Product stock writers through the journal (PostgreSQL)', () => {
       ]);
     });
 
+    it('removing a referenced product is a 409 code and journals nothing (PRODUCTOS-08)', async () => {
+      const product = await seedProduct({ quantity: 4 });
+      await db().catalogEditorialState.create({
+        data: { tenantId: TENANT, productId: product.id, cycle: 1 },
+      });
+      try {
+        await expect(
+          asTenant(() => service.remove(product.id)),
+        ).rejects.toMatchObject({ code: 'PRODUCT_HAS_EDITORIAL_CONTENT' });
+        expect(await db().product.count({ where: { id: product.id } })).toBe(1);
+        expect(await movements(product.id)).toHaveLength(0);
+      } finally {
+        await db().catalogEditorialState.deleteMany({
+          where: { tenantId: TENANT, productId: product.id },
+        });
+      }
+    });
+
     it('removing a product without stock writes no movement', async () => {
       const product = await seedProduct();
       await asTenant(() => service.remove(product.id));

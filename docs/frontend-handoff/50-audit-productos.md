@@ -80,3 +80,59 @@ HTTP/1.1 409 Conflict
 ## 7 · PRODUCTOS-06 — familia «Starter: General» (not changed)
 
 The family and its English attributes («Features», «Finish», «Notes», «Reusable», «Weight») come from the editorial vocabulary seed (`prisma/editorial-vocabulary-seed.data.ts`, `STARTER_V1`), which the production vocabulary install keeps on purpose («never retires editorial state»), and «Audit Producto 1» is published with it. Hiding it needs a schema column (proposal: `editorial_families.archivedAt TIMESTAMP(3) NULL`, families with it set not offered for new drafts) plus a vocabulary data migration to relabel or retire it — owned by the schema/seed unit and an owner decision. No API change tonight.
+
+---
+
+## 8 · D7 / PRODUCTOS-02 — margen y ganancia sin IVA
+
+Owner decision D7: «Calcularlos sin IVA.» Every server-computed `margin` now takes the IVA out of the captured price before subtracting the net cost:
+
+```
+netPrice = round(price / (1 + IVA rate))
+amount   = netPrice − purchase net cost        (variant cost override, else product net cost)
+percent  = round(amount / netPrice × 100)      (0 when netPrice ≤ 0)
+```
+
+- **Where:** `margin` and `tierPrices[].margin` of the product price lists (`GET /products/:id` → `priceLists[]`, `GET /products/:id/price-lists`, `PATCH /products/:id/price-lists/:priceListId`) and of the variant prices (`variants[].variantPrices[]`, `GET/PUT /products/:productId/variants/:variantId/prices[/:priceListId]`). No analytics/report endpoint exposes a margin (checked) — nothing else changed.
+- **IVA rate** = the product's `ivaRate` (16 % / 8 % / 0 % / exento = 0). A product with `chargeProductTaxes = false` has no IVA inside its price → net price = price.
+- **IEPS stays inside the price** (only IVA is removed), the same rule the frontend applies — **pending owner decision**; if the owner decides IEPS also is not gain, the divisor becomes `1 + IVA + IEPS` in `src/products/domain/price-margin.ts`.
+- Audit example: $199.90 with IVA 16 %, cost $100.00 net → `{ amountCents: 7233, amountDecimal: 72.33, percent: 42 }` (was `9990 / 50 %`); Mayoreo $180 → `5517 / 36 %` (was `8000 / 44 %`). IVA 0 % products: unchanged figures.
+- **Contract shape unchanged** (`{ amountCents, amountDecimal, percent }`); only values change for taxed products. Prices themselves are untouched. The frontend can keep its own calculation or switch back to the server value — both now agree.
+
+## 9 · PRODUCTOS-08 — eliminar un producto con ventas
+
+`DELETE /products/:id` of a product that history still references now answers **409** with a specific code (checked before any stock is journaled; nothing is deleted):
+
+```http
+HTTP/1.1 409 Conflict
+{ "statusCode": 409, "error": "PRODUCT_HAS_SALES",
+  "message": "El producto tiene ventas registradas y no se puede eliminar. Puedes retirarlo de la venta.",
+  "timestamp": "…" }
+```
+
+| `error` | Reference | Notes |
+|---|---|---|
+| `PRODUCT_HAS_SALES` | sale lines (any variant) | reported first |
+| `PRODUCT_HAS_QUOTATIONS` | quotation lines | |
+| `PRODUCT_HAS_ORDERS` | legacy order lines | |
+| `PRODUCT_HAS_BACKORDERS` | backorders of any status | (`PRODUCT_HAS_ACTIVE_BACKORDERS` is a different rule: adding variants) |
+| `PRODUCT_HAS_EDITORIAL_CONTENT` | catalog editorial state (ficha) | |
+| `PRODUCT_IN_USE` | any other restricting relation (fallback, e.g. a reference created while deleting) | |
+
+- `message` is Spanish and safe to show as is; the UI should switch on `error`. The generic 400 «Invalid relation reference» no longer happens for product deletion.
+- **No archive yet** (schema change owned by another unit). Meanwhile **«Retirar de la venta» = `PATCH /products/:id { "sellInPos": false, "includeInOnlineCatalog": false }`** (existing fields) — offer it in the 409 dialog.
+- **Archive proposal (schema unit):** `products.archivedAt TIMESTAMP(3) NULL` (+ `archivedById`); `POST /products/:id/archive` / `…/unarchive` (`update:Product`); archived products hidden from the POS catalog, the store and `GET /products` by default (`?archived=true` to list them), history (sales, kardex, reports) untouched.
+- Out of scope: deleting a **variant** that has sales still answers the generic Prisma error.
+
+## 10 · PRODUCTOS-10 — kárdex: folio de la venta
+
+`GET /inventory/movements?productId=…` items add two fields:
+
+```json
+{ "type": "SALE", "group": { "type": "SALE", "id": "<saleId>" },
+  "saleId": "<saleId>", "saleFolio": "A-202612-000018", … }
+```
+
+- `saleId: string | null` — set for every movement of a sale group (`SALE` and `SALE_CANCELLATION`); `null` for adjustments, initial stock, removals, backorders.
+- `saleFolio: string | null` — the sale's folio; `null` for non-sale movements, a sale without folio, or a sale no longer readable in the tenant. Folios are read in one tenant-scoped query per page (no N+1).
+- Frontend: show «Venta A-202612-000018» and link to the sale with `saleId`. Additive; no other change. The movement embedded in an adjustment response (`POST /inventory/adjustments`) always has both `null` (a replayed pre-change receipt may omit them).

@@ -702,6 +702,9 @@ describe('ProductsService — pricing contract math', () => {
     const product = Product.create({
       id: PRODUCT_ID,
       name: 'P1',
+      // IVA 0 % → price == net price; IVA 16 % math lives in
+      // products.service-margin-without-iva.spec.ts (D7).
+      ivaRate: 'IVA_0',
       purchaseCostMode: 'NET',
       purchaseCostValue: 1000,
     });
@@ -1223,6 +1226,7 @@ describe('ProductsService — variant minQuantity and purchase cost', () => {
     const product = Product.create({
       id: PRODUCT_ID,
       name: 'P1',
+      ivaRate: 'IVA_0', // D7: isolate the cost-override rule from IVA.
       purchaseCostMode: 'NET',
       purchaseCostValue: 3000,
     });
@@ -1251,6 +1255,7 @@ describe('ProductsService — variant minQuantity and purchase cost', () => {
     const product = Product.create({
       id: PRODUCT_ID,
       name: 'P1',
+      ivaRate: 'IVA_0', // D7: isolate the cost-override rule from IVA.
       purchaseCostMode: 'NET',
       purchaseCostValue: 3000,
     });

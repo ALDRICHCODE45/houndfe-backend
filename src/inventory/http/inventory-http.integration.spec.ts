@@ -37,6 +37,7 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
   });
   afterAll(async () => {
     await db.outboxEvent.deleteMany({ where: { tenantId: { in: tenants } } });
+    await db.sale.deleteMany({ where: { tenantId: { in: tenants } } });
     await db.stockAlertState.deleteMany({
       where: { tenantId: { in: tenants } },
     });
@@ -670,6 +671,64 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
         ),
       ),
     ).toBe('MALFORMED');
+  });
+
+  it('sale movements expose saleId and saleFolio, tenant-scoped (PRODUCTOS-10)', async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const sale = await db.sale.create({
+      data: {
+        tenantId: f.tenantId,
+        userId: f.actorId,
+        folio: `A-${f.tenantId.slice(0, 8)}-000018`,
+      },
+    });
+    const foreign = await db.sale.create({
+      data: {
+        tenantId: other.tenantId,
+        userId: other.actorId,
+        folio: `A-${other.tenantId.slice(0, 8)}-000099`,
+      },
+    });
+    const movement = (
+      groupId: string,
+      type: 'SALE' | 'SALE_CANCELLATION',
+      at: string,
+    ) => ({
+      tenantId: f.tenantId,
+      productId: f.product.id,
+      productName: 'Leche',
+      bucketKind: 'PRODUCT_UNTRACKED' as const,
+      type,
+      delta: type === 'SALE' ? -2 : 2,
+      balanceAfter: 10,
+      productBalanceAfter: 10,
+      groupType: 'SALE' as const,
+      groupId,
+      actorDisplayName: 'Ana Pérez',
+      createdAt: new Date(at),
+    });
+    await db.stockMovement.createMany({
+      data: [
+        movement(sale.id, 'SALE', '2020-12-05T15:39:00.000Z'),
+        movement(sale.id, 'SALE_CANCELLATION', '2020-12-05T15:40:00.000Z'),
+        // A groupId pointing at another tenant's sale never leaks its folio.
+        movement(foreign.id, 'SALE', '2020-12-05T15:41:00.000Z'),
+      ],
+    });
+    await f.run(() =>
+      f.commands.adjust('adj', body({ productId: f.product.id }, 0, -1)),
+    );
+
+    const page = await f.run(() =>
+      f.queries.listMovements({ productId: f.product.id }),
+    );
+    expect(page.items.map((m) => [m.type, m.saleId, m.saleFolio])).toEqual([
+      ['ADJUSTMENT', null, null],
+      ['SALE', foreign.id, null],
+      ['SALE_CANCELLATION', sale.id, sale.folio],
+      ['SALE', sale.id, sale.folio],
+    ]);
   });
 
   it('never exposes another tenant’s movements', async () => {
