@@ -1344,7 +1344,7 @@ describe('PurchaseOrderCommands confirm (S4)', () => {
 });
 
 describe('PurchaseOrderCommands cancel (S5)', () => {
-  it('cancels a DRAFT under the order lock only, with no reference validation and no frozen subtotals', async () => {
+  it('cancels a DRAFT under the order lock only, with no reference validation, freezing the last saved subtotals (COMPRAS-03)', async () => {
     const h = harness();
     const created = await h.service.createDraft('c', selected);
     h.suppliers[0].status = 'ARCHIVED';
@@ -1381,7 +1381,16 @@ describe('PurchaseOrderCommands cancel (S5)', () => {
       validation: { issues: [] },
       referenceToken: null,
       canConfirm: false,
-      lineSubtotals: [{ lineId, subtotal: null }],
+      lineSubtotals: [
+        {
+          lineId,
+          subtotal: {
+            amount: '2.5',
+            currency: 'MXN',
+            taxBasis: 'EXCLUDES_TAX',
+          },
+        },
+      ],
       supplierDisplaySnapshot: created.body.supplierDisplaySnapshot,
       lineDisplaySnapshots: created.body.lineDisplaySnapshots,
     });
@@ -1392,7 +1401,7 @@ describe('PurchaseOrderCommands cancel (S5)', () => {
       confirmedAt: null,
       confirmedByDisplayName: null,
       cancelledByDisplayName: 'Ana Compradora',
-      lineSubtotalsSnapshot: null,
+      lineSubtotalsSnapshot: created.body.lineSubtotals,
     });
     expect(h.state().audits[1]).toMatchObject({
       operation: 'CANCEL',

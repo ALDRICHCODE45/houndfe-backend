@@ -17,7 +17,7 @@ function isPurchaseOrderRoute(request: Request): boolean {
   const detail = /^\/procurement\/purchase-orders\/[^/]+\/?$/i.test(path);
   const draft = /^\/procurement\/purchase-orders\/[^/]+\/draft\/?$/i.test(path);
   const transition =
-    /^\/procurement\/purchase-orders\/[^/]+\/(?:confirm|cancel)\/?$/i.test(
+    /^\/procurement\/purchase-orders\/[^/]+\/(?:confirm|cancel|send-email)\/?$/i.test(
       path,
     );
   return (
@@ -37,7 +37,9 @@ function isFlatBodyRoute(request: {
   const path = (request.originalUrl ?? request.url ?? '').split('?')[0];
   return (
     request.method === 'POST' &&
-    /^\/procurement\/purchase-orders\/[^/]+\/(?:confirm|cancel)\/?$/i.test(path)
+    /^\/procurement\/purchase-orders\/[^/]+\/(?:confirm|cancel|send-email)\/?$/i.test(
+      path,
+    )
   );
 }
 function malformed(response: Response): void {

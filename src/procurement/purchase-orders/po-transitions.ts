@@ -5,6 +5,7 @@ import {
 } from '@prisma/client';
 import {
   PurchaseOrderContractError,
+  type LineSubtotal,
   type PurchaseOrder,
   type PurchaseOrderCancel,
   type PurchaseOrderConfirm,
@@ -100,6 +101,11 @@ export async function confirmPurchaseOrder(
  * Order lock only: no reference validation, no supplier/product locks and no
  * catalog permissions. The response's supplierCurrentVersion is the one live
  * value, read without a lock exactly like GET.
+ *
+ * COMPRAS-03: cancelling a DRAFT freezes the subtotals of its last saved
+ * version (`savedSubtotals`, taken from the matching successful audit), so the
+ * cancelled order keeps the amounts it showed. A CONFIRMED order already has
+ * frozen subtotals and keeps them untouched.
  */
 export async function cancelPurchaseOrder(
   tx: Prisma.TransactionClient,
@@ -107,7 +113,18 @@ export async function cancelPurchaseOrder(
   row: ProcurementPurchaseOrder,
   lines: ProcurementPurchaseOrderLine[],
   input: PurchaseOrderCancel,
+  savedSubtotals: readonly LineSubtotal[] | null = null,
 ): Promise<PurchaseOrder> {
+  const freeze =
+    row.status === 'DRAFT' && savedSubtotals !== null
+      ? lines.map(
+          (line): LineSubtotal =>
+            savedSubtotals.find((entry) => entry.lineId === line.lineId) ?? {
+              lineId: line.lineId,
+              subtotal: null,
+            },
+        )
+      : null;
   const changed = await tx.procurementPurchaseOrder.updateMany({
     where: {
       tenantId: scope.tenantId,
@@ -118,6 +135,14 @@ export async function cancelPurchaseOrder(
       status: 'CANCELLED',
       cancelledAt: new Date(),
       cancelledByDisplayName: scope.actorName,
+      // SAFETY: LineSubtotal[] is plain JSON (decimal strings, enums, null).
+      ...(freeze
+        ? {
+            lineSubtotalsSnapshot: freeze.map((entry) => ({
+              ...entry,
+            })) as unknown as Prisma.InputJsonArray,
+          }
+        : {}),
       version: { increment: 1 },
     },
   });

@@ -601,6 +601,13 @@ describeDb('purchase-order command PostgreSQL protocol', () => {
         f.commands.cancel(created.body.id, 'x', { expectedVersion: 1 }),
       );
       expect(cancelled.body.status).toBe('CANCELLED');
+      // COMPRAS-03: a cancelled DRAFT keeps the subtotals it showed when saved.
+      expect(cancelled.body.lineSubtotals).toEqual(created.body.lineSubtotals);
+      expect(cancelled.body.lineSubtotals[0].subtotal?.amount).toBe('2.5');
     });
+    const stored = await db.procurementPurchaseOrder.findUniqueOrThrow({
+      where: { id: created.body.id },
+    });
+    expect(stored.lineSubtotalsSnapshot).toEqual(created.body.lineSubtotals);
   });
 });

@@ -14,10 +14,13 @@ import {
 } from './po-authority';
 import { PurchaseOrderCursor } from './po-cursor';
 import {
+  parsePurchaseOrderCurrentCostQuery,
   parsePurchaseOrderId,
   parsePurchaseOrderListQuery,
   PurchaseOrderContractError,
   type Page,
+  type PurchaseOrderCurrentCost,
+  type UnitOfMeasure,
   type PurchaseOrder,
   type PurchaseOrderSummary,
   type SupplierDisplaySnapshot,
@@ -165,6 +168,41 @@ export class PurchaseOrderQueries {
     });
   }
 
+  /** D29: order wire object + the supplier's current contact, in one read. */
+  async documentSource(value: unknown): Promise<{
+    order: PurchaseOrder;
+    supplierContact: {
+      contactName: string | null;
+      phone: string | null;
+      email: string | null;
+    } | null;
+  }> {
+    return this.sanitized(() => {
+      const id = parsePurchaseOrderId(value);
+      return this.read(async (tx, scope, tenantName) => {
+        const rows = await tx.$queryRaw<StoredOrder[]>(Prisma.sql`
+          SELECT ${projection} FROM "procurement_purchase_orders" o
+          WHERE o."tenantId" = ${scope.tenantId} AND o."id" = ${id}`);
+        if (!rows[0]) throw new PurchaseOrderContractError('NOT_FOUND');
+        const order = (
+          await resolvePage(tx, scope.tenantId, tenantName, rows)
+        )[0];
+        const contacts = rows[0].supplierId
+          ? await tx.$queryRaw<
+              {
+                contactName: string | null;
+                phone: string | null;
+                email: string | null;
+              }[]
+            >(Prisma.sql`
+          SELECT s."contactName", s."phone", s."email" FROM "procurement_suppliers" s
+          WHERE s."tenantId" = ${scope.tenantId} AND s."id" = ${rows[0].supplierId}`)
+          : [];
+        return { order, supplierContact: contacts[0] ?? null };
+      });
+    });
+  }
+
   async listDrafts(value: unknown): Promise<Page<PurchaseOrderSummary>> {
     return this.sanitized(() => {
       const query = parsePurchaseOrderListQuery(value);
@@ -179,6 +217,8 @@ export class PurchaseOrderQueries {
           ? this.cursor.decode(query.cursor, binding)
           : undefined;
         const pattern = query.search?.replace(/[\\%_]/g, '\\$&');
+        // COMPRAS-15: the supplier's CURRENT name finds all of its orders; a
+        // closed order is also found by the name frozen when it was closed.
         const rows = await tx.$queryRaw<StoredOrder[]>(Prisma.sql`
           SELECT ${projection} FROM "procurement_purchase_orders" o
           LEFT JOIN "procurement_suppliers" s
@@ -186,7 +226,7 @@ export class PurchaseOrderQueries {
           WHERE o."tenantId" = ${scope.tenantId}
           ${query.status ? Prisma.sql`AND o."status" = ${query.status}::"ProcurementPurchaseOrderStatus"` : Prisma.empty}
           ${query.supplierId ? Prisma.sql`AND o."supplierId" = ${query.supplierId}` : Prisma.empty}
-          ${pattern === undefined ? Prisma.empty : Prisma.sql`AND ((CASE WHEN o."status" = 'DRAFT' THEN s."displayName" ELSE o."supplierDisplaySnapshot"->>'displayName' END) ILIKE ${`%${pattern}%`} ESCAPE chr(92) OR o."note" ILIKE ${`%${pattern}%`} ESCAPE chr(92))`}
+          ${pattern === undefined ? Prisma.empty : Prisma.sql`AND (s."displayName" ILIKE ${`%${pattern}%`} ESCAPE chr(92) OR (o."status" <> 'DRAFT' AND o."supplierDisplaySnapshot"->>'displayName' ILIKE ${`%${pattern}%`} ESCAPE chr(92)) OR o."note" ILIKE ${`%${pattern}%`} ESCAPE chr(92))`}
           ${after ? Prisma.sql`AND (o."createdAt", o."id") < (${new Date(after.createdAt)}, ${after.id})` : Prisma.empty}
           ORDER BY o."createdAt" DESC, o."id" DESC LIMIT ${query.limit + 1}`);
         const orders = await resolvePage(
@@ -218,6 +258,68 @@ export class PurchaseOrderQueries {
           nextCursor:
             rows.length > query.limit && last
               ? this.cursor.encode(binding, last)
+              : null,
+        };
+      });
+    });
+  }
+
+  /**
+   * D30: the catalog's current purchase cost for a product (or variant), as a
+   * reference/prefill for an order line. Variant cost falls back to the
+   * product's net cost. GROSS-mode products report the gross amount with
+   * INCLUDES_TAX; everything else is net with EXCLUDES_TAX. 0 = no cost known.
+   */
+  async currentCost(value: unknown): Promise<PurchaseOrderCurrentCost> {
+    return this.sanitized(() => {
+      const query = parsePurchaseOrderCurrentCostQuery(value);
+      return this.read(async (tx, scope) => {
+        const products = await tx.$queryRaw<
+          {
+            unit: UnitOfMeasure;
+            purchaseCostMode: 'NET' | 'GROSS';
+            purchaseNetCostCents: number;
+            purchaseGrossCostCents: number;
+          }[]
+        >(Prisma.sql`
+          SELECT p."unit", p."purchaseCostMode", p."purchaseNetCostCents",
+                 p."purchaseGrossCostCents"
+          FROM "products" p
+          WHERE p."tenantId" = ${scope.tenantId} AND p."id" = ${query.productId}
+            AND p."type" = 'PRODUCT'`);
+        const product = products[0];
+        if (!product) throw new PurchaseOrderContractError('NOT_FOUND');
+        let cents: number;
+        let taxBasis: 'INCLUDES_TAX' | 'EXCLUDES_TAX';
+        if (query.variantId !== null) {
+          const variants = await tx.$queryRaw<
+            { purchaseNetCostCents: number | null }[]
+          >(Prisma.sql`
+            SELECT v."purchaseNetCostCents" FROM "variants" v
+            WHERE v."tenantId" = ${scope.tenantId} AND v."id" = ${query.variantId}
+              AND v."productId" = ${query.productId}`);
+          if (!variants[0]) throw new PurchaseOrderContractError('NOT_FOUND');
+          cents =
+            variants[0].purchaseNetCostCents ?? product.purchaseNetCostCents;
+          taxBasis = 'EXCLUDES_TAX';
+        } else if (product.purchaseCostMode === 'GROSS') {
+          cents = product.purchaseGrossCostCents;
+          taxBasis = 'INCLUDES_TAX';
+        } else {
+          cents = product.purchaseNetCostCents;
+          taxBasis = 'EXCLUDES_TAX';
+        }
+        return {
+          productId: query.productId,
+          variantId: query.variantId,
+          currentUnitCost:
+            Number.isSafeInteger(cents) && cents > 0
+              ? {
+                  amount: (cents / 100).toFixed(2),
+                  currency: 'MXN',
+                  unit: product.unit,
+                  taxBasis,
+                }
               : null,
         };
       });

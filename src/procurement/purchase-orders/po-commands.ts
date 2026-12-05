@@ -434,6 +434,7 @@ export class PurchaseOrderCommands {
                 row!,
                 stored,
                 input as PurchaseOrderCancel,
+                baseline?.lineSubtotals ?? null,
               );
       } else if (operation === 'DELETE') {
         const deleted = await tx.procurementPurchaseOrder.deleteMany({

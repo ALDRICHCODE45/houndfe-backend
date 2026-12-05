@@ -243,7 +243,7 @@ describeDb('PO PostgreSQL query boundary', () => {
       ).rejects.toMatchObject({ code: 'MALFORMED' });
   });
 
-  it('searches the live supplier name for drafts and the frozen snapshot name for closed orders', async () => {
+  it('searches the live supplier name for every order and also the frozen snapshot name for closed orders (COMPRAS-15)', async () => {
     const f = await fixture();
     await db.procurementSupplier.update({
       where: { id: f.supplier.id },
@@ -261,6 +261,7 @@ describeDb('PO PostgreSQL query boundary', () => {
     await db.procurementPurchaseOrder.update({
       where: { id: f.ids[2] },
       data: {
+        supplierId: f.supplier.id,
         status: 'CANCELLED',
         cancelledAt: new Date(),
         cancelledByDisplayName: 'Owned reader',
@@ -275,7 +276,9 @@ describeDb('PO PostgreSQL query boundary', () => {
       (await f.run(() => f.service.listDrafts({ search }))).items.map(
         (item) => item.id,
       );
-    expect(await ids('Renamed live')).toEqual([f.ids[0]]);
+    // COMPRAS-15: the supplier's current name finds its confirmed/cancelled
+    // orders too; the frozen name keeps finding the closed ones.
+    expect(await ids('Renamed live')).toEqual(f.ids);
     expect(await ids('Saved supplier')).toEqual([f.ids[1]]);
     expect(await ids('Frozen cancelled')).toEqual([f.ids[2]]);
     const confirmedOnly = await f.run(() =>

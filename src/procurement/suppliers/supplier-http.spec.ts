@@ -53,7 +53,12 @@ describe('supplier public HTTP boundary (offline mocks; actual JWT/CLS/RBAC guar
   let cls: ClsService;
   let permissions: string[];
   const commands = { create: jest.fn(), update: jest.fn(), delete: jest.fn() };
-  const queries = { list: jest.fn(), detail: jest.fn() };
+  const queries = {
+    list: jest.fn(),
+    detail: jest.fn(),
+    history: jest.fn(),
+    nameCheck: jest.fn(),
+  };
   beforeAll(async () => {
     const module = await Test.createTestingModule({
       imports: [
@@ -719,10 +724,53 @@ describe('supplier public HTTP boundary (offline mocks; actual JWT/CLS/RBAC guar
       noCalls();
     },
   );
-  it('does not expose history or collection deletion routes', async () => {
-    expect(
-      (await http('get', `/procurement/suppliers/${id}/history`)).status,
-    ).toBe(404);
+  it('COMPRAS-20: serves the supplier history with read permission only, no-store', async () => {
+    const history = { supplierId: id, items: [] };
+    queries.history.mockResolvedValue(history);
+    permissions = ['read'];
+    const response = await http('get', `/procurement/suppliers/${id}/history`);
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual(history);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(queries.history).toHaveBeenCalledWith(id);
+    closed(
+      await http('get', `/procurement/suppliers/${id}/history?x=1`),
+      400,
+      'MALFORMED',
+    );
+    permissions = ['create'];
+    closed(
+      await http('get', `/procurement/suppliers/${id}/history`),
+      403,
+      'FORBIDDEN',
+    );
+  });
+  it('D28: serves the duplicate-name check with read permission and forwards the raw query', async () => {
+    const check = { displayName: 'Audit', duplicates: [] };
+    queries.nameCheck.mockResolvedValue(check);
+    permissions = ['read'];
+    const response = await http(
+      'get',
+      `/procurement/suppliers/name-check?displayName=%20Audit%20&excludeId=${id}`,
+    );
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual(check);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(queries.nameCheck).toHaveBeenCalledWith({
+      displayName: ' Audit ',
+      excludeId: id,
+    });
+    expect(queries.detail).not.toHaveBeenCalled();
+    closed(
+      await http(
+        'get',
+        '/procurement/suppliers/name-check?displayName=a&displayName=b',
+      ),
+      400,
+      'MALFORMED',
+    );
+  });
+  it('does not expose collection deletion routes', async () => {
     expect(
       (
         await request(app.getHttpServer() as Server).delete(

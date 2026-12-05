@@ -839,7 +839,8 @@ model ProcurementPurchaseOrder {
   confirmedByDisplayName String?
   cancelledAt DateTime?
   cancelledByDisplayName String?
-  // Per-line subtotals frozen at confirm; null while DRAFT.
+  // Per-line subtotals frozen at confirm, or at cancel from the last saved
+  // DRAFT version (COMPRAS-03); null while DRAFT.
   lineSubtotalsSnapshot Json?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -931,6 +932,10 @@ model ProcurementSupplier {
   tenantId    String
   displayName String
   termsText   String?
+  // D29 contact data (optional); never used to send anything automatically.
+  contactName String?
+  phone       String?
+  email       String?
   status      ProcurementSupplierStatus
   purchaseOrders ProcurementPurchaseOrder[]
   version     Int @default(1)

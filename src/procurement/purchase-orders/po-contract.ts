@@ -154,6 +154,31 @@ export interface PurchaseOrderSummary {
   createdAt: string;
   updatedAt: string;
 }
+/** D30: current catalog cost, shaped like `informedUnitCost` to prefill a line. */
+export interface PurchaseOrderCurrentCostQuery {
+  productId: string;
+  variantId: string | null;
+}
+export interface PurchaseOrderCurrentCost {
+  productId: string;
+  variantId: string | null;
+  /** null when the catalog has no purchase cost (0) for the product/variant. */
+  currentUnitCost: {
+    amount: string;
+    currency: 'MXN';
+    unit: UnitOfMeasure;
+    taxBasis: TaxBasis;
+  } | null;
+}
+/** D29: send the confirmed PO PDF; `to` null means the supplier's email. */
+export interface PurchaseOrderEmailRequest {
+  to: string | null;
+}
+export interface PurchaseOrderEmailResult {
+  orderId: string;
+  sentTo: string[];
+  sentAt: string;
+}
 export interface Page<T> {
   items: T[];
   nextCursor: string | null;
@@ -172,7 +197,11 @@ const ERROR_STATUS = {
   ORDER_STATE_CONFLICT: 409,
   IDEMPOTENCY_KEY_CONFLICT: 409,
   IDEMPOTENCY_KEY_IN_FLIGHT: 409,
+  // D29: sending the PO needs a recipient (supplier email or explicit `to`).
+  SUPPLIER_EMAIL_MISSING: 409,
   INTERNAL_ERROR: 500,
+  // D29: the mail provider rejected the message; nothing was recorded as sent.
+  EMAIL_DELIVERY_FAILED: 502,
 } as const;
 export type PurchaseOrderErrorCode = keyof typeof ERROR_STATUS;
 export type PurchaseOrderErrorEnvelope = {
@@ -406,6 +435,32 @@ export function parsePurchaseOrderListQuery(
       result.cursor = data.cursor;
     }
     return result;
+  });
+}
+/** D30 query; arrays/duplicates and unknown members are rejected. */
+export function parsePurchaseOrderCurrentCostQuery(
+  value: unknown,
+): PurchaseOrderCurrentCostQuery {
+  return parse(() => {
+    const data = fields(value, ['productId', 'variantId'], ['productId']);
+    return {
+      productId: parseSupplierId(data.productId),
+      variantId: Object.hasOwn(data, 'variantId')
+        ? parseSupplierId(data.variantId)
+        : null,
+    };
+  });
+}
+/** D29 send body: `{}` or `{ to }` with one plausible address. */
+export function parsePurchaseOrderEmailRequest(
+  value: unknown,
+): PurchaseOrderEmailRequest {
+  return parse(() => {
+    const data = fields(value, ['to'], []);
+    if (!Object.hasOwn(data, 'to')) return { to: null };
+    const to = text(data.to, 254);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) malformed();
+    return { to };
   });
 }
 /** Fixed schema-order UTF-8 JSON with CAS; operation/target namespace is receipt-owned. */

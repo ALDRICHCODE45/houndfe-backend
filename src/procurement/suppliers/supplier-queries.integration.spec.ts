@@ -136,6 +136,10 @@ describeDb('supplier reads PostgreSQL boundary', () => {
           'id',
           'displayName',
           'termsText',
+          // D29 contact fields.
+          'contactName',
+          'phone',
+          'email',
           'status',
           'version',
           'createdAt',

@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto';
 import { validateHeaderValue } from 'node:http';
 
 export type SupplierStatus = 'ACTIVE' | 'ARCHIVED';
-export interface SupplierInput {
+/** D29 contact fields: optional on the wire; absent means "not provided". */
+export interface SupplierContact {
+  contactName?: string | null;
+  phone?: string | null;
+  email?: string | null;
+}
+export interface SupplierInput extends SupplierContact {
   displayName: string;
   termsText: string | null;
   status: SupplierStatus;
@@ -16,6 +22,9 @@ export interface SupplierUpdate {
   changes: SupplierPatch;
 }
 export interface Supplier extends SupplierInput {
+  contactName: string | null;
+  phone: string | null;
+  email: string | null;
   id: string;
   version: number;
   createdAt: string;
@@ -24,6 +33,34 @@ export interface Supplier extends SupplierInput {
 export interface SupplierPage {
   items: Supplier[];
   nextCursor: string | null;
+}
+/** D28: duplicate names are allowed; this query only warns. */
+export interface SupplierNameCheckQuery {
+  displayName: string;
+  excludeId?: string;
+}
+export interface SupplierNameCheck {
+  displayName: string;
+  duplicates: Pick<Supplier, 'id' | 'displayName' | 'status'>[];
+}
+export type SupplierHistoryEvent =
+  | 'CREATED'
+  | 'UPDATED'
+  | 'ARCHIVED'
+  | 'REACTIVATED'
+  | 'DELETED';
+/** COMPRAS-20: one entry per persisted supplier audit row, newest first. */
+export interface SupplierHistoryEntry {
+  version: number;
+  event: SupplierHistoryEvent;
+  /** Wire fields that differ from the previous version (empty on CREATED/DELETED). */
+  changedFields: string[];
+  actor: { displayName: string | null };
+  occurredAt: string;
+}
+export interface SupplierHistory {
+  supplierId: string;
+  items: SupplierHistoryEntry[];
 }
 export interface SupplierListQuery {
   status: SupplierStatus | 'ALL';
@@ -120,9 +157,34 @@ function status(value: unknown): SupplierStatus {
   return value;
 }
 
-const INPUT_KEYS = ['displayName', 'termsText', 'status'] as const;
+/** Non-blank bounded text; no trimming or rewriting of accepted values. */
+function filled(value: unknown, max: number): string {
+  const result = text(value, max);
+  if (!result.trim()) malformed();
+  return result;
+}
+
+/** Digits with common separators, 7-20 digits; no letters. */
+function phone(value: unknown): string {
+  const result = filled(value, 30);
+  if (!/^\+?[0-9 ()./-]+$/.test(result)) malformed();
+  const digits = result.replace(/[^0-9]/g, '').length;
+  if (digits < 7 || digits > 20) malformed();
+  return result;
+}
+
+/** Pragmatic single-address check; delivery is the mailer's concern. */
+function email(value: unknown): string {
+  const result = filled(value, 254);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(result)) malformed();
+  return result;
+}
+
+const REQUIRED_KEYS = ['displayName', 'termsText', 'status'] as const;
+const CONTACT_KEYS = ['contactName', 'phone', 'email'] as const;
+const INPUT_KEYS = [...REQUIRED_KEYS, ...CONTACT_KEYS] as const;
 function supplierFields(value: unknown, patch: boolean): SupplierPatch {
-  const data = fields(value, INPUT_KEYS, patch ? [] : INPUT_KEYS);
+  const data = fields(value, INPUT_KEYS, patch ? [] : REQUIRED_KEYS);
   if (!Object.keys(data).length) malformed();
   const result: SupplierPatch = {};
   // Fixed field order also defines the canonical hash preimage.
@@ -135,6 +197,15 @@ function supplierFields(value: unknown, patch: boolean): SupplierPatch {
       data.termsText === null ? null : text(data.termsText, 4000);
   }
   if (Object.hasOwn(data, 'status')) result.status = status(data.status);
+  // D29: contact keys enter the result (and hash preimage) only when sent, so
+  // legacy bodies keep their exact pre-D29 hash. null clears a value.
+  if (Object.hasOwn(data, 'contactName'))
+    result.contactName =
+      data.contactName === null ? null : filled(data.contactName, 200);
+  if (Object.hasOwn(data, 'phone'))
+    result.phone = data.phone === null ? null : phone(data.phone);
+  if (Object.hasOwn(data, 'email'))
+    result.email = data.email === null ? null : email(data.email);
   return result;
 }
 
@@ -206,6 +277,22 @@ export function parseSupplierListQuery(value: unknown): SupplierListQuery {
       if (typeof data.cursor !== 'string' || !data.cursor.length) malformed();
       result.cursor = data.cursor; // Binding/decoding belongs to the later tenant-aware reader.
     }
+    return result;
+  });
+}
+
+/** D28 duplicate-name warning query; arrays/duplicates rejected like list. */
+export function parseSupplierNameCheckQuery(
+  value: unknown,
+): SupplierNameCheckQuery {
+  return parse(() => {
+    const data = fields(value, ['displayName', 'excludeId'], ['displayName']);
+    const displayName = text(data.displayName, Infinity).trim();
+    text(displayName, 200);
+    if (!displayName) malformed();
+    const result: SupplierNameCheckQuery = { displayName };
+    if (Object.hasOwn(data, 'excludeId'))
+      result.excludeId = parseSupplierId(data.excludeId);
     return result;
   });
 }

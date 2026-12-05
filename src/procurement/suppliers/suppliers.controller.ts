@@ -25,6 +25,7 @@ import {
   parseSupplierUpdate,
   parseSupplierDelete,
   parseSupplierListQuery,
+  parseSupplierNameCheckQuery,
   SupplierContractError,
 } from './supplier-contract';
 
@@ -61,6 +62,26 @@ export class SuppliersController {
     parseSupplierListQuery(request.query);
     // Preserve primitive query admission; never DTO-coerce arrays/duplicates.
     return this.queries.list(request.query);
+  }
+
+  /** D28: warn-only duplicate-name lookup. Declared before `:supplierId`. */
+  @Get('name-check')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'ProcurementSupplier'])
+  nameCheck(@Req() request: Request) {
+    noBody(request);
+    parseSupplierNameCheckQuery(request.query);
+    return this.queries.nameCheck(request.query);
+  }
+
+  /** COMPRAS-20: persisted supplier audit trail, newest first. */
+  @Get(':supplierId/history')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'ProcurementSupplier'])
+  history(@Req() request: Request) {
+    noQuery(request);
+    noBody(request);
+    return this.queries.history(parseSupplierId(request.params.supplierId));
   }
 
   @Get(':supplierId')

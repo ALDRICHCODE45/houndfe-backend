@@ -6,6 +6,8 @@ import {
   parsePurchaseOrderConfirm,
   parsePurchaseOrderDelete,
   parsePurchaseOrderListQuery,
+  parsePurchaseOrderCurrentCostQuery,
+  parsePurchaseOrderEmailRequest,
   parsePurchaseOrderId,
   parsePurchaseOrderIdempotencyKey,
   PurchaseOrderContractError,
@@ -486,5 +488,47 @@ describe('purchase-order closed admission', () => {
         hashPurchaseOrderBody('cancel', { expectedVersion: 1, extra: 1 }),
       ).toThrow('MALFORMED');
     });
+  });
+});
+
+describe('audit-fix query/body parsers (D30, D29)', () => {
+  const productId = '10000000-0000-4000-8000-000000000001';
+  const variantId = '20000000-0000-4000-8000-000000000002';
+  it('parses the current-cost query: productId required, optional variantId', () => {
+    expect(parsePurchaseOrderCurrentCostQuery({ productId })).toEqual({
+      productId,
+      variantId: null,
+    });
+    expect(
+      parsePurchaseOrderCurrentCostQuery({
+        productId: productId.toUpperCase(),
+        variantId,
+      }),
+    ).toEqual({ productId, variantId });
+    for (const value of [
+      {},
+      { productId: 'x' },
+      { productId: [productId, productId] },
+      { productId, variantId: '' },
+      { productId, other: '1' },
+    ])
+      expect(() => parsePurchaseOrderCurrentCostQuery(value)).toThrow(
+        'MALFORMED',
+      );
+  });
+  it('parses the email request: empty body uses the supplier email, or one explicit address', () => {
+    expect(parsePurchaseOrderEmailRequest({})).toEqual({ to: null });
+    expect(parsePurchaseOrderEmailRequest({ to: 'compras@x.mx' })).toEqual({
+      to: 'compras@x.mx',
+    });
+    for (const value of [
+      null,
+      [],
+      { to: 'no-email' },
+      { to: ['a@b.mx'] },
+      { to: '' },
+      { cc: 'a@b.mx' },
+    ])
+      expect(() => parsePurchaseOrderEmailRequest(value)).toThrow('MALFORMED');
   });
 });

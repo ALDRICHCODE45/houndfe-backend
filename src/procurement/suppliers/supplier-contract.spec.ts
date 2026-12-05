@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { requireSupplierAuthority } from './supplier-authority';
 import {
@@ -6,6 +7,7 @@ import {
   parseSupplierInput,
   parseSupplierUpdate,
   parseSupplierListQuery,
+  parseSupplierNameCheckQuery,
   parseSupplierId,
   parseSupplierIdempotencyKey,
   SupplierContractError,
@@ -378,4 +380,89 @@ describe('supplier idempotency and errors', () => {
       statusCode: 500,
       error: 'INTERNAL_ERROR',
     }));
+});
+
+describe('supplier contact fields (D29) and duplicate-name query (D28)', () => {
+  const base = {
+    displayName: 'Proveedor',
+    termsText: null,
+    status: 'ACTIVE' as const,
+  };
+  it('accepts optional contact name, phone and email on create and keeps legacy bodies unchanged', () => {
+    expect(parseSupplierInput(base)).toEqual(base);
+    const full = {
+      ...base,
+      contactName: 'Ana Pérez',
+      phone: '+52 (55) 1234-5678',
+      email: 'ventas@proveedor.mx',
+    };
+    expect(parseSupplierInput(full)).toEqual(full);
+    expect(
+      parseSupplierInput({
+        ...base,
+        contactName: null,
+        phone: null,
+        email: null,
+      }),
+    ).toEqual({ ...base, contactName: null, phone: null, email: null });
+    // Legacy bodies keep the exact pre-D29 hash preimage (idempotent retries).
+    expect(hashSupplierBody('create', base)).toBe(
+      createHash('sha256').update(JSON.stringify(base), 'utf8').digest('hex'),
+    );
+    expect(hashSupplierBody('create', full)).not.toBe(
+      hashSupplierBody('create', base),
+    );
+  });
+  it('accepts contact changes on update, including clearing with null', () => {
+    expect(
+      parseSupplierUpdate({
+        expectedVersion: 2,
+        changes: { email: null, phone: '5512345678' },
+      }),
+    ).toEqual({
+      expectedVersion: 2,
+      changes: { phone: '5512345678', email: null },
+    });
+  });
+  it.each([
+    { email: 'not-an-email' },
+    { email: 'a@b' },
+    { email: ' ventas@proveedor.mx' },
+    { email: `${'a'.repeat(250)}@x.mx` },
+    { email: '' },
+    { phone: 'llamar al 55' },
+    { phone: '12' },
+    { phone: '1'.repeat(31) },
+    { phone: '   ' },
+    { contactName: '   ' },
+    { contactName: 'a'.repeat(201) },
+    { contactName: 7 },
+  ])('rejects invalid contact field %j', (value) => {
+    expect(() => parseSupplierInput({ ...base, ...value })).toThrow(
+      'MALFORMED',
+    );
+  });
+  it('parses the duplicate-name query (displayName required, optional excludeId)', () => {
+    expect(
+      parseSupplierNameCheckQuery({ displayName: '  Proveedor  ' }),
+    ).toEqual({ displayName: 'Proveedor' });
+    expect(
+      parseSupplierNameCheckQuery({
+        displayName: 'Proveedor',
+        excludeId: '10000000-0000-4000-8000-000000000001',
+      }),
+    ).toEqual({
+      displayName: 'Proveedor',
+      excludeId: '10000000-0000-4000-8000-000000000001',
+    });
+    for (const value of [
+      {},
+      { displayName: '   ' },
+      { displayName: ['a', 'b'] },
+      { displayName: 'a'.repeat(201) },
+      { displayName: 'a', excludeId: 'nope' },
+      { displayName: 'a', other: '1' },
+    ])
+      expect(() => parseSupplierNameCheckQuery(value)).toThrow('MALFORMED');
+  });
 });

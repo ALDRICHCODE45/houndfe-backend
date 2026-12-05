@@ -125,8 +125,9 @@ function invalidLineIndexes(issues: PurchaseOrderIssue[]): Set<number> {
  * DRAFT reads live references; CONFIRMED/CANCELLED read stored columns only and
  * never consult live product/variant/supplier/tenant names. `supplierCurrentVersion`
  * is the one live value on closed orders (informational; canConfirm is false).
- * A CANCELLED-from-DRAFT order has no frozen subtotals: one `subtotal: null` per
- * line, never an unvalidated live-free recomputation.
+ * A CANCELLED-from-DRAFT order reads the subtotals frozen from its last saved
+ * DRAFT version at cancel time (COMPRAS-03); legacy rows without them fall back
+ * to one `subtotal: null` per line, never an unvalidated live-free recomputation.
  */
 export function buildPurchaseOrder(
   row: ProcurementPurchaseOrder,

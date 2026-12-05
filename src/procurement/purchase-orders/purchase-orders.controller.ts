@@ -17,6 +17,7 @@ import { PermissionsGuard } from '../../auth/authorization/guards/permissions.gu
 import { RequirePermissions } from '../../auth/authorization/decorators/require-permissions.decorator';
 import { PurchaseOrderCommands } from './po-commands';
 import { PurchaseOrderQueries } from './po-queries';
+import { PurchaseOrderDocuments } from './po-documents';
 import { PurchaseOrderHttpFilter } from './po-http.filter';
 import {
   parseOrderInput,
@@ -27,6 +28,8 @@ import {
   parsePurchaseOrderReplace,
   parsePurchaseOrderDelete,
   parsePurchaseOrderListQuery,
+  parsePurchaseOrderCurrentCostQuery,
+  parsePurchaseOrderEmailRequest,
   PurchaseOrderContractError,
 } from './po-contract';
 
@@ -53,6 +56,7 @@ export class PurchaseOrdersController {
   constructor(
     private readonly commands: PurchaseOrderCommands,
     private readonly queries: PurchaseOrderQueries,
+    private readonly documents: PurchaseOrderDocuments,
   ) {}
 
   @Get()
@@ -62,6 +66,56 @@ export class PurchaseOrdersController {
     noBody(request);
     parsePurchaseOrderListQuery(request.query);
     return this.queries.listDrafts(request.query);
+  }
+
+  /** D30: current catalog cost to prefill a line. Declared before `:orderId`. */
+  @Get('current-cost')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'ProcurementPurchaseOrder'], ['read', 'Product'])
+  currentCost(@Req() request: Request) {
+    noBody(request);
+    parsePurchaseOrderCurrentCostQuery(request.query);
+    return this.queries.currentCost(request.query);
+  }
+
+  /** D29: printable PDF of a CONFIRMED order. */
+  @Get(':orderId/pdf')
+  @RequirePermissions(['read', 'ProcurementPurchaseOrder'])
+  async pdf(@Req() request: Request, @Res() response: Response) {
+    noQuery(request);
+    noBody(request);
+    const result = await this.documents.pdf(
+      parsePurchaseOrderId(request.params.orderId),
+    );
+    response.setHeader('Content-Type', 'application/pdf');
+    response.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${result.filename}"`,
+    );
+    response.setHeader('Cache-Control', 'private, no-store');
+    response.setHeader('Content-Length', String(result.buffer.length));
+    response.status(200).end(result.buffer);
+  }
+
+  /** D29: email the CONFIRMED order's PDF to the supplier (explicit action). */
+  @Post(':orderId/send-email')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(
+    ['read', 'ProcurementPurchaseOrder'],
+    ['create', 'ProcurementOrderConfirmation'],
+  )
+  async sendEmail(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    noQuery(request);
+    jsonBody(request);
+    const id = parsePurchaseOrderId(request.params.orderId);
+    // Admission here; the service re-parses the raw body (never a parsed copy).
+    parsePurchaseOrderEmailRequest(request.body);
+    const result = await this.documents.email(id, request.body);
+    response.status(200);
+    return result;
   }
 
   @Get(':orderId')

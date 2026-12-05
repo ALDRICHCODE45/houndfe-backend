@@ -11,6 +11,7 @@ import request from 'supertest';
 import { PurchaseOrdersController } from './purchase-orders.controller';
 import { PurchaseOrderCommands } from './po-commands';
 import { PurchaseOrderQueries } from './po-queries';
+import { PurchaseOrderDocuments } from './po-documents';
 import { installPurchaseOrderBodyParser } from './po-body-parser';
 import { PurchaseOrderContractError } from './po-contract';
 import { SuppliersController } from '../suppliers/suppliers.controller';
@@ -63,7 +64,12 @@ describe('PO HTTP boundary (offline; real JWT/CLS/permission guards)', () => {
     confirm: jest.fn(),
     cancel: jest.fn(),
   };
-  const queries = { getDraft: jest.fn(), listDrafts: jest.fn() };
+  const queries = {
+    getDraft: jest.fn(),
+    listDrafts: jest.fn(),
+    currentCost: jest.fn(),
+  };
+  const documents = { pdf: jest.fn(), email: jest.fn() };
   const supplierCommands = { create: jest.fn(), delete: jest.fn() };
   beforeAll(async () => {
     const module = await Test.createTestingModule({
@@ -87,6 +93,7 @@ describe('PO HTTP boundary (offline; real JWT/CLS/permission guards)', () => {
         },
         { provide: PurchaseOrderCommands, useValue: commands },
         { provide: PurchaseOrderQueries, useValue: queries },
+        { provide: PurchaseOrderDocuments, useValue: documents },
         { provide: SupplierCommands, useValue: supplierCommands },
         { provide: SupplierQueries, useValue: {} },
         {
@@ -180,6 +187,97 @@ describe('PO HTTP boundary (offline; real JWT/CLS/permission guards)', () => {
         ? replace
         : { expectedVersion: 1 };
   }
+  describe('audit fixes (D30 current cost, D29 PDF + email)', () => {
+    const productId = '30000000-0000-4000-8000-000000000003';
+    it('D30: serves the current cost with PO read + product read, before the :orderId route', async () => {
+      const cost = { productId, variantId: null, currentUnitCost: null };
+      queries.currentCost.mockResolvedValue(cost);
+      const response = await http(
+        'get',
+        `${base}/current-cost?productId=${productId}`,
+      );
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual(cost);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(queries.currentCost).toHaveBeenCalledWith({ productId });
+      expect(queries.getDraft).not.toHaveBeenCalled();
+      closed(
+        await http('get', `${base}/current-cost?productId=x`),
+        400,
+        'MALFORMED',
+      );
+      permissions = [{ action: 'read', subject: 'ProcurementPurchaseOrder' }];
+      closed(
+        await http('get', `${base}/current-cost?productId=${productId}`),
+        403,
+        'FORBIDDEN',
+      );
+    });
+    it('D29: downloads the confirmed PO PDF with safe private headers', async () => {
+      documents.pdf.mockResolvedValue({
+        buffer: Buffer.from('%PDF-1.4 fake'),
+        filename: 'orden-de-compra-OC-10000000.pdf',
+      });
+      permissions = [{ action: 'read', subject: 'ProcurementPurchaseOrder' }];
+      const response = await http('get', `${base}/${id}/pdf`);
+      expect(response.status).toBe(200);
+      expect(response.headers['content-type']).toBe('application/pdf');
+      expect(response.headers['content-disposition']).toBe(
+        'attachment; filename="orden-de-compra-OC-10000000.pdf"',
+      );
+      expect(response.headers['cache-control']).toBe('private, no-store');
+      expect(documents.pdf).toHaveBeenCalledWith(id);
+      documents.pdf.mockRejectedValueOnce(
+        new PurchaseOrderContractError('ORDER_STATE_CONFLICT'),
+      );
+      closed(
+        await http('get', `${base}/${id}/pdf`),
+        409,
+        'ORDER_STATE_CONFLICT',
+      );
+    });
+    it('D29: sends the PO by email only with PO read + confirmation permission', async () => {
+      const sent = {
+        orderId: id,
+        sentTo: ['ventas@proveedor.mx'],
+        sentAt: '2026-12-05T00:00:00.000Z',
+      };
+      documents.email.mockResolvedValue(sent);
+      permissions = [
+        { action: 'read', subject: 'ProcurementPurchaseOrder' },
+        { action: 'create', subject: 'ProcurementOrderConfirmation' },
+      ];
+      const response = await http('post', `${base}/${id}/send-email`).send({});
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual(sent);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(documents.email).toHaveBeenCalledWith(id, {});
+      documents.email.mockRejectedValueOnce(
+        new PurchaseOrderContractError('SUPPLIER_EMAIL_MISSING'),
+      );
+      closed(
+        await http('post', `${base}/${id}/send-email`).send({}),
+        409,
+        'SUPPLIER_EMAIL_MISSING',
+      );
+      documents.email.mockRejectedValueOnce(
+        new PurchaseOrderContractError('EMAIL_DELIVERY_FAILED'),
+      );
+      closed(
+        await http('post', `${base}/${id}/send-email`).send({}),
+        502,
+        'EMAIL_DELIVERY_FAILED',
+      );
+      permissions = [{ action: 'read', subject: 'ProcurementPurchaseOrder' }];
+      documents.email.mockClear();
+      closed(
+        await http('post', `${base}/${id}/send-email`).send({}),
+        403,
+        'FORBIDDEN',
+      );
+      expect(documents.email).not.toHaveBeenCalled();
+    });
+  });
   it('serves list items with additive totals verbatim and the detail without them', async () => {
     const summary = {
       id,
