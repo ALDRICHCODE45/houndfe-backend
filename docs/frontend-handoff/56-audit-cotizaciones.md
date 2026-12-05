@@ -172,7 +172,8 @@ appliedOrderPromotion: {
 
 **Quotation → sale (`POST /quotations/:id/convert-to-sale`)** — still «exacto por defecto» (S8), and nothing is applied twice:
 - A quoted reward / per-unit promotion / ORDER promotion that the sale engine reproduces for the SAME cents is kept as that promotion's own application on the sale (MANUAL ones stay opted in). The sale opens at the quoted total; `suppressedPromotions` does not list them.
-- If it no longer reproduces (ended, changed, capacity), the line falls back to a manual discount with the quoted cents (a reward → `floor(R / quantity)` per unit, exact whenever R divides by the quantity) and an order promotion is vetoed (listed in `suppressedPromotions`; the cashier can re-enable it).
+- If it no longer reproduces (ended, changed, capacity), the line falls back to a manual discount with the EXACT quoted cents (verify D2). A reward line may open as **two lines of the same product**: the discounted units at «unit price − saving per unit» and the remaining units at full price (e.g. Peine $69.00 × 7 with 20 % on 3 → 3 × $55.20 + 4 × $69.00 = $441.60, exactly the quoted line). Both are manual (`promotionId: null`) sticky lines. An order promotion that no longer reproduces is vetoed (listed in `suppressedPromotions`; the cashier can re-enable it) — only then can the sale exceed the quote.
+- The opened sale is checked against the QUOTED total (verify D1), so a kept reward whose R does not divide by the quantity (R = $41.40 on 7 units) opens as the promotion itself at exactly the quoted total.
 
 **Sale → quotation (`POST /quotations/from-sale/:saleId`)**: `droppedAdjustments` reports a reward line / the ORDER promotion only when the quotation did NOT reproduce it (before: always).
 

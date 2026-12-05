@@ -9,6 +9,7 @@
 import {
   computeDroppedSaleAdjustments,
   mapQuotationLineToSaleLine,
+  mapQuotationLineToSaleLines,
   mapSaleLineToQuotationLine,
   type SaleLineSnapshot,
 } from './quotation-sale-conversion.mapper';
@@ -399,6 +400,113 @@ describe('mapQuotationLineToSaleLine (quotation → sale DRAFT, S5)', () => {
       promotionId: null,
     });
     expect(line.unitPriceCents * line.quantity).toBe(6_900);
+  });
+
+  describe('audit D16 verify D2 — exact manual fallback of a whole-line reward', () => {
+    const net = (lines: Array<{ unitPriceCents: number; quantity: number }>) =>
+      lines.reduce((sum, l) => sum + l.unitPriceCents * l.quantity, 0);
+
+    it('capped 20 % on 3 of 7 units (R = 4 140, not divisible by 7) → 3 discounted + 4 full, exact', () => {
+      const lines = mapQuotationLineToSaleLines(
+        {
+          productId: 'prod-1',
+          variantId: null,
+          quantity: 7,
+          unitPriceCents: 6_900,
+          discountType: 'amount',
+          discountValue: 1_380,
+          discountAmountCents: 4_140,
+          promotionId: 'promo-cap',
+          rewardKind: 'CAPPED_DISCOUNT',
+          rewardUnitCount: 3,
+        },
+        { ...catalog, variantName: null, promotionTitle: 'Peine 20%', now },
+      );
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatchObject({
+        quantity: 3,
+        unitPriceCents: 5_520,
+        customPriceCents: 6_900,
+        prePriceCentsBeforeDiscount: 6_900,
+        discountType: 'amount',
+        discountValue: 1_380,
+        discountAmountCents: 1_380,
+        discountTitle: 'Peine 20%',
+        promotionId: null,
+      });
+      expect(lines[1]).toMatchObject({
+        quantity: 4,
+        unitPriceCents: 6_900,
+        customPriceCents: 6_900,
+        discountType: null,
+        discountAmountCents: null,
+        promotionId: null,
+      });
+      expect(net(lines)).toBe(7 * 6_900 - 4_140);
+    });
+
+    it('without a consistent unit split the remainder cents go on some units, still exact', () => {
+      const lines = mapQuotationLineToSaleLines(
+        {
+          productId: 'prod-1',
+          variantId: null,
+          quantity: 3,
+          unitPriceCents: 6_900,
+          discountType: 'amount',
+          discountValue: null,
+          discountAmountCents: 1_000,
+          promotionId: 'promo-x',
+          rewardKind: 'BUY_X_GET_Y',
+          rewardUnitCount: null,
+        },
+        { ...catalog, variantName: null, promotionTitle: null, now },
+      );
+      // 1000 = 1 × 334 + 2 × 333
+      expect(lines.map((l) => [l.quantity, l.discountAmountCents])).toEqual([
+        [1, 334],
+        [2, 333],
+      ]);
+      expect(net(lines)).toBe(3 * 6_900 - 1_000);
+    });
+
+    it('a divisible reward or a plain line stays ONE line (same as mapQuotationLineToSaleLine)', () => {
+      const ctx = { ...catalog, variantName: null, promotionTitle: '2x1', now };
+      const reward = {
+        productId: 'prod-1',
+        variantId: null,
+        quantity: 2,
+        unitPriceCents: 6_900,
+        discountType: 'amount' as const,
+        discountValue: 6_900,
+        discountAmountCents: 6_900,
+        promotionId: 'promo-2x1',
+        rewardKind: 'BUY_X_GET_Y' as const,
+        rewardUnitCount: 1,
+      };
+      // R = 1 × 6 900 → split 1 free + 1 full keeps the cashier view honest.
+      expect(
+        mapQuotationLineToSaleLines(reward, ctx).map((l) => [
+          l.quantity,
+          l.unitPriceCents,
+        ]),
+      ).toEqual([
+        [1, 0],
+        [1, 6_900],
+      ]);
+      const plain = {
+        ...reward,
+        unitPriceCents: 5_000,
+        discountType: null,
+        discountValue: null,
+        discountAmountCents: 0,
+        promotionId: null,
+        rewardKind: null,
+        rewardUnitCount: null,
+      };
+      expect(mapQuotationLineToSaleLines(plain, ctx)).toEqual([
+        mapQuotationLineToSaleLine(plain, ctx),
+      ]);
+    });
   });
 
   it('falls back to a generic title when the promotion no longer exists', () => {

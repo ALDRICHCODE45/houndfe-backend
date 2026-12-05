@@ -144,7 +144,6 @@ import {
 import {
   IPaymentMethodResolver,
   PAYMENT_METHOD_RESOLVER,
-  type PaymentMethodCategory,
 } from '../admin/payment-methods/domain/payment-method.resolver';
 import {
   CASH_LEDGER,
@@ -562,7 +561,7 @@ export async function toCanonicalChargePayments(
     const resolved = await resolver.resolveActive({
       paymentMethodId: payment.paymentMethodId,
       tenantId,
-      expectedCategory: expectedCatalogCategory(payment.method),
+      expectedCategory: payment.method,
     });
     const catalogSnapshot: {
       paymentMethodId: string;
@@ -602,18 +601,6 @@ export function sortPaymentsForHash(
   return [...payments].sort((left, right) =>
     key(left).localeCompare(key(right)),
   );
-}
-
-/**
- * audit-fixes D31 — the tender a catalog row must match. The resolver
- * compares the stored category case-insensitively, so a `voucher` / `other`
- * tender only matches a catalog row of that category (otherwise
- * PAYMENT_METHOD_CATEGORY_MISMATCH). The catalog category union is owned by
- * `admin/payment-methods`; this narrowing is a no-op once it lists
- * voucher / other.
- */
-function expectedCatalogCategory(method: TenderMethod): PaymentMethodCategory {
-  return method as PaymentMethodCategory;
 }
 
 function resolveDueDate(
@@ -2487,8 +2474,22 @@ export class SalesService {
          * `quotedPromotionId`); null / absent on plain and per-unit lines.
          */
         quotedRewardDiscountCents?: number | null;
+        /**
+         * audit-fixes D16 (verify D2) — second part of the EXACT manual
+         * fallback of a quoted reward (same product, the units after the
+         * first part — see `mapQuotationLineToSaleLines`). Added as its own
+         * line only when the reward is not kept; a kept reward opens as ONE
+         * line with both parts' quantity at the full price.
+         */
+        fallbackRestProps?: Omit<SaleItemProps, 'id' | 'saleId'> | null;
       }
     >;
+    /**
+     * audit-fixes D16 (verify D1) — the quoted total (lines + ORDER
+     * promotion). The opened sale must equal it; absent = legacy callers
+     * (the all-manual build is the reference).
+     */
+    quotedTotalCents?: number;
     /**
      * audit-fixes D16 — the quotation's MANUAL opt-ins: a KEPT quoted
      * promotion that is MANUAL is opted in on the sale too (the engine only
@@ -2517,10 +2518,15 @@ export class SalesService {
         sourceLineId,
         manualQuotedPrice,
         quotedRewardDiscountCents,
+        fallbackRestProps,
         ...props
       }) => ({
         id: randomUUID(),
         props,
+        rest:
+          fallbackRestProps && fallbackRestProps.quantity > 0
+            ? { id: randomUUID(), props: fallbackRestProps }
+            : null,
         quotedPromotionId: quotedPromotionId ?? null,
         sourceLineId: sourceLineId ?? null,
         manualQuotedPrice: manualQuotedPrice === true,
@@ -2530,8 +2536,21 @@ export class SalesService {
             : null,
       }),
     );
+    // The approval gate sees both fallback parts of a quoted line.
+    const gateLines = lines.flatMap((line) => [
+      line,
+      ...(line.rest
+        ? [
+            {
+              id: line.rest.id,
+              sourceLineId: line.sourceLineId,
+              manualQuotedPrice: line.manualQuotedPrice,
+            },
+          ]
+        : []),
+    ]);
     const saveOpened = (sale: Sale) =>
-      this.saveOpenedQuotationDraft(sale, lines, input.approvalInput);
+      this.saveOpenedQuotationDraft(sale, gateLines, input.approvalInput);
     const keptLines: KeptQuotedPromotionLine[] = lines.flatMap((line) => {
       if (
         line.quotedPromotionId === null ||
@@ -2602,22 +2621,44 @@ export class SalesService {
           line.quotedPromotionId !== null &&
           keep.has(line.quotedPromotionId) &&
           keptLines.some((k) => k.itemId === line.id);
-        sale.addItem({
-          ...(keepLine ? withoutQuotedDiscount(line.props) : line.props),
-          id: line.id,
-          saleId,
-        });
+        if (keepLine) {
+          // A kept reward opens as ONE line at the full price (the engine
+          // re-applies R on the whole quoted quantity).
+          sale.addItem({
+            ...withoutQuotedDiscount(line.props),
+            quantity: line.props.quantity + (line.rest?.props.quantity ?? 0),
+            id: line.id,
+            saleId,
+          });
+          continue;
+        }
+        sale.addItem({ ...line.props, id: line.id, saleId });
+        if (line.rest) {
+          // verify D2 — same product, its own line (never stacked).
+          sale.addUnstackedItem({
+            ...line.rest.props,
+            id: line.rest.id,
+            saleId,
+          });
+        }
       }
       return sale;
     };
 
-    // The all-manual build (T2 lines, no promotions) IS the quote — minus
-    // the quoted ORDER promotion while it is kept (audit-fixes D16).
-    const allManualTotalCents = build(new Set()).previewTotals().totalCents;
+    // verify D1 — the reference is the QUOTE itself: Σ quoted NET lines
+    // (= quoted total + its ORDER discount), minus the ORDER discount while
+    // the quoted ORDER promotion is kept. The all-manual build is exact too
+    // (verify D2) and is the reference for legacy callers.
+    const quotedOrderCents =
+      input.quotedOrderPromotion?.discountAmountCents ?? 0;
+    const quotedLinesTotalCents =
+      input.quotedTotalCents !== undefined
+        ? input.quotedTotalCents + quotedOrderCents
+        : build(new Set()).previewTotals().totalCents;
     const expectedTotalCents = (): number =>
       quotedOrder && kept.has(quotedOrder.promotionId)
-        ? Math.max(0, allManualTotalCents - quotedOrder.discountAmountCents)
-        : allManualTotalCents;
+        ? Math.max(0, quotedLinesTotalCents - quotedOrder.discountAmountCents)
+        : quotedLinesTotalCents;
 
     for (;;) {
       const sale = build(kept);
@@ -6700,7 +6741,7 @@ export class SalesService {
         const resolved = await this.paymentMethodResolver.resolveActive({
           paymentMethodId: payment.paymentMethodId,
           tenantId,
-          expectedCategory: expectedCatalogCategory(payment.method),
+          expectedCategory: payment.method,
         });
         const snapshot: {
           paymentMethodId: string;

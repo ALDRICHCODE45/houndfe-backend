@@ -48,7 +48,7 @@ import {
 import {
   computeDroppedSaleAdjustments,
   type DroppedSaleAdjustment,
-  mapQuotationLineToSaleLine,
+  mapQuotationLineToSaleLines,
   mapSaleLineToQuotationLine,
 } from '../domain/quotation-sale-conversion.mapper';
 import type { QuotationResponseDto } from '../dto/quotation-response.dto';
@@ -344,18 +344,23 @@ export class QuotationSaleConversionService {
           reason: approvalInput.reason,
           approval: approvalInput.approval,
         },
+        // verify D1 — the opened sale must equal the quote.
+        quotedTotalCents: quotation.recomputeTotals().totalCents,
         lines: quotation.items.map((item) => {
           const facts = catalog.byLineId.get(item.id)!;
+          // verify D2 — exact manual fallback (a reward may need 2 parts).
+          const [first, rest] = mapQuotationLineToSaleLines(item, {
+            productName: facts.productName,
+            variantName: facts.variantName,
+            imageUrl: facts.imageUrl,
+            promotionTitle: item.promotionId
+              ? (titles.get(item.promotionId) ?? null)
+              : null,
+            now,
+          });
           return {
-            ...mapQuotationLineToSaleLine(item, {
-              productName: facts.productName,
-              variantName: facts.variantName,
-              imageUrl: facts.imageUrl,
-              promotionTitle: item.promotionId
-                ? (titles.get(item.promotionId) ?? null)
-                : null,
-              now,
-            }),
+            ...first,
+            fallbackRestProps: rest ?? null,
             // T3 (D2) — kept as this promotion's line application when
             // the sale engine reproduces the quoted discount exactly.
             quotedPromotionId: item.promotionId,

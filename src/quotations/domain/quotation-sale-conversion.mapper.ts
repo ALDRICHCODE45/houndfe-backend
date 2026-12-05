@@ -90,6 +90,8 @@ export interface QuotedLineSnapshot {
   promotionId: string | null;
   /** audit D16 / D18 — set on a whole-line reward line (unit price FULL). */
   rewardKind?: 'BUY_X_GET_Y' | 'ADVANCED' | 'CAPPED_DISCOUNT' | null;
+  /** audit D16 — units that got the reward (R = discountValue × units). */
+  rewardUnitCount?: number | null;
 }
 
 /** Fallback title for a quoted discount whose promotion no longer exists. */
@@ -293,4 +295,84 @@ export function mapQuotationLineToSaleLine(
     // Manual on the sale: the engine skips it and the clear step keeps it.
     promotionId: null,
   };
+}
+
+/**
+ * audit D16 (verify D2) — the EXACT manual fallback of a quoted line. A
+ * plain / per-unit line maps to one line (`mapQuotationLineToSaleLine`). A
+ * whole-line reward R cannot be a uniform per-unit discount unless R
+ * divides by the quantity, so it maps to (at most) two sticky manual lines
+ * of the same product whose amounts add up to the quoted NET line exactly:
+ *   - `rewardUnitCount` units at `discountValue` off + the rest at full
+ *     price, when `discountValue × rewardUnitCount === R` (always true for
+ *     engine rewards — what the cashier saw on the quote);
+ *   - otherwise `R mod q` units at `floor(R/q) + 1` off + the rest at
+ *     `floor(R/q)` off.
+ * Discounted parts carry the promotion title; a part with no discount is a
+ * plain sticky line at the full unit price.
+ */
+export function mapQuotationLineToSaleLines(
+  line: QuotedLineSnapshot,
+  ctx: Parameters<typeof mapQuotationLineToSaleLine>[1],
+): ConvertedSaleLine[] {
+  if ((line.rewardKind ?? null) === null) {
+    return [mapQuotationLineToSaleLine(line, ctx)];
+  }
+  const gross = line.unitPriceCents;
+  const reward = Math.min(
+    Math.max(0, line.discountAmountCents),
+    gross * line.quantity,
+  );
+  const perUnit = line.discountValue ?? 0;
+  const units = line.rewardUnitCount ?? 0;
+
+  let parts: Array<{ quantity: number; discount: number }>;
+  if (
+    perUnit > 0 &&
+    units > 0 &&
+    units <= line.quantity &&
+    perUnit <= gross &&
+    perUnit * units === reward
+  ) {
+    parts = [
+      { quantity: units, discount: perUnit },
+      { quantity: line.quantity - units, discount: 0 },
+    ];
+  } else {
+    const base = Math.floor(reward / line.quantity);
+    const remainder = reward - base * line.quantity;
+    parts = [
+      { quantity: remainder, discount: base + 1 },
+      { quantity: line.quantity - remainder, discount: base },
+    ];
+  }
+
+  return parts
+    .filter((part) => part.quantity > 0)
+    .map((part) => {
+      const hasDiscount = part.discount > 0;
+      return {
+        productId: line.productId,
+        variantId: line.variantId,
+        productName: ctx.productName,
+        variantName: ctx.variantName,
+        imageUrl: ctx.imageUrl,
+        quantity: part.quantity,
+        unitPriceCents: gross - part.discount,
+        unitPriceCurrency: 'MXN',
+        priceSource: 'custom' as const,
+        customPriceCents: gross,
+        appliedPriceListId: null,
+        originalPriceCents: null,
+        discountType: hasDiscount ? ('amount' as const) : null,
+        discountValue: hasDiscount ? part.discount : null,
+        discountAmountCents: hasDiscount ? part.discount : null,
+        prePriceCentsBeforeDiscount: hasDiscount ? gross : null,
+        discountTitle: hasDiscount
+          ? (ctx.promotionTitle ?? QUOTED_DISCOUNT_FALLBACK_TITLE)
+          : null,
+        discountedAt: hasDiscount ? ctx.now : null,
+        promotionId: null,
+      };
+    });
 }

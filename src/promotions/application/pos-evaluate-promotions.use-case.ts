@@ -1080,7 +1080,11 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
             return {
               promotionId,
               title: promo?.title ?? promotionId,
-              remainingUnits: promo ? promo.remainingProductUnits : null,
+              // verify D3 — an over-consumed counter never reads negative.
+              remainingUnits:
+                promo && promo.remainingProductUnits !== null
+                  ? Math.max(0, promo.remainingProductUnits)
+                  : null,
             };
           }),
         // audit-fixes D18 — the «aviso» of every promotion applied partially.

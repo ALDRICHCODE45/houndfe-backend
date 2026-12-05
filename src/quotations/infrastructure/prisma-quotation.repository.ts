@@ -268,7 +268,8 @@ export class PrismaQuotationRepository implements IQuotationRepository {
         discountTitle: order.discountTitle,
       };
       await prisma.quotationPromotionApplied.upsert({
-        where: { quotationId: quotation.id },
+        // verify D3 — tenant-qualified match (not in the auto-scope list).
+        where: { quotationId: quotation.id, tenantId },
         create: { quotationId: quotation.id, tenantId, ...data },
         update: data,
       });

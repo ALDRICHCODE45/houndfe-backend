@@ -290,4 +290,18 @@ describe('PosEvaluatePromotionsUseCase — partial discount up to the capacity (
     expect(result.capacityExcludedPromotionIds).toEqual(['promo-a']);
     expect(result.cappedPromotions).toEqual([]);
   });
+
+  it('verify D3: an over-consumed counter reports remainingUnits 0 (never negative)', async () => {
+    const result = await run([promotion({ id: 'promo-a', ...capped(3, 5) })], {
+      lines: [line({ quantity: 2 })],
+    });
+    expect(result.lines).toEqual([]);
+    expect(result.capacityExcludedPromotions).toEqual([
+      {
+        promotionId: 'promo-a',
+        title: 'Audit Promo Producto 20%',
+        remainingUnits: 0,
+      },
+    ]);
+  });
 });

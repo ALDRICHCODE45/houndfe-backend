@@ -346,6 +346,72 @@ describeDb(
       ]);
     });
 
+    describe('verify D1 / D2 — a non-divisible reward (R = 4 140 on 7 units) converts at EXACTLY the quoted total', () => {
+      // Peine 69.00 × 7 with 3 units left at 20 % → R = 3 × 13.80 = 41.40
+      // (not divisible by 7); 483.00 − 41.40 = 441.60 ≥ 150 → − 50.00.
+      const QUOTE = 7 * RATON - 4_140 - ORDER_OFF;
+
+      const quote = async (
+        f: Awaited<ReturnType<typeof fixture>>,
+        key: string,
+      ) => {
+        const sourceSaleId = await f.draftSale([
+          { product: f.peine, cents: RATON, quantity: 7 },
+        ]);
+        const { quotation } = await f.run(() =>
+          conversion.createFromSaleDraft(sourceSaleId, f.cashierId, {}, key),
+        );
+        expect(quotation.totalCents).toBe(QUOTE);
+        expect(quotation.items[0]).toMatchObject({
+          rewardKind: 'CAPPED_DISCOUNT',
+          rewardUnitCount: 3,
+          lineDiscountCents: 4_140,
+        });
+        return quotation;
+      };
+
+      it('D1: the capped discount is kept as the promotion and the sale total equals the quote', async () => {
+        const f = await fixture();
+        const quotation = await quote(f, 'q-d1');
+        const { sale, suppressedPromotions } = await f.run(() =>
+          conversion.convertToSale(quotation.id, f.cashierId, 's-d1'),
+        );
+        expect(sale.totalCents).toBe(QUOTE);
+        expect(suppressedPromotions).toEqual([]);
+        const opened = await f.run(() => saleRepo.findById(sale.id));
+        expect(opened?.toResponse().totalCents).toBe(QUOTE);
+        expect(opened!.items).toHaveLength(1);
+        expect(opened!.items[0]).toMatchObject({
+          quantity: 7,
+          promotionId: f.cappedId,
+          discountAmountCents: 4_140,
+        });
+      });
+
+      it('D2: capacity gone before converting → exact manual fallback (3 discounted + 4 full), sale total still equals the quote', async () => {
+        const f = await fixture();
+        const quotation = await quote(f, 'q-d2');
+        await db.promotion.update({
+          where: { id: f.cappedId },
+          data: { consumedProductUnits: 10 },
+        });
+        const { sale } = await f.run(() =>
+          conversion.convertToSale(quotation.id, f.cashierId, 's-d2'),
+        );
+        expect(sale.totalCents).toBe(QUOTE);
+        const opened = await f.run(() => saleRepo.findById(sale.id));
+        expect(opened?.toResponse().totalCents).toBe(QUOTE);
+        expect(
+          opened!.items
+            .map((i) => [i.quantity, i.unitPriceCents, i.promotionId])
+            .sort((a, b) => Number(a[0]) - Number(b[0])),
+        ).toEqual([
+          [3, RATON - 1_380, null],
+          [4, RATON, null],
+        ]);
+      });
+    });
+
     it('COT-13 / D18 on the POS draft: quantity 3 → 20 % on every unit (unchanged); quantity 5 → 3 units discounted + aviso', async () => {
       const f = await fixture();
       const saleId = await f.draftSale([{ product: f.peine, cents: RATON }]);

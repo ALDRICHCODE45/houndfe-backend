@@ -1053,6 +1053,16 @@ export class Sale {
   }
 
   /**
+   * audit-fixes D16 (verify D2) — add a line WITHOUT stacking onto a line of
+   * the same product + variant (the second part of an exact quotation
+   * fallback: same product, another unit price). Props are taken as given.
+   */
+  addUnstackedItem(itemProps: SaleItemProps): void {
+    this.ensureDraft();
+    this._items.push(SaleItem.create(itemProps));
+  }
+
+  /**
    * Update quantity of an existing item by ID
    */
   updateItemQuantity(itemId: string, newQuantity: number): void {
