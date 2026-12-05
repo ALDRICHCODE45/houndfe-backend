@@ -10,6 +10,17 @@ import { Response } from 'express';
 import { Observable } from 'rxjs';
 
 export const CACHE_CONTROL_KEY = 'cache-control-header';
+
+/**
+ * audit-fixes-backend / ADMIN-SISTEMA-08 — store reads (branches, branch,
+ * price contexts, product list and detail) may be stored but MUST be
+ * revalidated on every visit: a saved catalog setting, price or publication
+ * change is visible on the next request instead of after a 60–300 s
+ * `max-age`. Express emits a weak ETag on these JSON responses, so an
+ * unchanged response costs a `304 Not Modified`. Nothing to invalidate on
+ * save: no server-side cache exists.
+ */
+export const PUBLIC_CATALOG_REVALIDATE = 'public, no-cache';
 export const CacheControl = (value: string) =>
   SetMetadata(CACHE_CONTROL_KEY, value);
 

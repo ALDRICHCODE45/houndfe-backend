@@ -357,6 +357,56 @@ describe('ProductsService.findAll — search filter (bug fix)', () => {
   });
 });
 
+describe('ProductsService.findAll — word search (PRODUCTOS-11)', () => {
+  type Where = {
+    OR?: Array<{ name?: { contains?: string } }>;
+    AND?: Where[];
+    type?: string;
+  };
+  const whereOf = (findMany: jest.Mock): Where =>
+    (findMany.mock.calls[0] as [{ where: Where }])[0].where;
+  const nameTerm = (where: Where | undefined) =>
+    where?.OR?.find((c) => c.name?.contains !== undefined)?.name?.contains;
+  const search = (findMany: jest.Mock, query: Record<string, string>) =>
+    createService(makeMockPrisma(findMany)).findAll(
+      query as unknown as Parameters<ProductsService['findAll']>[0],
+    );
+
+  it('requires EVERY word, in any field and any order («alimento gato»)', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+
+    await search(findMany, { search: 'alimento gato' });
+
+    const where = whereOf(findMany);
+    expect(where.AND).toHaveLength(2);
+    expect(nameTerm(where.AND?.[0])).toBe('alimento');
+    expect(nameTerm(where.AND?.[1])).toBe('gato');
+    expect(JSON.stringify(where)).not.toContain('alimento gato');
+  });
+
+  it('matches the SKU, barcode and name of a variant', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+
+    await search(findMany, { search: 'AUDIT-PROD-4-CH' });
+
+    const ci = { contains: 'AUDIT-PROD-4-CH', mode: 'insensitive' };
+    expect(whereOf(findMany).OR).toContainEqual({
+      variants: { some: { OR: [{ name: ci }, { sku: ci }, { barcode: ci }] } },
+    });
+  });
+
+  it('keeps the type filter next to every word', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+
+    await search(findMany, { search: 'alimento gato', type: 'PRODUCT' });
+
+    const where = whereOf(findMany);
+    expect(where.AND).toContainEqual({ type: 'PRODUCT' });
+    expect(where.AND).toHaveLength(2);
+    expect(where.AND?.[0].AND).toHaveLength(2);
+  });
+});
+
 describe('ProductsService.findAll — backward compatibility (no query)', () => {
   // These tests assert that the flat-array + per-item shape contract is
   // preserved when no query is provided. The 8 existing tests in

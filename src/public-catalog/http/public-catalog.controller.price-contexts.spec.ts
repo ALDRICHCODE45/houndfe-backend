@@ -63,7 +63,7 @@ describe('GET /public/catalog/:tenantSlug/price-contexts', () => {
       .get('/public/catalog/centro/price-contexts')
       .expect(200);
     expect(res.body).toEqual(contexts);
-    expect(res.headers['cache-control']).toBe('public, max-age=60');
+    expect(res.headers['cache-control']).toBe('public, no-cache');
     expect(findFirst).toHaveBeenCalledWith({
       where: { slug: 'centro', isActive: true, catalogPublished: true },
     });

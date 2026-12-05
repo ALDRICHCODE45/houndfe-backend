@@ -476,10 +476,10 @@ describe(
       ).toEqual(HIDDEN_PRICE);
     });
 
-    it('serves Cache-Control public, max-age=60 on the detail route', async () => {
+    it('serves Cache-Control public, no-cache on the detail route (ADMIN-SISTEMA-08)', async () => {
       const res = await request(app.getHttpServer()).get(URL).expect(200);
 
-      expect(res.headers['cache-control']).toBe('public, max-age=60');
+      expect(res.headers['cache-control']).toBe('public, no-cache');
     });
 
     it('keeps PublicTenantGuard/ThrottlerGuard and cache metadata on the route', () => {
@@ -495,7 +495,7 @@ describe(
         'getProduct',
       )?.value as unknown as (...args: unknown[]) => unknown;
       expect(Reflect.getMetadata(CACHE_CONTROL_KEY, detailHandler)).toBe(
-        'public, max-age=60',
+        'public, no-cache',
       );
     });
   },

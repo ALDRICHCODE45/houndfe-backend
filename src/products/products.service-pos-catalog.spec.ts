@@ -175,6 +175,30 @@ describe('ProductsService — searchForPOS', () => {
     expect(call.where.OR.length).toBeGreaterThan(0);
   });
 
+  it('requires every word of a multi-word search (PRODUCTOS-11 / report 3.14)', async () => {
+    prisma.product.findMany.mockResolvedValue([]);
+    prisma.product.count.mockResolvedValue(0);
+
+    await service.searchForPOS({
+      q: 'croquetas perro',
+      inStock: true,
+      limit: 25,
+      offset: 0,
+    });
+
+    type Clause = { OR?: Array<{ name?: { contains?: string } }> };
+    const { where } = (
+      prisma.product.findMany.mock.calls[0] as [
+        { where: { AND: Clause[]; OR?: unknown } },
+      ]
+    )[0];
+    const words = where.AND.map((c) => c.OR?.[0]?.name?.contains).filter(
+      Boolean,
+    );
+    expect(words).toEqual(['croqueta', 'perro']);
+    expect(where.OR).toBeUndefined();
+  });
+
   it('should filter by categoryId when provided', async () => {
     // Arrange
     prisma.product.findMany.mockResolvedValue([]);

@@ -1327,15 +1327,20 @@ describe('F3.WU9 slice 8 listPublicProducts transport-only projection', () => {
       {
         getClient: () => ({
           product: { findMany, count, groupBy },
+          // D15 — own-price read for variants that could inherit.
+          variantPrice: { findMany: variantPriceFindMany },
         }),
       } as unknown as TenantPrismaService,
     );
+
+  let variantPriceFindMany: jest.Mock;
 
   beforeEach(() => {
     findMany = jest.fn().mockResolvedValue([]);
     count = jest.fn().mockResolvedValue(1);
     groupBy = jest.fn().mockResolvedValue([]);
     categoryFindMany = jest.fn().mockResolvedValue([]);
+    variantPriceFindMany = jest.fn().mockResolvedValue([]);
   });
 
   const list = () =>

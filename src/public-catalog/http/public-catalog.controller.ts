@@ -18,6 +18,7 @@ import {
 import {
   CacheControlInterceptor,
   CacheControl,
+  PUBLIC_CATALOG_REVALIDATE,
 } from './interceptors/cache-control.interceptor';
 import { ListPublicBranchesUseCase } from '../application/use-cases/list-public-branches.use-case';
 import { ListPublicPriceContextsUseCase } from '../application/use-cases/list-public-price-contexts.use-case';
@@ -56,19 +57,19 @@ export class PublicCatalogController {
   ) {}
 
   @Get('branches')
-  @CacheControl('public, max-age=300')
+  @CacheControl(PUBLIC_CATALOG_REVALIDATE)
   async getBranches() {
     return this.listBranches.execute();
   }
 
   @Get(':tenantSlug/price-contexts')
-  @CacheControl('public, max-age=60')
+  @CacheControl(PUBLIC_CATALOG_REVALIDATE)
   async getPriceContexts(@PublicTenant() tenant: PublicTenantInfo) {
     return this.listPriceContexts.execute(tenant);
   }
 
   @Get(':tenantSlug/products')
-  @CacheControl('public, max-age=60')
+  @CacheControl(PUBLIC_CATALOG_REVALIDATE)
   async getProducts(
     @Param('tenantSlug') tenantSlug: string,
     @PublicTenant() tenant: PublicTenantInfo,
@@ -107,7 +108,7 @@ export class PublicCatalogController {
   }
 
   @Get(':tenantSlug/products/:productId')
-  @CacheControl('public, max-age=60')
+  @CacheControl(PUBLIC_CATALOG_REVALIDATE)
   async getProduct(
     @Param('productId', ParseUUIDPipe) productId: string,
     @Param('tenantSlug') tenantSlug: string,

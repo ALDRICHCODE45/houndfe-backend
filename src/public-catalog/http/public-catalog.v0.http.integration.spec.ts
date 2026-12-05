@@ -474,10 +474,15 @@ describeIfDb('public catalog v0 over HTTP (PostgreSQL)', () => {
       delete env.PUBLIC_BOT_WHATSAPP;
     });
 
-    it('returns name, phone, address, hours, flags and the bot number with a 300s public cache', async () => {
+    it('returns name, phone, address, hours, flags and the bot number, revalidated on every visit (ADMIN-SISTEMA-08)', async () => {
       env.PUBLIC_BOT_WHATSAPP = '+5215500000000';
       const res = await get(`/public/catalog/${slug}/branch`).expect(200);
-      expect(res.headers['cache-control']).toBe('public, max-age=300');
+      expect(res.headers['cache-control']).toBe('public, no-cache');
+      // An unchanged branch answers 304 to the browser's revalidation.
+      expect(res.headers.etag).toBeDefined();
+      await get(`/public/catalog/${slug}/branch`)
+        .set('If-None-Match', res.headers.etag)
+        .expect(304);
       expect(res.body).toMatchObject({
         name: 'PC V0 Centro',
         phone: '+525512345678',

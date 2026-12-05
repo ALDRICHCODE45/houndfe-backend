@@ -8,6 +8,7 @@ import {
 import {
   CacheControl,
   CacheControlInterceptor,
+  PUBLIC_CATALOG_REVALIDATE,
 } from './interceptors/cache-control.interceptor';
 import { GetPublicBranchUseCase } from '../application/use-cases/get-public-branch.use-case';
 
@@ -24,7 +25,7 @@ export class PublicBranchController {
   constructor(private readonly getBranch: GetPublicBranchUseCase) {}
 
   @Get(':tenantSlug/branch')
-  @CacheControl('public, max-age=300')
+  @CacheControl(PUBLIC_CATALOG_REVALIDATE)
   async getBranchDetail(@PublicTenant() tenant: PublicTenantInfo) {
     return this.getBranch.execute(tenant);
   }

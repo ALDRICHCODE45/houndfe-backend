@@ -50,6 +50,7 @@ import {
   type PublicEditorialProjectionV2,
 } from '../../catalog-editorial/domain/editorial-public-projection-v2';
 import { EditorialDocumentShapeError } from '../../catalog-editorial/domain/editorial-document-shape-error';
+import { productSearchTerms } from '../../products/domain/product-search-terms';
 
 /**
  * F1.WU5c1 — single publication-survivorship predicate. A product survives
@@ -116,6 +117,48 @@ function publicVariantWhere(
     ? { tenantId, catalogPublishMode: { not: 'OFF' }, AND: [scope.variants] }
     : { tenantId, catalogPublishMode: { not: 'OFF' } };
 }
+
+/**
+ * audit-fixes-backend / D15 (PRODUCTOS-01, CHATBOT-CATALOGO-04) — a variant
+ * "has its own price" when it has a positive price in the default (PUBLICO)
+ * list. A public variant WITHOUT its own price takes the parent product's
+ * price in the selected context, so the eligibility of a product with
+ * variants is: a positive selected product price AND a public variant that
+ * is either priced in the selected list or has no own price. A variant with
+ * its own price keeps today's exact-context rule (priced only by its own row
+ * in the selected list).
+ */
+function variantInheritsOrIsPriced(
+  tenantId: string,
+  variantPriceWhere: Prisma.VariantPriceWhereInput,
+): Prisma.VariantWhereInput {
+  return {
+    OR: [
+      { variantPrices: { some: variantPriceWhere } },
+      {
+        variantPrices: {
+          none: {
+            tenantId,
+            priceCents: { gt: 0 },
+            priceList: { tenantId, globalPriceList: { isDefault: true } },
+          },
+        },
+      },
+    ],
+  };
+}
+
+type InheritablePriceProduct = {
+  hasVariants: boolean;
+  hidePriceInOnlineCatalog?: boolean;
+  requiresPrescription?: boolean;
+  priceLists: Array<{ priceCents: number }>;
+  variants: Array<{
+    id: string;
+    catalogPublishMode?: string | null;
+    variantPrices: Array<{ priceCents: number }>;
+  }>;
+};
 
 const PUBLISHED_DOCUMENT_INCLUDE = {
   editorialState: { select: { publishedDocument: true } },
@@ -367,7 +410,10 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     return {
       items: this.sortByPriceIfNeeded(
         // SAFETY: The include shape above matches ProductWithIncludes; this bridges Prisma's conditional query inference.
-        items as unknown as ProductWithIncludes[],
+        await this.withInheritedVariantPrices(
+          items as unknown as ProductWithIncludes[],
+          !params.globalPriceListId,
+        ),
         params.sort,
       ),
       total,
@@ -504,7 +550,10 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     return {
       items: this.sortByPriceIfNeeded(
         // SAFETY: same include shape as findProducts (ProductWithIncludes).
-        items as unknown as ProductWithIncludes[],
+        await this.withInheritedVariantPrices(
+          items as unknown as ProductWithIncludes[],
+          !params.globalPriceListId,
+        ),
         params.sort,
       ),
       total: ranked.length,
@@ -593,55 +642,54 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     if (params.filters.categoryId) {
       gatesAnd.push({ categoryId: params.filters.categoryId });
     }
-    if (params.filters.q && scope) {
-      // P4 S4 — Published title and description, never operational names;
-      // same case-insensitive contains as the operational search. Public
-      // catalog v0 S2 — the brand name also matches (brand is public data,
-      // already shown on the card); the Published scope above still gates
-      // which products can match.
-      const text = (field: 'commercialTitle' | 'description') => ({
-        publishedDocument: {
-          path: [field],
-          string_contains: params.filters.q,
-          mode: 'insensitive' as const,
-        },
-      });
-      gatesAnd.push({
-        OR: [
-          {
-            editorialState: {
-              is: { OR: [text('commercialTitle'), text('description')] },
-            },
+    // audit-fixes-backend / CHATBOT-CATALOGO-01 — word search: every word
+    // (plural reduced to singular, connectors dropped) must match, in any
+    // order and any searchable field; one gate per word.
+    for (const term of productSearchTerms(params.filters.q)) {
+      if (scope) {
+        // P4 S4 — Published title and description, never operational names;
+        // same case-insensitive contains as the operational search. Public
+        // catalog v0 S2 — the brand name also matches (brand is public data,
+        // already shown on the card); the Published scope above still gates
+        // which products can match.
+        const text = (field: 'commercialTitle' | 'description') => ({
+          publishedDocument: {
+            path: [field],
+            string_contains: term,
+            mode: 'insensitive' as const,
           },
-          {
-            brand: {
-              name: {
-                contains: params.filters.q,
-                mode: 'insensitive' as const,
+        });
+        gatesAnd.push({
+          OR: [
+            {
+              editorialState: {
+                is: { OR: [text('commercialTitle'), text('description')] },
               },
             },
-          },
-        ],
-      });
-    } else if (params.filters.q) {
-      const ci = {
-        contains: params.filters.q,
-        mode: 'insensitive' as const,
-      };
-      gatesAnd.push({
-        OR: [
-          { name: ci },
-          { brand: { name: ci } },
-          {
-            variants: {
-              some: {
-                ...publicVariant,
-                OR: [{ name: ci }, { option: ci }, { value: ci }],
+            {
+              brand: {
+                name: { contains: term, mode: 'insensitive' as const },
               },
             },
-          },
-        ],
-      });
+          ],
+        });
+      } else {
+        const ci = { contains: term, mode: 'insensitive' as const };
+        gatesAnd.push({
+          OR: [
+            { name: ci },
+            { brand: { name: ci } },
+            {
+              variants: {
+                some: {
+                  ...publicVariant,
+                  OR: [{ name: ci }, { option: ci }, { value: ci }],
+                },
+              },
+            },
+          ],
+        });
+      }
     }
     const baseOf = (gates: Prisma.ProductWhereInput[]) => ({
       tenantId,
@@ -689,13 +737,17 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
                     },
                     {
                       hasVariants: true,
-                      // BOTH: positive product price AND a published
-                      // variant with a positive selected price.
+                      // Positive product price AND a published variant
+                      // priced in the selected list or (D15) without its
+                      // own price, which inherits the product price.
                       priceLists: { some: priceListWhere },
                       variants: {
                         some: {
                           ...publicVariant,
-                          variantPrices: { some: variantPriceWhere },
+                          ...variantInheritsOrIsPriced(
+                            tenantId,
+                            variantPriceWhere,
+                          ),
                         },
                       },
                     },
@@ -842,7 +894,11 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     });
 
     // SAFETY: The include shape above matches ProductWithIncludes; this bridges Prisma's conditional query inference.
-    const items = loaded as unknown as ProductWithIncludes[];
+    const items = await this.withInheritedVariantPrices(
+      loaded as unknown as ProductWithIncludes[],
+      false,
+      tenantId,
+    );
     const sorted = pageIds
       ? this.inOrderOf(items, pageIds)
       : this.sortByPriceIfNeeded(items, params.filters.sort);
@@ -898,16 +954,41 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
        AND pl."globalPriceListId" = ${globalPriceListId}
        AND pl."priceCents" > 0
       LEFT JOIN (
-        SELECT v."productId", MIN(vp."priceCents") AS "minCents"
+        -- D15 — per public variant: its own positive selected price, else
+        -- the product's selected price when the variant has no own price
+        -- (no positive default-list price); MIN ignores the rest.
+        SELECT v."productId",
+               MIN(COALESCE(own."priceCents", CASE WHEN NOT EXISTS (
+                 SELECT 1
+                 FROM "variant_prices" dvp
+                 JOIN "price_lists" dpl
+                   ON dpl."id" = dvp."priceListId"
+                  AND dpl."tenantId" = ${tenantId}
+                 JOIN "global_price_lists" dg
+                   ON dg."id" = dpl."globalPriceListId"
+                  AND dg."isDefault" = true
+                 WHERE dvp."variantId" = v."id"
+                   AND dvp."tenantId" = ${tenantId}
+                   AND dvp."priceCents" > 0
+               ) THEN ppl."priceCents" END)) AS "minCents"
         FROM "variants" v
-        JOIN "variant_prices" vp
-          ON vp."variantId" = v."id"
-         AND vp."tenantId" = ${tenantId}
-         AND vp."priceCents" > 0
-        JOIN "price_lists" vpl
-          ON vpl."id" = vp."priceListId"
-         AND vpl."tenantId" = ${tenantId}
-         AND vpl."globalPriceListId" = ${globalPriceListId}
+        LEFT JOIN LATERAL (
+          SELECT vp."priceCents"
+          FROM "variant_prices" vp
+          JOIN "price_lists" vpl
+            ON vpl."id" = vp."priceListId"
+           AND vpl."tenantId" = ${tenantId}
+           AND vpl."globalPriceListId" = ${globalPriceListId}
+          WHERE vp."variantId" = v."id"
+            AND vp."tenantId" = ${tenantId}
+            AND vp."priceCents" > 0
+          LIMIT 1
+        ) own ON true
+        LEFT JOIN "price_lists" ppl
+          ON ppl."productId" = v."productId"
+         AND ppl."tenantId" = ${tenantId}
+         AND ppl."globalPriceListId" = ${globalPriceListId}
+         AND ppl."priceCents" > 0
         WHERE v."tenantId" = ${tenantId}
           AND v."catalogPublishMode" <> 'OFF'
           ${variantScope}
@@ -1073,7 +1154,11 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
                         variants: {
                           some: {
                             ...publicVariant,
-                            variantPrices: { some: variantPriceWhere },
+                            // D15 — priced in the list, or inheriting.
+                            ...variantInheritsOrIsPriced(
+                              tenantId,
+                              variantPriceWhere,
+                            ),
                           },
                         },
                       },
@@ -1136,6 +1221,9 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
           minQuantity: v.minQuantity,
         }))
       : [];
+
+    // D15 — a variant without its own price shows the product price.
+    await this.withInheritedVariantPrices([product], false, tenantId);
 
     // Hidden/prescription precedence: zero numeric rows; visible
     // products project only variants priced in the selected context.
@@ -1297,7 +1385,13 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     });
 
     // SAFETY: The select shape above matches PublicCartCandidate; this bridges Prisma's conditional query inference.
-    const candidates = rows as unknown as PublicCartCandidate[];
+    // D15 — a requested variant without its own price is priced like its
+    // product (the product row above is the selected positive price).
+    const candidates = await this.withInheritedVariantPrices(
+      rows as unknown as PublicCartCandidate[],
+      false,
+      tenantId,
+    );
     if (!params.context.requiresPublishedEditorial) return candidates;
     // P4 S2/S5 — the application classifies against the current coverage.
     const invalid = new Set<string>();
@@ -1432,8 +1526,68 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
 
     if (!product) return null;
 
+    // D15 — a variant without its own price carries the product price.
+    await this.withInheritedVariantPrices([product], !globalPriceListId);
+
     // SAFETY: The include shape above matches ProductDetailWithIncludes; this bridges Prisma's conditional query inference.
     return product as unknown as ProductDetailWithIncludes;
+  }
+
+  /**
+   * audit-fixes-backend / D15 — fills `variantPrices` of each variant that
+   * has no positive price in the selected list with the product's selected
+   * positive price, unless the variant has its own price (a positive
+   * default/PUBLICO price): such a variant keeps the exact-context rule.
+   * `selectedIsDefaultList` (legacy default-list reads) means the selected
+   * list already is the default one, so no extra read is needed; otherwise
+   * ONE tenant-scoped read, and only when some variant could inherit.
+   * OFF variants and hidden-price/prescription products never receive a
+   * price (they expose none). Mutates and returns the given rows.
+   */
+  private async withInheritedVariantPrices<P extends InheritablePriceProduct>(
+    products: P[],
+    selectedIsDefaultList: boolean,
+    tenantId?: string,
+  ): Promise<P[]> {
+    const inheritedPrice = (p: P): number =>
+      p.hasVariants && !p.hidePriceInOnlineCatalog && !p.requiresPrescription
+        ? (p.priceLists[0]?.priceCents ?? 0)
+        : 0;
+    const canInherit = (v: P['variants'][number]) =>
+      v.catalogPublishMode !== 'OFF' &&
+      (v.variantPrices[0]?.priceCents ?? 0) <= 0;
+    const candidateIds = products.flatMap((p) =>
+      inheritedPrice(p) > 0
+        ? p.variants.filter(canInherit).map((v) => v.id)
+        : [],
+    );
+    if (candidateIds.length === 0) return products;
+
+    let withOwnPrice = new Set<string>();
+    if (!selectedIsDefaultList) {
+      const tenant = tenantId ? { tenantId } : {};
+      const rows = await this.tenantPrisma.getClient().variantPrice.findMany({
+        where: {
+          ...tenant,
+          variantId: { in: candidateIds },
+          priceCents: { gt: 0 },
+          priceList: { ...tenant, globalPriceList: { isDefault: true } },
+        },
+        select: { variantId: true },
+      });
+      withOwnPrice = new Set(rows.map((row) => row.variantId));
+    }
+
+    for (const p of products) {
+      const price = inheritedPrice(p);
+      if (price <= 0) continue;
+      for (const v of p.variants) {
+        if (canInherit(v) && !withOwnPrice.has(v.id)) {
+          v.variantPrices = [{ priceCents: price }];
+        }
+      }
+    }
+    return products;
   }
 
   /** Shared include shape of the product list read (ProductWithIncludes). */

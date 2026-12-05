@@ -545,10 +545,10 @@ describe('F2.WU8 Slice 2 — documented guide contract evidence', () => {
       Reflect.getMetadata('__interceptors__', PublicCatalogController),
     ).toContain(cacheControl.CacheControlInterceptor);
     for (const [method, expected] of [
-      ['getBranches', 'public, max-age=300'],
-      ['getPriceContexts', 'public, max-age=60'],
-      ['getProducts', 'public, max-age=60'],
-      ['getProduct', 'public, max-age=60'],
+      ['getBranches', 'public, no-cache'],
+      ['getPriceContexts', 'public, no-cache'],
+      ['getProducts', 'public, no-cache'],
+      ['getProduct', 'public, no-cache'],
       ['validateCartEndpoint', 'no-store'],
     ] as const) {
       expect(metaOf(CACHE_KEY, handlerOf(method))).toBe(expected);
@@ -564,10 +564,7 @@ describe('F2.WU8 Slice 2 — documented guide contract evidence', () => {
       } as never,
       { handle: () => undefined } as never,
     );
-    expect(setHeader).toHaveBeenCalledWith(
-      'Cache-Control',
-      'public, max-age=60',
-    );
+    expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'public, no-cache');
   });
   it('throttle tiers bind browse 60/60_000ms and cart validate 20/60_000ms', () => {
     // Module tier registration; per-handler effects: throttler-scope.spec.

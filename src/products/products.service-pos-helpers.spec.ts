@@ -649,6 +649,10 @@ describe('ProductsService — POS Helpers', () => {
           },
         ]),
       };
+      // D15 — no own PUBLICO price: the product lists are read (none here),
+      // and the variant's own positive MAYOREO row is still offered.
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- untyped mock (file convention)
+      prisma.priceList.findMany.mockResolvedValue([]);
 
       const prices = await service.getApplicablePrices('prod-2', 'var-2', 6);
       expect(prices).toHaveLength(1);

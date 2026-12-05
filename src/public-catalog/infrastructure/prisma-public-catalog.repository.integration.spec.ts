@@ -979,7 +979,9 @@ describeIfDb('PrismaPublicCatalogRepository (Integration - Real DB)', () => {
       const nppV = await seedVariant(noProdPrice, tenant, 'vnpp', 'INHERIT');
       await seedVariantPrice(tenant, nppV, nppRow, 5000);
 
-      // Excluded (C2): positive product price, nonpositive variant price.
+      // Eligible since audit-fixes-backend D15 (was excluded by C2):
+      // positive product price, nonpositive variant price and no own
+      // PUBLICO price — the variant inherits the product price (3000).
       const nvp = await seedProduct(tenant, 'variant-nvp', {
         variants: true,
       });
@@ -1011,8 +1013,8 @@ describeIfDb('PrismaPublicCatalogRepository (Integration - Real DB)', () => {
         stockPresentationDefaults: defaultStockPresentation,
       };
 
-      const eligibleIds = [supported, hidden, rx, variantOk, crossAllowed];
-      const excludedIds = [unsupported, zeroSel, noProdPrice, crossOnly, nvp];
+      const eligibleIds = [supported, hidden, rx, variantOk, nvp, crossAllowed];
+      const excludedIds = [unsupported, zeroSel, noProdPrice, crossOnly];
 
       // Expected deterministic order (createdAt desc), read from the DB.
       const expectedOrder = await prisma.product.findMany({
@@ -1067,7 +1069,8 @@ describeIfDb('PrismaPublicCatalogRepository (Integration - Real DB)', () => {
           ),
         ])
         .sort((a, b) => a - b);
-      expect(projectedCents).toEqual([1500, 1800, 2500, 2600]);
+      // D15 — nvp: product 3000 and its variant inheriting 3000.
+      expect(projectedCents).toEqual([1500, 1800, 2500, 2600, 3000, 3000]);
     });
 
     it('honors the explicit tenantId predicate — other tenants\u2019 eligible products never leak', async () => {
@@ -1487,26 +1490,41 @@ describeIfDb('PrismaPublicCatalogRepository (Integration - Real DB)', () => {
 
       const variantDetail = await m.call(m.variantOk);
       expect(variantDetail).not.toBeNull();
-      expect(variantDetail!.variants).toHaveLength(1);
-      expect(variantDetail!.variants[0].id).toBe(m.okV);
-      expect(variantDetail!.variants[0].variantPrices).toEqual([
-        { priceCents: 2600 },
-      ]);
+      // audit-fixes-backend D15 — the zero/alt-only/unpriced siblings have
+      // no own PUBLICO price, so they display the product price (2500); the
+      // priced variant keeps its own 2600; the wrong-tenant variant never.
+      expect(variantDetail!.variants).toHaveLength(4);
+      const own = variantDetail!.variants.find((v) => v.id === m.okV);
+      expect(own!.variantPrices).toEqual([{ priceCents: 2600 }]);
+      for (const sibling of variantDetail!.variants.filter(
+        (v) => v.id !== m.okV,
+      )) {
+        expect(sibling.variantPrices).toEqual([{ priceCents: 2500 }]);
+      }
 
       // Exact shape: the alternate 2700 product row never projects.
       expect(variantDetail!.priceLists).toEqual([{ priceCents: 2500 }]);
+
+      // D15 — positive product, zero selected variant price and no own
+      // PUBLICO price: eligible, the variant shows the product 3000 (the
+      // alternate 5100 and the wrong-tenant rows never project).
+      const varZeroDetail = await m.call(m.varZero);
+      expect(varZeroDetail).not.toBeNull();
+      expect(varZeroDetail!.variants.map((v) => v.variantPrices)).toEqual([
+        [{ priceCents: 3000 }],
+      ]);
     });
 
     it('returns the generic null for every excluded detail reason', async () => {
       const m = await seedDetailMatrix();
-      // Allowlist mismatch; missing/zero selected price; failed variant
-      // BOTH (either side); all-OFF hidden; excluded; SERVICE.
+      // Allowlist mismatch; missing/zero selected price; zero selected
+      // product price (product side); all-OFF hidden; excluded; SERVICE.
+      // (varZero is eligible since D15 — see the eligible-detail test.)
       for (const dead of [
         m.mismatch,
         m.noSel,
         m.zeroSel,
         m.prodZero,
-        m.varZero,
         m.hiddenAllOff,
         m.excluded,
         m.service,
@@ -1671,11 +1689,14 @@ describeIfDb('PrismaPublicCatalogRepository (Integration - Real DB)', () => {
       const detail = await m.call(m.id);
       expect(detail).not.toBeNull();
 
-      // Displayed variants: unchanged — only the variant priced in the
-      // selected context projects; zero/alternate-only/unpriced and
+      // Displayed variants (audit-fixes-backend D15): the variant priced in
+      // the selected context keeps 2600; the zero/alternate-only/unpriced
+      // ones have no own PUBLICO price and display the product 2500;
       // cross-tenant variants never display.
-      expect(detail!.variants).toHaveLength(1);
-      expect(detail!.variants[0].variantPrices).toEqual([{ priceCents: 2600 }]);
+      expect(detail!.variants).toHaveLength(4);
+      expect(
+        detail!.variants.map((v) => v.variantPrices[0]?.priceCents).sort(),
+      ).toEqual([2500, 2500, 2500, 2600]);
       expect(detail!.priceLists).toEqual([{ priceCents: 2500 }]);
 
       // Participants: every same-tenant non-OFF variant regardless of

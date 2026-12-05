@@ -113,7 +113,9 @@ describe('ProductsService.searchForPOS — inStock filter (S6)', () => {
 
     const where = prisma.product.findMany.mock.calls[0][0].where;
     expect(where.sellInPos).toBe(true);
-    expect(where.OR).toHaveLength(4); // search keeps its own OR
+    // search keeps its own OR (name, sku, barcode, brand — PRODUCTOS-11 —
+    // and variant fields)
+    expect(where.OR).toHaveLength(5);
     expect(where.AND).toEqual([IN_STOCK_CLAUSE]);
     expect(prisma.product.count.mock.calls[0][0].where).toEqual(where);
   });

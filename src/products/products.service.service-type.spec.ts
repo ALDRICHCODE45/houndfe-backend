@@ -531,6 +531,19 @@ describe('ProductsService — findAll() type filter (R8)', () => {
             { name: { contains: 'paseo', mode: 'insensitive' } },
             { sku: { contains: 'paseo', mode: 'insensitive' } },
             { barcode: { contains: 'paseo', mode: 'insensitive' } },
+            // PRODUCTOS-11 — brand and variant fields also match.
+            { brand: { name: { contains: 'paseo', mode: 'insensitive' } } },
+            {
+              variants: {
+                some: {
+                  OR: [
+                    { name: { contains: 'paseo', mode: 'insensitive' } },
+                    { sku: { contains: 'paseo', mode: 'insensitive' } },
+                    { barcode: { contains: 'paseo', mode: 'insensitive' } },
+                  ],
+                },
+              },
+            },
           ],
         },
         { type: 'SERVICE' },

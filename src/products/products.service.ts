@@ -11,6 +11,7 @@ import type { QuotationIvaRateClassification } from '../quotations/domain/quotat
 import { PRODUCT_REPOSITORY } from './domain/product.repository';
 import { FilesService } from '../files/files.service';
 import { SatCatalogService } from '../sat-catalog/sat-catalog.service';
+import { productSearchTerms } from './domain/product-search-terms';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ListProductsQueryDto } from './dto/list-products-query.dto';
@@ -665,18 +666,10 @@ export class ProductsService {
         : typeof query.q === 'string'
           ? query.q
           : '';
-    const trimmedSearch = rawSearchTerm.trim();
-    const hasSearch = trimmedSearch.length > 0;
-
-    const where: Prisma.ProductWhereInput | undefined = hasSearch
-      ? {
-          OR: [
-            { name: { contains: trimmedSearch, mode: 'insensitive' } },
-            { sku: { contains: trimmedSearch, mode: 'insensitive' } },
-            { barcode: { contains: trimmedSearch, mode: 'insensitive' } },
-          ],
-        }
-      : undefined;
+    // audit-fixes-backend / PRODUCTOS-11 — word search: every word must
+    // match (any order) the name, SKU, barcode or brand of the product, or
+    // the name, SKU or barcode of one of its variants.
+    const where = this.productWordSearchWhere(rawSearchTerm);
 
     // R8 — `?type=PRODUCT|SERVICE` filter. Combined with the search
     // term via AND (filter narrows; search matches). The DTO already
@@ -2667,7 +2660,7 @@ export class ProductsService {
 
     const tenantClient = this.tenantPrisma.getClient();
 
-    const [relations, priceLists, variants, images, lots, reserved] =
+    const [relations, priceLists, variants, images, lots, reserved, satKey] =
       await Promise.all([
         tenantClient.product.findUnique({
           where: { id: productId },
@@ -2717,6 +2710,11 @@ export class ProductsService {
           : Promise.resolve([]),
         // restock-backorder / T5b — one grouped read: product and its variants.
         loadReservedStock(this.tenantPrisma, [productId]),
+        // audit-fixes-backend / PRODUCTOS-23 — the SAT label rides the
+        // product read, so `read:Product` alone shows it.
+        product.satKey
+          ? this.satCatalog.findByKey(product.satKey)
+          : Promise.resolve(null),
       ]);
     const variantStockTotal = (variants as { quantity: number }[]).reduce(
       (total, v) => total + v.quantity,
@@ -2728,6 +2726,7 @@ export class ProductsService {
 
     return {
       ...product.toResponse(),
+      satKeyDescription: satKey?.description ?? null,
       category: relations?.category ?? null,
       brand: relations?.brand ?? null,
       priceCents: publicoPriceCents,
@@ -2850,25 +2849,14 @@ export class ProductsService {
       sellInPos: true,
     };
 
-    // Search query: across product name, SKU, barcode + variant fields
-    if (dto.q) {
-      where.OR = [
-        { name: { contains: dto.q, mode: 'insensitive' } },
-        { sku: { contains: dto.q, mode: 'insensitive' } },
-        { barcode: { contains: dto.q, mode: 'insensitive' } },
-        {
-          variants: {
-            some: {
-              OR: [
-                { name: { contains: dto.q, mode: 'insensitive' } },
-                { sku: { contains: dto.q, mode: 'insensitive' } },
-                { barcode: { contains: dto.q, mode: 'insensitive' } },
-              ],
-            },
-          },
-        },
-      ];
-    }
+    // Search query: across product name, SKU, barcode, brand + variant
+    // fields. audit-fixes-backend / PRODUCTOS-11 — by words: every word must
+    // match (kept under AND with the stock filter when there are several).
+    const and: Prisma.ProductWhereInput[] = [];
+    const search = this.productWordSearchWhere(dto.q);
+    if (search?.OR) where.OR = search.OR;
+    else if (search?.AND)
+      and.push(...(search.AND as Prisma.ProductWhereInput[]));
 
     // Category filter
     if (dto.categoryId) {
@@ -2882,22 +2870,52 @@ export class ProductsService {
 
     // Stock filter (kept under AND so it never collides with the search OR)
     if (dto.inStock === true) {
-      where.AND = [
-        {
-          OR: [
-            { useStock: false },
-            { useStock: true, hasVariants: false, quantity: { gt: 0 } },
-            {
-              useStock: true,
-              hasVariants: true,
-              variants: { some: { quantity: { gt: 0 } } },
-            },
-          ],
-        },
-      ];
+      and.push({
+        OR: [
+          { useStock: false },
+          { useStock: true, hasVariants: false, quantity: { gt: 0 } },
+          {
+            useStock: true,
+            hasVariants: true,
+            variants: { some: { quantity: { gt: 0 } } },
+          },
+        ],
+      });
     }
+    if (and.length > 0) where.AND = and;
 
     return where;
+  }
+
+  /**
+   * audit-fixes-backend / PRODUCTOS-11 (report §3.14) — the WHERE of a
+   * product word search, shared by `GET /products` and the POS catalog.
+   * Every term of `productSearchTerms` must match (case-insensitive
+   * `contains`) the product name, SKU, barcode or brand name, or the name,
+   * SKU or barcode of one of its variants. One term keeps the historical
+   * `{ OR }` shape; several become `{ AND: [{ OR }, …] }`. No term → none.
+   */
+  private productWordSearchWhere(
+    raw: string | null | undefined,
+  ): Prisma.ProductWhereInput | undefined {
+    const terms = productSearchTerms(raw);
+    if (terms.length === 0) return undefined;
+    const fields = (term: string): Prisma.ProductWhereInput[] => {
+      const ci = { contains: term, mode: 'insensitive' as const };
+      return [
+        { name: ci },
+        { sku: ci },
+        { barcode: ci },
+        { brand: { name: ci } },
+        {
+          variants: {
+            some: { OR: [{ name: ci }, { sku: ci }, { barcode: ci }] },
+          },
+        },
+      ];
+    };
+    if (terms.length === 1) return { OR: fields(terms[0]) };
+    return { AND: terms.map((term) => ({ OR: fields(term) })) };
   }
 
   /**
@@ -3025,7 +3043,10 @@ export class ProductsService {
             variant.images.find((img) => img.isMain)?.url ??
             variant.images[0]?.url ??
             null,
-          price: this.resolveVariantDefaultPrice(variant.variantPrices),
+          price: this.resolveVariantDefaultPrice(
+            variant.variantPrices,
+            product.priceLists,
+          ),
           stock: product.useStock
             ? {
                 quantity: variant.quantity ?? 0,
@@ -3079,8 +3100,19 @@ export class ProductsService {
    * Resolve default (PUBLICO) price for a variant.
    * Returns price object or fallback to 0.
    */
-  private resolveVariantDefaultPrice(variantPrices: PosCatalogVariantPrice[]) {
+  private resolveVariantDefaultPrice(
+    variantPrices: PosCatalogVariantPrice[],
+    productPriceLists: PosCatalogPriceList[],
+  ) {
     const defaultEntry = variantPrices[0];
+    // audit-fixes-backend / D15 — no own (positive) PUBLICO price: the
+    // variant shows the parent product's PUBLICO price.
+    if ((defaultEntry?.priceCents ?? 0) <= 0) {
+      const productEntry = productPriceLists[0];
+      if (productEntry && productEntry.priceCents > 0) {
+        return this.resolveDefaultPrice(productPriceLists);
+      }
+    }
     const priceCents = defaultEntry?.priceCents ?? 0;
 
     return {
@@ -3108,12 +3140,14 @@ export class ProductsService {
           include: {
             tierPrices: { orderBy: { minQuantity: 'asc' } },
             priceList: {
-              include: { globalPriceList: { select: { name: true } } },
+              include: {
+                globalPriceList: { select: { name: true, isDefault: true } },
+              },
             },
           },
         });
 
-      return variantPrices.map((vp) => ({
+      const own = variantPrices.map((vp) => ({
         priceListId: vp.priceListId,
         priceListName: vp.priceList.globalPriceList.name,
         priceCents: this.selectEffectivePrice(
@@ -3122,6 +3156,30 @@ export class ProductsService {
           quantity,
         ),
       }));
+
+      // audit-fixes-backend / D15 — a variant with its own (positive)
+      // PUBLICO price keeps exactly its own rows.
+      const hasOwnPrice = variantPrices.some(
+        (vp) =>
+          vp.priceList.globalPriceList.isDefault === true && vp.priceCents > 0,
+      );
+      if (hasOwnPrice) return own;
+
+      // Otherwise it inherits the parent product's lists; a positive own
+      // row in a list still wins over the product row of that list.
+      const ownPositive = new Map(
+        own.filter((p) => p.priceCents > 0).map((p) => [p.priceListId, p]),
+      );
+      const inherited = (
+        await this.getApplicablePrices(productId, null, quantity)
+      ).map((p) => ownPositive.get(p.priceListId) ?? p);
+      const inheritedIds = new Set(inherited.map((p) => p.priceListId));
+      return [
+        ...inherited,
+        ...[...ownPositive.values()].filter(
+          (p) => !inheritedIds.has(p.priceListId),
+        ),
+      ];
     }
 
     const priceLists = await this.tenantPrisma.getClient().priceList.findMany({
@@ -3211,6 +3269,9 @@ export class ProductsService {
     //    DISTINCT (variantId, priceListId) tuples. The mapping is
     //    keyed on the row's (variantId, priceListId) so multiple
     //    quantities of the same line resolve from one DB row.
+    //    audit-fixes-backend / D15 — the same query also reads each
+    //    variant's default-list (PUBLICO) row: a variant without a positive
+    //    PUBLICO price has no price of its own and inherits the product row.
     const variantKeys = new Map<
       string,
       { variantId: string; priceListId: string }
@@ -3224,6 +3285,9 @@ export class ProductsService {
         });
       }
     }
+    const distinctVariantIds = [
+      ...new Set(variantInputs.map((i) => i.variantId as string)),
+    ];
 
     type VariantRow = {
       variantId: string;
@@ -3239,14 +3303,21 @@ export class ProductsService {
     const variantRows: VariantRow[] = variantKeys.size
       ? await this.tenantPrisma.getClient().variantPrice.findMany({
           where: {
-            OR: Array.from(variantKeys.values()).flatMap((k) => [
-              { variantId: k.variantId, priceListId: k.priceListId },
-              // Global-list fallback: priceListId is a GlobalPriceList UUID.
-              {
-                variantId: k.variantId,
-                priceList: { globalPriceListId: k.priceListId },
-              },
-            ]),
+            OR: [
+              ...Array.from(variantKeys.values()).flatMap((k) => [
+                { variantId: k.variantId, priceListId: k.priceListId },
+                // Global-list fallback: priceListId is a GlobalPriceList UUID.
+                {
+                  variantId: k.variantId,
+                  priceList: { globalPriceListId: k.priceListId },
+                },
+              ]),
+              // D15 — the variant's own PUBLICO row (own-price detection).
+              ...distinctVariantIds.map((variantId) => ({
+                variantId,
+                priceList: { globalPriceList: { isDefault: true } },
+              })),
+            ],
           },
           select: {
             variantId: true,
@@ -3267,6 +3338,7 @@ export class ProductsService {
       : [];
 
     const variantRowMap = new Map<string, VariantRow>();
+    const variantsWithOwnPrice = new Set<string>();
     for (const row of variantRows) {
       variantRowMap.set(`${row.variantId}::${row.priceListId}`, row);
       if (row.priceList?.globalPriceListId) {
@@ -3275,36 +3347,23 @@ export class ProductsService {
           row,
         );
       }
-    }
-
-    for (const inp of variantInputs) {
-      const row = variantRowMap.get(`${inp.variantId}::${inp.priceListId}`);
-      if (!row) continue;
-      const tierCents = this.selectEffectivePrice(
-        row.priceCents,
-        row.tierPrices,
-        inp.quantity,
-      );
       if (
-        isMissingListPrice(tierCents, row.priceList?.globalPriceList?.isDefault)
+        row.priceList?.globalPriceList?.isDefault === true &&
+        row.priceCents > 0
       ) {
-        continue;
+        variantsWithOwnPrice.add(row.variantId);
       }
-      const key = `${inp.productId}::${inp.variantId as string}::${
-        inp.priceListId as string
-      }`;
-      const inner = outer.get(key) ?? new Map<number, number>();
-      inner.set(inp.quantity, tierCents);
-      outer.set(key, inner);
     }
 
-    // 2) Product inputs — single PriceList.findMany on the
-    //    DISTINCT (productId, priceListId) tuples.
+    // 2) Product rows — single PriceList.findMany on the DISTINCT
+    //    (productId, priceListId) tuples of the product lines AND (D15) of
+    //    the variant lines, whose parent row prices a variant without its
+    //    own price.
     const productKeys = new Map<
       string,
       { productId: string; priceListId: string }
     >();
-    for (const inp of productInputs) {
+    for (const inp of [...productInputs, ...variantInputs]) {
       const k = `${inp.productId}::${inp.priceListId as string}`;
       if (!productKeys.has(k)) {
         productKeys.set(k, {
@@ -3352,6 +3411,46 @@ export class ProductsService {
       if (row.globalPriceListId) {
         productRowMap.set(`${row.productId}::${row.globalPriceListId}`, row);
       }
+    }
+
+    for (const inp of variantInputs) {
+      const variantId = inp.variantId as string;
+      const priceListId = inp.priceListId as string;
+      const ownRow = variantRowMap.get(`${variantId}::${priceListId}`);
+      let cents = ownRow
+        ? this.selectEffectivePrice(
+            ownRow.priceCents,
+            ownRow.tierPrices,
+            inp.quantity,
+          )
+        : undefined;
+      let isDefault = ownRow?.priceList?.globalPriceList?.isDefault;
+      // D15 — no positive own price in this list and no own PUBLICO price:
+      // the variant is priced like its parent product in this list.
+      const inherits =
+        !variantsWithOwnPrice.has(variantId) &&
+        (cents === undefined || cents <= 0);
+      if (inherits) {
+        const parentRow = productRowMap.get(`${inp.productId}::${priceListId}`);
+        if (parentRow) {
+          const parentCents = this.selectEffectivePrice(
+            parentRow.priceCents,
+            parentRow.tierPrices,
+            inp.quantity,
+          );
+          if (parentCents > 0 || cents === undefined) {
+            cents = parentCents;
+            isDefault = parentRow.globalPriceList?.isDefault;
+          }
+        }
+      }
+      if (cents === undefined || isMissingListPrice(cents, isDefault)) {
+        continue;
+      }
+      const key = `${inp.productId}::${variantId}::${priceListId}`;
+      const inner = outer.get(key) ?? new Map<number, number>();
+      inner.set(inp.quantity, cents);
+      outer.set(key, inner);
     }
 
     for (const inp of productInputs) {
@@ -3495,6 +3594,16 @@ export class ProductsService {
         },
       });
 
+      // audit-fixes-backend / D15 — a variant without its own (positive)
+      // PUBLICO price takes the parent product's PUBLICO price.
+      let unitPriceCents = variantPrice?.priceCents ?? 0;
+      if (unitPriceCents <= 0) {
+        const productPrice = await tenantClient.priceList.findFirst({
+          where: { productId, globalPriceList: { isDefault: true } },
+        });
+        unitPriceCents = productPrice?.priceCents ?? unitPriceCents;
+      }
+
       const image = await tenantClient.productImage.findFirst({
         where: { productId, variantId },
         orderBy: [{ isMain: 'desc' }, { sortOrder: 'asc' }],
@@ -3506,7 +3615,7 @@ export class ProductsService {
         productName: product.name,
         variantId,
         variantName: variant.name,
-        unitPriceCents: variantPrice?.priceCents ?? 0,
+        unitPriceCents,
         imageUrl: image?.url ?? null,
         // WU2 (T2.1) — the variant row is never queried for tax:
         // both fields come from the already-loaded parent product.
