@@ -146,13 +146,18 @@ describeIfDb('GET /collections/:id and its receipt PDF (PostgreSQL)', () => {
       const res = await api.read(e.member, e.post.body.collectionId);
 
       expect(res.status).toBe(200);
-      expect(res.body).toEqual(
-        withStatus(e.post.body, { [e.B]: 'CANCELED' }),
-      );
+      expect(res.body).toEqual(withStatus(e.post.body, { [e.B]: 'CANCELED' }));
     });
 
     it('customer deleted afterwards → customer null, remaining debt null, the rest unchanged', async () => {
       const e = await collected('LeerBorrado');
+      // audit D14: a customer who still owes cannot be deleted. The collection
+      // settled A and B; pay C's remaining 300 before deleting.
+      const settle = await api.pay(e.member, e.C, {
+        cashSessionId: e.sessionId,
+        payments: [{ method: 'cash', amountCents: 300 }],
+      });
+      expect(settle.status).toBe(201);
       const deleted = await api.deleteCustomer(e.member, e.customerId);
       expect(deleted.status).toBe(204);
 
@@ -212,28 +217,41 @@ describeIfDb('GET /collections/:id and its receipt PDF (PostgreSQL)', () => {
 
   describe('GET /collections/:collectionId/pdf', () => {
     it.each([
-      ['', 'default ticket'],
+      ['', 'ticket'],
       ['?format=ticket', 'ticket'],
-      ['?format=a4', 'a4'],
-    ])('%s (%s) → 200 PDF, attachment filename, no-store', async (query) => {
-      const e = await collected(`Pdf${randomUUID().slice(0, 6)}`);
-      const id = e.post.body.collectionId as string;
+      ['?format=a4', 'A4'],
+    ])(
+      '%s (%s) → 200 PDF, per-format customer-named attachment (CLIENTES-15), no-store',
+      async (query, suffix) => {
+        const e = await collected(`Pdf${randomUUID().slice(0, 6)}`);
+        const id = e.post.body.collectionId as string;
 
-      const res = await api.receiptPdf(e.member, id, query);
+        const res = await api.receiptPdf(e.member, id, query);
 
-      expect(res.status).toBe(200);
-      expect(res.headers['content-type']).toBe('application/pdf');
-      expect(res.headers['content-disposition']).toBe(
-        `attachment; filename="comprobante-cobro-${id}.pdf"`,
-      );
-      expect(res.headers['cache-control']).toBe('no-store');
-      expect((res.body as Buffer).subarray(0, 4).toString()).toBe('%PDF');
-    });
+        expect(res.status).toBe(200);
+        expect(res.headers['content-type']).toBe('application/pdf');
+        expect(res.headers['content-disposition']).toMatch(
+          new RegExp(
+            `^attachment; filename="Comprobante de cobro - .+ - ${id.slice(0, 8)} - ${suffix}\\.pdf"`,
+          ),
+        );
+        expect(res.headers['cache-control']).toBe('no-store');
+        expect((res.body as Buffer).subarray(0, 4).toString()).toBe('%PDF');
+      },
+    );
 
     it('renders a cancelled sale and a deleted customer', async () => {
       const e = await collected('PdfCancelada');
-      await api.cancel(e.member, e.A);
-      await api.deleteCustomer(e.member, e.customerId);
+      expect((await api.cancel(e.member, e.A)).status).toBe(200);
+      // audit D14: settle C's remaining 300 before deleting the customer.
+      const settle = await api.pay(e.member, e.C, {
+        cashSessionId: e.sessionId,
+        payments: [{ method: 'cash', amountCents: 300 }],
+      });
+      expect(settle.status).toBe(201);
+      expect((await api.deleteCustomer(e.member, e.customerId)).status).toBe(
+        204,
+      );
 
       const res = await api.receiptPdf(
         e.member,
