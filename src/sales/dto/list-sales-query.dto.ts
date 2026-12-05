@@ -89,6 +89,9 @@ export enum ListSalesPaymentMethod {
   CARD_CREDIT = 'CARD_CREDIT',
   CARD_DEBIT = 'CARD_DEBIT',
   TRANSFER = 'TRANSFER',
+  // audit-fixes D31 — «Vales» / «Otro» filters.
+  VOUCHER = 'VOUCHER',
+  OTHER = 'OTHER',
 }
 
 const deprecationLogger = new Logger('ListSalesQueryDto');

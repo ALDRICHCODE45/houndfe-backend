@@ -3,7 +3,8 @@
  *
  * Pure data contracts only: no Prisma, no NestJS and no repository import.
  * Uppercase method values mirror the DB-oriented `SalePaymentMethod` subset
- * (CASH | CARD_CREDIT | CARD_DEBIT | TRANSFER). The transaction-bound
+ * (CASH | CARD_CREDIT | CARD_DEBIT | TRANSFER | VOUCHER | OTHER). Only CASH
+ * is physical drawer money (audit-fixes D31). The transaction-bound
  * `ICashLedger` port uses lower-case values; its adapter maps them here.
  */
 
@@ -26,7 +27,30 @@ export type CashMovementKind =
   | 'CASH_OUT';
 
 /** Base tender method. Catalog branding is a channel concern, not a method. */
-export type CashMethod = 'CASH' | 'CARD_CREDIT' | 'CARD_DEBIT' | 'TRANSFER';
+export type CashMethod =
+  | 'CASH'
+  | 'CARD_CREDIT'
+  | 'CARD_DEBIT'
+  | 'TRANSFER'
+  | 'VOUCHER'
+  | 'OTHER';
+
+/** Closed runtime list of {@link CashMethod} (decoders / parsers). */
+export const CASH_METHODS: readonly CashMethod[] = [
+  'CASH',
+  'CARD_CREDIT',
+  'CARD_DEBIT',
+  'TRANSFER',
+  'VOUCHER',
+  'OTHER',
+];
+
+export function isCashMethodValue(value: unknown): value is CashMethod {
+  return (
+    typeof value === 'string' &&
+    (CASH_METHODS as readonly string[]).includes(value)
+  );
+}
 
 /** Declaration vs independent verification (S2). */
 export type CashCountKind = 'DECLARATION' | 'VERIFICATION';

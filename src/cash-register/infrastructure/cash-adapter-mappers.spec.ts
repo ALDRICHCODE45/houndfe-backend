@@ -298,6 +298,28 @@ describe('cash-json — validated decoders (direct characterization)', () => {
     expect(decodeExpectedSnapshot(expectedSnapshot)).toEqual(expectedSnapshot);
   });
 
+  it('D31 — Given a frozen snapshot with vales and «otro» channels, when decoding, then they round-trip', () => {
+    const withVouchers = {
+      ...expectedSnapshot,
+      channels: [
+        ...expectedSnapshot.channels,
+        {
+          channelKey: 'METHOD:VOUCHER',
+          channelLabel: CASH_METHOD_LABELS.VOUCHER,
+          method: 'VOUCHER',
+          expectedCents: 7000,
+        },
+        {
+          channelKey: 'METHOD:OTHER',
+          channelLabel: CASH_METHOD_LABELS.OTHER,
+          method: 'OTHER',
+          expectedCents: 3000,
+        },
+      ],
+    };
+    expect(decodeExpectedSnapshot(withVouchers)).toEqual(withVouchers);
+  });
+
   it('Given a malformed frozen snapshot, when decoding, then it fails closed', () => {
     expectCode(() => decodeExpectedSnapshot({ channels: 'nope' }), MALFORMED);
     expectCode(

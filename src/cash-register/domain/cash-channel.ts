@@ -25,6 +25,9 @@ export const CASH_METHOD_LABELS: Readonly<Record<CashMethod, string>> = {
   CARD_CREDIT: 'Tarjeta de crédito',
   CARD_DEBIT: 'Tarjeta de débito',
   TRANSFER: 'Transferencia',
+  // audit-fixes D31 — non-cash tenders, own channel in the corte.
+  VOUCHER: 'Vales',
+  OTHER: 'Otro',
 };
 
 export const POOLED_CASH_CHANNEL: CashChannel = {

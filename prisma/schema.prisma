@@ -148,12 +148,16 @@ enum SalePaymentIntent {
   IN_STORE
 }
 
+// audit-fixes D31 / D11 — VOUCHER («Vales») and OTHER («Otro») are real
+// non-cash tenders (never physical cash in a cash session).
 enum SalePaymentMethod {
   CASH
   CARD_CREDIT
   CARD_DEBIT
   TRANSFER
   CREDIT
+  VOUCHER
+  OTHER
 }
 
 enum SalePaymentStatus {
@@ -297,16 +301,19 @@ enum SaleItemRewardKind {
 // ============================================================================
 // CUSTOM PAYMENT METHODS (custom-payment-methods / WU1) — D6
 // ============================================================================
-// Tenant-scoped, admin-configurable tender-method catalog. The enum is a
-// STRICT 4-value subset of SalePaymentMethod (no CREDIT — design.md D6).
-// `SalePaymentMethod` itself is UNTOUCHED. The persisted SalePayment.method
-// continues to hold the base category (CASH / CARD_CREDIT / CARD_DEBIT /
-// TRANSFER); the branded identity rides on metadataJson.catalog (see D5).
+// Tenant-scoped, admin-configurable tender-method catalog. The enum is the
+// SalePaymentMethod set minus CREDIT (no CREDIT — design.md D6). The
+// persisted SalePayment.method holds the base category (CASH / CARD_CREDIT /
+// CARD_DEBIT / TRANSFER / VOUCHER / OTHER); the branded identity rides on
+// metadataJson.catalog (see D5). audit-fixes D31 added VOUCHER («Vales») and
+// OTHER («Otro»: monederos, links de pago) — both non-cash.
 enum PaymentMethodCategory {
   CASH
   CARD_CREDIT
   CARD_DEBIT
   TRANSFER
+  VOUCHER
+  OTHER
 }
 
 // ============================================================================
@@ -2110,7 +2117,7 @@ model PaymentDetail {
 // ============================================================================
 // Admin-configurable branded payment methods (e.g. "Mercado Pago", "OXXO Pay").
 // Each row maps to exactly ONE base SalePaymentMethod category via the
-// `PaymentMethodCategory` enum (4 values, NO CREDIT — D6). The persisted
+// `PaymentMethodCategory` enum (6 values since D31, NO CREDIT — D6). The persisted
 // `SalePayment.method` stays a base category (no CUSTOM enum anywhere — D11),
 // the branded identity rides on `metadataJson.catalog.paymentMethodId` /
 // `name` / `subtitle` (D5). This row is NEVER a live FK from `sale_payments` —

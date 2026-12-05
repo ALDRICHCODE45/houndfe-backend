@@ -75,6 +75,13 @@ describe('cash-adapter-values — primitives', () => {
     expect(asCashMethod('TRANSFER')).toBe('TRANSFER');
   });
 
+  it('D31 — Given a voucher or «otro» movement, when mapping, then the non-cash methods pass through', () => {
+    expect(asCashMethod('VOUCHER')).toBe('VOUCHER');
+    expect(asCashMethod('OTHER')).toBe('OTHER');
+    expect(ledgerMethodToCashMethod('voucher')).toBe('VOUCHER');
+    expect(ledgerMethodToCashMethod('other')).toBe('OTHER');
+  });
+
   it('Given an unsupported movement method, when mapping, then it is rejected', () => {
     expectCode(
       () => asCashMethod('CREDIT'),

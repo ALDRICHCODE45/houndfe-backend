@@ -21,7 +21,9 @@ export type CollectionTenderMethod =
   | 'cash'
   | 'card_credit'
   | 'card_debit'
-  | 'transfer';
+  | 'transfer'
+  | 'voucher'
+  | 'other';
 
 export interface CollectionCandidate {
   saleId: string;

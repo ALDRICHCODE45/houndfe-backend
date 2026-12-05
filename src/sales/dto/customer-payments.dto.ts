@@ -33,7 +33,9 @@ export type CustomerPaymentMethod =
   | 'cash'
   | 'card_credit'
   | 'card_debit'
-  | 'transfer';
+  | 'transfer'
+  | 'voucher'
+  | 'other';
 
 /** `User.name` of the actor; null when unknown or deleted. */
 export interface CustomerPaymentCashierDto {

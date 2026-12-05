@@ -5,7 +5,10 @@ export type CashPaymentMethod =
   | 'cash'
   | 'card_credit'
   | 'card_debit'
-  | 'transfer';
+  | 'transfer'
+  // audit-fixes D31 — non-cash tenders (never physical drawer cash).
+  | 'voucher'
+  | 'other';
 
 export interface CashLedgerPayment {
   paymentId: string;

@@ -39,6 +39,7 @@ import {
   groupMovementsByChannel,
   isFirstDeclarationRevision,
   isFrozen,
+  isPhysicalCashChannel,
   planChangeMovement,
   planChargeMovements,
   projectCashSession,
@@ -208,6 +209,48 @@ describe('cash-register channels (S7)', () => {
     expect(channel.channelKey).toBe('METHOD:CARD_DEBIT');
     expect(channel.channelLabel).toBe('Tarjeta de débito');
     expect(channel.method).toBe('CARD_DEBIT');
+  });
+
+  it('D31 — Given a voucher or «otro» tender without catalog identity, when resolving the channel, then it is a labelled non-cash channel', () => {
+    const voucher = resolveCashChannel({ method: 'VOUCHER' });
+    expect(voucher).toEqual({
+      channelKey: 'METHOD:VOUCHER',
+      channelLabel: 'Vales',
+      method: 'VOUCHER',
+    });
+    expect(isPhysicalCashChannel(voucher)).toBe(false);
+    const other = resolveCashChannel({ method: 'OTHER' });
+    expect(other).toEqual({
+      channelKey: 'METHOD:OTHER',
+      channelLabel: 'Otro',
+      method: 'OTHER',
+    });
+    expect(isPhysicalCashChannel(other)).toBe(false);
+  });
+
+  it('D31 — Given voucher movements next to cash, when grouping, then vales never add to the pooled cash total', () => {
+    const totals = groupMovementsByChannel([
+      movement({ sourceId: 'p1' }),
+      movement({
+        sourceId: 'p2',
+        method: 'VOUCHER',
+        channelKey: 'METHOD:VOUCHER',
+        channelLabel: 'Vales',
+        deltaCents: 7000,
+      }),
+      movement({
+        sourceId: 'p3',
+        method: 'OTHER',
+        channelKey: 'PM:pm-link',
+        channelLabel: 'Link de pago',
+        deltaCents: 3000,
+      }),
+    ]);
+    expect(totals.map((t) => [t.channelKey, t.totalCents])).toEqual([
+      ['CASH', 50000],
+      ['METHOD:VOUCHER', 7000],
+      ['PM:pm-link', 3000],
+    ]);
   });
 
   it('Given movements across cash and non-cash channels, when grouping, then cash is pooled and non-cash channels stay separate in deterministic order', () => {

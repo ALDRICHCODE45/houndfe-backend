@@ -64,3 +64,18 @@ node scripts/ops/grant-audit-wave1-permissions.cjs [--tenant <slug>] --apply
 - It creates the four default roles in sucursales that have none.
 - Super Admin is never touched. It fails closed if a Permission row is missing, so boot the API once first.
 - Offline planning test: `node --test scripts/ops/grant-audit-wave1-permissions.test.cjs`.
+
+## normalize-payment-methods-d11.cjs
+
+Owner D11 «Efectivo, Tarjeta, Transferencia y Vales» (VENTAS-16), on the tenant catalog `payment_methods`. Contract: `docs/frontend-handoff/58-audit-schema.md` §D31/§D11. Run it after `prisma migrate deploy`, because it needs the `VOUCHER` category.
+
+```sh
+node scripts/ops/normalize-payment-methods-d11.cjs [--tenant <slug>]          # dry run
+node scripts/ops/normalize-payment-methods-d11.cjs [--tenant <slug>] --apply
+```
+
+- Makes sure Efectivo (cash), Tarjeta (card_debit; card_credit is also accepted), Transferencia (transfer) and Vales (voucher) exist and are active. Names are matched ignoring case. Missing rows are created and inactive ones are reactivated.
+- If a row has the right name but another category, it is reported as a conflict and left untouched.
+- Deactivates (`isActive = false`, never deletes) «Efectivo en mostrador», «Tarjeta de débito y crédito» and «Transferencia SPEI», but only when the method that replaces them is active.
+- Idempotent. Everything runs in one transaction with `--apply`.
+- Offline planning test: `node --test scripts/ops/normalize-payment-methods-d11.test.cjs`.

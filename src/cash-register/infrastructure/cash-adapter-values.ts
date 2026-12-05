@@ -67,6 +67,10 @@ export function asCashMethod(value: string): CashMethod {
       return 'CARD_DEBIT';
     case 'TRANSFER':
       return 'TRANSFER';
+    case 'VOUCHER':
+      return 'VOUCHER';
+    case 'OTHER':
+      return 'OTHER';
     default:
       throw cashAppError(
         CASH_APPLICATION_CODES.LEDGER_METHOD_INVALID,
@@ -88,6 +92,10 @@ export function ledgerMethodToCashMethod(
       return 'CARD_DEBIT';
     case 'transfer':
       return 'TRANSFER';
+    case 'voucher':
+      return 'VOUCHER';
+    case 'other':
+      return 'OTHER';
     default:
       throw cashAppError(
         CASH_APPLICATION_CODES.LEDGER_METHOD_INVALID,

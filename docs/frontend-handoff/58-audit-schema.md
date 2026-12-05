@@ -186,3 +186,46 @@ The wire of `PATCH /quotations/drafts/:id/items/:itemId/price` is unchanged (han
 - The columns are the same as `sale_manual_price_audits`, plus `quotationId` (FK, cascade on delete) and `quotationItemId`.
 - The table is tenant-scoped.
 - Not changed: at conversion, a price that was approved on the quotation is still checked again against the sale's current list (handoff 56 §9). Skipping that second PIN using this table is future work.
+
+## D31 — «Vales» and «Otro» payment methods
+
+Owner D31: «Agregar “Vales” y “Otro”, y permitir desactivarlos» (ADMIN-SISTEMA-17). Migration `20261215000000_payment_method_voucher_other` (additive: enum values only).
+
+- Two new tender values on the wire (lower case, like the other methods):
+  - **`voucher`** — label **«Vales»**
+  - **`other`** — label **«Otro»** (monederos, links de pago, Mercado Pago…)
+- In the database they are `VOUCHER` / `OTHER`, in `SalePaymentMethod` and in `PaymentMethodCategory`.
+- Accepted everywhere a tender is accepted, with the same rules as card and transfer:
+  - `POST /sales/drafts/:id/charge`: `method` and `payments[].method`
+  - `POST /sales/:id/payments` (cobrar deuda): `method` and `payments[].method`
+  - «Cobrar todo» preview / apply: `payments[].method`
+  - Refund settlement: `method`
+  - Any other value still returns `400`.
+- They are **not cash**:
+  - They never give change. Vales above the total without cash return `422 PAYMENT_AMOUNT_INVALID`. With cash, the change still cannot exceed the cash tendered (`422 CHANGE_EXCEEDS_CASH_TENDERED`).
+  - A partial vales / otro payment with a customer creates a sale with debt, like card or transfer (VENTAS-04).
+  - In the cash session they get their own channel, never the cash drawer total: `METHOD:VOUCHER` «Vales» / `METHOD:OTHER` «Otro», or `PM:<id>` with the catalog name when the payment carried a `paymentMethodId`. They appear as their own row in the corte (closing snapshot, count channels, PDF), like card and transfer.
+- Reads: payments, customer payments and collections return `voucher` / `other`. The account statement prints «Vales» / «Otro». `GET /sales?paymentMethod=VOUCHER|OTHER` filters by them.
+- Catalog (Admin › Métodos de cobro): category `voucher` / `other` is accepted on create and update. «Desactivar» is still a logical delete: `DELETE` sets `isActive = false` and `PATCH { isActive: true }` reactivates. Inactive methods are refused at charge with `422 INACTIVE_PAYMENT_METHOD`. A catalog row only matches its own category (`PAYMENT_METHOD_CATEGORY_MISMATCH`). Send `method: 'voucher'` with a «Vales» row.
+  - Backend note: the `admin/payment-methods` category whitelist is done in a separate unit on this branch. The schema, the charge flow and the cash register already accept the values.
+- Printed sale tickets and the collection receipt (`pdf-generation/templates`) still print the raw code for these two methods. That label is done in a separate unit.
+
+## D11 — «Efectivo, Tarjeta, Transferencia y Vales» (data)
+
+Owner D11 (VENTAS-16). There is no new contract: this is a data step done with an ops script. Run it after `prisma migrate deploy`:
+
+```sh
+node scripts/ops/normalize-payment-methods-d11.cjs [--tenant <slug>]          # dry run (default)
+node scripts/ops/normalize-payment-methods-d11.cjs [--tenant <slug>] --apply
+```
+
+For each tenant, the script:
+
+- Makes sure the catalog has **Efectivo** (`cash`), **Tarjeta** (`card_debit`; an existing «Tarjeta» with `card_credit` is also accepted), **Transferencia** (`transfer`) and **Vales** (`voucher`), all active.
+  - Names are matched trimmed and ignoring case. A missing method is created. An inactive one is reactivated.
+  - If a row has the right name but another category, the script reports a conflict and does not touch that row.
+- **Deactivates** the duplicates «Efectivo en mostrador», «Tarjeta de débito y crédito» and «Transferencia SPEI». It never deletes them: past payments keep their snapshot.
+  - A duplicate is deactivated only when its canonical method is active.
+- It is idempotent: a second run plans nothing.
+
+Frontend: the cobro modal should show one «Tarjeta» option (send `card_debit` or `card_credit`, or the catalog `paymentMethodId`) and «Vales» (`voucher`). The catalog projection `GET /sales/payment-methods` returns the active rows only.

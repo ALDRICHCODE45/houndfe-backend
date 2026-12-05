@@ -144,6 +144,7 @@ import {
 import {
   IPaymentMethodResolver,
   PAYMENT_METHOD_RESOLVER,
+  type PaymentMethodCategory,
 } from '../admin/payment-methods/domain/payment-method.resolver';
 import {
   CASH_LEDGER,
@@ -170,6 +171,11 @@ import {
   type ManualPriceAuditRow,
   type ManualPriceChange,
 } from './approval/manual-price-approval';
+import {
+  isChargeMethod,
+  isTenderMethod,
+  type TenderMethod,
+} from './domain/tender-method';
 
 /**
  * sales-history-redesign — business timezone of the overdue cut-off and the
@@ -208,13 +214,17 @@ export type SupportedChargeMethod =
   | 'card_credit'
   | 'card_debit'
   | 'transfer'
+  | 'voucher'
+  | 'other'
   | 'credit';
 
 type SupportedPaymentCollectionMethod =
   | 'cash'
   | 'card_credit'
   | 'card_debit'
-  | 'transfer';
+  | 'transfer'
+  | 'voucher'
+  | 'other';
 
 type CollectionPaymentEntry = {
   method: SupportedPaymentCollectionMethod;
@@ -359,6 +369,10 @@ function normalizeRefundMethod(
       return 'card_debit';
     case 'TRANSFER':
       return 'transfer';
+    case 'VOUCHER':
+      return 'voucher';
+    case 'OTHER':
+      return 'other';
     case 'CREDIT':
       return 'credit';
     default:
@@ -409,9 +423,7 @@ function buildCancellationRefunds(
 function isSupportedChargeMethod(
   method: ChargeSaleDto['method'],
 ): method is SupportedChargeMethod {
-  return ['cash', 'card_credit', 'card_debit', 'transfer', 'credit'].includes(
-    method ?? '',
-  );
+  return isChargeMethod(method);
 }
 
 // pca-2c2 — locale-independent (code-unit) sort + dedupe.
@@ -550,7 +562,7 @@ export async function toCanonicalChargePayments(
     const resolved = await resolver.resolveActive({
       paymentMethodId: payment.paymentMethodId,
       tenantId,
-      expectedCategory: payment.method,
+      expectedCategory: expectedCatalogCategory(payment.method),
     });
     const catalogSnapshot: {
       paymentMethodId: string;
@@ -592,6 +604,18 @@ export function sortPaymentsForHash(
   );
 }
 
+/**
+ * audit-fixes D31 — the tender a catalog row must match. The resolver
+ * compares the stored category case-insensitively, so a `voucher` / `other`
+ * tender only matches a catalog row of that category (otherwise
+ * PAYMENT_METHOD_CATEGORY_MISMATCH). The catalog category union is owned by
+ * `admin/payment-methods`; this narrowing is a no-op once it lists
+ * voucher / other.
+ */
+function expectedCatalogCategory(method: TenderMethod): PaymentMethodCategory {
+  return method as PaymentMethodCategory;
+}
+
 function resolveDueDate(
   dueDateIso: string | undefined,
   confirmedAt: Date,
@@ -613,7 +637,7 @@ function resolveDueDate(
 function isSupportedCollectionMethod(
   method: string,
 ): method is SupportedPaymentCollectionMethod {
-  return ['cash', 'card_credit', 'card_debit', 'transfer'].includes(method);
+  return isTenderMethod(method);
 }
 
 /**
@@ -622,12 +646,8 @@ function isSupportedCollectionMethod(
  * session-bound credit refund is rejected rather than recorded as movement.
  */
 function isLedgerPaymentMethod(method: string): method is CashPaymentMethod {
-  return (
-    method === 'cash' ||
-    method === 'card_credit' ||
-    method === 'card_debit' ||
-    method === 'transfer'
-  );
+  // audit-fixes D31 — vales / otro reach the ledger as non-cash channels.
+  return isTenderMethod(method);
 }
 
 /**
@@ -6255,13 +6275,27 @@ export class SalesService {
     saleId: string,
     actorId: string,
     dto: {
-      method?: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+      method?:
+        | 'cash'
+        | 'card_credit'
+        | 'card_debit'
+        | 'transfer'
+        | 'voucher'
+        | 'other'
+        | 'credit';
       amountCents?: number;
       reference?: string;
       // Custom Payment Methods (custom-payment-methods / WU2 — D5)
       paymentMethodId?: string;
       payments?: Array<{
-        method: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+        method:
+          | 'cash'
+          | 'card_credit'
+          | 'card_debit'
+          | 'transfer'
+          | 'voucher'
+          | 'other'
+          | 'credit';
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
@@ -6306,13 +6340,27 @@ export class SalesService {
     saleId: string,
     actorId: string,
     dto: {
-      method?: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+      method?:
+        | 'cash'
+        | 'card_credit'
+        | 'card_debit'
+        | 'transfer'
+        | 'voucher'
+        | 'other'
+        | 'credit';
       amountCents?: number;
       reference?: string;
       // Custom Payment Methods (custom-payment-methods / WU2 — D5)
       paymentMethodId?: string;
       payments?: Array<{
-        method: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+        method:
+          | 'cash'
+          | 'card_credit'
+          | 'card_debit'
+          | 'transfer'
+          | 'voucher'
+          | 'other'
+          | 'credit';
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
@@ -6461,7 +6509,13 @@ export class SalesService {
     actorId: string,
     dto: {
       payments?: Array<{
-        method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+        method:
+          | 'cash'
+          | 'card_credit'
+          | 'card_debit'
+          | 'transfer'
+          | 'voucher'
+          | 'other';
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
@@ -6616,7 +6670,13 @@ export class SalesService {
     // via the resolver and snapshots it under `metadataJson.catalog`.
     // Reviewer mode stays unchanged (origin key only).
     let paymentsToPersist: Array<{
-      method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+      method:
+        | 'cash'
+        | 'card_credit'
+        | 'card_debit'
+        | 'transfer'
+        | 'voucher'
+        | 'other';
       amountCents: number;
       reference?: string;
       metadataJson?: unknown;
@@ -6640,7 +6700,7 @@ export class SalesService {
         const resolved = await this.paymentMethodResolver.resolveActive({
           paymentMethodId: payment.paymentMethodId,
           tenantId,
-          expectedCategory: payment.method,
+          expectedCategory: expectedCatalogCategory(payment.method),
         });
         const snapshot: {
           paymentMethodId: string;

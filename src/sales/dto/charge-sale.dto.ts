@@ -21,10 +21,11 @@ import {
   ManagerApprovalDto,
   trimReason,
 } from './manager-approval.dto';
+import { CHARGE_METHODS, type ChargeMethod } from '../domain/tender-method';
 
 export class ChargePaymentEntryDto {
-  @IsIn(['cash', 'card_credit', 'card_debit', 'transfer', 'credit'])
-  method: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+  @IsIn(CHARGE_METHODS)
+  method: ChargeMethod;
 
   @IsInt()
   @Min(0)
@@ -47,8 +48,8 @@ export class ChargePaymentEntryDto {
 
 export class ChargeSaleDto {
   @IsOptional()
-  @IsIn(['cash', 'card_credit', 'card_debit', 'transfer', 'credit'])
-  method?: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+  @IsIn(CHARGE_METHODS)
+  method?: ChargeMethod;
 
   @IsOptional()
   @IsInt()

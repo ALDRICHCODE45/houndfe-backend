@@ -17,9 +17,10 @@
  * stable code `CASH_CLOSING_SNAPSHOT_INVALID`; the service maps that to a 500
  * (the cut exists but its frozen payload is corrupt — never render a guess).
  */
-import type {
-  CashMethod,
-  CashHandoverKind,
+import {
+  CASH_METHODS,
+  type CashMethod,
+  type CashHandoverKind,
 } from '../../cash-register/domain/cash-register.types';
 import type {
   CashClosingSnapshot,
@@ -49,13 +50,6 @@ export class CashClosingSnapshotParseError extends Error {
     this.name = 'CashClosingSnapshotParseError';
   }
 }
-
-const CASH_METHODS: readonly CashMethod[] = [
-  'CASH',
-  'CARD_CREDIT',
-  'CARD_DEBIT',
-  'TRANSFER',
-];
 
 const HANDOVER_KINDS: readonly CashHandoverKind[] = ['WITHDRAWAL', 'FLOAT'];
 

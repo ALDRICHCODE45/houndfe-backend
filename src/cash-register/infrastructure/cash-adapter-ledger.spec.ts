@@ -108,6 +108,40 @@ describe('cash-adapter-ledger — direct module contract', () => {
     expect(host.db.movements[1].sourceType).toBe('SALE');
   });
 
+  it('D31 — records vales and «otro» as non-cash channels; change stays on the cash channel', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    seedActors(host, ['u1']);
+    seedSession(host);
+
+    await recordPayments(tx, host.tenantId, {
+      sessionId: 's-1',
+      actorId: 'u1',
+      saleId: 'sale-1',
+      payments: [
+        { paymentId: 'p-v', method: 'voucher', amountCents: 2000 },
+        { paymentId: 'p-o', method: 'other', amountCents: 500 },
+        { paymentId: 'p-c', method: 'cash', amountCents: 1000 },
+      ],
+      changeDueCents: 300,
+      occurredAt: new Date(),
+    });
+
+    const rows = host.db.movements.map((m) => [
+      m.kind,
+      m.method,
+      m.channelKey,
+      m.channelLabel,
+      m.deltaCents,
+    ]);
+    expect(rows).toEqual([
+      ['SALE_PAYMENT', 'VOUCHER', 'METHOD:VOUCHER', 'Vales', 2000],
+      ['SALE_PAYMENT', 'OTHER', 'METHOD:OTHER', 'Otro', 500],
+      ['SALE_PAYMENT', 'CASH', 'CASH', 'Efectivo', 1000],
+      ['SALE_CHANGE', 'CASH', 'CASH', 'Efectivo', -300],
+    ]);
+  });
+
   it('treats an empty tender with zero change as a no-op', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
     const tx = tenantPrisma.getClient();

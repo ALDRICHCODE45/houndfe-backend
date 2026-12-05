@@ -54,6 +54,9 @@ const METHOD_LABELS: Record<string, string> = {
   CARD_CREDIT: 'Tarjeta de crédito',
   CARD_DEBIT: 'Tarjeta de débito',
   TRANSFER: 'Transferencia',
+  // audit-fixes D31 — non-cash tenders.
+  VOUCHER: 'Vales',
+  OTHER: 'Otro',
   CREDIT: 'Crédito',
 };
 
@@ -75,7 +78,7 @@ export function isOverdue(
 /** One payment row as the change rule needs it. */
 export interface SaleChangeRow {
   saleId: string;
-  /** DB enum (`CASH`, `CARD_CREDIT`, `CARD_DEBIT`, `TRANSFER`). */
+  /** DB enum (`CASH`, `CARD_CREDIT`, `CARD_DEBIT`, `TRANSFER`, `VOUCHER`, `OTHER`). */
   method: string;
   /** Stored (tendered) amount. */
   amountCents: number;

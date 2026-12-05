@@ -297,6 +297,70 @@ describeIfDb('counter charge change never exceeds cash tendered (PostgreSQL)', (
     expect(after.idempotency.map((r) => r.status)).toEqual(['SUCCEEDED']);
   });
 
+  // audit-fixes D31 / D11 — «Vales» and «Otro» persist as VOUCHER / OTHER
+  // and land on their own non-cash channel: only cash minus change counts as
+  // drawer money.
+  it('D31 — charges vales 500 + otro 200 + cash 400 on 1000: VOUCHER / OTHER rows and channels, cash-channel net 300', async () => {
+    const c = await counter();
+
+    const res = await charge(c, {
+      cashSessionId: c.sessionId,
+      payments: [
+        { method: 'voucher', amountCents: 500 },
+        { method: 'other', amountCents: 200 },
+        { method: 'cash', amountCents: 400 },
+      ],
+    });
+
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({
+      totalCents: 1000,
+      paidCents: 1000,
+      changeDueCents: 100,
+      paymentStatus: 'PAID',
+    });
+    const after = await writes(c);
+    expect(after.payments.map((p) => p.method).sort()).toEqual([
+      'CASH',
+      'OTHER',
+      'VOUCHER',
+    ]);
+    const channel = (method: string) =>
+      after.movements.filter((m) => m.method === method);
+    expect(channel('VOUCHER')).toEqual([
+      expect.objectContaining({
+        channelKey: 'METHOD:VOUCHER',
+        channelLabel: 'Vales',
+        deltaCents: 500,
+      }),
+    ]);
+    expect(channel('OTHER')).toEqual([
+      expect.objectContaining({
+        channelKey: 'METHOD:OTHER',
+        channelLabel: 'Otro',
+        deltaCents: 200,
+      }),
+    ]);
+    expect(
+      channel('CASH').reduce((sum, m) => sum + m.deltaCents, 0),
+    ).toBe(300);
+  });
+
+  it('D31 — rejects vales above the total without cash (422 PAYMENT_AMOUNT_INVALID, nothing written)', async () => {
+    const c = await counter();
+
+    const res = await charge(c, {
+      cashSessionId: c.sessionId,
+      payments: [{ method: 'voucher', amountCents: 1200 }],
+    });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe('PAYMENT_AMOUNT_INVALID');
+    const after = await writes(c);
+    expect(after.payments).toEqual([]);
+    expect(after.movements).toEqual([]);
+  });
+
   // pos-orders-shipping — order drafts (deliveryMethod set) are charged in
   // src/sales/orders/pos-order-charge.integration.spec.ts (T3); the legacy
   // `delivery:true` flag on a plain draft is unchanged.

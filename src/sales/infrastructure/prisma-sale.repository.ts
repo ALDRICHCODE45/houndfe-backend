@@ -331,6 +331,10 @@ function toDomainRefundMethod(method: string): SaleRefundMethod {
       return 'card_debit';
     case 'TRANSFER':
       return 'transfer';
+    case 'VOUCHER':
+      return 'voucher';
+    case 'OTHER':
+      return 'other';
     case 'CREDIT':
       return 'credit';
     default:
@@ -1491,6 +1495,8 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'CARD_CREDIT'
           | 'CARD_DEBIT'
           | 'TRANSFER'
+          | 'VOUCHER'
+          | 'OTHER'
           | 'CREDIT',
         amountCents: refund.amountCents,
         reason: refund.reason,
@@ -1806,7 +1812,9 @@ export class PrismaSaleRepository implements ISaleRepository {
               | 'CASH'
               | 'CARD_CREDIT'
               | 'CARD_DEBIT'
-              | 'TRANSFER',
+              | 'TRANSFER'
+              | 'VOUCHER'
+              | 'OTHER',
             amountCents: payment.amountCents,
             reference: payment.reference ?? null,
             // Custom Payment Methods (custom-payment-methods / WU2 — D7):
@@ -1837,7 +1845,9 @@ export class PrismaSaleRepository implements ISaleRepository {
         | 'cash'
         | 'card_credit'
         | 'card_debit'
-        | 'transfer',
+        | 'transfer'
+        | 'voucher'
+        | 'other',
       amountCents: payment.amountCents,
       reference: payment.reference,
     }));
@@ -1845,7 +1855,13 @@ export class PrismaSaleRepository implements ISaleRepository {
 
   async persistCollectedPayment(input: {
     saleId: string;
-    method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+    method:
+      | 'cash'
+      | 'card_credit'
+      | 'card_debit'
+      | 'transfer'
+      | 'voucher'
+      | 'other';
     amountCents: number;
     reference?: string | null;
     userId: string | null;
@@ -1884,7 +1900,13 @@ export class PrismaSaleRepository implements ISaleRepository {
     userId: string | null;
     collectionId?: string;
     payments: Array<{
-      method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+      method:
+        | 'cash'
+        | 'card_credit'
+        | 'card_debit'
+        | 'transfer'
+        | 'voucher'
+        | 'other';
       amountCents: number;
       reference?: string | null;
       metadataJson?: unknown;
@@ -1948,7 +1970,9 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'CASH'
           | 'CARD_CREDIT'
           | 'CARD_DEBIT'
-          | 'TRANSFER',
+          | 'TRANSFER'
+          | 'VOUCHER'
+          | 'OTHER',
         amountCents: payment.amountCents,
         reference: payment.reference ?? null,
         metadataJson:
@@ -2723,6 +2747,8 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'CARD_CREDIT'
           | 'CARD_DEBIT'
           | 'TRANSFER'
+          | 'VOUCHER'
+          | 'OTHER'
           | 'CREDIT',
         reference: input.reference,
         settledAt: input.settledAt,

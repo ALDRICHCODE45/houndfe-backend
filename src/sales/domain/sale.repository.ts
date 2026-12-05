@@ -27,7 +27,13 @@ export type SaleListItemPreview = {
 };
 
 export type PersistedChargePayment = {
-  method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+  method:
+    | 'cash'
+    | 'card_credit'
+    | 'card_debit'
+    | 'transfer'
+    | 'voucher'
+    | 'other';
   amountCents: number;
   reference?: string;
   // Custom Payment Methods (custom-payment-methods / WU2 — D7): the
@@ -41,14 +47,27 @@ export type PersistedChargePayment = {
 
 export type PersistedSalePaymentRecord = {
   paymentId: string;
-  method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+  method:
+    | 'cash'
+    | 'card_credit'
+    | 'card_debit'
+    | 'transfer'
+    | 'voucher'
+    | 'other';
   amountCents: number;
   reference: string | null;
 };
 
 export type PersistedSaleRefundRecord = {
   salePaymentId: string | null;
-  method: 'cash' | 'card_credit' | 'card_debit' | 'transfer' | 'credit';
+  method:
+    | 'cash'
+    | 'card_credit'
+    | 'card_debit'
+    | 'transfer'
+    | 'voucher'
+    | 'other'
+    | 'credit';
   amountCents: number;
   reason: NonNullable<ReturnType<Sale['toResponse']>['cancelReason']>;
 };
@@ -64,6 +83,8 @@ export type SaleRefundMethod =
   | 'card_credit'
   | 'card_debit'
   | 'transfer'
+  | 'voucher'
+  | 'other'
   | 'credit';
 
 /**
@@ -497,7 +518,13 @@ export interface ISaleRepository {
 
   persistCollectedPayment(input: {
     saleId: string;
-    method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+    method:
+      | 'cash'
+      | 'card_credit'
+      | 'card_debit'
+      | 'transfer'
+      | 'voucher'
+      | 'other';
     amountCents: number;
     reference?: string | null;
     userId: string | null;
@@ -516,7 +543,13 @@ export interface ISaleRepository {
     /** customer-collection / T2 — the «Cobrar todo» the rows belong to. */
     collectionId?: string;
     payments: Array<{
-      method: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+      method:
+        | 'cash'
+        | 'card_credit'
+        | 'card_debit'
+        | 'transfer'
+        | 'voucher'
+        | 'other';
       amountCents: number;
       reference?: string | null;
       metadataJson?: unknown;

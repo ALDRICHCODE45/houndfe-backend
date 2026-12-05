@@ -299,7 +299,7 @@ function ChannelSection({
     <A4Section
       title="Detalle por canal"
       aside="Última fila: total en efectivo"
-      hint="El canal Efectivo agrupa el total físico del cajón; la última fila suma solo el efectivo. Tarjetas y transferencias se reportan en su propia fila y no se suman."
+      hint="El canal Efectivo agrupa el total físico del cajón; la última fila suma solo el efectivo. Tarjetas, transferencias, vales y otros se reportan en su propia fila y no se suman."
     >
       <LedgerTable
         columns={CHANNEL_COLUMNS}

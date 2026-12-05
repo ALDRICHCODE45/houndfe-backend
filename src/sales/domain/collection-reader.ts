@@ -9,7 +9,7 @@ export const COLLECTION_READER = Symbol('COLLECTION_READER');
 export interface CollectionPaymentRecord {
   id: string;
   saleId: string;
-  /** DB enum (`CASH`, `CARD_CREDIT`, `CARD_DEBIT`, `TRANSFER`). */
+  /** DB enum (`CASH`, `CARD_CREDIT`, `CARD_DEBIT`, `TRANSFER`, `VOUCHER`, `OTHER`). */
   method: string;
   amountCents: number;
   /** `metadataJson.catalog.paymentMethodId`, null without catalog snapshot. */

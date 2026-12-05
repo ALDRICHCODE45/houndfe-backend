@@ -15,7 +15,7 @@ import type {
   CashDenominationLine,
   CashMethod,
 } from '../domain';
-import { CASH_METHOD_LABELS } from '../domain';
+import { CASH_METHOD_LABELS, isCashMethodValue } from '../domain';
 import type { CashJson } from '../cash-application.port';
 
 function decodeFailure(field: string): BusinessRuleViolationError {
@@ -55,12 +55,7 @@ function requireInt(value: CashJson | undefined, field: string): number {
 }
 
 function isCashMethod(value: CashJson | undefined): value is CashMethod {
-  return (
-    value === 'CASH' ||
-    value === 'CARD_CREDIT' ||
-    value === 'CARD_DEBIT' ||
-    value === 'TRANSFER'
-  );
+  return isCashMethodValue(value);
 }
 
 function requireCashMethod(

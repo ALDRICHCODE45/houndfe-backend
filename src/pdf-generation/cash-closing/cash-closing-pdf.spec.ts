@@ -372,6 +372,41 @@ describe('parseCashClosingReceipt', () => {
     expect(receipt.snapshot.handovers).toHaveLength(2);
   });
 
+  it('D31 — accepts vales and «otro» channels in the frozen snapshot', () => {
+    const base = frozenSnapshot();
+    const snapshot: CashClosingSnapshot = {
+      ...base,
+      channels: [
+        ...base.channels,
+        {
+          channelKey: 'METHOD:VOUCHER',
+          channelLabel: 'Vales',
+          method: 'VOUCHER',
+          expectedCents: 7_000,
+          declaredCents: 7_000,
+          verifiedCents: 7_000,
+          differenceCents: 0,
+        },
+        {
+          channelKey: 'METHOD:OTHER',
+          channelLabel: 'Otro',
+          method: 'OTHER',
+          expectedCents: 3_000,
+          declaredCents: 3_000,
+          verifiedCents: 3_000,
+          differenceCents: 0,
+        },
+      ],
+    };
+    const receipt = parseCashClosingReceipt(makeDocument({}, snapshot));
+    expect(receipt.snapshot.channels.map((c) => c.method)).toEqual([
+      'CASH',
+      'CARD_CREDIT',
+      'VOUCHER',
+      'OTHER',
+    ]);
+  });
+
   it('keeps ISO date strings verbatim (no Date reparsing)', () => {
     const receipt = makeReceipt();
 

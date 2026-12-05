@@ -38,7 +38,7 @@ export interface CustomerPaymentEventRecord {
   kind: 'payment';
   paymentId: string;
   createdAt: Date;
-  /** DB enum (`CASH`, `CARD_CREDIT`, `CARD_DEBIT`, `TRANSFER`). */
+  /** DB enum (`CASH`, `CARD_CREDIT`, `CARD_DEBIT`, `TRANSFER`, `VOUCHER`, `OTHER`). */
   method: string;
   metadataJson: unknown;
   reference: string | null;

@@ -149,7 +149,13 @@ export class SalePaymentReceivedEvent {
     public readonly paymentId: string,
     public readonly tenantId: string,
     public readonly actorId: string | null,
-    public readonly method: 'cash' | 'card_credit' | 'card_debit' | 'transfer',
+    public readonly method:
+      | 'cash'
+      | 'card_credit'
+      | 'card_debit'
+      | 'transfer'
+      | 'voucher'
+      | 'other',
     public readonly amountCents: number,
     public readonly reference: string | undefined,
     public readonly occurredAt: string,

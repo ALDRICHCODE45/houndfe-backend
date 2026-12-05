@@ -22,6 +22,8 @@ export const SALE_REFUND_METHODS = [
   'card_credit',
   'card_debit',
   'transfer',
+  'voucher',
+  'other',
   'credit',
 ] as const satisfies readonly SaleRefundMethod[];
 

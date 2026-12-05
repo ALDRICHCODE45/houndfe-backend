@@ -15,12 +15,10 @@ import {
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from 'class-validator';
+import { TENDER_METHODS, type TenderMethod } from '../domain/tender-method';
 
-type CollectionPaymentMethod =
-  | 'cash'
-  | 'card_credit'
-  | 'card_debit'
-  | 'transfer';
+// audit-fixes D31 — every tender (vales / otro included) can pay a debt.
+type CollectionPaymentMethod = TenderMethod;
 
 @ValidatorConstraint({ name: 'collectionPaymentShape', async: false })
 class CollectionPaymentShapeConstraint implements ValidatorConstraintInterface {
@@ -44,7 +42,7 @@ class CollectionPaymentShapeConstraint implements ValidatorConstraintInterface {
 }
 
 export class AddSalePaymentEntryDto {
-  @IsIn(['cash', 'card_credit', 'card_debit', 'transfer'])
+  @IsIn(TENDER_METHODS)
   method: CollectionPaymentMethod;
 
   @IsInt()
@@ -70,7 +68,7 @@ export class AddSalePaymentDto {
   private readonly shapeAndReferenceValidation = true;
 
   @IsOptional()
-  @IsIn(['cash', 'card_credit', 'card_debit', 'transfer'])
+  @IsIn(TENDER_METHODS)
   method?: CollectionPaymentMethod;
 
   @IsOptional()

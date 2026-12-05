@@ -1007,4 +1007,135 @@ describe('SalesService — cash session binding (T4)', () => {
       expect(h.ledger.recordRefund).not.toHaveBeenCalled();
     });
   });
+
+  // audit-fixes D31 / D11 — «Vales» and «Otro» are non-cash tenders: they
+  // reach the ledger under their own method (never as cash), cannot produce
+  // change, and leave debt like card / transfer (VENTAS-04).
+  describe('D31 — voucher / other tenders', () => {
+    it('charges vales + cash: change comes from the cash only and the ledger records the voucher method', async () => {
+      const h = buildHarness();
+      const sale = buildDraftSale('sale-voucher', 35000);
+      setupChargeSale(h, sale);
+      h.saleRepo.persistChargeConfirmation.mockResolvedValue([
+        {
+          paymentId: 'pmt-voucher',
+          method: 'voucher',
+          amountCents: 20000,
+          reference: null,
+        },
+        {
+          paymentId: 'pmt-cash',
+          method: 'cash',
+          amountCents: 20000,
+          reference: null,
+        },
+      ]);
+
+      const result = await h.service.chargeDraft(
+        sale.id,
+        ACTOR,
+        {
+          payments: [
+            { method: 'voucher', amountCents: 20000 },
+            { method: 'cash', amountCents: 20000 },
+          ],
+          cashSessionId: SESSION_A,
+        },
+        'key-voucher',
+      );
+
+      expect(result.changeDueCents).toBe(5000);
+      expect(h.ledger.recordPayments).toHaveBeenCalledWith(
+        expect.objectContaining({
+          payments: [
+            expect.objectContaining({ method: 'voucher', amountCents: 20000 }),
+            expect.objectContaining({ method: 'cash', amountCents: 20000 }),
+          ],
+          changeDueCents: 5000,
+        }),
+      );
+      expect(h.saleRepo.persistChargeConfirmation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          payments: [
+            expect.objectContaining({ method: 'voucher', amountCents: 20000 }),
+            expect.objectContaining({ method: 'cash', amountCents: 20000 }),
+          ],
+        }),
+      );
+    });
+
+    it('a partial «otro» tender with a customer leaves debt like card / transfer (VENTAS-04)', async () => {
+      const h = buildHarness();
+      const sale = buildDraftSale('sale-other', 35000);
+      setupChargeSale(h, sale);
+
+      await h.service.chargeDraft(
+        sale.id,
+        ACTOR,
+        { payments: [{ method: 'other', amountCents: 10000 }] },
+        'key-other',
+      );
+
+      expect(h.saleRepo.persistChargeConfirmation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          paidCents: 10000,
+          debtCents: 25000,
+          changeDueCents: 0,
+          paymentStatus: 'PARTIAL',
+        }),
+      );
+    });
+
+    it('rejects vales above the total without cash (no change from a non-cash tender)', async () => {
+      const h = buildHarness();
+      const sale = buildDraftSale('sale-voucher-over', 35000);
+      setupChargeSale(h, sale);
+
+      await expect(
+        h.service.chargeDraft(
+          sale.id,
+          ACTOR,
+          { payments: [{ method: 'voucher', amountCents: 40000 }] },
+          'key-voucher-over',
+        ),
+      ).rejects.toMatchObject({ code: 'PAYMENT_AMOUNT_INVALID' });
+      expect(h.saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+    });
+
+    it('collects a debt payment with vales and records it under the voucher method', async () => {
+      const h = buildHarness();
+      h.lockSale(buildConfirmedSale('sale-debt-voucher', 5000));
+
+      await h.service.addPayment(
+        'sale-debt-voucher',
+        ACTOR,
+        { method: 'voucher', amountCents: 2000, cashSessionId: SESSION_A },
+        'key-debt-voucher',
+      );
+
+      expect(h.ledger.recordPayments).toHaveBeenCalledWith(
+        expect.objectContaining({
+          payments: [
+            expect.objectContaining({ method: 'voucher', amountCents: 2000 }),
+          ],
+          changeDueCents: 0,
+        }),
+      );
+    });
+
+    it('settles a session-bound refund in «otro» under its own method', async () => {
+      const h = buildHarness();
+
+      await h.service.settleRefund(
+        REFUND_ID,
+        ACTOR,
+        refundDto({ method: 'other', cashSessionId: SESSION_A }),
+        'key-refund-other',
+      );
+
+      expect(h.ledger.recordRefund).toHaveBeenCalledWith(
+        expect.objectContaining({ method: 'other', amountCents: 2500 }),
+      );
+    });
+  });
 });
