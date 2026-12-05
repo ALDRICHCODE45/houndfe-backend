@@ -165,6 +165,20 @@ export interface IDeliveryRouteRepository {
   }): Promise<string[]>;
 
   /**
+   * D-5 — `SELECT … FOR SHARE` on the given routes inside `tx`
+   * (tenant-qualified, id order). Readers that must act on a stable route
+   * (the D24 stop payment checks ownership + stop state, then collects) hold
+   * it until commit, so a concurrent reassignment / cancel / skip cannot land
+   * between the check and the money effect. Returns the ids NOT found in
+   * this tenant.
+   */
+  lockRoutesForShare(input: {
+    tx: import('@prisma/client').Prisma.TransactionClient;
+    tenantId: string;
+    routeIds: string[];
+  }): Promise<string[]>;
+
+  /**
    * Tenant-qualified CONDITIONAL transition commit for the concurrent
    * check-in / cancel paths (ODD O1).
    *

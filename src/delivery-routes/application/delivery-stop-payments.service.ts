@@ -68,7 +68,10 @@ const COLLECTABLE_ROUTE_STATUSES = new Set(['ACTIVE', 'COMPLETED']);
 export class DeliveryStopPaymentsService {
   constructor(
     @Inject(DELIVERY_ROUTE_REPOSITORY)
-    private readonly repo: Pick<IDeliveryRouteRepository, 'findById'>,
+    private readonly repo: Pick<
+      IDeliveryRouteRepository,
+      'findById' | 'lockRoutesForShare' | 'runInTransaction'
+    >,
     // Concrete classes (not `Pick<>`): Nest resolves DI from the emitted
     // constructor metadata.
     private readonly sales: SalesService,
@@ -82,41 +85,53 @@ export class DeliveryStopPaymentsService {
     dto: DeliveryStopPaymentInput,
     idempotencyKey: string,
   ): Promise<DeliveryStopPaymentResult> {
-    const tenantId = this.tenantPrisma.getTenantId();
-    const route = await this.repo.findById({ tenantId, id: routeId });
-    if (!route) throw new DeliveryRouteNotFoundError(routeId);
-    assertRouteOwnership(ctx.ability, route.driverUserId);
+    // D-5 — the ownership/stop check and the money effect share ONE
+    // transaction holding a FOR SHARE lock on the route row, so a concurrent
+    // reassignment, cancel or skip cannot slip in between. `addPayment`'s own
+    // transaction joins this ambient one (same as its cash-session path).
+    return this.repo.runInTransaction(async (tx) => {
+      const tenantId = this.tenantPrisma.getTenantId();
+      const missing = await this.repo.lockRoutesForShare({
+        tx,
+        tenantId,
+        routeIds: [routeId],
+      });
+      if (missing.length > 0) throw new DeliveryRouteNotFoundError(routeId);
+      const route = await this.repo.findById({ tenantId, id: routeId });
+      if (!route) throw new DeliveryRouteNotFoundError(routeId);
+      assertRouteOwnership(ctx.ability, route.driverUserId);
 
-    if (!COLLECTABLE_ROUTE_STATUSES.has(route.status)) {
-      throw new DeliveryRouteInvalidTransitionError(
-        `Cannot collect on a route in status "${route.status}"`,
-        { reason: 'PAYMENT_ROUTE_NOT_ACTIVE', currentStatus: route.status },
-      );
-    }
-    const stop = route.stops.find((candidate) => candidate.id === stopId);
-    if (!stop) {
-      throw new DeliveryRouteInvalidTransitionError(
-        `Stop "${stopId}" does not belong to this route`,
-        { reason: 'UNKNOWN_STOP_ID', stopId },
-      );
-    }
-    if (stop.status === 'SKIPPED') {
-      throw new DeliveryRouteInvalidTransitionError(
-        'A skipped stop was not delivered; collect it on its next delivery',
-        { reason: 'STOP_SKIPPED', stopId },
-      );
-    }
+      if (!COLLECTABLE_ROUTE_STATUSES.has(route.status)) {
+        throw new DeliveryRouteInvalidTransitionError(
+          `Cannot collect on a route in status "${route.status}"`,
+          { reason: 'PAYMENT_ROUTE_NOT_ACTIVE', currentStatus: route.status },
+        );
+      }
+      const stop = route.stops.find((candidate) => candidate.id === stopId);
+      if (!stop) {
+        throw new DeliveryRouteInvalidTransitionError(
+          `Stop "${stopId}" does not belong to this route`,
+          { reason: 'UNKNOWN_STOP_ID', stopId },
+        );
+      }
+      if (stop.status === 'SKIPPED') {
+        throw new DeliveryRouteInvalidTransitionError(
+          'A skipped stop was not delivered; collect it on its next delivery',
+          { reason: 'STOP_SKIPPED', stopId },
+        );
+      }
 
-    // SAFETY: `addPayment` returns either the fresh payload or, on an
-    // Idempotency-Key replay, the SAME payload object it stored for that key
-    // (`markPaymentIdempotencySucceeded`), typed loosely by the repository.
-    const payload = (await this.sales.addPayment(
-      stop.saleId,
-      ctx.userId,
-      dto,
-      idempotencyKey,
-    )) as Omit<DeliveryStopPaymentResult, 'routeId' | 'stopId'>;
-    return { routeId: route.id, stopId: stop.id, ...payload };
+      // SAFETY: `addPayment` returns either the fresh payload or, on an
+      // Idempotency-Key replay, the SAME payload object it stored for that key
+      // (`markPaymentIdempotencySucceeded`), typed loosely by the repository.
+      const payload = (await this.sales.addPayment(
+        stop.saleId,
+        ctx.userId,
+        dto,
+        idempotencyKey,
+      )) as Omit<DeliveryStopPaymentResult, 'routeId' | 'stopId'>;
+      return { routeId: route.id, stopId: stop.id, ...payload };
+    });
   }
 }
 

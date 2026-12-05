@@ -382,6 +382,26 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
     return orderedIds.filter((id) => !locked.has(id));
   }
 
+  /** D-5 — shared row locks; see the port docs. Same tenant/id-order rules
+   *  as `lockRoutesForUpdate`. */
+  async lockRoutesForShare(input: {
+    tx: Prisma.TransactionClient;
+    tenantId: string;
+    routeIds: string[];
+  }): Promise<string[]> {
+    const orderedIds = [...new Set(input.routeIds)].sort((a, b) =>
+      a.localeCompare(b),
+    );
+    if (orderedIds.length === 0) return [];
+    const rows = await input.tx.$queryRaw<Array<{ id: string }>>(
+      Prisma.sql`SELECT "id" FROM "delivery_routes" WHERE "tenantId" = ${input.tenantId} AND "id" IN (${Prisma.join(
+        orderedIds,
+      )}) ORDER BY "id" FOR SHARE`,
+    );
+    const locked = new Set(rows.map((row) => row.id));
+    return orderedIds.filter((id) => !locked.has(id));
+  }
+
   async findById(input: {
     tenantId: string;
     id: string;

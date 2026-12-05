@@ -20,6 +20,15 @@ Before this fix, the guard's instance resolver always returned `null`. The guard
 
 Endpoints covered: `GET /delivery-routes/:id`, `PATCH /:id`, `DELETE /:id`, `POST /:id/start`, `/:id/cancel`, `/:id/stops`, `/:id/stops/:stopId/check-in`, `/:id/stops/:stopId/skip` (new), `/:id/stops/:stopId/payments` (new), `PUT /:id/stops/reorder` and `POST /:routeId/stops/:stopId/transfer` (both routes).
 
+**Route management requires the route-manager permission (D-4, verifier fix).** Adding a stop, reordering, `PATCH` (notes or driver reassignment), start, cancel, delete and transfer all need `create:DeliveryRoute`, and this applies **even on the caller's own route**. This is the same permission-based check the CASL factory uses to tell route managers apart; it never looks at the role name. A driver-only caller keeps only these actions on their own routes:
+
+- read (`GET /delivery-routes`, `GET /:id`)
+- check-in
+- skip (§4)
+- stop payments (§3.2)
+
+Drivers do not start routes in the current UI: the manager creates and starts the route, and the driver menu only offers «Ver historial» and «Actualizar ruta». So `start` counts as management too. Hide every management action for users without `create:DeliveryRoute`.
+
 **Denied → `403`** `{ "code": "INSUFFICIENT_PERMISSIONS" }`. Nothing is written: no route, stop, sale or outbox change. A missing route is still `404`. `GET /delivery-routes` (the list) already filtered drivers to their own routes and has not changed.
 
 Frontend: treat `403` on `/pos/rutas-de-entrega/:id` as «Esta ruta no es tuya» or «no encontrada». Do not retry.
@@ -96,6 +105,7 @@ The body is the same as `POST /sales/:id/payments`: `{ method, amountCents, refe
 }
 ```
 
+- The route row is held with a `FOR SHARE` lock while the backend checks ownership and the stop, then records the payment, all in one transaction (D-5). A reassignment, cancel or skip cannot land between the check and the payment; it waits until the payment commits.
 - The payment goes through the same collection core as the POS. It is recorded with **`SalePayment.userId` = the logged-in driver**, which records who collected it. It shows up in the sale's payment history like any other payment.
 - Replaying the same `Idempotency-Key` with the same body returns the same answer, and no second payment is made.
 - If the caller sends `cashSessionId`, it must be the caller's own open register (the same rules as `/sales/:id/payments`).

@@ -63,15 +63,44 @@ const PAYLOAD = {
 };
 
 const makeService = (route: DeliveryRoute | null) => {
-  const repo = { findById: jest.fn(() => Promise.resolve(route)) };
-  const sales = { addPayment: jest.fn(() => Promise.resolve(PAYLOAD)) };
+  // D-5 — records the order of the transactional steps.
+  const steps: string[] = [];
+  let inTx = false;
+  const repo = {
+    runInTransaction: jest.fn(
+      async (work: (tx: unknown) => Promise<unknown>) => {
+        inTx = true;
+        steps.push('tx:begin');
+        try {
+          return await work({});
+        } finally {
+          steps.push('tx:end');
+          inTx = false;
+        }
+      },
+    ),
+    lockRoutesForShare: jest.fn(() => {
+      steps.push(`lock:${inTx}`);
+      return Promise.resolve(route ? [] : ['route-x']);
+    }),
+    findById: jest.fn(() => {
+      steps.push(`find:${inTx}`);
+      return Promise.resolve(route);
+    }),
+  };
+  const sales = {
+    addPayment: jest.fn(() => {
+      steps.push(`pay:${inTx}`);
+      return Promise.resolve(PAYLOAD);
+    }),
+  };
   const tenantPrisma = { getTenantId: () => TENANT_ID };
   const service = new DeliveryStopPaymentsService(
     repo as never,
     sales as never,
     tenantPrisma as never,
   );
-  return { service, repo, sales };
+  return { service, repo, sales, steps };
 };
 
 const DTO = { method: 'cash' as const, amountCents: 16400 };
@@ -100,6 +129,28 @@ describe('DeliveryStopPaymentsService.collect (D24)', () => {
       routeId: route.id,
       stopId: route.stops[0].id,
     });
+  });
+
+  it('Given a collection, when it runs, then the route row is FOR SHARE locked and the ownership read + payment happen in the SAME transaction (D-5)', async () => {
+    const route = await buildRoute();
+    const { service, repo, steps } = makeService(route);
+    await service.collect(
+      { userId: DRIVER, ability: driverAbility(DRIVER) },
+      route.id,
+      route.stops[0].id,
+      DTO,
+      'idem-1',
+    );
+    expect(steps).toEqual([
+      'tx:begin',
+      'lock:true',
+      'find:true',
+      'pay:true',
+      'tx:end',
+    ]);
+    expect(repo.lockRoutesForShare).toHaveBeenCalledWith(
+      expect.objectContaining({ tenantId: TENANT_ID, routeIds: [route.id] }),
+    );
   });
 
   it('Given a driver who is not assigned, when they collect, then 403 and no payment is recorded', async () => {

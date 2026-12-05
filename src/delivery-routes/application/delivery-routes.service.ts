@@ -199,6 +199,8 @@ export class DeliveryRoutesService {
     routeId: string,
     dto: AddStopDto,
   ): Promise<DeliveryRouteResponseDto> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     // Lock + reload inside one transaction so a concurrent transfer / start /
     // cancel cannot be overwritten by this stop append's full save.
@@ -227,6 +229,8 @@ export class DeliveryRoutesService {
     routeId: string,
     dto: ReorderStopsDto,
   ): Promise<DeliveryRouteResponseDto> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
@@ -272,6 +276,8 @@ export class DeliveryRoutesService {
     stopId: string,
     dto: TransferStopDto,
   ): Promise<TransferStopResponseDto> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     const destinationRouteId = dto.destinationRouteId;
 
@@ -319,6 +325,8 @@ export class DeliveryRoutesService {
     routeId: string,
     dto: UpdateDeliveryRouteDto,
   ): Promise<DeliveryRouteResponseDto> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
@@ -347,6 +355,8 @@ export class DeliveryRoutesService {
     ctx: DeliveryRouteRequestContext,
     routeId: string,
   ): Promise<DeliveryRouteResponseDto> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     // The DRAFT→ACTIVE transition is a full-replacement save, so it must run
     // under the same route lock as every other writer: without it a transfer
@@ -376,6 +386,8 @@ export class DeliveryRoutesService {
     ctx: DeliveryRouteRequestContext,
     routeId: string,
   ): Promise<DeliveryRouteResponseDto> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     await this.runTransitionWithStaleRetry(
       tenantId,
@@ -667,6 +679,8 @@ export class DeliveryRoutesService {
     ctx: DeliveryRouteRequestContext,
     routeId: string,
   ): Promise<void> {
+    // D-4 — route management needs the route-manager permission.
+    this.assertRouteManager(ctx.ability);
     const tenantId = this.requireTenantId();
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
@@ -773,6 +787,20 @@ export class DeliveryRoutesService {
       !ability.can('read', typedInstance) ||
       !ability.can('update', typedInstance)
     ) {
+      throw new InsufficientPermissionsError();
+    }
+  }
+
+  /**
+   * D-4 — route MANAGEMENT (add stop, reorder, update/reassign, start,
+   * cancel, delete, transfer) requires `create:DeliveryRoute`, the same
+   * permission-derived route-manager discriminator the CASL factory uses
+   * (never a role name). A driver-only caller keeps read of their own
+   * routes, check-in, skip and stop payments. Checked before any lock or
+   * write: denial is 403 with nothing written.
+   */
+  private assertRouteManager(ability: AppAbility): void {
+    if (!ability.can('create', 'DeliveryRoute')) {
       throw new InsufficientPermissionsError();
     }
   }

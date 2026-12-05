@@ -333,3 +333,77 @@ describe('DeliveryRoutesService.skipStop (D25)', () => {
     );
   });
 });
+
+/**
+ * D-4 (verifier, 2026-12-05) — route MANAGEMENT needs the route-manager
+ * permission (`create:DeliveryRoute`), even on the caller's own route. A
+ * driver-only caller keeps: read of their routes, check-in, skip and stop
+ * payments. Drivers never start routes in the UI (findings/envios.md: the
+ * manager creates and starts; the driver menu only has «Ver historial» /
+ * «Actualizar ruta»), so `start` is management too.
+ */
+describe('DeliveryRoutesService — route management needs create:DeliveryRoute (D-4)', () => {
+  const owner = {
+    userId: ASSIGNED_DRIVER,
+    ability: driverAbility(ASSIGNED_DRIVER),
+  };
+
+  it.each([
+    ['start', 'DRAFT'],
+    ['cancel', 'ACTIVE'],
+    ['cancel', 'DRAFT'],
+    ['update', 'DRAFT'],
+    ['reassign', 'DRAFT'],
+    ['addStop', 'DRAFT'],
+    ['reorderStops', 'DRAFT'],
+    ['delete', 'DRAFT'],
+    ['transferStop', 'DRAFT'],
+  ] as const)(
+    'Given the ASSIGNED driver without route-manager permission, when they call %s on their %s route, then 403 and nothing is written',
+    async (action, status) => {
+      const route = await buildRoute(status);
+      const { service, repo, saleRepo } = makeService(route);
+      const calls: Record<typeof action, () => Promise<unknown>> = {
+        start: () => service.start(owner, route.id),
+        cancel: () => service.cancel(owner, route.id),
+        update: () => service.update(owner, route.id, { notes: 'x' }),
+        reassign: () =>
+          service.update(owner, route.id, { driverUserId: OTHER_DRIVER }),
+        addStop: () => service.addStop(owner, route.id, { saleId: 'sale-9' }),
+        reorderStops: () =>
+          service.reorderStops(owner, route.id, {
+            orderedStopIds: route.stops.map((s) => s.id).reverse(),
+          }),
+        delete: () => service.delete(owner, route.id),
+        transferStop: () =>
+          service.transferStop(owner, route.id, route.stops[0].id, {
+            destinationRouteId: route.id,
+          }),
+      };
+      await expect(calls[action]()).rejects.toBeInstanceOf(
+        InsufficientPermissionsError,
+      );
+      expect(writesOf(repo, saleRepo)).toBe(0);
+    },
+  );
+
+  it('Given the assigned driver, when they check in and skip on their ACTIVE route, then both are still allowed', async () => {
+    const route = await buildRoute('ACTIVE');
+    const { service, repo } = makeService(route);
+    await service.skipStop(owner, route.id, route.stops[0].id, {
+      reason: 'Cliente ausente',
+    });
+    await service.checkInStop(owner, route.id, route.stops[1].id);
+    expect(repo.commitTransition.mock.calls).toHaveLength(2);
+  });
+
+  it('Given a route manager, when they start a DRAFT route, then it is allowed', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo } = makeService(route);
+    await service.start(
+      { userId: MANAGER, ability: managerAbility() },
+      route.id,
+    );
+    expect(repo.save.mock.calls).toHaveLength(1);
+  });
+});

@@ -457,6 +457,25 @@ describeIfDb('PrismaDeliveryRouteRepository (Integration - Real DB)', () => {
     });
   });
 
+  // ── lockRoutesForShare (D-5) ──────────────────────────────────────────
+
+  describe('lockRoutesForShare (D-5)', () => {
+    it('takes a shared lock on an own-tenant route inside a real transaction and reports unknown ids as missing', async () => {
+      const { route } = await seedDraftRoute(1);
+      const unknown = randomUUID();
+
+      const missing = await repo.runInTransaction((tx) =>
+        repo.lockRoutesForShare({
+          tx,
+          tenantId,
+          routeIds: [route.id, unknown],
+        }),
+      );
+
+      expect(missing).toEqual([unknown]);
+    });
+  });
+
   // ── findDriverUserIdById ───────────────────────────────────────────────
 
   describe('findDriverUserIdById', () => {
