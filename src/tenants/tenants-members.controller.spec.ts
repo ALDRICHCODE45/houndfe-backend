@@ -285,6 +285,33 @@ describe('TenantsMembersController auth integration', () => {
       .expect(201);
   });
 
+  it('D6: POST and PATCH accept roleIds; unknown/empty bodies are 400', async () => {
+    const roleIds = [
+      'a1b2c3d4-e5f6-7890-abcd-ef1234567890',
+      'b1b2c3d4-e5f6-7890-abcd-ef1234567890',
+    ];
+    await request(app.getHttpServer())
+      .post(`/admin/tenants/${TENANT_ID}/members`)
+      .set('Authorization', 'Bearer membership-full-crud')
+      .send({ userId: 'c1d2e3f4-a5b6-7890-abcd-ef1234567890', roleIds })
+      .expect(201);
+    await request(app.getHttpServer())
+      .patch(`/admin/tenants/${TENANT_ID}/members/${MEMBERSHIP_ID}`)
+      .set('Authorization', 'Bearer membership-full-crud')
+      .send({ roleIds })
+      .expect(200);
+    await request(app.getHttpServer())
+      .patch(`/admin/tenants/${TENANT_ID}/members/${MEMBERSHIP_ID}`)
+      .set('Authorization', 'Bearer membership-full-crud')
+      .send({ roleIds: [] })
+      .expect(400);
+    await request(app.getHttpServer())
+      .patch(`/admin/tenants/${TENANT_ID}/members/${MEMBERSHIP_ID}`)
+      .set('Authorization', 'Bearer membership-full-crud')
+      .send({})
+      .expect(400);
+  });
+
   // ---------- Super admin ----------
 
   it('GET returns 200 for super-admin', async () => {

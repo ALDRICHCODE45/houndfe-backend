@@ -30,7 +30,11 @@ import {
 import { CreateMembershipDto } from './dto/create-membership.dto';
 import { EligibleUsersListDto } from './dto/eligible-users-list.dto';
 import { ListEligibleUsersQueryDto } from './dto/list-eligible-users-query.dto';
-import { TenantMembershipDetailedDto } from './dto/tenant-membership-detailed.dto';
+import type {
+  MemberRoleDto,
+  TenantMemberDto,
+  TenantMembershipDetailedDto,
+} from './dto/tenant-membership-detailed.dto';
 import { UpdateMembershipDto } from './dto/update-membership.dto';
 
 @Injectable()
@@ -78,14 +82,14 @@ export class TenantsMembershipService {
     return { actor, ability };
   }
 
-  /** Escalation guard: the role must only carry permissions the actor holds. */
-  private async assertRoleGrantable(
+  /** Escalation guard: each role must only carry permissions the actor holds. */
+  private async assertRoleSetGrantable(
     gate: { actor: RankActor; ability: AppAbility | null },
-    roleId: string,
-    client: RankClient = this.prisma,
+    roleIds: string[],
+    client: RankClient,
   ): Promise<void> {
     if (!gate.ability) return;
-    await assertRolesGrantable(client, gate.actor, gate.ability, [roleId]);
+    await assertRolesGrantable(client, gate.actor, gate.ability, roleIds);
   }
 
   /** Takeover guard: managed only here, and strictly outranked by the actor. */
@@ -104,24 +108,91 @@ export class TenantsMembershipService {
     );
   }
 
-  async create(tenantId: string, dto: CreateMembershipDto) {
+  /**
+   * D6 — `roleIds` (1..n, unique) or the legacy single `roleId`; exactly one.
+   * The DTO validates shapes; this keeps the service safe for direct callers.
+   */
+  private resolveRoleIds(dto: { roleId?: string; roleIds?: string[] }) {
+    const { roleId, roleIds } = dto;
+    if (roleIds !== undefined && roleId !== undefined) {
+      throw new BadRequestException('INVALID_TENANT_ROLE_SET');
+    }
+    const resolved = roleIds ?? (roleId === undefined ? [] : [roleId]);
+    if (
+      !Array.isArray(resolved) ||
+      resolved.length === 0 ||
+      new Set(resolved).size !== resolved.length
+    ) {
+      throw new BadRequestException('INVALID_TENANT_ROLE_SET');
+    }
+    return resolved;
+  }
+
+  /** Every role must exist and belong to this sucursal (no global roles). */
+  private async assertTenantRoles(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    roleIds: string[],
+  ): Promise<void> {
+    const roles = await tx.role.findMany({
+      where: { id: { in: roleIds } },
+      select: { id: true, tenantId: true },
+    });
+    if (
+      roles.length !== roleIds.length ||
+      roles.some((role) => role.tenantId !== tenantId)
+    ) {
+      throw new BadRequestException('ROLE_TENANT_MISMATCH');
+    }
+  }
+
+  /** Current member view (all role rows of the person in the sucursal). */
+  private async memberView(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    userId: string,
+  ): Promise<TenantMemberDto> {
+    const rows = await tx.tenantMembership.findMany({
+      where: { userId, tenantId },
+      include: { role: { select: { id: true, name: true } } },
+    });
+    return groupMembers(rows)[0];
+  }
+
+  async create(
+    tenantId: string,
+    dto: CreateMembershipDto,
+  ): Promise<TenantMemberDto> {
     const gate = await this.assertCanManageTenant(
       tenantId,
       'create',
       'TenantMembership',
     );
-    await this.assertRoleGrantable(gate, dto.roleId);
-    // L9 #2 — an account with no membership anywhere is not managed by any
-    // sucursal; only a super admin may claim it (no orphan takeover).
-    if (gate.ability) {
-      const memberships = await this.prisma.tenantMembership.count({
-        where: { userId: dto.userId },
-      });
-      if (memberships === 0) {
-        throw new ForbiddenException('ACCOUNT_UNASSIGNED');
+    const roleIds = this.resolveRoleIds(dto);
+    const { userId } = dto;
+    return this.underUserLock(userId, async (tx) => {
+      await this.assertTenantRoles(tx, tenantId, roleIds);
+      await this.assertRoleSetGrantable(gate, roleIds, tx);
+      // L9 #2 — an account with no membership anywhere is not managed by any
+      // sucursal; only a super admin may claim it (no orphan takeover).
+      if (gate.ability) {
+        const memberships = await tx.tenantMembership.count({
+          where: { userId },
+        });
+        if (memberships === 0) {
+          throw new ForbiddenException('ACCOUNT_UNASSIGNED');
+        }
       }
-    }
-    return this.membershipRepo.create({ ...dto, tenantId });
+      // D6 — a member's roles change only through PATCH (rank-checked).
+      const already = await tx.tenantMembership.count({
+        where: { userId, tenantId },
+      });
+      if (already > 0) throw new ConflictException('TENANT_MEMBERSHIP_EXISTS');
+      await tx.tenantMembership.createMany({
+        data: roleIds.map((roleId) => ({ userId, tenantId, roleId })),
+      });
+      return this.memberView(tx, tenantId, userId);
+    });
   }
 
   async findByTenant(tenantId: string) {
@@ -133,14 +204,21 @@ export class TenantsMembershipService {
     tenantId: string,
   ): Promise<TenantMembershipDetailedDto[]> {
     await this.assertCanManageTenant(tenantId, 'read', 'TenantMembership');
-    return this.tenantPrisma.getClient().tenantMembership.findMany({
+    const rows = await this.tenantPrisma.getClient().tenantMembership.findMany({
       where: { tenantId },
       include: {
-        user: { select: { id: true, email: true, name: true, isActive: true } },
+        user: {
+          select: { id: true, email: true, name: true, isActive: true },
+        },
         role: { select: { id: true, name: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
+    // D6 — one entry per person (newest first), with all their roles.
+    return groupMembers(rows).map((member) => ({
+      ...member,
+      user: rows.find((row) => row.userId === member.userId)!.user,
+    }));
   }
 
   async findEligibleUsers(
@@ -213,44 +291,70 @@ export class TenantsMembershipService {
     };
   }
 
+  /**
+   * D6 — replaces the member's whole role set in this sucursal. Any membership
+   * id of the member identifies them. Rows whose role stays are kept; removed
+   * rows are reused for added roles (stable ids), extra rows are deleted or
+   * created. All in the locked transaction, after every check.
+   */
   async update(
     tenantId: string,
     membershipId: string,
     dto: UpdateMembershipDto,
-  ) {
+  ): Promise<TenantMemberDto> {
     const gate = await this.assertCanManageTenant(
       tenantId,
       'update',
       'TenantMembership',
     );
-    const membership = await this.findInTenant(tenantId, membershipId);
-    return this.underUserLock(membership.userId, async (tx) => {
-      await this.assertMemberManageable(gate, membership.userId, tx);
-      await this.assertRoleGrantable(gate, dto.roleId, tx);
-      const role = await tx.role.findUnique({
-        where: { id: dto.roleId },
-        select: { tenantId: true },
+    const roleIds = this.resolveRoleIds(dto);
+    const { userId } = await this.findInTenant(tenantId, membershipId);
+    return this.underUserLock(userId, async (tx) => {
+      await this.assertMemberManageable(gate, userId, tx);
+      await this.assertTenantRoles(tx, tenantId, roleIds);
+      await this.assertRoleSetGrantable(gate, roleIds, tx);
+      const current = await tx.tenantMembership.findMany({
+        where: { userId, tenantId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       });
-      if (!role || role.tenantId !== tenantId) {
-        throw new BadRequestException('ROLE_TENANT_MISMATCH');
+      const wanted = new Set(roleIds);
+      const held = new Set(current.map((row) => row.roleId));
+      const removed = current.filter((row) => !wanted.has(row.roleId));
+      const added = roleIds.filter((roleId) => !held.has(roleId));
+      const reused = Math.min(removed.length, added.length);
+      for (let i = 0; i < reused; i++) {
+        await tx.tenantMembership.update({
+          where: { id: removed[i].id },
+          data: { roleId: added[i] },
+        });
       }
-      return tx.tenantMembership.update({
-        where: { id: membershipId },
-        data: { roleId: dto.roleId },
-      });
+      if (removed.length > reused) {
+        await tx.tenantMembership.deleteMany({
+          where: { id: { in: removed.slice(reused).map((row) => row.id) } },
+        });
+      }
+      if (added.length > reused) {
+        await tx.tenantMembership.createMany({
+          data: added
+            .slice(reused)
+            .map((roleId) => ({ userId, tenantId, roleId })),
+        });
+      }
+      return this.memberView(tx, tenantId, userId);
     });
   }
 
+  /** D6 — removes the person from the sucursal: every role row there. */
   async remove(tenantId: string, membershipId: string): Promise<void> {
     const gate = await this.assertCanManageTenant(
       tenantId,
       'delete',
       'TenantMembership',
     );
-    const membership = await this.findInTenant(tenantId, membershipId);
-    await this.underUserLock(membership.userId, async (tx) => {
-      await this.assertMemberManageable(gate, membership.userId, tx);
-      await tx.tenantMembership.delete({ where: { id: membershipId } });
+    const { userId } = await this.findInTenant(tenantId, membershipId);
+    await this.underUserLock(userId, async (tx) => {
+      await this.assertMemberManageable(gate, userId, tx);
+      await tx.tenantMembership.deleteMany({ where: { userId, tenantId } });
     });
   }
 
@@ -288,4 +392,45 @@ export class TenantsMembershipService {
     if (!membership) throw new NotFoundException('TENANT_MEMBERSHIP_NOT_FOUND');
     return membership;
   }
+}
+
+type MemberRow = {
+  id: string;
+  userId: string;
+  tenantId: string;
+  roleId: string;
+  createdAt: Date;
+  role: MemberRoleDto;
+};
+
+/**
+ * D6 — collapses role rows into one entry per person, in first-seen order.
+ * Roles are ordered oldest first (ties by role name, then row id); the first
+ * one supplies the compatibility fields `id`, `roleId`, `role`, `createdAt`.
+ */
+function groupMembers(rows: MemberRow[]): TenantMemberDto[] {
+  const byUser = new Map<string, MemberRow[]>();
+  for (const row of rows) {
+    const list = byUser.get(row.userId) ?? [];
+    list.push(row);
+    byUser.set(row.userId, list);
+  }
+  return [...byUser.values()].map((list) => {
+    const sorted = [...list].sort(
+      (a, b) =>
+        a.createdAt.getTime() - b.createdAt.getTime() ||
+        a.role.name.localeCompare(b.role.name) ||
+        a.id.localeCompare(b.id),
+    );
+    const first = sorted[0];
+    return {
+      id: first.id,
+      userId: first.userId,
+      tenantId: first.tenantId,
+      roleId: first.roleId,
+      createdAt: first.createdAt,
+      role: { id: first.role.id, name: first.role.name },
+      roles: sorted.map((row) => ({ id: row.role.id, name: row.role.name })),
+    };
+  });
 }

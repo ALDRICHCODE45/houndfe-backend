@@ -40,6 +40,11 @@ describe('TenantsMembershipService', () => {
     const ability = {
       can: jest.fn(typeof canOpt === 'function' ? canOpt : () => canOpt),
     };
+    let roleTenantId = tenantId;
+    const roleTenant = () => roleTenantId;
+    const setRoleTenant = (id: string) => {
+      roleTenantId = id;
+    };
     const rank = (grants: Array<{ subject: string; action: string }>) =>
       Promise.resolve(grants.map((permission) => ({ permission })));
     const prisma = {
@@ -48,15 +53,35 @@ describe('TenantsMembershipService', () => {
         .mockResolvedValue([]),
       $transaction: jest.fn(),
       role: {
-        findUnique: jest.fn().mockResolvedValue({ tenantId: 'tenant-b' }),
+        findMany: jest.fn(({ where }: { where: { id: { in: string[] } } }) =>
+          Promise.resolve(
+            where.id.in.map((id) => ({ id, tenantId: roleTenant() })),
+          ),
+        ),
       },
       tenantMembership: {
         findFirst: jest
           .fn()
           .mockResolvedValue(options?.elsewhere ? { id: 'other' } : null),
-        count: jest.fn().mockResolvedValue(options?.targetMemberships ?? 1),
+        // ACCOUNT_UNASSIGNED counts every tenant; D6 409 counts this tenant.
+        count: jest.fn(({ where }: { where: { tenantId?: string } }) =>
+          Promise.resolve(
+            where.tenantId ? 0 : (options?.targetMemberships ?? 1),
+          ),
+        ),
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'membership-1',
+            userId: 'u-2',
+            tenantId,
+            roleId: 'r-old',
+            createdAt: new Date(0),
+            role: { id: 'r-old', name: 'Old' },
+          },
+        ]),
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockResolvedValue({ id: 'membership-1' }),
-        delete: jest.fn().mockResolvedValue({ id: 'membership-1' }),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       rolePermission: {
         findMany: jest.fn(
@@ -104,11 +129,11 @@ describe('TenantsMembershipService', () => {
     } as unknown as TenantPrismaService;
 
     const service = new TenantsMembershipService(
-      membershipRepo,
+      membershipRepo as never,
       cls,
       caslAbilityFactory,
       tenantPrisma,
-      prisma as unknown as Deps[4],
+      prisma as never,
     );
 
     return {
@@ -121,6 +146,7 @@ describe('TenantsMembershipService', () => {
       userFindMany,
       userCount,
       prisma,
+      setRoleTenant,
     };
   };
 
@@ -164,14 +190,12 @@ describe('TenantsMembershipService', () => {
   });
 
   it('allows operation when user has required target-tenant permission', async () => {
-    const { service, membershipRepo } = createService({ can: true });
+    const { service, prisma } = createService({ can: true });
 
     await service.create(tenantId, { userId: 'u-2', roleId: 'r-2' });
 
-    expect(membershipRepo.create).toHaveBeenCalledWith({
-      userId: 'u-2',
-      roleId: 'r-2',
-      tenantId,
+    expect(prisma.tenantMembership.createMany).toHaveBeenCalledWith({
+      data: [{ userId: 'u-2', roleId: 'r-2', tenantId }],
     });
   });
 
@@ -363,25 +387,26 @@ describe('TenantsMembershipService', () => {
       !(action === 'update' && subject === 'Role');
 
     it('create: a role with permissions the actor lacks is 403 INSUFFICIENT_RANK', async () => {
-      const { service, membershipRepo } = createService({
+      const { service, prisma } = createService({
         can: lacksRoleUpdate,
         roleGrants: [{ subject: 'Role', action: 'update' }],
       });
       await expect(
         service.create(tenantId, { userId: 'u-2', roleId: 'r-strong' }),
       ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
-      expect(membershipRepo.create).not.toHaveBeenCalled();
+      expect(prisma.tenantMembership.createMany).not.toHaveBeenCalled();
     });
 
     it('update: assigning a stronger role is 403 INSUFFICIENT_RANK', async () => {
-      const { service, membershipRepo } = createService({
+      const { service, prisma } = createService({
         can: lacksRoleUpdate,
         roleGrants: [{ subject: 'Role', action: 'update' }],
       });
       await expect(
         service.update(tenantId, 'membership-1', { roleId: 'r-strong' }),
       ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
-      expect(membershipRepo.update).not.toHaveBeenCalled();
+      expect(prisma.tenantMembership.update).not.toHaveBeenCalled();
+      expect(prisma.tenantMembership.createMany).not.toHaveBeenCalled();
     });
 
     it.each(['update', 'remove'] as const)(
@@ -421,22 +446,22 @@ describe('TenantsMembershipService', () => {
 
   describe('L9 — orphan accounts, enumeration and lock', () => {
     it('create: attaching an account with NO memberships is 403 ACCOUNT_UNASSIGNED', async () => {
-      const { service, membershipRepo } = createService({
+      const { service, prisma } = createService({
         targetMemberships: 0,
       });
       await expect(
         service.create(tenantId, { userId: 'u-orphan', roleId: 'r-2' }),
       ).rejects.toMatchObject({ status: 403, message: 'ACCOUNT_UNASSIGNED' });
-      expect(membershipRepo.create).not.toHaveBeenCalled();
+      expect(prisma.tenantMembership.createMany).not.toHaveBeenCalled();
     });
 
     it('create: a super admin may attach an unassigned account', async () => {
-      const { service, membershipRepo } = createService({
+      const { service, prisma } = createService({
         isSuperAdmin: true,
         targetMemberships: 0,
       });
       await service.create(tenantId, { userId: 'u-orphan', roleId: 'r-2' });
-      expect(membershipRepo.create).toHaveBeenCalled();
+      expect(prisma.tenantMembership.createMany).toHaveBeenCalled();
     });
 
     it('eligible users: a tenant admin gets nothing for a partial search', async () => {
@@ -479,13 +504,18 @@ describe('TenantsMembershipService', () => {
           'SELECT "id" FROM "users" WHERE "id" = ? FOR UPDATE',
         );
         expect(sql.values).toEqual(['u-2']);
-        const write =
-          op === 'update'
-            ? prisma.tenantMembership.update
-            : prisma.tenantMembership.delete;
-        expect(write).toHaveBeenCalledWith(
-          expect.objectContaining({ where: { id: 'membership-1' } }),
-        );
+        // D6: update swaps the role on the same row; remove drops every
+        // role row of the member in this tenant.
+        if (op === 'update') {
+          expect(prisma.tenantMembership.update).toHaveBeenCalledWith({
+            where: { id: 'membership-1' },
+            data: { roleId: 'r-2' },
+          });
+        } else {
+          expect(prisma.tenantMembership.deleteMany).toHaveBeenCalledWith({
+            where: { userId: 'u-2', tenantId },
+          });
+        }
         expect(prisma.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
           prisma.rolePermission.findMany.mock.invocationCallOrder[0],
         );
@@ -495,8 +525,8 @@ describe('TenantsMembershipService', () => {
     );
 
     it('update: a role from another tenant is 400 ROLE_TENANT_MISMATCH', async () => {
-      const { service, prisma } = createService({});
-      prisma.role.findUnique.mockResolvedValue({ tenantId: 'other' });
+      const { service, prisma, setRoleTenant } = createService({});
+      setRoleTenant('other');
       await expect(
         service.update(tenantId, 'membership-1', { roleId: 'r-x' }),
       ).rejects.toMatchObject({ status: 400 });

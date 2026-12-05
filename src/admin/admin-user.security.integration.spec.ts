@@ -373,6 +373,87 @@ describeDb('admin account & role escalation guards (PostgreSQL)', () => {
     );
   });
 
+  it('D6 multi-role members — roleIds create / replace / list / remove, every rule per role', async () => {
+    const a = await tenant();
+    const b = await tenant();
+    const cashier = await roleId(a, 'Cashier');
+    const driver = await roleId(a, 'Repartidor');
+    const owner = await ownerRole(a);
+    const m = await manager(a);
+    const rolesOf = async (userId: string) =>
+      (await db.tenantMembership.findMany({ where: { userId, tenantId: a } }))
+        .map((r) => r.roleId)
+        .sort();
+
+    // Create: a person from another sucursal joins with two roles.
+    const joiner = await person([[b, await roleId(b, 'Cashier')]]);
+    await expect(
+      m.members.create(a, { userId: joiner, roleIds: [cashier, owner.id] }),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    expect(await rolesOf(joiner)).toEqual([]);
+    const created = await m.members.create(a, {
+      userId: joiner,
+      roleIds: [cashier, driver],
+    });
+    expect(await rolesOf(joiner)).toEqual([cashier, driver].sort());
+    expect(created.roles.map((r) => r.id).sort()).toEqual(
+      [cashier, driver].sort(),
+    );
+    expect(created.role).toEqual(created.roles[0]);
+    await expect(
+      m.members.create(a, { userId: joiner, roleIds: [cashier] }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Update: a person only managed here; the role set is replaced.
+    const local = await person([[a, cashier]]);
+    const row = await db.tenantMembership.findFirstOrThrow({
+      where: { userId: local, tenantId: a },
+    });
+    const grown = await m.members.update(a, row.id, {
+      roleIds: [cashier, driver],
+    });
+    expect(await rolesOf(local)).toEqual([cashier, driver].sort());
+    expect(grown.id).toBe(row.id);
+    await expect(
+      m.members.update(a, row.id, { roleIds: [driver, owner.id] }),
+    ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    await expect(
+      m.members.update(a, row.id, {
+        roleIds: [driver, await roleId(b, 'Cashier')],
+      }),
+    ).rejects.toMatchObject({ status: 400, message: 'ROLE_TENANT_MISMATCH' });
+    expect(await rolesOf(local)).toEqual([cashier, driver].sort());
+    const shrunk = await m.members.update(a, row.id, { roleIds: [driver] });
+    expect(await rolesOf(local)).toEqual([driver]);
+    expect(shrunk.roles).toEqual([{ id: driver, name: 'Repartidor' }]);
+
+    // The joiner works in another sucursal too: their roles here are locked.
+    const joinerRow = await db.tenantMembership.findFirstOrThrow({
+      where: { userId: joiner, tenantId: a },
+    });
+    await expect(
+      m.members.update(a, joinerRow.id, { roleIds: [driver] }),
+    ).rejects.toMatchObject({ message: 'ACCOUNT_MANAGED_ELSEWHERE' });
+
+    // List: each person once, with every role. The cashier row was dropped,
+    // so the member is now addressed by the id the last response returned.
+    await expect(
+      m.members.update(a, row.id, { roleIds: [cashier] }),
+    ).rejects.toMatchObject({ status: 404 });
+    await m.members.update(a, shrunk.id, { roleIds: [cashier, driver] });
+    const list = await m.members.findByTenantDetailed(a);
+    const mine = list.filter((x) => x.userId === local);
+    expect(mine).toHaveLength(1);
+    expect(mine[0].roles.map((r) => r.id).sort()).toEqual(
+      [cashier, driver].sort(),
+    );
+    expect(mine[0].user.id).toBe(local);
+
+    // Remove: every role row of the person here goes.
+    await m.members.remove(a, mine[0].id);
+    expect(await rolesOf(local)).toEqual([]);
+  });
+
   it('L9 #3 eligible users — tenant admins only get an exact email match', async () => {
     const a = await tenant();
     const b = await tenant();

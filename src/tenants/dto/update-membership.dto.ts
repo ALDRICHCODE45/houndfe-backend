@@ -1,6 +1,3 @@
-import { IsUUID } from 'class-validator';
+import { MembershipRolesDto } from './membership-roles';
 
-export class UpdateMembershipDto {
-  @IsUUID()
-  roleId!: string;
-}
+export class UpdateMembershipDto extends MembershipRolesDto {}

@@ -216,3 +216,57 @@ It never touches Super Admin.
 ## 7. Multi-role members (ROLES-08) — changed
 
 A user with two roles in one sucursal has two membership rows. Each sucursal is now listed **once**, in `tenants` of `POST /auth/login` / `POST /auth/login/otp/verify` and in `memberships` of `GET /auth/me`. If those rows are the only sucursal, login goes straight in (`requiresTenantSelection: false`) and no longer shows `/select-tenant` with two identical rows. Permissions are still the sum of all the roles. The «Hola, equipo» greeting can use `user.name`, which every login response already includes.
+
+## 8. Branch members with several roles (D6, ADMIN-SISTEMA-16) — changed
+
+Owner decision D6: «¿Un miembro de sucursal puede tener varios roles?» → «Sí, igual que en Usuarios.»
+
+Code: `src/tenants/tenants-membership.service.ts`, `src/tenants/dto/membership-roles.ts`. Real-PostgreSQL proof: `src/admin/admin-user.security.integration.spec.ts` (D6 test). **No migration:** the database already allows one membership row per role (`@@unique([userId, tenantId, roleId])`), the same rows «Usuarios» writes.
+
+The routes are the ones the members screen already calls (`/admin/tenants/:tenantId/members`; earlier sections write them as `/tenants/:tenantId/members`).
+
+### Request
+
+`POST /admin/tenants/:tenantId/members` and `PATCH /admin/tenants/:tenantId/members/:membershipId` accept:
+
+| Field     | Rules                                                                                    |
+| --------- | ---------------------------------------------------------------------------------------- |
+| `roleIds` | **New, preferred.** Array of 1..n unique UUIDs. Every role must belong to this sucursal. |
+| `roleId`  | **Kept for compatibility** (deprecated). One UUID; same as `roleIds: [roleId]`.          |
+
+Send exactly one of the two. Both, neither, an empty array or duplicates → `400` (validation, or `INVALID_TENANT_ROLE_SET`, the code `PATCH /admin/users/:id` uses).
+
+- **POST** creates the member with all those roles. A person who is **already** a member of this sucursal now answers `409` `TENANT_MEMBERSHIP_EXISTS` (before, POST could add a second role row without the rank check). To change roles use PATCH.
+- **PATCH** **replaces** the whole role set of the person in this sucursal (roles not listed are removed, new ones added) in one transaction. Any membership id of the person works.
+- **DELETE** removes the person from the sucursal: **every** role row there. Other sucursales are untouched.
+
+Every rule of §4e applies to **each** role, unchanged: roles of another sucursal or the global Super Admin role → `400` `ROLE_TENANT_MISMATCH`; any role with a permission the actor lacks → `403` `INSUFFICIENT_RANK`; PATCH/DELETE on someone not strictly outranked → `403` `INSUFFICIENT_RANK`, or someone who also works elsewhere → `403` `ACCOUNT_MANAGED_ELSEWHERE`; POST of an account with no membership anywhere → `403` `ACCOUNT_UNASSIGNED`. POST, PATCH and DELETE all run under the target user's row lock. On any error nothing is written.
+
+### Response
+
+POST and PATCH return the member; `GET /admin/tenants/:tenantId/members` returns `{ data: [...] }` with **one entry per person** (before: one per role row), newest member first:
+
+```json
+{
+  "id": "…membership id…",
+  "userId": "…",
+  "tenantId": "…",
+  "roleId": "…first role…",
+  "createdAt": "…",
+  "role": { "id": "…", "name": "Cashier" },
+  "roles": [
+    { "id": "…", "name": "Cashier" },
+    { "id": "…", "name": "Repartidor" }
+  ],
+  "user": { "id": "…", "email": "…", "name": "…", "isActive": true }
+}
+```
+
+- `roles` is new: every role of the person here, oldest first (ties by name). Show these in the table and preselect them in «Editar roles» (multi-select, like «Usuarios → Editar»).
+- `role`, `roleId`, `id` and `createdAt` are kept for compatibility and describe the **first** entry of `roles`.
+- `user` is only in the list (as before).
+- **Use the `id` from the latest response.** PATCH keeps the id when possible, but removing the role of that row can retire it; a stale id answers `404` `TENANT_MEMBERSHIP_NOT_FOUND`. Refetching the list after each change is enough.
+
+Login, `/auth/me` and the sucursal picker still show each sucursal once (§7).
+
+Frontend action: «Editar rol del miembro» becomes «Editar roles» with a multi-select sending `roleIds`; «Agregar miembro» can send `roleIds` too. The delete confirmation can name the person with `user.name` (ADMIN-SISTEMA-16, second half).
