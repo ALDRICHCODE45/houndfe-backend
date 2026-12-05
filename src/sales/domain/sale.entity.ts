@@ -135,6 +135,12 @@ export interface SaleFromPersistenceProps {
    */
   sourceQuotationId?: string | null;
   /**
+   * global-search / T5 (S10) — folio (`C-YYYYMM-NNNNNN`) of that source
+   * quotation, loaded in the same query as the link. Null for legacy
+   * quotations created before folios existed (or when not hydrated).
+   */
+  sourceQuotationFolio?: string | null;
+  /**
    * pos-orders-shipping / T2 — «Pasar a pedido» delivery method (read-only
    * here; written by the POS order store). Optional so every existing
    * `fromPersistence` call site stays unchanged.
@@ -233,6 +239,8 @@ export class Sale {
   // quotation-sale-conversion / T1 — read-only provenance, hydrated by the
   // repository read paths that load the `sourceQuotation` back-relation.
   private _sourceQuotationId: string | null = null;
+  // global-search / T5 (S10) — folio of the source quotation (read-only).
+  private _sourceQuotationFolio: string | null = null;
   private _deliveryMethod: SaleDeliveryMethod | null = null;
 
   private constructor(
@@ -355,6 +363,7 @@ export class Sale {
       props.shippingAddressSnapshot ?? null,
     );
     sale._sourceQuotationId = props.sourceQuotationId ?? null;
+    sale._sourceQuotationFolio = props.sourceQuotationFolio ?? null;
     sale._deliveryMethod = props.deliveryMethod ?? null;
     for (const { promotionId, ...detail } of props.promotionExclusions ?? []) {
       if (sale._vetoedPromotionIds.includes(promotionId)) {
@@ -1240,6 +1249,12 @@ export class Sale {
      */
     quotationId?: string;
     /**
+     * global-search / T5 (S10) — folio of that quotation, next to
+     * `quotationId` and with the same presence rule (null for a legacy
+     * quotation without folio).
+     */
+    quotationFolio?: string | null;
+    /**
      * pos-manager-approval / T2 (S4) — promotions removed from this draft
      * (vetoes), for the «Quitaste "…"» banner with undo. Only present for
      * DRAFT sales.
@@ -1274,7 +1289,10 @@ export class Sale {
       // binding is set on DRAFT and travels forward with the sale.
       globalPriceListId: this._globalPriceListId,
       ...(this._sourceQuotationId !== null
-        ? { quotationId: this._sourceQuotationId }
+        ? {
+            quotationId: this._sourceQuotationId,
+            quotationFolio: this._sourceQuotationFolio,
+          }
         : {}),
     };
     // For DRAFT sales, surface live preview totals on the response. The

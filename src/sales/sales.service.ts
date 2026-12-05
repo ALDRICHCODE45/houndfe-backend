@@ -3072,8 +3072,16 @@ export class SalesService {
       cashier: sale.cashier,
       seller: sale.seller,
       // quotation-sale-conversion / T1 (S7) — only on quote-born sales.
+      // global-search / T5 (S10) — quotationFolio next to it (null legacy).
       ...('quotationId' in sale && typeof sale.quotationId === 'string'
-        ? { quotationId: sale.quotationId }
+        ? {
+            quotationId: sale.quotationId,
+            quotationFolio:
+              'quotationFolio' in sale &&
+              typeof sale.quotationFolio === 'string'
+                ? sale.quotationFolio
+                : null,
+          }
         : {}),
       shippingAddress: sale.shippingAddress ?? null,
       // pay-in-store-pickup / T1 — null unless the bot declared IN_STORE.

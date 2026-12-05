@@ -60,3 +60,40 @@ Leading and trailing spaces are ignored. Results are always limited to the calle
 2. `GET /quotations?search=<folio of the first>` → only that quotation. `GET /quotations?search=<its number without zeros>` (e.g. `7`) → that quotation, plus any customer-name match.
 3. `GET /quotations/:id/pdf?format=quotation-a4` → the header shows `Folio #<folio>` and the file name is `cotizacion-<folio>.pdf`.
 4. On a database that had quotations before the migration: the old ones have folios from their own creation month, oldest = `000001`.
+
+## 5. `quotationFolio` on sale responses (global search T5 / S10)
+
+Source: frontend request 2026-12-05 (`odd/tasks/global-search.md`, S10):
+
+> «el detalle de una venta solo trae `quotationId`. ¿Podés sumar `quotationFolio?: string | null` junto a `quotationId` en GET /sales/:id y en el draft (ausente si no hay quotationId)? Así «Desde cotización» muestra «C-202612-000045».»
+
+**Status:** implemented on branch `feat/sale-quotation-folio`, **not merged, not pushed, not deployed**. No migration.
+
+Every sale response that carries `quotationId` now also carries `quotationFolio`, right next to it:
+
+| Response                                                                                                            | `quotationId` + `quotationFolio` |
+| ------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `GET /sales/:id` (confirmed / canceled sale detail)                                                                 | yes                              |
+| `GET /sales/drafts/:id` and the draft list `GET /sales/drafts`                                                      | yes                              |
+| `sale` in the `POST /quotations/:id/convert-to-sale` response                                                       | yes                              |
+| Draft mutation responses that return the draft (they carry `quotationId` when the draft is reloaded from the store) | yes                              |
+
+```json
+{
+  "id": "…",
+  "status": "DRAFT",
+  "quotationId": "a1b2c3d4-…",
+  "quotationFolio": "C-202612-000045",
+  "…": "rest unchanged"
+}
+```
+
+Rules:
+
+- **Same presence as `quotationId`.** Both keys are absent on a sale that was not created from a quotation. When `quotationId` is present, `quotationFolio` is present too.
+- `quotationFolio` is the source quotation's `folio` (`C-YYYYMM-NNNNNN`, section 1). It is `null` only for a quotation that has no folio (the API is ahead of the migration). Fall back to the short id in that case, as in section 1.
+- Read in the same database query as the sale (no extra request, no extra lookup per draft in the list).
+
+Show it: «Desde cotización C-202612-000045» on the sale detail and the POS draft, linking to `/quotations/:quotationId`.
+
+Test recipe: convert a quotation (`POST /quotations/:id/convert-to-sale`) → `sale.quotationFolio` equals the quotation's `folio`; `GET /sales/drafts/:id` shows the same; after charging the sale, `GET /sales/:id` shows the same. A plain POS sale has neither key.

@@ -840,7 +840,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         },
         appliedPromotion: { where: { tenantId } },
         // quotation-sale-conversion / T1 — provenance link (S7).
-        sourceQuotation: { select: { id: true } },
+        sourceQuotation: { select: { id: true, folio: true } },
       },
     });
 
@@ -939,6 +939,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         (persistedSale.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
       sourceQuotationId: persistedSale.sourceQuotation?.id ?? null,
+      sourceQuotationFolio: saleData.sourceQuotation?.folio ?? null,
       deliveryMethod: saleData.deliveryMethod ?? null,
     });
   }
@@ -965,7 +966,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         },
         appliedPromotion: { where: { tenantId } },
         // quotation-sale-conversion / T1 — provenance link (S7).
-        sourceQuotation: { select: { id: true } },
+        sourceQuotation: { select: { id: true, folio: true } },
       },
     });
 
@@ -1056,6 +1057,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         (saleData.promotionOptIns as Array<{ promotionId: string }>) ?? []
       ).map((o) => o.promotionId),
       sourceQuotationId: saleData.sourceQuotation?.id ?? null,
+      sourceQuotationFolio: saleData.sourceQuotation?.folio ?? null,
       deliveryMethod: saleData.deliveryMethod ?? null,
     });
 
@@ -1193,7 +1195,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         promotionOptIns: { select: { promotionId: true }, where: { tenantId } },
         appliedPromotion: { where: { tenantId } },
         // quotation-sale-conversion / T1 — provenance link (S7).
-        sourceQuotation: { select: { id: true } },
+        sourceQuotation: { select: { id: true, folio: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -1293,6 +1295,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         sourceQuotationId:
           ((saleData as any).sourceQuotation as { id: string } | null)?.id ??
           null,
+        sourceQuotationFolio: saleData.sourceQuotation?.folio ?? null,
         deliveryMethod: saleData.deliveryMethod ?? null,
       }),
     }));
@@ -2744,7 +2747,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       where: { id, tenantId, status: { in: ['CONFIRMED', 'CANCELED'] } },
       include: {
         // quotation-sale-conversion / T1 — provenance link (S7).
-        sourceQuotation: { select: { id: true } },
+        sourceQuotation: { select: { id: true, folio: true } },
         customer: { select: { id: true, firstName: true, lastName: true } },
         user: { select: { id: true, name: true } },
         seller: { select: { id: true, name: true } },
@@ -2866,7 +2869,13 @@ export class PrismaSaleRepository implements ISaleRepository {
       seller: sale.seller,
       // quotation-sale-conversion / T1 — present only for sales created
       // from a quotation (keeps every other detail byte-identical).
-      ...(sale.sourceQuotation ? { quotationId: sale.sourceQuotation.id } : {}),
+      // global-search / T5 (S10) — folio from the same nested select.
+      ...(sale.sourceQuotation
+        ? {
+            quotationId: sale.sourceQuotation.id,
+            quotationFolio: sale.sourceQuotation.folio ?? null,
+          }
+        : {}),
       shippingAddress: toSaleShippingAddressView(sale, tenantId),
       // pay-in-store-pickup / T1 — null unless the bot declared IN_STORE.
       // T6 (S10) — kept on a CANCELED sale, plus `expiredAt`.

@@ -9393,6 +9393,39 @@ describe('SalesService', () => {
       }
     });
 
+    // global-search / T5 (S10) — quotationFolio travels next to quotationId.
+    it.each([
+      ['the folio', 'C-202612-000045'],
+      ['null for a legacy quotation', null],
+    ])(
+      'surfaces quotationFolio (%s) next to quotationId',
+      async (_label, folio) => {
+        saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
+          ...baseDetailShape(),
+          quotationId: 'quote-1',
+          quotationFolio: folio,
+          payments: [],
+        } as any);
+
+        const result = await service.getSaleDetail(saleId);
+
+        expect(result.quotationId).toBe('quote-1');
+        expect(result).toHaveProperty('quotationFolio', folio);
+      },
+    );
+
+    it('omits quotationId and quotationFolio when the sale has no quotation', async () => {
+      saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
+        ...baseDetailShape(),
+        payments: [],
+      } as any);
+
+      const result = await service.getSaleDetail(saleId);
+
+      expect(result).not.toHaveProperty('quotationId');
+      expect(result).not.toHaveProperty('quotationFolio');
+    });
+
     it('omits paymentMethodId / paymentMethodName / paymentMethodSubtitle on the wire when the snapshot is absent (legacy row)', async () => {
       saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
         ...baseDetailShape(),

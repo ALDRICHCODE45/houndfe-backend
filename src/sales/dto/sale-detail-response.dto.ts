@@ -166,6 +166,12 @@ export interface SaleDetailResponseDto {
    * created from. Present ONLY on quote-born sales (omitted otherwise).
    */
   quotationId?: string;
+  /**
+   * global-search / T5 (S10) — folio (`C-YYYYMM-NNNNNN`) of that quotation.
+   * Present exactly when `quotationId` is; null for a legacy quotation
+   * created before folios existed.
+   */
+  quotationFolio?: string | null;
   /** Sale-time shipping snapshot with its source status; null without one. */
   shippingAddress: SaleShippingAddressDto | null;
   /**

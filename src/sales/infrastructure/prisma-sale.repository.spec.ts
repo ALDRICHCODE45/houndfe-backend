@@ -1731,6 +1731,75 @@ describe('PrismaSaleRepository', () => {
       ]);
     });
 
+    // global-search / T5 (S10) — the quotation folio comes from the same
+    // query (nested select on the back-relation), no extra lookup.
+    describe('quotationFolio (S10)', () => {
+      const detailRow = (sourceQuotation: unknown) => ({
+        id: 'sale-q',
+        folio: 'V-1',
+        status: 'CONFIRMED',
+        channel: 'POS',
+        register: 'Principal',
+        confirmedAt: new Date('2026-12-05T11:00:00.000Z'),
+        dueDate: null,
+        createdAt: new Date('2026-12-05T10:00:00.000Z'),
+        subtotalCents: 0,
+        discountCents: 0,
+        totalCents: 0,
+        paidCents: 0,
+        debtCents: 0,
+        changeDueCents: 0,
+        paymentStatus: 'PAID',
+        deliveryStatus: 'DELIVERED',
+        customer: null,
+        user: { id: 'u1', name: 'Caja 1' },
+        seller: null,
+        sourceQuotation,
+        items: [],
+        payments: [],
+      });
+
+      it('selects the folio with the quotation link in the same query', async () => {
+        prisma.sale.findFirst.mockResolvedValue(
+          detailRow({ id: 'quote-1', folio: 'C-202612-000045' }),
+        );
+
+        const result = await repo.findOneWithRelations('sale-q');
+
+        expect(prisma.sale.findFirst).toHaveBeenCalledWith(
+          expect.objectContaining({
+            include: expect.objectContaining({
+              sourceQuotation: { select: { id: true, folio: true } },
+            }),
+          }),
+        );
+        expect(result).toMatchObject({
+          quotationId: 'quote-1',
+          quotationFolio: 'C-202612-000045',
+        });
+      });
+
+      it('maps a legacy quotation without folio to quotationFolio: null', async () => {
+        prisma.sale.findFirst.mockResolvedValue(
+          detailRow({ id: 'quote-1', folio: null }),
+        );
+
+        const result = await repo.findOneWithRelations('sale-q');
+
+        expect(result?.quotationId).toBe('quote-1');
+        expect(result).toHaveProperty('quotationFolio', null);
+      });
+
+      it('omits quotationId and quotationFolio without a source quotation', async () => {
+        prisma.sale.findFirst.mockResolvedValue(detailRow(null));
+
+        const result = await repo.findOneWithRelations('sale-q');
+
+        expect(result).not.toHaveProperty('quotationId');
+        expect(result).not.toHaveProperty('quotationFolio');
+      });
+    });
+
     it('reads the shipping snapshot separately from merchandise discounts', async () => {
       prisma.sale.findFirst.mockResolvedValue({
         id: 'sale-shipping',
