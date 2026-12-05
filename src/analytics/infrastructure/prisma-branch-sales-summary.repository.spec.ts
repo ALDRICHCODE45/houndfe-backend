@@ -15,7 +15,9 @@ type RawCall = { sql: string; text: string; values: unknown[] };
 
 const row = (overrides: Record<string, unknown> = {}) => ({
   grossSalesCents: 100_000n,
-  netSalesCents: 95_000n,
+  discountsCents: 4_000n,
+  returnsCents: 1_000n,
+  shippingCents: 1_500n,
   collectedCents: 80_000n,
   outstandingDebtCents: 15_000n,
   saleCount: 12n,
@@ -60,9 +62,13 @@ async function run(overrides: Record<string, unknown> = {}) {
 describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
   it('maps the aggregate row into integer-cent metrics', async () => {
     const { result } = await run();
+    // D22 — net is derived: gross − discounts − returns; shipping apart.
     expect(result).toEqual({
       grossSalesCents: 100_000,
+      discountsCents: 4_000,
+      returnsCents: 1_000,
       netSalesCents: 95_000,
+      shippingCents: 1_500,
       collectedCents: 80_000,
       outstandingDebtCents: 15_000,
       saleCount: 12,
@@ -80,7 +86,12 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
   ])(
     'rounds average ticket for net=%s count=%s to %s',
     async (net, count, expected) => {
-      const { result } = await run({ netSalesCents: net, saleCount: count });
+      const { result } = await run({
+        grossSalesCents: net,
+        discountsCents: 0n,
+        returnsCents: 0n,
+        saleCount: count,
+      });
       expect(result.averageTicketCents).toBe(expected);
     },
   );
@@ -88,14 +99,17 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
   it('returns zero metrics on an empty range', async () => {
     const { result } = await run({
       grossSalesCents: 0n,
-      netSalesCents: 0n,
+      discountsCents: 0n,
+      returnsCents: 0n,
+      shippingCents: 0n,
       collectedCents: 0n,
       outstandingDebtCents: 0n,
       saleCount: 0n,
       settledRefundsCents: 0n,
       pendingRefundObligationsCents: 0n,
     });
-    expect(Object.values(result)).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(Object.values(result).every((v) => v === 0)).toBe(true);
+    expect(Object.keys(result)).toHaveLength(11);
   });
 
   it('binds the tenant into every tenant-sensitive SQL source', async () => {
@@ -151,6 +165,28 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
     );
   });
 
+  it('D22: cohort includes later-canceled sales; returns/shipping/collected are status-filtered', async () => {
+    const { text } = (await run()).calls[0];
+    const cohort = text.slice(
+      text.indexOf('cohort AS ('),
+      text.indexOf('sales_agg AS ('),
+    );
+    expect(cohort).toMatch(/"status" IN \('CONFIRMED', 'CANCELED'\)/);
+    expect(cohort).toMatch(/"confirmedAt" IS NOT NULL/);
+    const agg = text.slice(
+      text.indexOf('sales_agg AS ('),
+      text.indexOf('settled_agg AS ('),
+    );
+    expect(agg).toMatch(
+      /SUM\("subtotalCents" - "discountCents"\)\s+FILTER \(WHERE "status" = 'CANCELED'\)/,
+    );
+    expect(agg).toMatch(
+      /SUM\("shippingChargeCents"\)\s+FILTER \(WHERE "status" = 'CONFIRMED'\)/,
+    );
+    expect(agg).toMatch(/COUNT\(\*\) FILTER \(WHERE "status" = 'CONFIRMED'\)/);
+    expect(agg).not.toMatch(/"totalCents"/);
+  });
+
   it('throws a stable error when the aggregate row is missing', async () => {
     const harness = makeRepo();
     harness.setRows([]);
@@ -163,7 +199,7 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
     'throws a stable error on malformed metric (%p)',
     async (malformed) => {
       const harness = makeRepo();
-      harness.setRows([row({ netSalesCents: malformed })]);
+      harness.setRows([row({ discountsCents: malformed })]);
       const failure = harness.repo.aggregate({ from: FROM, to: TO });
       await expect(failure).rejects.toBeInstanceOf(
         BranchSalesSummaryAggregateError,

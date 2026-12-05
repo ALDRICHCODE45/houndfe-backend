@@ -38,7 +38,10 @@ const row = (
 ): BranchSalesDailyAggregateRow => ({
   date,
   grossSalesCents: 100_000,
+  discountsCents: 5_000,
+  returnsCents: 0,
   netSalesCents: 95_000,
+  shippingCents: 0,
   collectedCents: 80_000,
   outstandingDebtCents: 15_000,
   saleCount: 12,
@@ -48,7 +51,10 @@ const row = (
 const zeroPoint = (date: string): BranchSalesTimeseriesPointDto => ({
   date,
   grossSalesCents: 0,
+  discountsCents: 0,
+  returnsCents: 0,
   netSalesCents: 0,
+  shippingCents: 0,
   collectedCents: 0,
   outstandingDebtCents: 0,
   saleCount: 0,

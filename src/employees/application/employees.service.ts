@@ -25,6 +25,8 @@ import {
   ValidationResult,
 } from '../../shared/batch-delete/batch-delete.types';
 
+import { hrTodayUtcDate, toUtcCalendarDate } from '../domain/hr-calendar';
+
 @Injectable()
 export class EmployeesService extends BatchDeletableService {
   private readonly logger = new Logger(EmployeesService.name);
@@ -151,6 +153,9 @@ export class EmployeesService extends BatchDeletableService {
     if (dto.phone !== undefined) data.phone = dto.phone?.trim() || null;
     if (dto.dateOfBirth !== undefined)
       data.dateOfBirth = dto.dateOfBirth ? new Date(dto.dateOfBirth) : null;
+    // AUTH-RRHH-01 — correctable hire date, stored as its calendar day.
+    if (dto.hireDate !== undefined)
+      data.hireDate = toUtcCalendarDate(dto.hireDate);
     if (dto.nationalId !== undefined)
       data.nationalId = dto.nationalId?.trim() || null;
     if (dto.nationalIdType !== undefined)
@@ -186,6 +191,40 @@ export class EmployeesService extends BatchDeletableService {
     if (dto.managerId !== undefined) data.managerId = dto.managerId || null;
     if (dto.employeeNumber !== undefined)
       data.employeeNumber = dto.employeeNumber.trim();
+
+    // AUTH-RRHH-08 — the position history is the source of truth for the
+    // current position (reads resolve the latest effective row), so a manual
+    // edit is recorded as a change effective today, before the update so the
+    // update's read-back already reflects it.
+    const nextPosition =
+      data.currentPosition !== undefined
+        ? data.currentPosition
+        : employee.currentPosition;
+    const nextDepartment =
+      data.currentDepartment !== undefined
+        ? data.currentDepartment
+        : employee.currentDepartment;
+    const positionChanged =
+      nextPosition !== employee.currentPosition ||
+      (nextDepartment ?? null) !== (employee.currentDepartment ?? null);
+
+    if (positionChanged && nextPosition) {
+      const updated = await this.tenantPrisma.runInTransaction(async () => {
+        await this.tenantPrisma.getClient().employeePositionHistory.create({
+          data: {
+            employeeId: id,
+            position: nextPosition,
+            department: nextDepartment ?? null,
+            effectiveFrom: hrTodayUtcDate(),
+            reason: 'Edición de perfil',
+            recordedByUserId: this.cls?.get()?.userId ?? null,
+            tenantId: this.tenantPrisma.getTenantId(),
+          },
+        });
+        return this.employeeRepo.update(id, data);
+      });
+      return this.toResponse(updated);
+    }
 
     const updated = await this.employeeRepo.update(id, data);
     return this.toResponse(updated);
@@ -250,7 +289,10 @@ export class EmployeesService extends BatchDeletableService {
   // any DB roundtrip. Upstream `BatchDeleteDto` enforces
   // `@ArrayMinSize(1)` so this branch is defensive only.
   // ============================================================
-  async batchTerminate(ids: string[], reason?: string): Promise<{ updated: number }> {
+  async batchTerminate(
+    ids: string[],
+    reason?: string,
+  ): Promise<{ updated: number }> {
     if (ids.length === 0) {
       return { updated: 0 };
     }
@@ -279,10 +321,7 @@ export class EmployeesService extends BatchDeletableService {
       return { updated: 0 };
     }
     await this.assertAllIdsExist(ids);
-    const updated = await this.employeeRepo.updateStatusMany(
-      ids,
-      'ACTIVE',
-    );
+    const updated = await this.employeeRepo.updateStatusMany(ids, 'ACTIVE');
     return { updated };
   }
 
@@ -302,9 +341,7 @@ export class EmployeesService extends BatchDeletableService {
       where: { id: { in: ids } },
       select: { id: true },
     });
-    const existingIds = new Set(
-      existing.map((row: { id: string }) => row.id),
-    );
+    const existingIds = new Set(existing.map((row: { id: string }) => row.id));
     const missingIds = ids.filter((id) => !existingIds.has(id));
     if (missingIds.length > 0) {
       throw new BatchDeleteValidationError(

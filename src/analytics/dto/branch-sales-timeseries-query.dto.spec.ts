@@ -152,7 +152,10 @@ describe('BranchSalesTimeseriesResponseDto contract', () => {
   const point: BranchSalesTimeseriesPointDto = {
     date: '2026-01-01',
     grossSalesCents: 100_000,
+    discountsCents: 5_000,
+    returnsCents: 0,
     netSalesCents: 95_000,
+    shippingCents: 0,
     collectedCents: 80_000,
     outstandingDebtCents: 15_000,
     saleCount: 12,

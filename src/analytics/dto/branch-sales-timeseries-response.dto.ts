@@ -6,6 +6,10 @@
  * contract reports the same accounting lines as the summary; it never derives
  * an ambiguous cash-net total and never exposes a payment-method mix, currency,
  * or prior-period comparison.
+ *
+ * D22 (AUTH-RRHH-10): per day, gross = products before discounts (sales
+ * confirmed that day, incl. later-canceled), net = gross − discounts − returns,
+ * shipping on its own line — same semantics as the summary.
  */
 import {
   ANALYTICS_TIME_ZONE,
@@ -16,7 +20,10 @@ import {
 export const BRANCH_SALES_TIMESERIES_POINT_KEYS = [
   'date',
   'grossSalesCents',
+  'discountsCents',
+  'returnsCents',
   'netSalesCents',
+  'shippingCents',
   'collectedCents',
   'outstandingDebtCents',
   'saleCount',
@@ -35,10 +42,16 @@ export const BRANCH_SALES_TIMESERIES_RESPONSE_KEYS = [
 export interface BranchSalesTimeseriesPointDto {
   /** Local calendar day (YYYY-MM-DD) this point aggregates. */
   date: string;
-  /** Pre-discount confirmed-sale subtotal, in cents. */
+  /** Products before discounts of sales confirmed this day (incl. later-canceled), in cents. */
   grossSalesCents: number;
-  /** Post-discount confirmed-sale total, in cents. */
+  /** All discounts of the same cohort, in cents. */
+  discountsCents: number;
+  /** Products − discounts of this day's sales canceled after confirmation, in cents. */
+  returnsCents: number;
+  /** gross − discounts − returns, in cents (excludes shipping). */
   netSalesCents: number;
+  /** Shipping charged on still-confirmed sales, in cents (separate line). */
+  shippingCents: number;
   /** Confirmed-sale paid amount, in cents. */
   collectedCents: number;
   /** Confirmed-sale outstanding balance, in cents. */

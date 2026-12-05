@@ -48,7 +48,10 @@ export class BranchSalesTimeseriesService {
         return {
           date,
           grossSalesCents: row?.grossSalesCents ?? 0,
+          discountsCents: row?.discountsCents ?? 0,
+          returnsCents: row?.returnsCents ?? 0,
           netSalesCents,
+          shippingCents: row?.shippingCents ?? 0,
           collectedCents: row?.collectedCents ?? 0,
           outstandingDebtCents: row?.outstandingDebtCents ?? 0,
           saleCount,

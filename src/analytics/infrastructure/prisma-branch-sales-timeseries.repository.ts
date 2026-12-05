@@ -10,6 +10,10 @@
  * clock in the session `TimeZone`, drifting the range and the buckets with it.
  * Raw SQL bypasses the CLS tenant extension, so the explicit `"tenantId" = $N`
  * predicate is what scopes; the tenant comes from `TenantPrismaService`.
+ *
+ * D22: same accounting lines as the summary — the per-day cohort is every sale
+ * confirmed that day incl. later-canceled ones (returns); net = gross −
+ * discounts − returns; shipping apart; collected/debt/count CONFIRMED-only.
  */
 import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
@@ -39,13 +43,19 @@ export class PrismaBranchSalesTimeseriesRepository implements IBranchSalesTimese
       SELECT
         to_char(("confirmedAt" AT TIME ZONE 'UTC' AT TIME ZONE ${ANALYTICS_TIME_ZONE})::date, 'YYYY-MM-DD') AS "date",
         COALESCE(SUM("subtotalCents"), 0)::bigint AS "grossSalesCents",
-        COALESCE(SUM("totalCents"), 0)::bigint AS "netSalesCents",
-        COALESCE(SUM("paidCents"), 0)::bigint AS "collectedCents",
-        COALESCE(SUM("debtCents"), 0)::bigint AS "outstandingDebtCents",
-        COUNT(*)::bigint AS "saleCount"
+        COALESCE(SUM("discountCents"), 0)::bigint AS "discountsCents",
+        COALESCE(SUM("subtotalCents" - "discountCents")
+          FILTER (WHERE "status" = 'CANCELED'), 0)::bigint AS "returnsCents",
+        COALESCE(SUM("shippingChargeCents")
+          FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "shippingCents",
+        COALESCE(SUM("paidCents")
+          FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "collectedCents",
+        COALESCE(SUM("debtCents")
+          FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "outstandingDebtCents",
+        (COUNT(*) FILTER (WHERE "status" = 'CONFIRMED'))::bigint AS "saleCount"
       FROM "sales"
       WHERE "tenantId" = ${tenantId}
-        AND "status" = 'CONFIRMED'
+        AND "status" IN ('CONFIRMED', 'CANCELED')
         AND "confirmedAt" IS NOT NULL
         AND "confirmedAt" >= ((${input.from}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
         AND "confirmedAt" < ((${input.to}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
@@ -53,17 +63,25 @@ export class PrismaBranchSalesTimeseriesRepository implements IBranchSalesTimese
       ORDER BY 1
     `;
 
-    return rows.map((row) => ({
-      date: toLocalDate(row['date']),
-      grossSalesCents: cents(row['grossSalesCents'], 'grossSalesCents'),
-      netSalesCents: cents(row['netSalesCents'], 'netSalesCents'),
-      collectedCents: cents(row['collectedCents'], 'collectedCents'),
-      outstandingDebtCents: cents(
-        row['outstandingDebtCents'],
-        'outstandingDebtCents',
-      ),
-      saleCount: cents(row['saleCount'], 'saleCount'),
-    }));
+    return rows.map((row) => {
+      const grossSalesCents = cents(row['grossSalesCents'], 'grossSalesCents');
+      const discountsCents = cents(row['discountsCents'], 'discountsCents');
+      const returnsCents = cents(row['returnsCents'], 'returnsCents');
+      return {
+        date: toLocalDate(row['date']),
+        grossSalesCents,
+        discountsCents,
+        returnsCents,
+        netSalesCents: grossSalesCents - discountsCents - returnsCents,
+        shippingCents: cents(row['shippingCents'], 'shippingCents'),
+        collectedCents: cents(row['collectedCents'], 'collectedCents'),
+        outstandingDebtCents: cents(
+          row['outstandingDebtCents'],
+          'outstandingDebtCents',
+        ),
+        saleCount: cents(row['saleCount'], 'saleCount'),
+      };
+    });
   }
 }
 

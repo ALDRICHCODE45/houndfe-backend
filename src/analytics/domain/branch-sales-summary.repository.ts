@@ -22,10 +22,16 @@ export interface BranchSalesSummaryRange {
   to: string;
 }
 
-/** The eight integer-cent metrics the summary reports. */
+/**
+ * The integer-cent metrics the summary reports. D22: gross = products before
+ * discounts; net = gross − discounts − returns; shipping is a separate line.
+ */
 export interface BranchSalesSummaryMetrics {
   grossSalesCents: number;
+  discountsCents: number;
+  returnsCents: number;
   netSalesCents: number;
+  shippingCents: number;
   collectedCents: number;
   outstandingDebtCents: number;
   saleCount: number;

@@ -207,8 +207,11 @@ describeIfDb(
       // Counted: the lower boundary (05:00Z is local midnight under 2021 DST)
       // plus a mid-range sale. Net totals 100 + 51 = 151, so the average ticket
       // must round 75.5 up to 76.
-      const boundarySaleId = await seedSale([lower, 1000, 100, 80, 20]);
-      await seedSale([mid, 2000, 51, 51, 0]);
+      const boundarySaleId = await seedSale([lower, 100, 100, 80, 20]);
+      await seedSale([mid, 51, 51, 51, 0]);
+      // D22 — a confirmed-then-canceled sale is a return: its products count
+      // in gross and come back out as `returnsCents` (net unaffected).
+      await seedSale([mid, 6000, 600, 600, 0, 'CANCELED']);
 
       // Tendered cash is never a metric input, however large.
       await prisma.salePayment.create({
@@ -223,12 +226,12 @@ describeIfDb(
       });
 
       // One exclusion reason each: exclusive upper boundary, before-range,
-      // DRAFT, CANCELED, missing `confirmedAt`, and a foreign tenant.
+      // DRAFT, canceled-never-confirmed, missing `confirmedAt`, foreign tenant.
       const ignored: SaleRow[] = [
         [upper, 9000, 900, 900, 0],
         [before, 8000, 800, 800, 0],
         [mid, 7000, 700, 700, 0, 'DRAFT'],
-        [mid, 6000, 600, 600, 0, 'CANCELED'],
+        [null, 6500, 650, 650, 0, 'CANCELED'],
         [null, 5000, 500, 500, 0],
         [mid, 4000, 400, 400, 0, 'CONFIRMED', foreignId],
       ];
@@ -237,8 +240,11 @@ describeIfDb(
       }
 
       await expect(repo.aggregate(DST_SUMMER_2021)).resolves.toEqual({
-        grossSalesCents: 3000,
+        grossSalesCents: 6151,
+        discountsCents: 0,
+        returnsCents: 6000,
         netSalesCents: 151,
+        shippingCents: 0,
         collectedCents: 131,
         outstandingDebtCents: 20,
         saleCount: 2,
@@ -313,7 +319,10 @@ describeIfDb(
 
       await expect(repo.aggregate(STANDARD_2026)).resolves.toEqual({
         grossSalesCents: 0,
+        discountsCents: 0,
+        returnsCents: 0,
         netSalesCents: 0,
+        shippingCents: 0,
         collectedCents: 0,
         outstandingDebtCents: 0,
         saleCount: 0,
@@ -323,12 +332,75 @@ describeIfDb(
       });
     });
 
-    it('returns all eight metrics as zero for an empty range', async () => {
+    // D22 / AUTH-RRHH-10 — gross = products (pre-discount subtotal),
+    // net = gross − discounts − returns, shipping on its own line.
+    it('D22: gross = products, net = gross − discounts − returns, shipping apart', async () => {
+      const repo = createRepository(BASELINE_TENANT_ID);
+      const mid = '2026-07-01T18:00:00.000Z';
+      const seed = async (
+        subtotalCents: number,
+        discountCents: number,
+        shippingChargeCents: number,
+        paidCents: number,
+        status: SaleStatusLiteral = 'CONFIRMED',
+      ) => {
+        const totalCents = subtotalCents - discountCents + shippingChargeCents;
+        await prisma.sale.create({
+          data: {
+            id: randomUUID(),
+            userId,
+            tenantId: BASELINE_TENANT_ID,
+            status,
+            channel: 'POS',
+            deliveryStatus: 'DELIVERED',
+            paymentStatus: paidCents >= totalCents ? 'PAID' : 'CREDIT',
+            subtotalCents,
+            discountCents,
+            shippingChargeCents,
+            // CHECK sales_shipping_charge_requires_approval (no FK).
+            shippingApprovalId:
+              shippingChargeCents > 0 ? `approval-${randomUUID()}` : null,
+            totalCents,
+            paidCents,
+            debtCents: totalCents - paidCents,
+            confirmedAt: new Date(mid),
+          },
+        });
+      };
+      await seed(10_000, 1_000, 500, 9_500); // total 9 500 (incl. 500 shipping)
+      await seed(5_000, 0, 0, 3_000); // total 5 000, debt 2 000
+      await seed(2_000, 200, 300, 2_100, 'CANCELED'); // returned after confirm
+
+      const result = await repo.aggregate(STANDARD_2026);
+
+      expect(result).toEqual({
+        grossSalesCents: 17_000,
+        discountsCents: 1_200,
+        returnsCents: 1_800,
+        netSalesCents: 14_000,
+        shippingCents: 500,
+        collectedCents: 12_500,
+        outstandingDebtCents: 2_000,
+        saleCount: 2,
+        averageTicketCents: 7_000,
+        settledRefundsCents: 0,
+        pendingRefundObligationsCents: 0,
+      });
+      expect(result.netSalesCents).toBe(
+        result.grossSalesCents - result.discountsCents - result.returnsCents,
+      );
+      expect(result.netSalesCents).toBeLessThanOrEqual(result.grossSalesCents);
+    });
+
+    it('returns all metrics as zero for an empty range', async () => {
       const repo = createRepository(BASELINE_TENANT_ID);
 
       await expect(repo.aggregate(EMPTY_2030)).resolves.toEqual({
         grossSalesCents: 0,
+        discountsCents: 0,
+        returnsCents: 0,
         netSalesCents: 0,
+        shippingCents: 0,
         collectedCents: 0,
         outstandingDebtCents: 0,
         saleCount: 0,

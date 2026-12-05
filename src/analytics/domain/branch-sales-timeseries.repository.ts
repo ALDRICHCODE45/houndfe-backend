@@ -37,8 +37,15 @@ export interface BranchSalesTimeseriesRange {
 export interface BranchSalesDailyAggregateRow {
   /** Local calendar day (`YYYY-MM-DD`) this bucket aggregates. */
   date: string;
+  /** D22: products before discounts (confirmed that day, incl. later-canceled). */
   grossSalesCents: number;
+  discountsCents: number;
+  /** Products − discounts of that day's sales canceled after confirmation. */
+  returnsCents: number;
+  /** gross − discounts − returns (excludes shipping). */
   netSalesCents: number;
+  /** Shipping charged on still-confirmed sales (separate line). */
+  shippingCents: number;
   collectedCents: number;
   outstandingDebtCents: number;
   saleCount: number;

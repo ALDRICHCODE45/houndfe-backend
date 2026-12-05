@@ -221,6 +221,93 @@ describe('EmployeesService', () => {
         service.update('missing', { firstName: 'X' }),
       ).rejects.toThrow(EmployeeNotFoundError);
     });
+
+    it('AUTH-RRHH-01: persists a corrected hire date as its calendar day', async () => {
+      const { service, employeeRepo } = makeService();
+      employeeRepo.findById.mockResolvedValue(makeEmployeeRecord());
+      employeeRepo.update.mockResolvedValue(
+        makeEmployeeRecord({ hireDate: new Date('2020-03-15T00:00:00Z') }),
+      );
+
+      const result = await service.update('emp-1', { hireDate: '2020-03-15' });
+
+      expect(employeeRepo.update).toHaveBeenCalledWith('emp-1', {
+        hireDate: new Date('2020-03-15T00:00:00.000Z'),
+      });
+      expect(result.hireDate).toBe('2020-03-15');
+    });
+
+    // AUTH-RRHH-08 — position history is the source of truth for the current
+    // position, so a manual edit of position/department is recorded as a
+    // change effective today (business-local), BEFORE the employee update.
+    describe('position edits are recorded in the history', () => {
+      afterEach(() => jest.useRealTimers());
+
+      const setup = () => {
+        const ctx = makeService({ clsStore: { userId: 'user-9' } });
+        const historyCreate = jest.fn().mockResolvedValue({});
+        const calls: string[] = [];
+        historyCreate.mockImplementation(async () => {
+          calls.push('history');
+          return {};
+        });
+        ctx.employeeRepo.update.mockImplementation(async () => {
+          calls.push('update');
+          return makeEmployeeRecord({ currentPosition: 'Gerente' });
+        });
+        ctx.tenantPrisma.getClient.mockReturnValue({
+          employeePositionHistory: { create: historyCreate },
+        });
+        ctx.tenantPrisma.runInTransaction = jest.fn(
+          async (work: () => Promise<unknown>) => work(),
+        );
+        return { ...ctx, historyCreate, calls };
+      };
+
+      it('writes a history row effective today when the position changes', async () => {
+        jest.useFakeTimers().setSystemTime(new Date('2026-12-06T01:00:00Z'));
+        const { service, employeeRepo, historyCreate, calls } = setup();
+        employeeRepo.findById.mockResolvedValue(
+          makeEmployeeRecord({
+            currentPosition: 'Vendedor',
+            currentDepartment: 'Ventas',
+          }),
+        );
+
+        await service.update('emp-1', { currentPosition: ' Gerente ' });
+
+        expect(historyCreate).toHaveBeenCalledWith({
+          data: {
+            employeeId: 'emp-1',
+            position: 'Gerente',
+            department: 'Ventas',
+            effectiveFrom: new Date('2026-12-05T00:00:00Z'),
+            reason: 'Edición de perfil',
+            recordedByUserId: 'user-9',
+            tenantId: 'tenant-1',
+          },
+        });
+        expect(calls).toEqual(['history', 'update']);
+      });
+
+      it('does not write history when position/department are unchanged or absent', async () => {
+        const { service, employeeRepo, historyCreate } = setup();
+        employeeRepo.findById.mockResolvedValue(
+          makeEmployeeRecord({
+            currentPosition: 'Vendedor',
+            currentDepartment: 'Ventas',
+          }),
+        );
+
+        await service.update('emp-1', {
+          currentPosition: 'Vendedor',
+          currentDepartment: 'Ventas',
+        });
+        await service.update('emp-1', { firstName: 'Ana' });
+
+        expect(historyCreate).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('terminate()', () => {
@@ -310,10 +397,12 @@ describe('EmployeesService', () => {
     it('should validate tenant ownership then flip every supplied id to TERMINATED via repo.updateStatusMany', async () => {
       const tenantClient = {
         employee: {
-          findMany: jest.fn().mockResolvedValue([
-            { id: '00000000-0000-4000-8000-000000000001' },
-            { id: '00000000-0000-4000-8000-000000000002' },
-          ]),
+          findMany: jest
+            .fn()
+            .mockResolvedValue([
+              { id: '00000000-0000-4000-8000-000000000001' },
+              { id: '00000000-0000-4000-8000-000000000002' },
+            ]),
         },
       };
       const { service, employeeRepo, tenantPrisma } = makeService();
@@ -335,10 +424,14 @@ describe('EmployeesService', () => {
         undefined,
       );
       expect(tenantClient.employee.findMany).toHaveBeenCalledWith({
-        where: { id: { in: [
-          '00000000-0000-4000-8000-000000000001',
-          '00000000-0000-4000-8000-000000000002',
-        ] } },
+        where: {
+          id: {
+            in: [
+              '00000000-0000-4000-8000-000000000001',
+              '00000000-0000-4000-8000-000000000002',
+            ],
+          },
+        },
         select: { id: true },
       });
     });
@@ -387,10 +480,12 @@ describe('EmployeesService', () => {
     it('should validate tenant ownership then flip every supplied id to ACTIVE via repo.updateStatusMany', async () => {
       const tenantClient = {
         employee: {
-          findMany: jest.fn().mockResolvedValue([
-            { id: '00000000-0000-4000-8000-000000000001' },
-            { id: '00000000-0000-4000-8000-000000000002' },
-          ]),
+          findMany: jest
+            .fn()
+            .mockResolvedValue([
+              { id: '00000000-0000-4000-8000-000000000001' },
+              { id: '00000000-0000-4000-8000-000000000002' },
+            ]),
         },
       };
       const { service, employeeRepo, tenantPrisma } = makeService();
@@ -690,10 +785,12 @@ describe('EmployeesService', () => {
     it('validateForBatchDeletion returns valid=true when all ids exist in tenant', async () => {
       const tenantClient = {
         employee: {
-          findMany: jest.fn().mockResolvedValue([
-            { id: '00000000-0000-4000-8000-000000000001' },
-            { id: '00000000-0000-4000-8000-000000000002' },
-          ]),
+          findMany: jest
+            .fn()
+            .mockResolvedValue([
+              { id: '00000000-0000-4000-8000-000000000001' },
+              { id: '00000000-0000-4000-8000-000000000002' },
+            ]),
         },
       };
       const { service, tenantPrisma } = makeService();
@@ -706,10 +803,14 @@ describe('EmployeesService', () => {
 
       expect(result).toEqual({ valid: true });
       expect(tenantClient.employee.findMany).toHaveBeenCalledWith({
-        where: { id: { in: [
-          '00000000-0000-4000-8000-000000000001',
-          '00000000-0000-4000-8000-000000000002',
-        ] } },
+        where: {
+          id: {
+            in: [
+              '00000000-0000-4000-8000-000000000001',
+              '00000000-0000-4000-8000-000000000002',
+            ],
+          },
+        },
         select: { id: true },
       });
     });
@@ -717,9 +818,11 @@ describe('EmployeesService', () => {
     it('validateForBatchDeletion returns valid=false with offendingIds + BATCH_DELETE_NOT_FOUND when some ids are missing', async () => {
       const tenantClient = {
         employee: {
-          findMany: jest.fn().mockResolvedValue([
-            { id: '00000000-0000-4000-8000-000000000001' },
-          ]),
+          findMany: jest
+            .fn()
+            .mockResolvedValue([
+              { id: '00000000-0000-4000-8000-000000000001' },
+            ]),
         },
       };
       const { service, tenantPrisma } = makeService();
@@ -735,9 +838,7 @@ describe('EmployeesService', () => {
       expect(result.offendingIds).toEqual([
         '00000000-0000-4000-8000-000000000099',
       ]);
-      expect(result.reason).toContain(
-        '00000000-0000-4000-8000-000000000099',
-      );
+      expect(result.reason).toContain('00000000-0000-4000-8000-000000000099');
     });
 
     it('validateForBatchDeletion returns valid=true for an empty list (no DB roundtrip)', async () => {

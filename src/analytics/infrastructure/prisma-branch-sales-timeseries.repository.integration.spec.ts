@@ -40,7 +40,7 @@ interface SaleOverrides {
 const compact = (rows: BranchSalesDailyAggregateRow[]): string[] =>
   rows.map(
     (r) =>
-      `${r.date}|${r.grossSalesCents}|${r.netSalesCents}|${r.collectedCents}|${r.outstandingDebtCents}|${r.saleCount}`,
+      `${r.date}|${r.grossSalesCents}|${r.discountsCents}|${r.returnsCents}|${r.netSalesCents}|${r.shippingCents}|${r.collectedCents}|${r.outstandingDebtCents}|${r.saleCount}`,
   );
 
 describeIfDb(
@@ -170,7 +170,8 @@ describeIfDb(
       });
       await seedSale('2026-01-02T05:59:59.999Z', 10, 20, 5, 15);
       await seedSale('2026-01-02T06:00:00.000Z', 1000, 4000, 3000, 1000);
-      // Excluded: before-range+in-range createdAt, exclusive `to`, DRAFT, CANCELED, null, foreign.
+      // Excluded: before-range+in-range createdAt, exclusive `to`, DRAFT, null, foreign.
+      // D22: the confirmed-then-CANCELED sale is a return on its confirm day.
       await seedSale(before, 9000, 9000, 9000, 0, { createdAt: mid });
       await seedSale('2026-01-04T06:00:00.000Z', 8000, 8000, 8000, 0);
       await seedSale(mid, 7000, 7000, 7000, 0, { status: 'DRAFT' });
@@ -183,11 +184,51 @@ describeIfDb(
       const baseline =
         await repoFor(BASELINE_TENANT_ID).findDailyAggregates(JAN_2026);
       expect(compact(baseline)).toEqual([
-        '2026-01-01|110|220|155|65|2',
-        '2026-01-02|1000|4000|3000|1000|1',
+        '2026-01-01|110|0|0|110|0|155|65|2',
+        '2026-01-02|7000|0|6000|1000|0|3000|1000|1',
       ]);
       const foreign = await repoFor(foreignId).findDailyAggregates(JAN_2026);
-      expect(compact(foreign)).toEqual(['2026-01-02|4000|4000|4000|0|1']);
+      expect(compact(foreign)).toEqual(['2026-01-02|4000|0|0|4000|0|4000|0|1']);
+    });
+
+    // D22 / AUTH-RRHH-10 — per day: gross = products, net = gross −
+    // discounts − returns, shipping on its own line.
+    it('D22: per-day gross/discounts/returns/net/shipping', async () => {
+      const day = '2026-01-02T18:00:00.000Z';
+      const seed = async (
+        subtotalCents: number,
+        discountCents: number,
+        shippingChargeCents: number,
+        status: 'CONFIRMED' | 'CANCELED' = 'CONFIRMED',
+      ) => {
+        const totalCents = subtotalCents - discountCents + shippingChargeCents;
+        await prisma.sale.create({
+          data: {
+            id: randomUUID(),
+            userId,
+            tenantId: BASELINE_TENANT_ID,
+            status,
+            subtotalCents,
+            discountCents,
+            shippingChargeCents,
+            shippingApprovalId:
+              shippingChargeCents > 0 ? `approval-${randomUUID()}` : null,
+            totalCents,
+            paidCents: totalCents,
+            debtCents: 0,
+            confirmedAt: new Date(day),
+          },
+        });
+      };
+      await seed(10_000, 1_000, 500);
+      await seed(5_000, 0, 0);
+      await seed(2_000, 200, 300, 'CANCELED');
+
+      const rows =
+        await repoFor(BASELINE_TENANT_ID).findDailyAggregates(JAN_2026);
+      expect(compact(rows)).toEqual([
+        '2026-01-02|17000|1200|1800|14000|500|14500|0|2',
+      ]);
     });
 
     it('is host-timezone and DateStyle independent across a Mexico DST-era range', async () => {
@@ -197,8 +238,8 @@ describeIfDb(
       for (const zone of ['Pacific/Kiritimati', 'Asia/Tokyo']) {
         const rows = await findUnderHostileSession(zone, JUL_2021);
         expect(compact(rows)).toEqual([
-          '2021-07-01|501|502|503|4|2',
-          '2021-07-02|10|20|30|40|1',
+          '2021-07-01|501|0|0|501|0|503|4|2',
+          '2021-07-02|10|0|0|10|0|30|40|1',
         ]);
       }
     });

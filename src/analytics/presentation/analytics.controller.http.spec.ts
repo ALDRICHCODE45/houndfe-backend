@@ -248,7 +248,10 @@ const FULL_RESPONSE: BranchSalesSummaryResponseDto = {
   from: RANGE.from,
   to: RANGE.to,
   grossSalesCents: 1_250_000,
+  discountsCents: 70_000,
+  returnsCents: 0,
   netSalesCents: 1_180_000,
+  shippingCents: 0,
   collectedCents: 980_000,
   outstandingDebtCents: 200_000,
   saleCount: 42,
@@ -260,7 +263,10 @@ const FULL_RESPONSE: BranchSalesSummaryResponseDto = {
 const EMPTY_RESPONSE: BranchSalesSummaryResponseDto = {
   ...FULL_RESPONSE,
   grossSalesCents: 0,
+  discountsCents: 0,
+  returnsCents: 0,
   netSalesCents: 0,
+  shippingCents: 0,
   collectedCents: 0,
   outstandingDebtCents: 0,
   saleCount: 0,
@@ -273,7 +279,10 @@ const TIMESERIES_POINTS: BranchSalesTimeseriesPointDto[] = [
   {
     date: '2026-01-01',
     grossSalesCents: 1_000,
+    discountsCents: 100,
+    returnsCents: 0,
     netSalesCents: 900,
+    shippingCents: 0,
     collectedCents: 800,
     outstandingDebtCents: 100,
     saleCount: 3,
@@ -282,7 +291,10 @@ const TIMESERIES_POINTS: BranchSalesTimeseriesPointDto[] = [
   {
     date: '2026-01-02',
     grossSalesCents: 0,
+    discountsCents: 0,
+    returnsCents: 0,
     netSalesCents: 0,
+    shippingCents: 0,
     collectedCents: 0,
     outstandingDebtCents: 0,
     saleCount: 0,
@@ -394,7 +406,7 @@ describe('Analytics HTTP contract (bas-3b / OI-2 S4)', () => {
     expect(Object.keys(body).sort()).toEqual(
       [...BRANCH_SALES_SUMMARY_RESPONSE_KEYS].sort(),
     );
-    expect(BRANCH_SALES_SUMMARY_RESPONSE_KEYS).toHaveLength(11);
+    expect(BRANCH_SALES_SUMMARY_RESPONSE_KEYS).toHaveLength(14); // D22: +discounts, returns, shipping
     expect(body).not.toHaveProperty('cashNetCents');
     expect(body).not.toHaveProperty('paymentMethod');
     expect(body).not.toHaveProperty('paymentMethodBreakdown');
@@ -410,7 +422,7 @@ describe('Analytics HTTP contract (bas-3b / OI-2 S4)', () => {
     expect(summarize).toHaveBeenCalledTimes(1);
     expect(res.body as BranchSalesSummaryResponseDto).toEqual(EMPTY_RESPONSE);
     const zeros = Object.values(EMPTY_RESPONSE).filter((value) => value === 0);
-    expect(zeros).toHaveLength(8);
+    expect(zeros).toHaveLength(11);
   });
 
   it.each([
@@ -470,7 +482,7 @@ describe('Analytics HTTP contract (bas-3b / OI-2 S4)', () => {
       expect(Object.keys(body.points[0]).sort()).toEqual(
         [...BRANCH_SALES_TIMESERIES_POINT_KEYS].sort(),
       );
-      expect(BRANCH_SALES_TIMESERIES_POINT_KEYS).toHaveLength(7);
+      expect(BRANCH_SALES_TIMESERIES_POINT_KEYS).toHaveLength(10); // D22
       expect(body).not.toHaveProperty('cashNetCents');
       expect(body).not.toHaveProperty('paymentMethod');
       expect(body).not.toHaveProperty('currency');

@@ -20,6 +20,8 @@ import {
 } from '../../notification-config/domain/notification-config.repository';
 import { OutboxWriterService } from '../../shared/outbox/outbox-writer.service';
 import type { OutboxPayload } from '../../shared/outbox/outbox.types';
+import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
+import { countVacationBusinessDays } from '../domain/vacation-business-days';
 
 interface TimeOffRequestedPayload {
   tenantId: string;
@@ -92,6 +94,32 @@ export class EmployeeTimeOffService {
     return this.tenantPrisma.runInTransaction(async () => {
       const prisma = this.tenantPrisma.getClient();
       const tenantId = this.tenantPrisma.getTenantId();
+
+      // D21 / AUTH-RRHH-09 — vacations are counted in business days and
+      // cannot exceed what is still available (entitlement − approved −
+      // pending) for the year the vacation starts in.
+      if (dto.type === 'VACATION') {
+        const requested = countVacationBusinessDays(startDate, endDate);
+        if (requested === 0) {
+          throw new BusinessRuleViolationError(
+            'Las fechas elegidas no incluyen días hábiles; no hay vacaciones que descontar.',
+            'VACATION_NO_BUSINESS_DAYS',
+            { requested },
+          );
+        }
+        const balance = await this.computeVacationBalance(
+          employeeId,
+          employee.annualVacationDays ?? 0,
+          startDate.getUTCFullYear(),
+        );
+        if (requested > balance.available) {
+          throw this.balanceExceeded(
+            balance.year,
+            requested,
+            balance.available,
+          );
+        }
+      }
 
       const created = await prisma.employeeTimeOff.create({
         data: {
@@ -173,6 +201,23 @@ export class EmployeeTimeOffService {
       throw new TimeOffInvalidTransitionError(row.status, dto.decision);
     }
 
+    // D21 — never approve more vacation days than remain (entitlement −
+    // already approved). Guards entitlement edits made after the request.
+    if (dto.decision === 'APPROVED' && row.type === 'VACATION') {
+      const employee = await this.employeeRepo.findById(employeeId);
+      if (!employee) throw new EmployeeNotFoundError(employeeId);
+      const requested = countVacationBusinessDays(row.startDate, row.endDate);
+      const balance = await this.computeVacationBalance(
+        employeeId,
+        employee.annualVacationDays ?? 0,
+        new Date(row.startDate).getUTCFullYear(),
+        { includePending: false },
+      );
+      if (requested > balance.remaining) {
+        throw this.balanceExceeded(balance.year, requested, balance.remaining);
+      }
+    }
+
     return prisma.employeeTimeOff.update({
       where: { id: timeOffId },
       data: {
@@ -245,7 +290,7 @@ export class EmployeeTimeOffService {
 
     return {
       data: data.map((row: any) =>
-        this.stripMedicalReason(row, effectiveAbility),
+        this.withBusinessDays(this.stripMedicalReason(row, effectiveAbility)),
       ),
       total,
       page,
@@ -253,13 +298,30 @@ export class EmployeeTimeOffService {
     };
   }
 
+  /**
+   * Vacation balance for `year` (default: current UTC year), in BUSINESS days
+   * (D21): `used` = approved, `pending` = awaiting review, `remaining` =
+   * entitlement − used (unchanged meaning), `available` = entitlement − used −
+   * pending, floored at 0 — the most a new request may ask for.
+   */
   async getVacationBalance(employeeId: string, year?: number) {
     const employee = await this.employeeRepo.findById(employeeId);
     if (!employee) throw new EmployeeNotFoundError(employeeId);
 
     const targetYear = year ?? new Date().getUTCFullYear();
-    const entitlement = employee.annualVacationDays ?? 0;
+    return this.computeVacationBalance(
+      employeeId,
+      employee.annualVacationDays ?? 0,
+      targetYear,
+    );
+  }
 
+  private async computeVacationBalance(
+    employeeId: string,
+    entitlement: number,
+    targetYear: number,
+    opts: { includePending?: boolean } = {},
+  ) {
     const prisma = this.tenantPrisma.getClient();
     const yearStart = new Date(Date.UTC(targetYear, 0, 1));
     const yearEnd = new Date(Date.UTC(targetYear + 1, 0, 1));
@@ -273,23 +335,26 @@ export class EmployeeTimeOffService {
       },
     });
 
-    const pendingRows = await prisma.employeeTimeOff.findMany({
-      where: {
-        employeeId,
-        type: 'VACATION',
-        status: 'PENDING',
-        startDate: { gte: yearStart, lt: yearEnd },
-      },
-    });
+    const pendingRows =
+      opts.includePending === false
+        ? []
+        : await prisma.employeeTimeOff.findMany({
+            where: {
+              employeeId,
+              type: 'VACATION',
+              status: 'PENDING',
+              startDate: { gte: yearStart, lt: yearEnd },
+            },
+          });
 
-    const used = approvedRows.reduce(
-      (sum: number, r: any) => sum + this.daysInclusive(r.startDate, r.endDate),
-      0,
-    );
-    const pending = pendingRows.reduce(
-      (sum: number, r: any) => sum + this.daysInclusive(r.startDate, r.endDate),
-      0,
-    );
+    const sumDays = (rows: any[]) =>
+      (rows ?? []).reduce(
+        (sum: number, r: any) =>
+          sum + countVacationBusinessDays(r.startDate, r.endDate),
+        0,
+      );
+    const used = sumDays(approvedRows);
+    const pending = sumDays(pendingRows);
 
     return {
       year: targetYear,
@@ -297,7 +362,18 @@ export class EmployeeTimeOffService {
       used,
       pending,
       remaining: entitlement - used,
+      available: Math.max(0, entitlement - used - pending),
     };
+  }
+
+  private balanceExceeded(year: number, requested: number, available: number) {
+    const plural = (n: number) => (n === 1 ? 'día' : 'días');
+    return new BusinessRuleViolationError(
+      `Solo quedan ${available} ${plural(available)} de vacaciones disponibles en ${year} ` +
+        `y la solicitud pide ${requested} ${plural(requested)} hábiles.`,
+      'VACATION_BALANCE_EXCEEDED',
+      { year, requested, available },
+    );
   }
 
   async listPendingApprovals(ability?: AppAbility) {
@@ -334,7 +410,9 @@ export class EmployeeTimeOffService {
     return rows.map((row: any) => {
       const employee = employeeById.get(row.employeeId);
       return {
-        ...this.stripMedicalReason(row, effectiveAbility),
+        ...this.withBusinessDays(
+          this.stripMedicalReason(row, effectiveAbility),
+        ),
         fullName: buildDisplayName(employee?.firstName, employee?.lastName),
         employeeNumber: employee?.employeeNumber ?? null,
       };
@@ -354,12 +432,12 @@ export class EmployeeTimeOffService {
     return copy;
   }
 
-  private daysInclusive(
-    startDate: Date | string,
-    endDate: Date | string,
-  ): number {
-    const start = new Date(startDate).getTime();
-    const end = new Date(endDate).getTime();
-    return Math.round((end - start) / 86400000) + 1;
+  /** D21 — additive `businessDays` (Mon–Fri minus LFT holidays) per row. */
+  private withBusinessDays(row: any): any {
+    if (!row?.startDate || !row?.endDate) return { ...row, businessDays: null };
+    return {
+      ...row,
+      businessDays: countVacationBusinessDays(row.startDate, row.endDate),
+    };
   }
 }

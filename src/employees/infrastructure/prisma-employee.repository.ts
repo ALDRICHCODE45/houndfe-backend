@@ -8,6 +8,46 @@ import type {
   EmployeeStatus,
 } from '../domain/employee.repository';
 import { EmployeeNumberConflictError } from '../domain/errors/employee-number-conflict.error';
+import { buildEmployeeSearchWhere } from './employee-search.where';
+import { hrTodayUtcDate } from '../domain/hr-calendar';
+
+/**
+ * AUTH-RRHH-08 — the latest EFFECTIVE position-history row (business-local
+ * today or earlier) is the current position. Joined on every read so a
+ * future-dated change becomes current on its date, with no job, and never
+ * before. Without effective history the stored columns stand.
+ */
+function effectivePositionInclude() {
+  return {
+    positionHistory: {
+      where: { effectiveFrom: { lte: hrTodayUtcDate() } },
+      orderBy: [
+        { effectiveFrom: 'desc' as const },
+        { createdAt: 'desc' as const },
+      ],
+      take: 1,
+      select: { position: true, department: true },
+    },
+  };
+}
+
+interface EffectivePositionRow {
+  position: string;
+  department: string | null;
+}
+
+function withEffectivePosition<T extends object | null>(row: T): T {
+  if (!row) return row;
+  const { positionHistory, ...employee } = row as {
+    positionHistory?: EffectivePositionRow[];
+  } & Record<string, unknown>;
+  const effective = positionHistory?.[0];
+  if (effective) {
+    employee.currentPosition = effective.position;
+    employee.currentDepartment = effective.department ?? null;
+  }
+  return employee as T;
+}
 
 @Injectable()
 export class PrismaEmployeeRepository implements IEmployeeRepository {
@@ -30,7 +70,11 @@ export class PrismaEmployeeRepository implements IEmployeeRepository {
 
   async findById(id: string): Promise<any | null> {
     const prisma = this.tenantPrisma.getClient();
-    return prisma.employee.findUnique({ where: { id } });
+    const row = await prisma.employee.findUnique({
+      where: { id },
+      include: effectivePositionInclude(),
+    });
+    return withEffectivePosition(row);
   }
 
   async findAll(options: EmployeeListOptions): Promise<EmployeeListResult> {
@@ -51,32 +95,34 @@ export class PrismaEmployeeRepository implements IEmployeeRepository {
       where.managerId = options.managerId;
     }
 
-    if (options.search?.trim()) {
-      const s = options.search.trim();
-      where.OR = [
-        { firstName: { contains: s, mode: 'insensitive' } },
-        { lastName: { contains: s, mode: 'insensitive' } },
-        { employeeNumber: { contains: s, mode: 'insensitive' } },
-      ];
+    const searchWhere = buildEmployeeSearchWhere(options.search);
+    if (searchWhere) {
+      where.AND = searchWhere.AND;
     }
 
-    const [data, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
       prisma.employee.findMany({
         where,
         orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
         skip,
         take: limit,
+        include: effectivePositionInclude(),
       }),
       prisma.employee.count({ where }),
     ]);
 
-    return { data, total, page, limit };
+    return { data: rows.map(withEffectivePosition), total, page, limit };
   }
 
   async update(id: string, data: any): Promise<any> {
     const prisma = this.tenantPrisma.getClient();
     try {
-      return await prisma.employee.update({ where: { id }, data });
+      const row = await prisma.employee.update({
+        where: { id },
+        data,
+        include: effectivePositionInclude(),
+      });
+      return withEffectivePosition(row);
     } catch (err) {
       if (
         err instanceof Prisma.PrismaClientKnownRequestError &&
@@ -139,8 +185,7 @@ export class PrismaEmployeeRepository implements IEmployeeRepository {
     const prisma = this.tenantPrisma.getClient();
     const data: Record<string, unknown> = {
       status,
-      terminationDate:
-        status === 'TERMINATED' ? new Date() : null,
+      terminationDate: status === 'TERMINATED' ? new Date() : null,
     };
     if (terminationReason !== undefined) {
       data.terminationReason = terminationReason;
@@ -154,10 +199,12 @@ export class PrismaEmployeeRepository implements IEmployeeRepository {
 
   async findSubordinates(managerId: string): Promise<any[]> {
     const prisma = this.tenantPrisma.getClient();
-    return prisma.employee.findMany({
+    const rows = await prisma.employee.findMany({
       where: { managerId },
       orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
+      include: effectivePositionInclude(),
     });
+    return rows.map(withEffectivePosition);
   }
 
   async findManagerIdOf(employeeId: string): Promise<string | null> {

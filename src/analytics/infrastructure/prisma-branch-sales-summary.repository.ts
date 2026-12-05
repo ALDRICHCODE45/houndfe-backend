@@ -8,6 +8,14 @@
  * explicit `"tenantId" = $N`. Boundaries use `<date>::timestamp AT TIME ZONE
  * ANALYTICS_TIME_ZONE` (half-open `[from,to)`). `sale_payments` and
  * `SaleRefund.settledCents` are never read; the ledger is authoritative.
+ *
+ * D22 (AUTH-RRHH-10): the sales cohort is every sale CONFIRMED in range,
+ * including those canceled afterwards (returns). gross = Σ subtotal (products
+ * before discounts); discounts = Σ discountCents; returns = Σ (subtotal −
+ * discount) of the canceled ones; net = gross − discounts − returns (= the
+ * products actually sold, after discounts); shipping = Σ shippingChargeCents
+ * of the still-confirmed sales, reported apart and never inside net.
+ * collected/debt/count stay CONFIRMED-only.
  */
 import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
@@ -23,7 +31,9 @@ type RawAggregateRow = Record<string, unknown>;
 
 const METRIC_FIELDS = [
   'grossSalesCents',
-  'netSalesCents',
+  'discountsCents',
+  'returnsCents',
+  'shippingCents',
   'collectedCents',
   'outstandingDebtCents',
   'saleCount',
@@ -49,19 +59,30 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
           (${input.from}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AS range_start,
           (${input.to}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AS range_end
       ),
-      sales_agg AS (
-        SELECT
-          COALESCE(SUM("subtotalCents"), 0)::bigint AS "grossSalesCents",
-          COALESCE(SUM("totalCents"), 0)::bigint AS "netSalesCents",
-          COALESCE(SUM("paidCents"), 0)::bigint AS "collectedCents",
-          COALESCE(SUM("debtCents"), 0)::bigint AS "outstandingDebtCents",
-          COUNT(*)::bigint AS "saleCount"
+      cohort AS (
+        SELECT "status", "subtotalCents", "discountCents", "shippingChargeCents",
+               "paidCents", "debtCents"
         FROM "sales"
         WHERE "tenantId" = ${tenantId}
-          AND "status" = 'CONFIRMED'
+          AND "status" IN ('CONFIRMED', 'CANCELED')
           AND "confirmedAt" IS NOT NULL
           AND "confirmedAt" >= (SELECT range_start FROM bounds)
           AND "confirmedAt" < (SELECT range_end FROM bounds)
+      ),
+      sales_agg AS (
+        SELECT
+          COALESCE(SUM("subtotalCents"), 0)::bigint AS "grossSalesCents",
+          COALESCE(SUM("discountCents"), 0)::bigint AS "discountsCents",
+          COALESCE(SUM("subtotalCents" - "discountCents")
+            FILTER (WHERE "status" = 'CANCELED'), 0)::bigint AS "returnsCents",
+          COALESCE(SUM("shippingChargeCents")
+            FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "shippingCents",
+          COALESCE(SUM("paidCents")
+            FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "collectedCents",
+          COALESCE(SUM("debtCents")
+            FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "outstandingDebtCents",
+          (COUNT(*) FILTER (WHERE "status" = 'CONFIRMED'))::bigint AS "saleCount"
+        FROM cohort
       ),
       settled_agg AS (
         SELECT COALESCE(SUM("amountCents"), 0)::bigint AS "settledRefundsCents"
@@ -94,7 +115,9 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
       )
       SELECT
         sales_agg."grossSalesCents",
-        sales_agg."netSalesCents",
+        sales_agg."discountsCents",
+        sales_agg."returnsCents",
+        sales_agg."shippingCents",
         sales_agg."collectedCents",
         sales_agg."outstandingDebtCents",
         sales_agg."saleCount",
@@ -115,12 +138,16 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
       metrics[field] = toSafeIntegerCent(row[field], field);
     }
 
+    // D22 — net is derived here from the three lines it is defined by, so
+    // the identity net = gross − discounts − returns holds by construction.
+    const netSalesCents =
+      metrics.grossSalesCents - metrics.discountsCents - metrics.returnsCents;
     const averageTicketCents =
       metrics.saleCount === 0
         ? 0
-        : Math.round(metrics.netSalesCents / metrics.saleCount);
+        : Math.round(netSalesCents / metrics.saleCount);
 
-    return { ...metrics, averageTicketCents };
+    return { ...metrics, netSalesCents, averageTicketCents };
   }
 }
 

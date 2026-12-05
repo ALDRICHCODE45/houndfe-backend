@@ -10,7 +10,9 @@ const TO = '2026-01-03';
 const ROW = {
   date: '2026-01-01',
   grossSalesCents: 113n,
-  netSalesCents: 224n,
+  discountsCents: 10n,
+  returnsCents: 3n,
+  shippingCents: 7n,
   collectedCents: 156n,
   outstandingDebtCents: 68n,
   saleCount: 3n,
@@ -46,7 +48,10 @@ describe('PrismaBranchSalesTimeseriesRepository.findDailyAggregates', () => {
     expect(Object.entries(result[0])).toEqual([
       ['date', '2026-01-01'],
       ['grossSalesCents', 113],
-      ['netSalesCents', 224],
+      ['discountsCents', 10],
+      ['returnsCents', 3],
+      ['netSalesCents', 100], // D22: gross − discounts − returns
+      ['shippingCents', 7],
       ['collectedCents', 156],
       ['outstandingDebtCents', 68],
       ['saleCount', 3],
@@ -54,7 +59,7 @@ describe('PrismaBranchSalesTimeseriesRepository.findDailyAggregates', () => {
     const { result: empty } = await run([]);
     expect(empty).toEqual([]);
   });
-  it('scopes by tenant once, normalizes both sides to UTC, and reads only CONFIRMED sales', async () => {
+  it('scopes by tenant once, normalizes both sides to UTC, and reads the confirmed cohort (D22: incl. later-canceled)', async () => {
     const { calls } = await run();
     const { text, values } = calls[0];
     expect(calls).toHaveLength(1);
@@ -67,7 +72,12 @@ describe('PrismaBranchSalesTimeseriesRepository.findDailyAggregates', () => {
     expect(text.match(/\) AT TIME ZONE 'UTC'\)/g)).toHaveLength(2);
     expect(text.match(/"confirmedAt" >= |"confirmedAt" < /g)).toHaveLength(2);
     expect(text).toMatch(/to_char\(.*'YYYY-MM-DD'\)/);
-    expect(text).toMatch(/"status" = 'CONFIRMED'/);
+    expect(text).toMatch(/"status" IN \('CONFIRMED', 'CANCELED'\)/);
+    expect(text).toMatch(
+      /SUM\("subtotalCents" - "discountCents"\)\s+FILTER \(WHERE "status" = 'CANCELED'\)/,
+    );
+    expect(text).toMatch(/COUNT\(\*\) FILTER \(WHERE "status" = 'CONFIRMED'\)/);
+    expect(text).not.toMatch(/"totalCents"/);
     expect(text).toMatch(/"confirmedAt" IS NOT NULL/);
     expect(text).not.toMatch(
       /AVG|average|sale_payments|sale_refunds|sale_refund_settlements/,
@@ -78,7 +88,7 @@ describe('PrismaBranchSalesTimeseriesRepository.findDailyAggregates', () => {
   it.each([undefined, null, '113', 1.5])(
     'rejects a malformed metric (%p) with the stable code',
     async (malformed) => {
-      const failure = run([{ ...ROW, netSalesCents: malformed }]);
+      const failure = run([{ ...ROW, discountsCents: malformed }]);
       await expect(failure).rejects.toMatchObject({
         code: BRANCH_SALES_TIMESERIES_CONTRACT_ERROR_CODE,
       });
