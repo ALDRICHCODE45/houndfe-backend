@@ -14,9 +14,14 @@
  *     difference columns. They are never collapsed into one number.
  *   - Differences print the word («$50.00 faltante» / «$5.00 sobrante») in
  *     the warning colour, «Sin diferencia» uncoloured — never red.
- *   - Combined totals are labelled as a cut summary, never as "physical
- *     cash" or profit; the cash channel is called out as the pooled drawer.
- *   - Opening float is shown separately from custody FLOAT/WITHDRAWAL.
+ *   - The last channel row is the CASH total only (audit CAJA-19: it was
+ *     labelled «Totales del corte» although non-cash channels are not
+ *     summed); the cash channel is called out as the pooled drawer.
+ *   - Opening float is shown separately from custody (retained fund vs
+ *     withdrawals); printed labels are Spanish, never enum names.
+ *   - audit-fixes CAJA-08 / CAJA-11: every declaration note (original and
+ *     later annotations), the session sales by folio and the manual cash
+ *     entries/exits are printed when the snapshot froze them.
  *   - People are printed by NAME. A user id (UUID) is never printed: an
  *     actor without a resolvable name reads «Usuario sin nombre».
  */
@@ -42,6 +47,8 @@ import type { CashSnapshotHandover } from '../../cash-register/domain/cash-snaps
 import type {
   CashClosingPdfDocumentProps,
   CashClosingReceiptHandover,
+  CashClosingReceiptManualMovement,
+  CashClosingReceiptSale,
   CashClosingReceiptSnapshot,
   CashHandoverTotals,
 } from './cash-closing-receipt.types';
@@ -158,15 +165,12 @@ export function CashClosingA4Document({
         <ChannelSection snapshot={snapshot} />
         <CustodySection snapshot={snapshot} />
         <HandoverSection snapshot={snapshot} />
+        <SalesSection snapshot={snapshot} />
+        <ManualMovementsSection snapshot={snapshot} />
         <DiscrepancyNotes snapshot={snapshot} />
       </A4Page>
     </Document>
   );
-}
-
-/** Short, human-friendly session reference — never the full session id. */
-function sessionRef(sessionId: string): string {
-  return `SES-${sessionId.split('-')[0].slice(0, 8).toUpperCase()}`;
 }
 
 /** Name when known; otherwise a fixed label — an id is never printed. */
@@ -186,7 +190,6 @@ function chunkColumns<T>(items: readonly T[], columns: number): T[][] {
 
 function MetaSection({ snapshot }: { snapshot: CashClosingReceiptSnapshot }) {
   const items: A4KeyValueItem[] = [
-    { label: 'Sesión', value: sessionRef(snapshot.sessionId) },
     {
       label: 'Cajero',
       value: actorLabel(snapshot.cashierName, snapshot.cashierUserId),
@@ -269,7 +272,7 @@ function ChannelSection({
   const total: LedgerRowData = {
     key: 'total',
     cells: {
-      channel: 'Totales del corte',
+      channel: 'Total en efectivo',
       expected: { text: formatA4Money(snapshot.expectedCents), bold: true },
       declared: { text: formatA4Money(snapshot.declaredCents), bold: true },
       verified: {
@@ -295,8 +298,8 @@ function ChannelSection({
   return (
     <A4Section
       title="Detalle por canal"
-      aside="Cierre: totales del corte en la última fila"
-      hint="El canal Efectivo agrupa el total físico del cajón; los demás canales se reportan por separado."
+      aside="Última fila: total en efectivo"
+      hint="El canal Efectivo agrupa el total físico del cajón; la última fila suma solo el efectivo. Tarjetas y transferencias se reportan en su propia fila y no se suman."
     >
       <LedgerTable
         columns={CHANNEL_COLUMNS}
@@ -317,7 +320,7 @@ function CustodySection({
   return (
     <A4Section
       title="Custodia y entregas"
-      hint="El fondo retenido (FLOAT) inicia la siguiente apertura; los retiros (WITHDRAWAL) salen del cajón. No se suman entre sí ni con el fondo inicial."
+      hint="El fondo retenido inicia la siguiente apertura; los retiros salen del cajón. No se suman entre sí ni con el fondo inicial."
     >
       <A4KeyValueColumns
         columns={[
@@ -428,11 +431,7 @@ function DiscrepancyNotes({
 }) {
   return (
     <A4Section title="Notas de diferencia">
-      <Note
-        label="Declaración"
-        value={snapshot.declarationNotes}
-        empty="Sin notas de declaración."
-      />
+      <DeclarationNotes snapshot={snapshot} />
       <Note
         label="Verificación"
         value={snapshot.verificationNotes}
@@ -450,6 +449,132 @@ function DiscrepancyNotes({
           movimientos, pagos ni cancelaciones posteriores.
         </Text>
       </View>
+    </A4Section>
+  );
+}
+
+/**
+ * audit-fixes CAJA-08 — every noted declaration revision, oldest first, each
+ * with its author and time («Solo se agregan notas; el conteo original no
+ * cambia»). Snapshots frozen before the history only carry the latest note.
+ */
+function DeclarationNotes({
+  snapshot,
+}: {
+  snapshot: CashClosingReceiptSnapshot;
+}) {
+  const history = snapshot.declarationNoteHistory;
+  if (history.length === 0) {
+    return (
+      <Note
+        label="Declaración"
+        value={snapshot.declarationNotes}
+        empty="Sin notas de declaración."
+      />
+    );
+  }
+  return (
+    <>
+      {history.map((entry, index) => (
+        <Note
+          key={`declaration-${entry.revision}`}
+          label={`Declaración · ${index === 0 ? 'nota original' : `nota ${index + 1}`} · ${actorLabel(entry.actorName, entry.actorUserId)} · ${formatA4DateTime(entry.createdAt)}`}
+          value={entry.notes}
+          empty="Sin notas de declaración."
+        />
+      ))}
+    </>
+  );
+}
+
+const SALE_COLUMNS: readonly LedgerColumn[] = [
+  { key: 'folio', label: 'Folio', flex: 1.5 },
+  { key: 'at', label: 'Hora', flex: 1.3 },
+  { key: 'payments', label: 'Cobrado', flex: 1.1, align: 'right' },
+  { key: 'change', label: 'Cambio', flex: 1.1, align: 'right' },
+  { key: 'refunds', label: 'Devoluciones', flex: 1.1, align: 'right' },
+  { key: 'cash', label: 'Efecto en efectivo', flex: 1.2, align: 'right' },
+];
+
+function saleRow(sale: CashClosingReceiptSale): LedgerRowData {
+  return {
+    key: sale.saleId,
+    cells: {
+      folio: { text: sale.saleFolio ?? 'Venta sin folio', bold: true },
+      at: formatA4DateTime(sale.firstOccurredAt),
+      payments: formatA4Money(sale.paymentsCents),
+      change: formatA4Money(sale.changeCents),
+      refunds: formatA4Money(sale.refundsCents),
+      cash: formatA4Money(sale.cashNetCents),
+    },
+  };
+}
+
+/** audit-fixes CAJA-11 — the sales with movements in this session. */
+function SalesSection({ snapshot }: { snapshot: CashClosingReceiptSnapshot }) {
+  // Older snapshots never froze the sales: print nothing rather than a false
+  // «no sales».
+  if (snapshot.sales === null) {
+    return null;
+  }
+  const count = snapshot.sales.length;
+  return (
+    <A4Section
+      title="Ventas de la sesión"
+      aside={
+        count === 0 ? undefined : `${count} ${count === 1 ? 'venta' : 'ventas'}`
+      }
+      hint="Cobrado incluye todos los métodos de pago; «Efecto en efectivo» es lo que la venta movió en el cajón (cobros en efectivo menos cambio y devoluciones en efectivo)."
+    >
+      <LedgerTable
+        columns={SALE_COLUMNS}
+        rows={snapshot.sales.map(saleRow)}
+        emptyText="Sin ventas registradas en la sesión."
+      />
+    </A4Section>
+  );
+}
+
+const MANUAL_COLUMNS: readonly LedgerColumn[] = [
+  { key: 'kind', label: 'Tipo', flex: 0.9 },
+  { key: 'at', label: 'Hora', flex: 1.3 },
+  { key: 'actor', label: 'Registró', flex: 1.4 },
+  { key: 'reason', label: 'Motivo', flex: 2.2 },
+  { key: 'amount', label: 'Importe', flex: 1.1, align: 'right' },
+];
+
+function manualRow(movement: CashClosingReceiptManualMovement): LedgerRowData {
+  return {
+    key: movement.movementId,
+    cells: {
+      kind: movement.kind === 'CASH_IN' ? 'Entrada' : 'Salida',
+      at: formatA4DateTime(movement.occurredAt),
+      actor: actorLabel(movement.actorName, movement.actorUserId),
+      reason: movement.reason ?? '—',
+      amount: {
+        text: formatA4Money(Math.abs(movement.deltaCents)),
+        bold: true,
+      },
+    },
+  };
+}
+
+/** audit-fixes CAJA-11 — manual cash entries/exits of the session. */
+function ManualMovementsSection({
+  snapshot,
+}: {
+  snapshot: CashClosingReceiptSnapshot;
+}) {
+  if (snapshot.manualMovements === null) {
+    return null;
+  }
+  return (
+    <A4Section title="Entradas y salidas de efectivo">
+      <LedgerTable
+        columns={MANUAL_COLUMNS}
+        rows={snapshot.manualMovements.map(manualRow)}
+        emptyText="Sin entradas ni salidas de efectivo."
+      />
     </A4Section>
   );
 }
@@ -556,7 +681,7 @@ export function differenceCell(cents: number | null, sub?: string): LedgerCell {
 }
 
 function handoverKindLabel(kind: CashSnapshotHandover['kind']): string {
-  return kind === 'FLOAT' ? 'Fondo (FLOAT)' : 'Retiro';
+  return kind === 'FLOAT' ? 'Fondo retenido' : 'Retiro';
 }
 
 function formatOptionalCurrency(cents: number | null): string {

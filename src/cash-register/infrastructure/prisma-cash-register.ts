@@ -65,7 +65,10 @@ import {
   receiveHandover,
   releaseDrawer,
 } from './cash-adapter-custody';
-import { queryCustody } from './cash-adapter-custody-queries';
+import {
+  queryCustody,
+  queryReceivedHandovers,
+} from './cash-adapter-custody-queries';
 import { recheckReplayAbility } from './cash-adapter-instances';
 import { queryHandoverRecipients } from './cash-adapter-recipients';
 import {
@@ -192,6 +195,11 @@ export class PrismaCashRegisterApplication
         return queryClosing(tx, tenantId, actor, query.id);
       case 'CUSTODY':
         return queryCustody(tx, tenantId, actor, query.page);
+      case 'RECEIVED_HANDOVERS':
+        return queryReceivedHandovers(tx, tenantId, actor, {
+          page: query.page,
+          ...(query.handoverKind ? { handoverKind: query.handoverKind } : {}),
+        });
       case 'HANDOVER_RECIPIENTS':
         return queryHandoverRecipients(tx, tenantId, actor, query.handoverKind);
       default: {

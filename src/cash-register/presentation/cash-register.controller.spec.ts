@@ -965,6 +965,61 @@ describe('Cash register HTTP contract (T3 presentation)', () => {
     });
   });
 
+  describe('received handovers (GET /cash-handovers/received, audit CAJA-14)', () => {
+    it('forwards the default page/limit as the RECEIVED_HANDOVERS query', async () => {
+      const res = await get('/cash-handovers/received').expect(200);
+
+      expect(res.body).toEqual(FIXED_DOCUMENT);
+      expect(lastQuery()).toEqual({
+        kind: 'RECEIVED_HANDOVERS',
+        page: { page: 1, limit: 25 },
+      });
+      expect(lastQueryActor().userId).toBe('user-full');
+    });
+
+    it('forwards kind and the receivedAt range for the custody reader', async () => {
+      await get('/cash-handovers/received', 'user-custody-reader')
+        .query({
+          page: '2',
+          limit: '10',
+          kind: 'FLOAT',
+          from: '2026-12-05T00:00:00-06:00',
+          to: '2026-12-06T00:00:00-06:00',
+        })
+        .expect(200);
+
+      expect(lastQuery()).toEqual({
+        kind: 'RECEIVED_HANDOVERS',
+        page: {
+          page: 2,
+          limit: 10,
+          from: '2026-12-05T00:00:00-06:00',
+          to: '2026-12-06T00:00:00-06:00',
+        },
+        handoverKind: 'FLOAT',
+      });
+    });
+
+    it.each([
+      ['a receiver override', { receivedByUserId: RECIPIENT_ID }],
+      ['an unknown kind', { kind: 'OPENING' }],
+      ['a local wall-clock date', { from: '2026-12-05T00:00:00' }],
+      ['a limit above the cap', { limit: '101' }],
+    ])(
+      'rejects %s with 400 and never calls the application',
+      async (_case, params) => {
+        await get('/cash-handovers/received').query(params).expect(400);
+        expect(query).not.toHaveBeenCalled();
+      },
+    );
+
+    it('denies a user without read:CashHandover (audit is not a substitute)', async () => {
+      await get('/cash-handovers/received', 'user-audit-only').expect(403);
+      await get('/cash-handovers/received', 'user-no-perms').expect(403);
+      expect(query).not.toHaveBeenCalled();
+    });
+  });
+
   describe('handover recipients (GET /cash-handovers/recipients)', () => {
     it.each(['WITHDRAWAL', 'FLOAT'])(
       'forwards kind=%s as the HANDOVER_RECIPIENTS query',

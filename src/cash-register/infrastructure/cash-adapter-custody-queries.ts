@@ -39,7 +39,7 @@ import type {
 } from '../cash-application.port';
 import type { TenantClient } from './cash-adapter-client';
 import { handoverInstance } from './cash-adapter-instances';
-import { normalizePage } from './cash-adapter-paging';
+import { normalizePage, parseRange } from './cash-adapter-paging';
 import { userNames } from './cash-adapter-storage';
 import { document, iso } from './cash-adapter-values';
 
@@ -269,4 +269,86 @@ function byReceivedAtDesc(left: CashHandover, right: CashHandover): number {
   const leftAt = left.receivedAt ? left.receivedAt.getTime() : 0;
   const rightAt = right.receivedAt ? right.receivedAt.getTime() : 0;
   return rightAt - leftAt || left.id.localeCompare(right.id);
+}
+
+/**
+ * audit-fixes CAJA-14 — history of the handovers the authenticated actor
+ * already RECEIVED (they now answer for that cash). Same gate and scope rules
+ * as `queryCustody`: `read:CashHandover` required (audit is no substitute),
+ * tenant + authenticated receiver only (the caller cannot name another
+ * receiver), CASL evaluated per row before the total and the page. Newest
+ * receipt first; optional `handoverKind` and an inclusive-from/exclusive-to
+ * `receivedAt` range. Read-only; no source-session totals or movements.
+ */
+export async function queryReceivedHandovers(
+  tx: TenantClient,
+  tenantId: string,
+  actor: CashActor,
+  input: { page: CashPageInput; handoverKind?: 'WITHDRAWAL' | 'FLOAT' },
+): Promise<CashDocument> {
+  assertAbility(actor, CASH_HANDOVER_READ_REQUIREMENT);
+  const {
+    page: pageNumber,
+    limit,
+    skip,
+  } = normalizePage({ page: input.page.page, limit: input.page.limit });
+  const range = parseRange(input.page.from, input.page.to);
+  const and: Record<string, unknown>[] = [{ receivedAt: { not: null } }];
+  if (range.from) {
+    and.push({ receivedAt: { gte: range.from } });
+  }
+  if (range.to) {
+    and.push({ receivedAt: { lt: range.to } });
+  }
+  const rows = await tx.cashHandover.findMany({
+    where: {
+      tenantId,
+      recipientUserId: actor.userId,
+      receivedByUserId: actor.userId,
+      ...(input.handoverKind ? { kind: input.handoverKind } : {}),
+      AND: and,
+    },
+    orderBy: { receivedAt: 'desc' },
+  });
+  const visible = rows
+    .filter((row) =>
+      canInstanceAbility(
+        actor,
+        CASH_HANDOVER_READ_REQUIREMENT,
+        handoverInstance(row),
+      ),
+    )
+    .sort((left, right) => byReceivedAtDesc(left, right));
+  const pageRows = visible.slice(skip, skip + limit);
+  const context = await loadCustodyContext(tx, tenantId, pageRows);
+  return document({
+    items: pageRows.map((row) => {
+      const source = context.sourceById.get(row.sourceSessionId);
+      return {
+        id: row.id,
+        sessionId: row.sourceSessionId,
+        kind: row.kind,
+        declaredCents: row.declaredCents,
+        receivedCents: row.receivedCents,
+        differenceCents:
+          row.receivedCents === null
+            ? null
+            : row.receivedCents - row.declaredCents,
+        senderUserId: row.createdByUserId,
+        senderDisplayName:
+          context.senderNameById.get(row.createdByUserId) ?? null,
+        sourceRegisterId: source ? source.registerId : null,
+        sourceRegisterName: source
+          ? (context.registerNameById.get(source.registerId) ?? null)
+          : null,
+        declaredAt: iso(row.createdAt),
+        receivedAt: iso(row.receivedAt),
+        notes: row.notes,
+        receiptNotes: row.receiptNotes,
+      };
+    }),
+    page: pageNumber,
+    limit,
+    total: visible.length,
+  });
 }

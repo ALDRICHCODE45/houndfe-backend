@@ -149,3 +149,26 @@ export class ListCustodyQueryDto {
   @Max(CASH_LIST_MAX_LIMIT)
   limit: number = CASH_LIST_DEFAULT_LIMIT;
 }
+
+/**
+ * audit-fixes CAJA-14 — history of handovers the authenticated actor already
+ * received. Shared 1-based `page` / `limit`, optional `kind` and a
+ * timezone-explicit `from` (inclusive) / `to` (exclusive) over `receivedAt`.
+ * No receiver, tenant or cashier key: the receiver is always the JWT subject
+ * and `forbidNonWhitelisted` rejects anything else.
+ */
+export class ListReceivedHandoversQueryDto extends ListCustodyQueryDto {
+  @IsCashOptional()
+  @IsIn(['WITHDRAWAL', 'FLOAT'])
+  kind?: CashHandoverKind;
+
+  @IsCashOptional()
+  @TrimString()
+  @IsTimeZonedIsoTimestamp()
+  from?: string;
+
+  @IsCashOptional()
+  @TrimString()
+  @IsTimeZonedIsoTimestamp()
+  to?: string;
+}

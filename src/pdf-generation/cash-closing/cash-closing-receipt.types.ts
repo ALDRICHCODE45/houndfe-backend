@@ -36,6 +36,37 @@ export interface CashClosingReceiptHandover extends CashSnapshotHandover {
   readonly receiptActorName: string | null;
 }
 
+/** audit-fixes CAJA-08 — one noted declaration revision, oldest first. */
+export interface CashClosingReceiptDeclarationNote {
+  readonly revision: number;
+  readonly notes: string;
+  readonly actorUserId: string;
+  readonly actorName: string | null;
+  readonly createdAt: string;
+}
+
+/** audit-fixes CAJA-11 — one sale with movements in the closed session. */
+export interface CashClosingReceiptSale {
+  readonly saleId: string;
+  readonly saleFolio: string | null;
+  readonly paymentsCents: number;
+  readonly changeCents: number;
+  readonly refundsCents: number;
+  readonly cashNetCents: number;
+  readonly firstOccurredAt: string;
+}
+
+/** audit-fixes CAJA-11 — one manual cash entry (CASH_IN) or exit (CASH_OUT). */
+export interface CashClosingReceiptManualMovement {
+  readonly movementId: string;
+  readonly kind: 'CASH_IN' | 'CASH_OUT';
+  readonly deltaCents: number;
+  readonly reason: string | null;
+  readonly actorUserId: string;
+  readonly actorName: string | null;
+  readonly occurredAt: string;
+}
+
 /**
  * Frozen snapshot plus the agreed optional presentation extras.
  *
@@ -55,6 +86,20 @@ export interface CashClosingReceiptSnapshot extends CashClosingSnapshot {
   readonly closedByName: string | null;
   /** Declarant's own explanation for any difference. */
   readonly declarationNotes: string | null;
+  /**
+   * audit-fixes CAJA-08 — every noted declaration revision (original and
+   * later annotations). `[]` for snapshots frozen before it; the template
+   * then falls back to `declarationNotes`.
+   */
+  readonly declarationNoteHistory: readonly CashClosingReceiptDeclarationNote[];
+  /**
+   * audit-fixes CAJA-11 — session sales. `null` = the snapshot was frozen
+   * before sales were captured (the section is not printed: «no sales» would
+   * be false); `[]` = frozen with no sales.
+   */
+  readonly sales: readonly CashClosingReceiptSale[] | null;
+  /** audit-fixes CAJA-11 — manual cash in/out; `null` on older snapshots. */
+  readonly manualMovements: readonly CashClosingReceiptManualMovement[] | null;
   /** Verifier's independent explanation for any difference. */
   readonly verificationNotes: string | null;
   /** Closer's closing notes. */

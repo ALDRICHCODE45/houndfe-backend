@@ -46,6 +46,7 @@ import {
   userNames,
 } from './cash-adapter-storage';
 import { allocateClosingFolio } from './cash-adapter-folio';
+import { buildClosingExtras } from './cash-adapter-closing-extras';
 import { json, prismaJson } from './cash-adapter-values';
 
 export async function close(
@@ -212,6 +213,9 @@ export async function close(
     closedAt: now,
     closedByUserId: actor.userId,
   });
+  // audit-fixes CAJA-08 / CAJA-11 — every declaration note, the session
+  // sales and the manual cash movements, frozen with the cut.
+  const extras = await buildClosingExtras(tx, tenantId, session.id);
   const snapshot = {
     ...baseSnapshot,
     // cash-redesign-reads T2 (S7) — the session opening time, frozen with
@@ -222,6 +226,9 @@ export async function close(
     verifierName: await userName(tx, verification.actorUserId),
     closedByName: await userName(tx, actor.userId),
     declarationNotes: declaration.notes ?? null,
+    declarationNoteHistory: extras.declarationNoteHistory,
+    sales: extras.sales,
+    manualMovements: extras.manualMovements,
     verificationNotes: verification.notes ?? null,
     comparison: comparison,
     closingNotes: command.notes ?? null,

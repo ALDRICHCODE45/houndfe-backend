@@ -207,6 +207,9 @@ describe('cash-adapter-mappers — row to document', () => {
       actorUserId: 'u1',
       reason: null,
       occurredAt: '2025-01-01T11:00:00.000Z',
+      // audit-fixes CAJA-11 — no resolved sale reference by default.
+      saleId: null,
+      saleFolio: null,
     });
   });
 

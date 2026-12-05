@@ -821,9 +821,11 @@ describe('CashClosingA4Document', () => {
     expect(text).toContain('Beto Encargado');
     expect(text).toContain('Carla Supervisora');
 
-    // Custody: FLOAT vs WITHDRAWAL.
+    // Custody: retained fund vs withdrawal, in Spanish (audit CAJA-19).
     expect(text).toContain('Retiro');
-    expect(text).toContain('Fondo (FLOAT)');
+    expect(text).toContain('Fondo retenido');
+    expect(text).not.toContain('FLOAT');
+    expect(text).not.toContain('WITHDRAWAL');
     expect(text).toContain('Custodia y entregas');
 
     // Discrepancy notes preserved verbatim.
@@ -866,10 +868,10 @@ describe('CashClosingA4Document', () => {
       expect(text).not.toContain(REGISTER_ID);
     });
 
-    it('shows a short session reference instead of the full session id', () => {
+    it('prints no technical session reference nor the full session id (audit CAJA-19)', () => {
       const text = renderText();
 
-      expect(text).toContain('SES-22222222');
+      expect(text).not.toContain('SES-');
       expect(text).not.toContain(SESSION_ID);
     });
 
@@ -1238,5 +1240,169 @@ describe('CashClosingPdfController', () => {
       ),
     ).rejects.toBeInstanceOf(UnauthorizedException);
     expect(service.generateClosingReceipt).not.toHaveBeenCalled();
+  });
+});
+
+// ── audit-fixes-backend W2 (caja): CAJA-08, CAJA-11, CAJA-19 ───────────────
+
+describe('closing receipt audit fixes (CAJA-08/11/19)', () => {
+  const HISTORY = [
+    {
+      revision: 1,
+      notes: 'Faltan 10 pesos, posible error al dar cambio',
+      actorUserId: CASHIER_ID,
+      actorName: 'Ana Cajera',
+      createdAt: '2026-01-15T18:00:00.000Z',
+    },
+    {
+      revision: 2,
+      notes: 'Nota posterior: revisé la venta',
+      actorUserId: CASHIER_ID,
+      actorName: 'Ana Cajera',
+      createdAt: '2026-01-15T18:04:00.000Z',
+    },
+  ];
+  const SALES = [
+    {
+      saleId: 'sale-a',
+      saleFolio: 'A-202612-000011',
+      paymentsCents: 20000,
+      changeCents: 7600,
+      refundsCents: 0,
+      cashNetCents: 12400,
+      firstOccurredAt: '2026-01-15T17:00:00.000Z',
+    },
+  ];
+  const MANUAL = [
+    {
+      movementId: 'm-in',
+      kind: 'CASH_IN',
+      deltaCents: 20000,
+      reason: 'Cambio adicional del banco',
+      actorUserId: CASHIER_ID,
+      actorName: 'Ana Cajera',
+      occurredAt: '2026-01-15T17:10:00.000Z',
+    },
+    {
+      movementId: 'm-out',
+      kind: 'CASH_OUT',
+      deltaCents: -5050,
+      reason: 'Compra de bolsas',
+      actorUserId: CASHIER_ID,
+      actorName: null,
+      occurredAt: '2026-01-15T17:20:00.000Z',
+    },
+  ];
+
+  function auditDocument(extra: Record<string, CashJson>): CashDocument {
+    const document = makeDocument();
+    return {
+      ...document,
+      snapshot: {
+        ...(document.snapshot as Record<string, CashJson>),
+        ...extra,
+      },
+    };
+  }
+
+  it('parses the declaration note history, sales and manual movements', () => {
+    const receipt = parseCashClosingReceipt(
+      auditDocument({
+        declarationNoteHistory: toCashJson(HISTORY),
+        sales: toCashJson(SALES),
+        manualMovements: toCashJson(MANUAL),
+      }),
+    );
+
+    expect(receipt.snapshot.declarationNoteHistory).toEqual(HISTORY);
+    expect(receipt.snapshot.sales).toEqual(SALES);
+    expect(receipt.snapshot.manualMovements).toEqual(MANUAL);
+  });
+
+  it('reads snapshots frozen before the new lists without inventing «no sales»', () => {
+    const receipt = makeReceipt();
+
+    expect(receipt.snapshot.declarationNoteHistory).toEqual([]);
+    expect(receipt.snapshot.sales).toBeNull();
+    expect(receipt.snapshot.manualMovements).toBeNull();
+    const text = renderText(receipt);
+    expect(text).not.toContain('Ventas de la sesión');
+    expect(text).not.toContain('Entradas y salidas de efectivo');
+  });
+
+  it.each([
+    ['a history entry without notes', { declarationNoteHistory: [{}] }],
+    [
+      'a sale with a text amount',
+      { sales: [{ ...SALES[0], paymentsCents: '1' }] },
+    ],
+    [
+      'a manual movement of another kind',
+      { manualMovements: [{ ...MANUAL[0], kind: 'SALE_PAYMENT' }] },
+    ],
+  ])('fails closed on %s', (_case, extra) => {
+    expect(() =>
+      parseCashClosingReceipt(
+        auditDocument(toCashJson(extra) as Record<string, CashJson>),
+      ),
+    ).toThrow(CashClosingSnapshotParseError);
+  });
+
+  it('CAJA-08: prints every declaration note (original and later), not only the last', () => {
+    const text = renderText(
+      parseCashClosingReceipt(
+        auditDocument({ declarationNoteHistory: toCashJson(HISTORY) }),
+      ),
+    );
+
+    expect(text).toContain('Faltan 10 pesos, posible error al dar cambio');
+    expect(text).toContain('Nota posterior: revisé la venta');
+    expect(text).toContain('Ana Cajera');
+  });
+
+  it('CAJA-08: falls back to the single declaration note on old snapshots', () => {
+    const text = renderText();
+
+    expect(text).toContain('Faltó cambio menudeado.');
+  });
+
+  it('CAJA-11: lists the session sales by folio and the manual cash movements', () => {
+    const text = renderText(
+      parseCashClosingReceipt(
+        auditDocument({
+          sales: toCashJson(SALES),
+          manualMovements: toCashJson(MANUAL),
+        }),
+      ),
+    );
+
+    expect(text).toContain('Ventas de la sesión');
+    expect(text).toContain('A-202612-000011');
+    expect(text).toContain('$124.00');
+    expect(text).toContain('Entradas y salidas de efectivo');
+    expect(text).toContain('Entrada');
+    expect(text).toContain('Salida');
+    expect(text).toContain('Cambio adicional del banco');
+    expect(text).toContain('$50.50');
+    expect(text).toContain(UNNAMED_USER_LABEL);
+    expect(text).not.toMatch(UUID_PATTERN);
+  });
+
+  it('CAJA-11: says so when the cut has no sales or manual movements', () => {
+    const text = renderText(
+      parseCashClosingReceipt(
+        auditDocument({ sales: [], manualMovements: [] }),
+      ),
+    );
+
+    expect(text).toContain('Sin ventas registradas en la sesión.');
+    expect(text).toContain('Sin entradas ni salidas de efectivo.');
+  });
+
+  it('CAJA-19: labels the last channel row as cash only, never as cut totals', () => {
+    const text = renderText();
+
+    expect(text).not.toContain('Totales del corte');
+    expect(text).toContain('Total en efectivo');
   });
 });

@@ -35,6 +35,11 @@ interface FakeDb {
   commands: Row[];
   users: Row[];
   memberships: Row[];
+  /** audit-fixes CAJA-11 — sale rows read to resolve movement sale refs. */
+  sales: Row[];
+  salePayments: Row[];
+  saleRefunds: Row[];
+  saleRefundSettlements: Row[];
 }
 
 export interface Host {
@@ -55,6 +60,10 @@ function emptyDb(): FakeDb {
     commands: [],
     users: [],
     memberships: [],
+    sales: [],
+    salePayments: [],
+    saleRefunds: [],
+    saleRefundSettlements: [],
   };
 }
 
@@ -313,6 +322,10 @@ function makeClient(host: Host) {
     tenantMembership: delegate(host, 'memberships', () => ({
       createdAt: new Date(),
     })),
+    sale: delegate(host, 'sales', () => ({ folio: null })),
+    salePayment: delegate(host, 'salePayments', () => ({})),
+    saleRefund: delegate(host, 'saleRefunds', () => ({})),
+    saleRefundSettlement: delegate(host, 'saleRefundSettlements', () => ({})),
     $queryRaw: async (arg: unknown): Promise<Row[]> => {
       const { text, values } = sqlParts(arg);
       if (text.includes('pg_advisory_xact_lock')) {

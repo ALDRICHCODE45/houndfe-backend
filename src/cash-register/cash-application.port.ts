@@ -91,6 +91,13 @@ export type CashQuery =
   // S2 — recipient custody discovery. Scoped to the authenticated recipient
   // by the application; the page holds no actor/recipient override.
   | { kind: 'CUSTODY'; page: CashPageInput }
+  // audit-fixes CAJA-14 — handovers the authenticated actor already
+  // received, newest first; `page.from`/`page.to` filter `receivedAt`.
+  | {
+      kind: 'RECEIVED_HANDOVERS';
+      page: CashPageInput;
+      handoverKind?: CashHandoverKind;
+    }
   // cash-redesign-reads S2 — who may receive a handover of this kind from
   // the authenticated sender (active tenant members granted
   // update:CashHandover; the sender is excluded for WITHDRAWAL).

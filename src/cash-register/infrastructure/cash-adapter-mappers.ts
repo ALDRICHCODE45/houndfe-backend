@@ -80,7 +80,19 @@ export function handoverDocument(row: CashHandover): CashDocument {
   });
 }
 
-export function movementDocument(row: CashMovement): CashJson {
+/**
+ * audit-fixes CAJA-11 — `saleId`/`saleFolio` identify the sale the movement
+ * belongs to (resolved by `resolveMovementSales`; `sourceId` is not always a
+ * sale id). Both are `null` for manual movements, a customer collection's
+ * change, or when no reference was resolved.
+ */
+export function movementDocument(
+  row: CashMovement,
+  sale: { saleId: string | null; saleFolio: string | null } = {
+    saleId: null,
+    saleFolio: null,
+  },
+): CashJson {
   return {
     id: row.id,
     kind: row.kind,
@@ -93,6 +105,8 @@ export function movementDocument(row: CashMovement): CashJson {
     actorUserId: row.actorUserId,
     reason: row.reason,
     occurredAt: iso(row.occurredAt),
+    saleId: sale.saleId,
+    saleFolio: sale.saleFolio,
   };
 }
 

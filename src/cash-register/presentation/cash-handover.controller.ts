@@ -4,6 +4,8 @@
  *
  *   POST /cash-handovers/:id/receive → update:CashHandover (RECEIVE_HANDOVER)
  *   GET  /cash-handovers/custody     → read:CashHandover   (query CUSTODY)
+ *   GET  /cash-handovers/received    → read:CashHandover   (query
+ *                                      RECEIVED_HANDOVERS, audit CAJA-14)
  *   GET  /cash-handovers/recipients  → create:CashHandover (query
  *                                      HANDOVER_RECIPIENTS)
  *
@@ -47,6 +49,7 @@ import { ReceiveHandoverDto } from './dto/handover.dto';
 import {
   ListCustodyQueryDto,
   ListHandoverRecipientsQueryDto,
+  ListReceivedHandoversQueryDto,
 } from './dto/query.dto';
 
 @Controller('cash-handovers')
@@ -67,6 +70,29 @@ export class CashHandoverController {
     return this.application.query(requireCashActor(user, request), {
       kind: 'CUSTODY',
       page: { page: query.page, limit: query.limit },
+    });
+  }
+
+  /**
+   * audit-fixes CAJA-14 — what the authenticated actor already received
+   * (custody only lists what is still pending). Same gate as custody.
+   */
+  @Get('received')
+  @RequirePermissions(['read', 'CashHandover'])
+  listReceived(
+    @Query() query: ListReceivedHandoversQueryDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Req() request: CashRequestWithAbility,
+  ): Promise<CashDocument> {
+    return this.application.query(requireCashActor(user, request), {
+      kind: 'RECEIVED_HANDOVERS',
+      page: {
+        page: query.page,
+        limit: query.limit,
+        ...(query.from !== undefined ? { from: query.from } : {}),
+        ...(query.to !== undefined ? { to: query.to } : {}),
+      },
+      ...(query.kind !== undefined ? { handoverKind: query.kind } : {}),
     });
   }
 

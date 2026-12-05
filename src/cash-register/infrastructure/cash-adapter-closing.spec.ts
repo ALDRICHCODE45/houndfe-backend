@@ -157,7 +157,7 @@ describe('cash-adapter-closing — direct module contract', () => {
     expect(host.db.sessions[0].closedAt).toBeInstanceOf(Date);
   });
 
-  it('keeps a legacy UUID-shaped folio untouched and numbers the new closing from the tenant counter (pdf-a4-redesign T6/S4)', async () => {
+  it('keeps a legacy UUID-shaped folio untouched and numbers the new closing AFTER it (pdf-a4-redesign T6/S4, audit CAJA-13)', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
     const tx = tenantPrisma.getClient();
     seedReady(host);
@@ -175,10 +175,10 @@ describe('cash-adapter-closing — direct module contract', () => {
       sessionId: 's-1',
     });
 
-    expect(doc.folio).toBe('CC-000001');
+    expect(doc.folio).toBe('CC-000002');
     expect(host.db.closings[0].folio).toBe(legacyFolio);
     expect(host.db.folioCounters).toEqual([
-      expect.objectContaining({ tenantId: host.tenantId, lastNumber: 1 }),
+      expect.objectContaining({ tenantId: host.tenantId, lastNumber: 2 }),
     ]);
   });
 

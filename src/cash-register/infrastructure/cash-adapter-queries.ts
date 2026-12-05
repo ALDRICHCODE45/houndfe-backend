@@ -54,6 +54,7 @@ import {
 import { closingListItems } from './cash-adapter-closing-list';
 import { registerDrawerHolds } from './cash-adapter-drawer-hold';
 import { resolveListScope } from './cash-adapter-list-scope';
+import { NO_SALE, resolveMovementSales } from './cash-adapter-sale-refs';
 import { normalizePage, parseRange } from './cash-adapter-paging';
 import { userNames } from './cash-adapter-storage';
 import { document, iso } from './cash-adapter-values';
@@ -171,6 +172,11 @@ export async function querySession(
   });
   const names = await userNames(tx, [row.cashierUserId]);
   const blind = projection.blind === true;
+  // audit-fixes CAJA-11 — never resolved for a blind projection (no
+  // movement is exposed there).
+  const saleRefs = blind
+    ? new Map<string, typeof NO_SALE>()
+    : await resolveMovementSales(tx, tenantId, movementRows);
   // S1 — additive blind discovery. A frozen COUNTING session owned by the
   // declarant hides `channelSnapshot`/`movements`, so the client cannot know
   // which channels the blind count must declare. Expose the IDENTITY list
@@ -200,7 +206,9 @@ export async function querySession(
       : null,
     movements: blind
       ? []
-      : movementRows.map((movement) => movementDocument(movement)),
+      : movementRows.map((movement) =>
+          movementDocument(movement, saleRefs.get(movement.id) ?? NO_SALE),
+        ),
     counts: counts.map((count) => countDocument(count)),
     handovers: handovers.map((handover) => handoverDocument(handover)),
     closing: closing

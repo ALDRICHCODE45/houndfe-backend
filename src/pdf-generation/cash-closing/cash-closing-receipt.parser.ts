@@ -27,7 +27,10 @@ import type {
 } from '../../cash-register/domain/cash-snapshot';
 import type {
   CashClosingReceipt,
+  CashClosingReceiptDeclarationNote,
   CashClosingReceiptHandover,
+  CashClosingReceiptManualMovement,
+  CashClosingReceiptSale,
   CashClosingReceiptSnapshot,
 } from './cash-closing-receipt.types';
 
@@ -213,6 +216,69 @@ function parseHandover(
   };
 }
 
+/** Optional list frozen by a later version: absent → `[]`, malformed → fail. */
+function readOptionalList<T>(
+  value: unknown,
+  field: string,
+  parseItem: (item: unknown, itemField: string) => T,
+): T[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  return readArray(value, field).map((item, i) =>
+    parseItem(item, `${field}[${i}]`),
+  );
+}
+
+function parseDeclarationNote(
+  value: unknown,
+  field: string,
+): CashClosingReceiptDeclarationNote {
+  const raw = readObject(value, field);
+  return {
+    revision: readInteger(raw.revision, `${field}.revision`),
+    notes: readNonEmptyString(raw.notes, `${field}.notes`),
+    actorUserId: readNonEmptyString(raw.actorUserId, `${field}.actorUserId`),
+    actorName: readOptionalText(raw.actorName, `${field}.actorName`),
+    createdAt: readIsoString(raw.createdAt, `${field}.createdAt`),
+  };
+}
+
+function parseSale(value: unknown, field: string): CashClosingReceiptSale {
+  const raw = readObject(value, field);
+  return {
+    saleId: readNonEmptyString(raw.saleId, `${field}.saleId`),
+    saleFolio: readOptionalText(raw.saleFolio, `${field}.saleFolio`),
+    paymentsCents: readInteger(raw.paymentsCents, `${field}.paymentsCents`),
+    changeCents: readInteger(raw.changeCents, `${field}.changeCents`),
+    refundsCents: readInteger(raw.refundsCents, `${field}.refundsCents`),
+    cashNetCents: readInteger(raw.cashNetCents, `${field}.cashNetCents`),
+    firstOccurredAt: readIsoString(
+      raw.firstOccurredAt,
+      `${field}.firstOccurredAt`,
+    ),
+  };
+}
+
+function parseManualMovement(
+  value: unknown,
+  field: string,
+): CashClosingReceiptManualMovement {
+  const raw = readObject(value, field);
+  if (raw.kind !== 'CASH_IN' && raw.kind !== 'CASH_OUT') {
+    return fail(`${field}.kind`);
+  }
+  return {
+    movementId: readNonEmptyString(raw.movementId, `${field}.movementId`),
+    kind: raw.kind,
+    deltaCents: readInteger(raw.deltaCents, `${field}.deltaCents`),
+    reason: readOptionalText(raw.reason, `${field}.reason`),
+    actorUserId: readNonEmptyString(raw.actorUserId, `${field}.actorUserId`),
+    actorName: readOptionalText(raw.actorName, `${field}.actorName`),
+    occurredAt: readIsoString(raw.occurredAt, `${field}.occurredAt`),
+  };
+}
+
 function parseSnapshot(
   raw: Record<string, unknown>,
 ): CashClosingReceiptSnapshot {
@@ -269,6 +335,24 @@ function parseSnapshot(
       raw.declarationNotes,
       'snapshot.declarationNotes',
     ),
+    // audit-fixes CAJA-08 / CAJA-11 — absent on older snapshots.
+    declarationNoteHistory: readOptionalList(
+      raw.declarationNoteHistory,
+      'snapshot.declarationNoteHistory',
+      parseDeclarationNote,
+    ),
+    sales:
+      raw.sales === undefined
+        ? null
+        : readOptionalList(raw.sales, 'snapshot.sales', parseSale),
+    manualMovements:
+      raw.manualMovements === undefined
+        ? null
+        : readOptionalList(
+            raw.manualMovements,
+            'snapshot.manualMovements',
+            parseManualMovement,
+          ),
     verificationNotes: readOptionalText(
       raw.verificationNotes,
       'snapshot.verificationNotes',

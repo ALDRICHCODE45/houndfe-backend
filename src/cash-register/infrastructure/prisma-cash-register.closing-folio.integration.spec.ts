@@ -220,7 +220,7 @@ describe('cash closing folio sequence (PostgreSQL)', () => {
     });
   }, 60_000);
 
-  it('keeps a stored legacy UUID folio untouched and continues the sequence for new closings', async () => {
+  it('keeps a stored legacy UUID folio untouched and numbers new closings after it (audit CAJA-13)', async () => {
     const cashier = await member(BASELINE_TENANT_ID, 'Ana Cajera');
     const closer = await member(BASELINE_TENANT_ID, 'Luis Supervisor');
     const legacySession = await readySession(
@@ -252,10 +252,10 @@ describe('cash closing folio sequence (PostgreSQL)', () => {
     );
 
     expect(await closeSession(BASELINE_TENANT_ID, closer, first)).toBe(
-      'CC-000001',
+      'CC-000002',
     );
     expect(await closeSession(BASELINE_TENANT_ID, closer, second)).toBe(
-      'CC-000002',
+      'CC-000003',
     );
 
     const row = await prisma.cashClosing.findUniqueOrThrow({

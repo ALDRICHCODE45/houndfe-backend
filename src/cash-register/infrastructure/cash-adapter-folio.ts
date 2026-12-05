@@ -6,6 +6,14 @@
  * counter existed keep their UUID-shaped folio (`CC-<uuid>`); the two shapes
  * can never collide.
  *
+ * audit-fixes CAJA-13 — when the counter row does not exist yet, every
+ * closing of the tenant is a legacy one (each sequential closing creates or
+ * bumps the counter in its own transaction), so the counter is SEEDED with
+ * that legacy count: the first sequential folio follows the legacy closings
+ * (3 legacy → `CC-000004`) instead of restarting at `CC-000001`. Existing
+ * counters are only incremented; renumbering already-stored folios is a data
+ * migration, not something a close may do.
+ *
  * Concurrency: `upsert` on the unique `tenantId` is a single atomic
  * `INSERT ... ON CONFLICT ("tenantId") DO UPDATE SET "lastNumber" =
  * "lastNumber" + 1 RETURNING`. A concurrent closing in the same tenant waits
@@ -26,9 +34,16 @@ export async function allocateClosingFolio(
   tx: TenantClient,
   tenantId: string,
 ): Promise<string> {
+  const existing = await tx.cashClosingFolioCounter.findFirst({
+    where: { tenantId },
+  });
+  // Only read when seeding: a concurrent first close that inserts the
+  // counter first makes this upsert take the atomic increment branch.
+  const legacyClosings =
+    existing === null ? await tx.cashClosing.count({ where: { tenantId } }) : 0;
   const counter = await tx.cashClosingFolioCounter.upsert({
     where: { tenantId },
-    create: { tenantId, lastNumber: 1 },
+    create: { tenantId, lastNumber: legacyClosings + 1 },
     update: { lastNumber: { increment: 1 } },
   });
   return formatClosingFolio(counter.lastNumber);
