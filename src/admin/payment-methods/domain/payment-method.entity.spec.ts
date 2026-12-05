@@ -108,9 +108,7 @@ describe('PaymentMethod entity', () => {
       ['CRYPTO', 'CRYPTO'],
       ['empty string', ''],
     ])('rejects %s', (_label, value) => {
-      expect(() => sanitizeCategory(value)).toThrow(
-        BusinessRuleViolationError,
-      );
+      expect(() => sanitizeCategory(value)).toThrow(BusinessRuleViolationError);
       expect(() => sanitizeCategory(value)).toThrow('INVALID_CATEGORY');
     });
 
@@ -119,6 +117,9 @@ describe('PaymentMethod entity', () => {
       ['card_credit', 'card_credit'],
       ['card_debit', 'card_debit'],
       ['transfer', 'transfer'],
+      ['voucher (D31 «Vales»)', 'voucher'],
+      ['other (D31 «Otro»)', 'other'],
+      ['VOUCHER (uppercase normalized)', 'VOUCHER'],
       ['CASH (uppercase normalized)', 'CASH'],
     ])('accepts %s', (_label, value) => {
       expect(sanitizeCategory(value)).toBe(value.toLowerCase());
@@ -174,9 +175,9 @@ describe('PaymentMethod entity', () => {
 
     it('validates supplied subtitle (121 → error)', () => {
       const entity = PaymentMethod.create(BASE_INPUT);
-      expect(() =>
-        entity.update({ subtitle: 'x'.repeat(121) }),
-      ).toThrow(InvalidArgumentError);
+      expect(() => entity.update({ subtitle: 'x'.repeat(121) })).toThrow(
+        InvalidArgumentError,
+      );
     });
   });
 
@@ -201,6 +202,29 @@ describe('PaymentMethod entity', () => {
       entity.deactivate();
       expect(entity.updatedAt.getTime()).toBe(firstDeactivateAt);
       expect(entity.isActive).toBe(false);
+    });
+  });
+
+  describe('D31 — voucher / other categories', () => {
+    it.each(['voucher', 'other'] as const)(
+      'creates, persists uppercase, deactivates and reactivates a %s row',
+      (category) => {
+        const entity = PaymentMethod.create({ ...BASE_INPUT, category });
+        expect(entity.category).toBe(category);
+        expect(entity.toResponse().category).toBe(category);
+        expect(entity.toPersistence().category).toBe(category.toUpperCase());
+
+        entity.deactivate();
+        expect(entity.isActive).toBe(false);
+        entity.update({ isActive: true });
+        expect(entity.isActive).toBe(true);
+      },
+    );
+
+    it('allows switching an existing row to voucher via update()', () => {
+      const entity = PaymentMethod.create(BASE_INPUT);
+      entity.update({ category: 'voucher' });
+      expect(entity.category).toBe('voucher');
     });
   });
 
@@ -280,7 +304,9 @@ describe('PaymentMethod entity', () => {
         updatedAt: expect.any(String),
       });
       // `metadataJson` is admin-only and NOT in the wire shape.
-      expect((res as unknown as { metadataJson?: unknown }).metadataJson).toBeUndefined();
+      expect(
+        (res as unknown as { metadataJson?: unknown }).metadataJson,
+      ).toBeUndefined();
     });
   });
 

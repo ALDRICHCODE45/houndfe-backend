@@ -7,11 +7,18 @@
  * Cross-tenant access surfaces as `EntityNotFoundError` → 404 (NEVER 403 —
  * no presence leak).
  *
- * DELETE is logical (`entity.deactivate()` sets `isActive=false`); there
- * is NO hard delete endpoint (D2). PATCH `{ isActive: true }` re-activates
- * a deactivated row in place.
+ * DELETE is logical (`entity.deactivate()` sets `isActive=false`, D2).
+ * PATCH `{ isActive: true }` re-activates a deactivated row in place.
+ * `deletePermanently` (ADMIN-SISTEMA-17) hard-deletes ONLY a row never
+ * used by a payment / refund / collection; otherwise 409
+ * `PAYMENT_METHOD_IN_USE` (deactivate instead).
  */
-import { Inject, Injectable } from '@nestjs/common';
+import {
+  ConflictException,
+  HttpStatus,
+  Inject,
+  Injectable,
+} from '@nestjs/common';
 import { ClsService } from 'nestjs-cls';
 import { randomUUID } from 'node:crypto';
 import {
@@ -52,9 +59,7 @@ export class AdminPaymentMethodService {
     return row.toResponse();
   }
 
-  async create(
-    dto: CreatePaymentMethodDto,
-  ): Promise<PaymentMethodResponseDto> {
+  async create(dto: CreatePaymentMethodDto): Promise<PaymentMethodResponseDto> {
     const tenantId = this.requireTenantId();
     const entity = PaymentMethod.create({
       id: randomUUID(),
@@ -102,6 +107,28 @@ export class AdminPaymentMethodService {
     }
     existing.deactivate();
     await this.repo.update(existing);
+  }
+
+  /**
+   * Hard delete (ADMIN-SISTEMA-17): removes a method created by mistake.
+   * Refused with 409 `PAYMENT_METHOD_IN_USE` when any payment snapshot,
+   * cash movement or collection references it — those must be
+   * deactivated so history keeps its label.
+   */
+  async deletePermanently(id: string): Promise<void> {
+    const tenantId = this.requireTenantId();
+    const outcome = await this.repo.deleteIfUnused(id, tenantId);
+    if (outcome === 'not_found') {
+      throw new EntityNotFoundError('PaymentMethod', id);
+    }
+    if (outcome === 'in_use') {
+      throw new ConflictException({
+        statusCode: HttpStatus.CONFLICT,
+        error: 'PAYMENT_METHOD_IN_USE',
+        message:
+          'This payment method was already used by payments; deactivate it instead',
+      });
+    }
   }
 
   private requireTenantId(): string {

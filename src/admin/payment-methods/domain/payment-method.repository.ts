@@ -37,7 +37,20 @@ export interface IPaymentMethodRepository {
    *  used by the POS read projection (D4) for the selector dropdown.
    *  Backend ordering kept simple; the POS sorts by `name` client-side. */
   findAllActive(tenantId: string): Promise<PaymentMethod[]>;
+
+  /** Hard delete (ADMIN-SISTEMA-17), atomically guarded: the row is removed
+   *  only when NO `sale_payments.metadataJson.catalog.paymentMethodId`,
+   *  NO `cash_movements.channelKey = 'PM:<id>'` and NO
+   *  `sale_collections.tendersJson[].catalog.paymentMethodId` references
+   *  it. Returns `'in_use'` when the row exists but is referenced and
+   *  `'not_found'` when no row matches in the tenant. */
+  deleteIfUnused(
+    id: string,
+    tenantId: string,
+  ): Promise<PaymentMethodDeleteOutcome>;
 }
+
+export type PaymentMethodDeleteOutcome = 'deleted' | 'in_use' | 'not_found';
 
 /** Injection token — used by NestJS DI to resolve the interface. */
 export const PAYMENT_METHOD_REPOSITORY = Symbol('PAYMENT_METHOD_REPOSITORY');

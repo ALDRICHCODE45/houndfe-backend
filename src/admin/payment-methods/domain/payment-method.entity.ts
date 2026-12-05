@@ -8,10 +8,10 @@
  * BUSINESS RULES (from `specs/payment-methods/spec.md` — Field Validation):
  *   - `name` MUST be a non-empty string after trim; max 60 chars.
  *   - `category` MUST be one of `cash | card_credit | card_debit |
- *     transfer` (NEVER `credit`; the `PaymentMethodCategory` enum enforces
- *     this structurally).
+ *     transfer | voucher | other` (D31 added the last two; NEVER `credit`;
+ *     the `PaymentMethodCategory` enum enforces this structurally).
  *   - `subtitle` MAY be null; max 120 chars when supplied.
- *   - `isActive @default(true)`; delete is logical (`isActive=false`).
+ *   - `isActive @default(true)`; `DELETE /:id` is logical (`isActive=false`).
  *
  * LIFECYCLE (D2):
  *   - `update()` accepts partial input INCLUDING `isActive`, so a
@@ -19,8 +19,10 @@
  *     (unlike `PaymentDetail.update`, which omits `isActive` because the
  *     reactivation scenario doesn't apply there).
  *   - `deactivate()` flips `isActive` and is idempotent.
- *   - No hard delete; the spec scenario "Renaming a catalog row does not
- *     rewrite history" relies on the row surviving deactivation.
+ *   - Hard delete (ADMIN-SISTEMA-17) exists only for rows NEVER referenced
+ *     by a payment snapshot / cash movement / collection; the repository
+ *     guards it (`deleteIfUnused`). A used row must be deactivated so the
+ *     history keeps resolving.
  */
 import {
   BusinessRuleViolationError,
@@ -32,13 +34,21 @@ export const PAYMENT_METHOD_CATEGORIES = [
   'card_credit',
   'card_debit',
   'transfer',
+  'voucher',
+  'other',
 ] as const;
 
-export type PaymentMethodCategory =
-  | 'cash'
-  | 'card_credit'
-  | 'card_debit'
-  | 'transfer';
+export type PaymentMethodCategory = (typeof PAYMENT_METHOD_CATEGORIES)[number];
+
+/** Persisted (Prisma enum) shape of a category. */
+export type PersistedPaymentMethodCategory = Uppercase<PaymentMethodCategory>;
+
+/** Narrow an already-lowercased string to the category union. */
+export function isPaymentMethodCategory(
+  value: string,
+): value is PaymentMethodCategory {
+  return (PAYMENT_METHOD_CATEGORIES as readonly string[]).includes(value);
+}
 
 export interface PaymentMethodProps {
   id: string;
@@ -219,7 +229,7 @@ export class PaymentMethod {
     id: string;
     tenantId: string;
     name: string;
-    category: 'CASH' | 'CARD_CREDIT' | 'CARD_DEBIT' | 'TRANSFER';
+    category: PersistedPaymentMethodCategory;
     subtitle: string | null;
     isActive: boolean;
     metadataJson: Record<string, unknown> | null;
@@ -230,14 +240,10 @@ export class PaymentMethod {
       id: this.id,
       tenantId: this.tenantId,
       name: this._name,
-      // Persisted shape (Prisma enum): uppercase. The 4-value enum guard
-      // in `sanitizeCategory` keeps this a closed set; the `as` is the
+      // Persisted shape (Prisma enum): uppercase. The closed-set guard in
+      // `sanitizeCategory` keeps this a closed set; the `as` is the
       // narrowest possible coercion (validated at construction).
-      category: this._category.toUpperCase() as
-        | 'CASH'
-        | 'CARD_CREDIT'
-        | 'CARD_DEBIT'
-        | 'TRANSFER',
+      category: this._category.toUpperCase() as PersistedPaymentMethodCategory,
       subtitle: this._subtitle,
       isActive: this._isActive,
       metadataJson: this._metadataJson,
@@ -251,10 +257,7 @@ export class PaymentMethod {
 
 export function sanitizeName(value: string): string {
   if (typeof value !== 'string') {
-    throw new InvalidArgumentError(
-      'name must be a string',
-      'INVALID_NAME',
-    );
+    throw new InvalidArgumentError('name must be a string', 'INVALID_NAME');
   }
   const trimmed = value.trim();
   if (trimmed.length === 0) {
@@ -272,7 +275,9 @@ export function sanitizeName(value: string): string {
   return trimmed;
 }
 
-export function sanitizeSubtitle(value: string | null | undefined): string | null {
+export function sanitizeSubtitle(
+  value: string | null | undefined,
+): string | null {
   if (value === null || value === undefined) {
     return null;
   }
@@ -296,7 +301,7 @@ export function sanitizeSubtitle(value: string | null | undefined): string | nul
 }
 
 /**
- * 4-value category guard. The enum excludes `credit` STRUCTURALLY (D6),
+ * Closed-set category guard (6 values since D31). The enum excludes `credit` STRUCTURALLY (D6),
  * so a `category` value of `'credit'` (or any other out-of-set value)
  * is rejected here before it reaches the Prisma layer. The guard runs
  * in both `create()` and `update()` so an admin cannot sneak a bad
@@ -310,12 +315,7 @@ export function sanitizeCategory(value: string): PaymentMethodCategory {
     );
   }
   const normalized = value.toLowerCase();
-  if (
-    normalized !== 'cash' &&
-    normalized !== 'card_credit' &&
-    normalized !== 'card_debit' &&
-    normalized !== 'transfer'
-  ) {
+  if (!isPaymentMethodCategory(normalized)) {
     throw new BusinessRuleViolationError(
       'INVALID_CATEGORY',
       'INVALID_CATEGORY',

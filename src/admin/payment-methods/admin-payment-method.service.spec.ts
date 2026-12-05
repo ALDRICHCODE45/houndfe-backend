@@ -10,7 +10,11 @@
  *   - Tenant context required when no `tenantId` in CLS.
  */
 import { AdminPaymentMethodService } from './admin-payment-method.service';
-import { PaymentMethod } from './domain/payment-method.entity';
+import {
+  PaymentMethod,
+  type PaymentMethodCategory,
+} from './domain/payment-method.entity';
+import { ConflictException } from '@nestjs/common';
 import {
   EntityNotFoundError,
   InvalidArgumentError,
@@ -24,7 +28,7 @@ function makeEntity(
     tenantId: string;
     isActive: boolean;
     name: string;
-    category: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+    category: PaymentMethodCategory;
     subtitle: string | null;
     updatedAt: Date;
   }> = {},
@@ -69,6 +73,12 @@ function makeRepo() {
       return Promise.resolve(rows);
     }),
     findAllActive: jest.fn(),
+    deleteIfUnused: jest.fn((id: string, tenantId: string): Promise<string> => {
+      const e = store.get(id);
+      if (!e || e.tenantId !== tenantId) return Promise.resolve('not_found');
+      store.delete(id);
+      return Promise.resolve('deleted');
+    }),
     _store: store,
   };
 }
@@ -270,6 +280,83 @@ describe('AdminPaymentMethodService', () => {
         EntityNotFoundError,
       );
       expect(repo.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('D31 — voucher / other', () => {
+    it.each(['voucher', 'other'] as const)(
+      'creates a %s row, deactivates it and reactivates it',
+      async (category) => {
+        const repo = makeRepo();
+        const service = new AdminPaymentMethodService(
+          repo as unknown as IPaymentMethodRepository,
+          makeCls(),
+        );
+
+        const created = await service.create({ name: 'Vales', category });
+        expect(created.category).toBe(category);
+
+        await service.delete(created.id);
+        expect(repo._store.get(created.id)?.isActive).toBe(false);
+
+        const reactivated = await service.update(created.id, {
+          isActive: true,
+        });
+        expect(reactivated.isActive).toBe(true);
+        expect(reactivated.category).toBe(category);
+      },
+    );
+  });
+
+  describe('deletePermanently (ADMIN-SISTEMA-17)', () => {
+    it('hard-deletes a never-used method', async () => {
+      const repo = makeRepo();
+      repo._store.set('pm-1', makeEntity());
+      const service = new AdminPaymentMethodService(
+        repo as unknown as IPaymentMethodRepository,
+        makeCls(),
+      );
+
+      await service.deletePermanently('pm-1');
+
+      expect(repo.deleteIfUnused).toHaveBeenCalledWith('pm-1', 'tenant-1');
+      expect(repo._store.has('pm-1')).toBe(false);
+    });
+
+    it('refuses with 409 PAYMENT_METHOD_IN_USE when a payment used it', async () => {
+      const repo = makeRepo();
+      repo._store.set('pm-1', makeEntity());
+      repo.deleteIfUnused.mockResolvedValueOnce('in_use');
+      const service = new AdminPaymentMethodService(
+        repo as unknown as IPaymentMethodRepository,
+        makeCls(),
+      );
+
+      const error: unknown = await service
+        .deletePermanently('pm-1')
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getStatus()).toBe(409);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        statusCode: 409,
+        error: 'PAYMENT_METHOD_IN_USE',
+      });
+      expect(repo._store.has('pm-1')).toBe(true);
+    });
+
+    it('cross-tenant / missing returns 404', async () => {
+      const repo = makeRepo();
+      repo._store.set('pm-1', makeEntity({ tenantId: 'tenant-2' }));
+      const service = new AdminPaymentMethodService(
+        repo as unknown as IPaymentMethodRepository,
+        makeCls({ tenantId: 'tenant-1' }),
+      );
+
+      await expect(service.deletePermanently('pm-1')).rejects.toBeInstanceOf(
+        EntityNotFoundError,
+      );
+      expect(repo._store.has('pm-1')).toBe(true);
     });
   });
 });

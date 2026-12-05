@@ -20,6 +20,7 @@ import {
   MaxLength,
 } from 'class-validator';
 import { PAYMENT_METHOD_CATEGORY_VALUES } from './create-payment-method.dto';
+import type { PaymentMethodCategory } from '../domain/payment-method.entity';
 
 export class UpdatePaymentMethodDto {
   @IsOptional()
@@ -33,7 +34,7 @@ export class UpdatePaymentMethodDto {
   @IsIn(PAYMENT_METHOD_CATEGORY_VALUES, {
     message: 'INVALID_CATEGORY',
   })
-  category?: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+  category?: PaymentMethodCategory;
 
   @IsOptional()
   @IsString({ message: 'INVALID_SUBTITLE' })

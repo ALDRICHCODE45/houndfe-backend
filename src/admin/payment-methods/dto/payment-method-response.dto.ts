@@ -11,11 +11,13 @@
  * narrow (the field is admin-only; the POS projection D4 does not
  * include it either).
  */
+import type { PaymentMethodCategory } from '../domain/payment-method.entity';
+
 export interface PaymentMethodResponseDto {
   id: string;
   tenantId: string;
   name: string;
-  category: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+  category: PaymentMethodCategory;
   subtitle: string | null;
   isActive: boolean;
   createdAt: string;

@@ -22,6 +22,7 @@ import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
 import { PermissionsGuard } from '../../auth/authorization/guards/permissions.guard';
 import { PERMISSIONS_KEY } from '../../auth/authorization/decorators/require-permissions.decorator';
 import { DomainExceptionFilter } from '../../shared/filters/domain-exception.filter';
+import { ConflictException } from '@nestjs/common';
 import {
   BusinessRuleViolationError,
   EntityNotFoundError,
@@ -35,6 +36,7 @@ describe('AdminPaymentMethodController', () => {
     create: jest.Mock;
     update: jest.Mock;
     delete: jest.Mock;
+    deletePermanently: jest.Mock;
   };
 
   beforeEach(async () => {
@@ -71,6 +73,7 @@ describe('AdminPaymentMethodController', () => {
         updatedAt: '2026-08-25T00:00:00.000Z',
       }),
       delete: jest.fn().mockResolvedValue(undefined),
+      deletePermanently: jest.fn().mockResolvedValue(undefined),
     };
 
     const moduleRef = await Test.createTestingModule({
@@ -344,6 +347,93 @@ describe('AdminPaymentMethodController', () => {
       );
       await request(httpServer())
         .delete('/admin/payment-methods/22222222-2222-4222-8222-222222222222')
+        .expect(404);
+    });
+  });
+
+  describe('D31 — voucher / other categories', () => {
+    it.each(['voucher', 'other'])(
+      'POST accepts category %s',
+      async (category) => {
+        await request(httpServer())
+          .post('/admin/payment-methods')
+          .send({ name: 'Vales', category })
+          .expect(201);
+        expect(service.create).toHaveBeenCalledWith({
+          name: 'Vales',
+          category,
+        });
+      },
+    );
+
+    it.each(['voucher', 'other'])(
+      'PATCH accepts category %s',
+      async (category) => {
+        await request(httpServer())
+          .patch('/admin/payment-methods/11111111-1111-4111-8111-111111111111')
+          .send({ category })
+          .expect(200);
+        expect(service.update).toHaveBeenCalledWith(
+          '11111111-1111-4111-8111-111111111111',
+          { category },
+        );
+      },
+    );
+  });
+
+  describe('DELETE /admin/payment-methods/:id/permanent (ADMIN-SISTEMA-17)', () => {
+    it('requires (delete, PaymentMethod)', () => {
+      const perms = new Reflector().getAllAndOverride<Array<[string, string]>>(
+        PERMISSIONS_KEY,
+        [
+          AdminPaymentMethodController.prototype.removePermanently,
+          AdminPaymentMethodController,
+        ],
+      );
+      expect(perms).toEqual([['delete', 'PaymentMethod']]);
+    });
+
+    it('returns 204 and hard-deletes via the service', async () => {
+      await request(httpServer())
+        .delete(
+          '/admin/payment-methods/11111111-1111-4111-8111-111111111111/permanent',
+        )
+        .expect(204);
+      expect(service.deletePermanently).toHaveBeenCalledWith(
+        '11111111-1111-4111-8111-111111111111',
+      );
+      expect(service.delete).not.toHaveBeenCalled();
+    });
+
+    it('returns 409 PAYMENT_METHOD_IN_USE when the method was used', async () => {
+      service.deletePermanently.mockRejectedValueOnce(
+        new ConflictException({
+          statusCode: 409,
+          error: 'PAYMENT_METHOD_IN_USE',
+          message: 'used',
+        }),
+      );
+      await request(httpServer())
+        .delete(
+          '/admin/payment-methods/11111111-1111-4111-8111-111111111111/permanent',
+        )
+        .expect(409)
+        .expect(({ body }: { body: unknown }) => {
+          expect(body).toMatchObject({ error: 'PAYMENT_METHOD_IN_USE' });
+        });
+    });
+
+    it('returns 404 on miss', async () => {
+      service.deletePermanently.mockRejectedValueOnce(
+        new EntityNotFoundError(
+          'PaymentMethod',
+          '22222222-2222-4222-8222-222222222222',
+        ),
+      );
+      await request(httpServer())
+        .delete(
+          '/admin/payment-methods/22222222-2222-4222-8222-222222222222/permanent',
+        )
         .expect(404);
     });
   });

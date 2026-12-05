@@ -10,10 +10,11 @@
  * Error-code mapping:
  *   - `name`     → `INVALID_NAME`     (empty / whitespace / non-string)
  *                  `NAME_TOO_LONG`    (>60 chars after trim)
- *   - `category` → `INVALID_CATEGORY` (not in the 4-value whitelist)
+ *   - `category` → `INVALID_CATEGORY` (not in the 6-value whitelist)
  *   - `subtitle` → `INVALID_SUBTITLE` (non-string when supplied)
  *                  `SUBTITLE_TOO_LONG` (>120 chars)
  */
+import type { PaymentMethodCategory } from '../domain/payment-method.entity';
 import {
   IsBoolean,
   IsIn,
@@ -29,7 +30,9 @@ export const PAYMENT_METHOD_CATEGORY_VALUES = [
   'card_credit',
   'card_debit',
   'transfer',
-] as const;
+  'voucher',
+  'other',
+] as const satisfies readonly PaymentMethodCategory[];
 
 export class CreatePaymentMethodDto {
   @IsString({ message: 'INVALID_NAME' })
@@ -41,7 +44,7 @@ export class CreatePaymentMethodDto {
   @IsIn(PAYMENT_METHOD_CATEGORY_VALUES, {
     message: 'INVALID_CATEGORY',
   })
-  category!: 'cash' | 'card_credit' | 'card_debit' | 'transfer';
+  category!: PaymentMethodCategory;
 
   @IsOptional()
   @IsString({ message: 'INVALID_SUBTITLE' })

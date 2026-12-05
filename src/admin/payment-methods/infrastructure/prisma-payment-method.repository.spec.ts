@@ -34,17 +34,17 @@ type RecordShape = {
 
 function makeRecord(overrides: Partial<RecordShape> = {}): RecordShape {
   return {
-      id: 'pm-1',
-      tenantId: 'tenant-1',
-      name: 'Mercado Pago',
-      category: 'TRANSFER',
-      subtitle: null,
-      isActive: true,
-      metadataJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-      ...overrides,
-    };
+    id: 'pm-1',
+    tenantId: 'tenant-1',
+    name: 'Mercado Pago',
+    category: 'TRANSFER',
+    subtitle: null,
+    isActive: true,
+    metadataJson: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  };
 }
 
 function makeTenantPrisma() {
@@ -55,6 +55,7 @@ function makeTenantPrisma() {
       findFirst: jest.fn(),
       findMany: jest.fn(),
     },
+    $queryRaw: jest.fn(),
   };
   const tenantPrisma = {
     getClient: jest.fn(() => client),
@@ -261,6 +262,96 @@ describe('PrismaPaymentMethodRepository', () => {
 
       const result = await repo.findAllActive('tenant-1');
       expect(result).toEqual([]);
+    });
+  });
+
+  describe('D31 — voucher / other categories', () => {
+    it.each([
+      ['VOUCHER', 'voucher'],
+      ['OTHER', 'other'],
+    ])('maps persisted %s to %s', async (stored, expected) => {
+      const { tenantPrisma, client } = makeTenantPrisma();
+      client.paymentMethod.findFirst.mockResolvedValue(
+        makeRecord({ category: stored }),
+      );
+      const repo = new PrismaPaymentMethodRepository(tenantPrisma as any);
+
+      const result = await repo.findById('pm-1', 'tenant-1');
+
+      expect(result?.category).toBe(expected);
+    });
+
+    it('writes the uppercase enum on create', async () => {
+      const { tenantPrisma, client } = makeTenantPrisma();
+      client.paymentMethod.create.mockResolvedValue(
+        makeRecord({ name: 'Vales', category: 'VOUCHER' }),
+      );
+      const repo = new PrismaPaymentMethodRepository(tenantPrisma as any);
+
+      await repo.create(
+        PaymentMethod.create({
+          id: 'pm-1',
+          tenantId: 'tenant-1',
+          name: 'Vales',
+          category: 'voucher',
+        }),
+      );
+
+      expect(client.paymentMethod.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ category: 'VOUCHER' }),
+      });
+    });
+  });
+
+  describe('deleteIfUnused (ADMIN-SISTEMA-17)', () => {
+    function sqlOf(call: unknown[]): string {
+      return (call[0] as TemplateStringsArray).join('?');
+    }
+
+    it('returns deleted when the guarded DELETE removes the row', async () => {
+      const { tenantPrisma, client } = makeTenantPrisma();
+      client.$queryRaw.mockResolvedValueOnce([{ id: 'pm-1' }]);
+      const repo = new PrismaPaymentMethodRepository(tenantPrisma as any);
+
+      await expect(repo.deleteIfUnused('pm-1', 'tenant-1')).resolves.toBe(
+        'deleted',
+      );
+
+      expect(client.$queryRaw).toHaveBeenCalledTimes(1);
+      const call = client.$queryRaw.mock.calls[0] as unknown[];
+      const sql = sqlOf(call);
+      expect(sql).toContain('DELETE FROM payment_methods');
+      expect(sql).toContain('sale_payments');
+      expect(sql).toContain('cash_movements');
+      expect(sql).toContain('sale_collections');
+      expect(call.slice(1)).toEqual(
+        expect.arrayContaining(['pm-1', 'tenant-1', 'PM:pm-1']),
+      );
+    });
+
+    it('returns in_use when the row exists but a payment references it', async () => {
+      const { tenantPrisma, client } = makeTenantPrisma();
+      client.$queryRaw.mockResolvedValueOnce([]);
+      client.paymentMethod.findFirst.mockResolvedValueOnce(makeRecord());
+      const repo = new PrismaPaymentMethodRepository(tenantPrisma as any);
+
+      await expect(repo.deleteIfUnused('pm-1', 'tenant-1')).resolves.toBe(
+        'in_use',
+      );
+      expect(client.paymentMethod.findFirst).toHaveBeenCalledWith({
+        where: { id: 'pm-1', tenantId: 'tenant-1' },
+      });
+    });
+
+    it('returns not_found when no row matches in the tenant', async () => {
+      const { tenantPrisma, client } = makeTenantPrisma();
+      client.$queryRaw.mockResolvedValueOnce([]);
+      client.paymentMethod.findFirst.mockResolvedValueOnce(null);
+      const repo = new PrismaPaymentMethodRepository(tenantPrisma as any);
+
+      await expect(repo.deleteIfUnused('pm-1', 'tenant-2')).resolves.toBe(
+        'not_found',
+      );
     });
   });
 });

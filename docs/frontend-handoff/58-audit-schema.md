@@ -207,8 +207,27 @@ Owner D31: «Agregar “Vales” y “Otro”, y permitir desactivarlos» (ADMIN
   - In the cash session they get their own channel, never the cash drawer total: `METHOD:VOUCHER` «Vales» / `METHOD:OTHER` «Otro», or `PM:<id>` with the catalog name when the payment carried a `paymentMethodId`. They appear as their own row in the corte (closing snapshot, count channels, PDF), like card and transfer.
 - Reads: payments, customer payments and collections return `voucher` / `other`. The account statement prints «Vales» / «Otro». `GET /sales?paymentMethod=VOUCHER|OTHER` filters by them.
 - Catalog (Admin › Métodos de cobro): category `voucher` / `other` is accepted on create and update. «Desactivar» is still a logical delete: `DELETE` sets `isActive = false` and `PATCH { isActive: true }` reactivates. Inactive methods are refused at charge with `422 INACTIVE_PAYMENT_METHOD`. A catalog row only matches its own category (`PAYMENT_METHOD_CATEGORY_MISMATCH`). Send `method: 'voucher'` with a «Vales» row.
-  - Backend note: the `admin/payment-methods` category whitelist is done in a separate unit on this branch. The schema, the charge flow and the cash register already accept the values.
-- Printed sale tickets and the collection receipt (`pdf-generation/templates`) still print the raw code for these two methods. That label is done in a separate unit.
+  - `GET /admin/payment-methods` and `GET /sales/payment-methods` return `category: 'voucher' | 'other'` for these rows. Any category outside `cash | card_credit | card_debit | transfer | voucher | other` is still `400 INVALID_CATEGORY`.
+  - «Desactivar» / «Reactivar» works the same for every category, including `voucher` and `other`.
+- Printed sale tickets and the collection receipt (`pdf-generation/templates`) print **«Vales»** / **«Otro»** for these two methods (or the catalog name when the payment carried a `paymentMethodId`).
+
+### Catalog: «Eliminar» a method created by mistake (ADMIN-SISTEMA-17)
+
+New route, next to the logical `DELETE`:
+
+```
+DELETE /admin/payment-methods/:id/permanent      → 204 (permission delete:PaymentMethod)
+```
+
+- Hard-deletes the row **only if it was never used**. «Used» means any of:
+  - a sale payment whose snapshot has `metadataJson.catalog.paymentMethodId = :id` (charge, cobrar deuda, delivery stop payments)
+  - a cash movement in channel `PM:<id>` (payments and refunds counted in the corte)
+  - a collection («Cobrar todo») whose tenders reference it
+- Used → `409 { error: 'PAYMENT_METHOD_IN_USE', message }`. The row is not touched. The frontend should offer «Desactivar» instead.
+- Unknown id or another tenant's id → `404`. A non-UUID id → `400`.
+- The check and the delete run in one SQL statement. Works for active and inactive rows.
+- `DELETE /admin/payment-methods/:id` (no suffix) is unchanged: it still only deactivates.
+- Frontend: in the row ⋮ menu, show «Eliminar» next to «Editar» / «Desactivar…». On `409 PAYMENT_METHOD_IN_USE`, show «Este método ya tiene cobros; desactívalo en su lugar».
 
 ## D11 — «Efectivo, Tarjeta, Transferencia y Vales» (data)
 

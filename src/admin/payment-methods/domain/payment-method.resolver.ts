@@ -25,7 +25,7 @@
  */
 import type { PaymentMethodCategory } from './payment-method.entity';
 
-/** Re-export the 4-value category union so the sales layer does not need
+/** Re-export the category union (6 values since D31) so the sales layer does not need
  *  to import from `payment-method.entity.ts` directly. */
 export type { PaymentMethodCategory };
 

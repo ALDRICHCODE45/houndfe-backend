@@ -11,6 +11,9 @@ const METHOD_LABELS: Readonly<Record<string, string>> = {
   TRANSFER: 'Transferencia',
   CHECK: 'Cheque',
   CREDIT: 'Crédito',
+  // D31 — non-cash tenders «Vales» and «Otro».
+  VOUCHER: 'Vales',
+  OTHER: 'Otro',
 };
 
 /** Humanize a payment-method code; unknown codes are printed as-is. */

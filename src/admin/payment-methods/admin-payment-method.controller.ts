@@ -12,6 +12,8 @@
  *   GET    /admin/payment-methods/:id       → read:PaymentMethod
  *   PATCH  /admin/payment-methods/:id       → update:PaymentMethod
  *   DELETE /admin/payment-methods/:id       → delete:PaymentMethod (logical)
+ *   DELETE /admin/payment-methods/:id/permanent → delete:PaymentMethod
+ *          (hard delete, only never-used rows; else 409 PAYMENT_METHOD_IN_USE)
  */
 import {
   Controller,
@@ -74,5 +76,12 @@ export class AdminPaymentMethodController {
   @RequirePermissions(['delete', 'PaymentMethod'])
   remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.adminPaymentMethodService.delete(id);
+  }
+
+  @Delete(':id/permanent')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @RequirePermissions(['delete', 'PaymentMethod'])
+  removePermanently(@Param('id', ParseUUIDPipe) id: string) {
+    return this.adminPaymentMethodService.deletePermanently(id);
   }
 }

@@ -19,7 +19,8 @@
  * Logical delete (D2): the controller's `DELETE` calls `repo.update()`
  * with the entity returned by `entity.deactivate()`; the adapter performs
  * a normal `prisma.paymentMethod.update({ data: { isActive: false, ... } })`.
- * No hard delete is exposed.
+ * Hard delete (ADMIN-SISTEMA-17): `deleteIfUnused` runs ONE guarded
+ * `DELETE ... WHERE NOT EXISTS (...)` so a referenced row is never removed.
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma, PaymentMethodCategory } from '@prisma/client';
@@ -28,45 +29,39 @@ import {
   BusinessRuleViolationError,
   EntityNotFoundError,
 } from '../../../shared/domain/domain-error';
-import { PaymentMethod } from '../domain/payment-method.entity';
-import type { IPaymentMethodRepository } from '../domain/payment-method.repository';
+import {
+  PaymentMethod,
+  isPaymentMethodCategory,
+  type PaymentMethodCategory as DomainPaymentMethodCategory,
+} from '../domain/payment-method.entity';
+import type {
+  IPaymentMethodRepository,
+  PaymentMethodDeleteOutcome,
+} from '../domain/payment-method.repository';
 
 type PaymentMethodRecord = Prisma.PaymentMethodGetPayload<true>;
 
 /**
- * Coerce the persisted Prisma enum (`'CASH' | 'CARD_CREDIT' | 'CARD_DEBIT'
- * | 'TRANSFER'`) to the 4-value lowercase union the entity guards at
- * construction. The shape is closed by `PaymentMethodCategory` (the enum
- * was added with exactly 4 values — see prisma/schema.prisma D6) so the
- * coercion is safe; if a future migration adds a value, TS will flag this
- * cast.
+ * Coerce the persisted Prisma enum (`CASH | CARD_CREDIT | CARD_DEBIT |
+ * TRANSFER | VOUCHER | OTHER` — D31 added the last two) to the lowercase
+ * union the entity guards at construction.
  */
 function coerceCategory(
   value: PaymentMethodCategory | string,
-): 'cash' | 'card_credit' | 'card_debit' | 'transfer' {
+): DomainPaymentMethodCategory {
   const normalized = String(value).toLowerCase();
-  if (
-    normalized === 'cash' ||
-    normalized === 'card_credit' ||
-    normalized === 'card_debit' ||
-    normalized === 'transfer'
-  ) {
+  if (isPaymentMethodCategory(normalized)) {
     return normalized;
   }
   // Defensive: should be unreachable because `PaymentMethodCategory` is
   // a closed Prisma enum and the entity guard rejects anything else on
   // construction. If a future migration widens the enum, surface as a
   // 4xx rather than silently mislabel.
-  throw new BusinessRuleViolationError(
-    'INVALID_CATEGORY',
-    'INVALID_CATEGORY',
-  );
+  throw new BusinessRuleViolationError('INVALID_CATEGORY', 'INVALID_CATEGORY');
 }
 
 @Injectable()
-export class PrismaPaymentMethodRepository
-  implements IPaymentMethodRepository
-{
+export class PrismaPaymentMethodRepository implements IPaymentMethodRepository {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
 
   async create(paymentMethod: PaymentMethod): Promise<PaymentMethod> {
@@ -141,10 +136,7 @@ export class PrismaPaymentMethodRepository
     }
   }
 
-  async findById(
-    id: string,
-    tenantId: string,
-  ): Promise<PaymentMethod | null> {
+  async findById(id: string, tenantId: string): Promise<PaymentMethod | null> {
     const prisma = this.tenantPrisma.getClient();
     // Defense-in-depth: the tenant-scoped extension auto-injects
     // `tenantId` into the WHERE, so a cross-tenant row is filtered out
@@ -173,6 +165,45 @@ export class PrismaPaymentMethodRepository
       orderBy: { name: 'asc' },
     });
     return records.map((r) => this.toDomain(r));
+  }
+
+  async deleteIfUnused(
+    id: string,
+    tenantId: string,
+  ): Promise<PaymentMethodDeleteOutcome> {
+    const prisma = this.tenantPrisma.getClient();
+    const channelKey = `PM:${id}`;
+    const collectionProbe = JSON.stringify([
+      { catalog: { paymentMethodId: id } },
+    ]);
+    // One statement: the usage probe and the DELETE see the same snapshot.
+    // References are snapshots (no FK), so this is the only guard.
+    const deleted = await prisma.$queryRaw<Array<{ id: string }>>`
+      DELETE FROM payment_methods pm
+      WHERE pm.id = ${id} AND pm."tenantId" = ${tenantId}
+        AND NOT EXISTS (
+          SELECT 1 FROM sale_payments p
+          WHERE p."tenantId" = ${tenantId}
+            AND p."metadataJson" -> 'catalog' ->> 'paymentMethodId' = ${id}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM cash_movements m
+          WHERE m."tenantId" = ${tenantId} AND m."channelKey" = ${channelKey}
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM sale_collections c
+          WHERE c."tenantId" = ${tenantId}
+            AND c."tendersJson" @> ${collectionProbe}::jsonb
+        )
+      RETURNING pm.id
+    `;
+    if (deleted.length > 0) {
+      return 'deleted';
+    }
+    const existing = await prisma.paymentMethod.findFirst({
+      where: { id, tenantId },
+    });
+    return existing ? 'in_use' : 'not_found';
   }
 
   private toDomain(record: PaymentMethodRecord): PaymentMethod {

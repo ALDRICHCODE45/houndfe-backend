@@ -22,7 +22,14 @@ describe('ticket-format', () => {
       expect(formatTicketMethod('cash')).toBe('Efectivo');
       expect(formatTicketMethod('CARD')).toBe('Tarjeta');
       expect(formatTicketMethod('TRANSFER')).toBe('Transferencia');
-      expect(formatTicketMethod('VALES')).toBe('VALES');
+      expect(formatTicketMethod('CRYPTO')).toBe('CRYPTO');
+    });
+
+    it('labels the D31 vales and otro methods (never the raw code)', () => {
+      expect(formatTicketMethod('VOUCHER')).toBe('Vales');
+      expect(formatTicketMethod('voucher')).toBe('Vales');
+      expect(formatTicketMethod('OTHER')).toBe('Otro');
+      expect(formatTicketMethod('other')).toBe('Otro');
     });
   });
 
