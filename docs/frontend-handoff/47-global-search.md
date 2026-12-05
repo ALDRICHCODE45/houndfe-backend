@@ -1,8 +1,8 @@
 # 47 — Global search `GET /search` (Ctrl K palette)
 
-Source: `odd/tasks/global-search.md` (T2, S1–S4, S6–S8). The final contract is the frontend's direction A (2026-12-05).
+Source: `odd/tasks/global-search.md` (T2, S1–S4, S6–S8; T3, S9). The final contract is the frontend's direction A (2026-12-05).
 
-**Status:** built on branch `feat/global-search`. **Not merged, not pushed, not deployed.** It needs migration `20261208000000_global_search_indexes`, which only adds indexes. The quotation folio from doc 46 (`20261207000000_quotation_folio`) must be deployed first.
+**Status:** built on branch `feat/global-search`. **Not merged, not pushed, not deployed.** It needs three migrations, in order: `20261208000000_global_search_indexes` (indexes only), `20261209000000_search_sku_expression_index` (swaps the SKU indexes for expression indexes, no data change) and `20261209010000_search_recents` (new `search_recents` table, §7). The quotation folio from doc 46 (`20261207000000_quotation_folio`) must be deployed first.
 
 Shapes come from the code: `src/search/domain/search.types.ts`, `src/search/presentation/search-query.dto.ts`, `src/search/application/search.service.ts`, `src/search/infrastructure/*-search.reader.ts`. The real-PostgreSQL spec is `src/search/search.integration.spec.ts`.
 
@@ -197,7 +197,7 @@ The search matches the tracking number. Use `meta.saleId` to open the order.
 1. **SKU** of a product or variant, ignoring case and surrounding spaces.
 2. **Barcode** of a product or variant. A 12-digit UPC-A also matches the same code stored as a 13-digit EAN-13 with one leading zero, and the other way round. No other zeros are ever stripped.
 3. **Full folio** `A-YYYYMM-N…` (sale or order) or `C-YYYYMM-N…` (quotation), any case. The number may be written without its leading zeros (`a-202612-45`).
-4. **Digits-only folio**, e.g. `45`, when exactly one non-draft sale or quotation in the allowed scopes has that running number. If several do, `exact` is `null`.
+4. **Digits-only folio**, e.g. `45`, when exactly one record in the allowed scopes has that running number. Sales and orders count only when not DRAFT; quotations count in every status, DRAFT included (the same rule as the `quotations` group). Only the scopes you asked for are counted: with `scopes=sales`, two orders `…-000045` do not hide the one sale `…-000045`. If several records match, `exact` is `null`.
 5. **Tracking number** (trimmed, as typed or all upper/lower case). The item is the `shipments` item. If the caller asked for `orders` but not `shipments`, it is the order instead, with `match: {field: 'trackingNumber'}`.
 
 Only scopes the caller **requested and may read** are checked. A sale goes to `sales` or `orders` according to its delivery method. If the caller can't see that scope, `exact` is `null`.
@@ -223,6 +223,10 @@ Only scopes the caller **requested and may read** are checked. A sale goes to `s
 }
 ```
 
+### Performance
+
+Accent and case folding happens **at query time**: each search scans the sucursal's rows of the scope and folds them on the fly. No folded copy of the text is stored. This is fine at current volumes because every query is limited to one sucursal. The `exact` lookups don't scan: barcode, SKU (`lower(btrim(sku))` expression index), folio and tracking number each use an index. If a sucursal grows large enough for the scans to be slow, the planned fix is stored folded columns with prefix indexes. That needs no change on the frontend. This is an accepted deviation from S3, which asked for stored folded columns from the start.
+
 ## 5. Errors
 
 | Status | When                                                                                                   |
@@ -238,6 +242,55 @@ Only scopes the caller **requested and may read** are checked. A sale goes to `s
 4. Log in as a cashier without `read:CustomerPhone` and search the customer's phone digits → the `customers` group is empty. Search their name → `meta.phone` is masked.
 5. Log in as a user with only `read:Product` → `groups` has `products` only.
 
-## 7. Recents (T3, pending)
+## 7. Recents `/me/search-recents` (T3, S9)
 
-_Placeholder: `GET/POST/DELETE /me/search-recents` (S9) will be documented here once T3 ships._
+The Ctrl K recents of the signed-in person **in the current sucursal**. Shapes come from `src/search-recents/domain/search-recent.ts` and `src/search-recents/presentation/*`. The real-PostgreSQL spec is `src/search-recents/search-recents.integration.spec.ts`.
+
+Any authenticated member can call these routes. No permission is needed. The person always comes from the token and the sucursal from the tenant context. A person's recents in one sucursal are never seen from another.
+
+### `GET /me/search-recents`
+
+```ts
+Array<{
+  kind: 'query' | 'product' | 'customer' | 'sale' | 'quotation' | 'page';
+  refId?: string; // absent for `query` and for a `page` without a path
+  label: string; // at most 120 characters
+  at: string; // ISO timestamp of the last time it was posted
+}>;
+```
+
+- Newest first, at most 20. Sent with `Cache-Control: no-store`.
+- **Recents the caller can't read are left out:** `product` needs `read:Product`, `customer` needs `read:Customer`, `sale` needs `read:Sale`, `quotation` needs `read:Quotation`. `query` and `page` need nothing.
+- **Recents whose record no longer exists in the sucursal are left out**, for example a deleted product.
+- Hidden recents are not deleted. They still count toward the 20, so the list can be shorter than 20. A recent hidden by permissions comes back if the permission is granted again.
+- `label` is returned **as it was posted** and is not refreshed from the live record. If a product is renamed, its recent keeps the old name until you post it again.
+
+### `POST /me/search-recents` → `201`
+
+```ts
+{ kind, refId?, label }
+```
+
+| `kind`                                     | `refId`                                                                                           | `label`                     |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------- | --------------------------- |
+| `query`                                    | Not allowed. Send it absent or `null`.                                                            | The text that was searched. |
+| `product`, `customer`, `sale`, `quotation` | **Required UUID.** For `product`, send the `id` of the search item: a product id or a variant id. | What the item showed.       |
+| `page`                                     | Optional route path, free text up to 200 characters (`"/ventas"`).                                | The page title.             |
+
+- The server trims `label` and collapses repeated spaces. After that it must be 1–120 characters.
+- **Dedupe.** The key is `kind` + `refId`, or `kind` + the label in lower case when there is no `refId`. Posting an existing recent again moves it to the top, updates `at` and keeps the newly sent `label` (and `refId` for `page`). It is never duplicated.
+- **Cap.** After the insert, the server deletes everything past the newest 20, in the same transaction.
+- The response is the stored item, in the same shape as a `GET` item.
+- `sale` covers orders too (an order is a sale). Use `refId = meta.saleId`. For a shipment, record the order (`kind: 'sale'`, `refId = meta.saleId`).
+
+### `DELETE /me/search-recents` → `204`
+
+«Borrar recientes». Deletes all of the caller's recents in the current sucursal. Other people's recents, and the caller's recents in other sucursales, are untouched.
+
+### Errors
+
+| Status | When                                                                                                                                                                                                                                               |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | Unknown `kind`; `refId` missing or not a UUID for `product`/`customer`/`sale`/`quotation`; a `refId` sent with `query`; `refId` longer than 200 characters; `label` missing, blank or longer than 120 characters after trimming; an unknown field. |
+| 401    | No token or an invalid token.                                                                                                                                                                                                                      |
+| 403    | A super admin with no sucursal selected.                                                                                                                                                                                                           |

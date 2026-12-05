@@ -219,4 +219,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   // backorder, or advance its folio counter.
   'Backorder',
   'BackorderFolioCounter',
+  // global-search T3 (S9) — Ctrl K recents per person and sucursal. Same
+  // fail-open allowlist semantics: without it a read or clear through
+  // TenantPrismaService would not inject `tenantId`, so a person's recents of
+  // one sucursal could leak into (or be cleared from) another.
+  'SearchRecent',
 ]);

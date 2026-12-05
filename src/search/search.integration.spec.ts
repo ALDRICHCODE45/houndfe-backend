@@ -54,6 +54,7 @@ describeIfDb('GET /search (PostgreSQL)', () => {
   let productsOnly: SeededMember;
   let memberB: SeededMember;
   let cappedMember: SeededMember;
+  let folioMember: SeededMember;
 
   const ids = {
     croquetas: randomUUID(),
@@ -69,6 +70,7 @@ describeIfDb('GET /search (PostgreSQL)', () => {
     quote77: randomUUID(),
     shipment: randomUUID(),
     productB: randomUUID(),
+    sale88: randomUUID(),
   };
 
   beforeAll(async () => {
@@ -301,6 +303,36 @@ describeIfDb('GET /search (PostgreSQL)', () => {
         lastName: `Cliente ${i}`,
       })),
     });
+
+    // ── Tenant D (digits folio scoped by kind) ── two orders inserted
+    // before the only sale with the same running number.
+    const tenantD = await world.tenant('Search D');
+    folioMember = await world.member(tenantD, 'Gerente D', ALL);
+    for (const folio of ['A-202610-000088', 'A-202611-000088']) {
+      await prisma.sale.create({
+        data: {
+          tenantId: tenantD,
+          userId: folioMember.userId,
+          status: 'CONFIRMED',
+          folio,
+          totalCents: 100,
+          confirmedAt: new Date('2026-11-01T18:00:00.000Z'),
+          deliveryMethod: 'CARRIER',
+          fulfillmentMode: 'DELIVERY',
+        },
+      });
+    }
+    await prisma.sale.create({
+      data: {
+        id: ids.sale88,
+        tenantId: tenantD,
+        userId: folioMember.userId,
+        status: 'CONFIRMED',
+        folio: 'A-202612-000088',
+        totalCents: 100,
+        confirmedAt: new Date('2026-12-01T18:00:00.000Z'),
+      },
+    });
   });
 
   afterAll(async () => {
@@ -497,6 +529,48 @@ describeIfDb('GET /search (PostgreSQL)', () => {
       scope: 'orders',
       item: { id: ids.order46 },
     });
+  });
+
+  it('digits-only folio exact is filtered by the requested kind before the uniqueness check', async () => {
+    const sales = await search(folioMember, { q: '88', scopes: 'sales' });
+    expect(sales.body.exact).toMatchObject({
+      scope: 'sales',
+      item: { id: ids.sale88 },
+    });
+    // Two orders share the number → ambiguous in `orders` and in «Todo».
+    const orders = await search(folioMember, { q: '88', scopes: 'orders' });
+    expect(orders.body.exact).toBeNull();
+    const all = await search(folioMember, { q: '88' });
+    expect(all.body.exact).toBeNull();
+  });
+
+  it('SKU exact is index-backed: expression index on (tenantId, lower(btrim(sku)))', async () => {
+    const rows = await prisma.$queryRaw<
+      { tablename: string; indexname: string; indexdef: string }[]
+    >`
+      SELECT tablename, indexname, indexdef FROM pg_indexes
+      WHERE tablename IN ('products', 'variants')
+        AND indexname IN (
+          'products_tenantId_sku_idx', 'variants_tenantId_sku_idx',
+          'products_tenantId_sku_lower_idx', 'variants_tenantId_sku_lower_idx'
+        )
+      ORDER BY indexname`;
+    expect(rows.map((r) => r.indexname)).toEqual([
+      'products_tenantId_sku_lower_idx',
+      'variants_tenantId_sku_lower_idx',
+    ]);
+    // The index expression is exactly the predicate of the SKU exact lookup
+    // (`lower(btrim(p."sku")) = $q`), so PostgreSQL can serve it from the
+    // index once the planner prefers it (plan choice on near-empty test
+    // tables is not asserted: stats make it flip to the plain tenant index).
+    expect(rows.map((r) => r.indexdef)).toEqual([
+      expect.stringMatching(
+        /^CREATE INDEX "products_tenantId_sku_lower_idx" ON public\.products USING btree \("tenantId", lower\(btrim\(sku\)\)\)$/,
+      ),
+      expect.stringMatching(
+        /^CREATE INDEX "variants_tenantId_sku_lower_idx" ON public\.variants USING btree \("tenantId", lower\(btrim\(sku\)\)\)$/,
+      ),
+    ]);
   });
 
   it('exact tracking number → shipment; orders match by tracking number', async () => {

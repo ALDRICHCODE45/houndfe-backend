@@ -120,3 +120,9 @@ describe('TENANT_SCOPED_MODELS — shipping charge decisions (support policy T5)
     expect(TENANT_SCOPED_MODELS.has('ShippingChargeRequest')).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — search recents (global-search T3)', () => {
+  it('scopes SearchRecent by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('SearchRecent')).toBe(true);
+  });
+});

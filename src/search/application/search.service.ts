@@ -202,7 +202,9 @@ export class SearchService {
       has('quotations') && folio?.prefix === 'C'
         ? this.quotations.byFolio(folio.folio)
         : [],
-      wantsSaleFolio && suffix ? this.sales.byFolioSuffix(suffix) : [],
+      wantsSaleFolio && suffix
+        ? this.sales.byFolioSuffix(suffix, saleScopes)
+        : [],
       has('quotations') && suffix ? this.quotations.byFolioSuffix(suffix) : [],
       has('shipments') || has('orders') ? this.shipments.byTracking(raw) : [],
     ]);

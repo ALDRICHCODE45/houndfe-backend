@@ -200,12 +200,29 @@ export class SaleSearchReader {
     });
   }
 
-  /** Non-draft sales whose folio ends with `-<suffix>` (max 2 rows). */
+  /**
+   * Non-draft sales of the requested `kinds` whose folio ends with
+   * `-<suffix>` (max 2 rows). The kind filter runs in the query, before
+   * `take: 2`, so rows of a scope the caller did not ask for can never hide
+   * a unique hit in the requested one.
+   */
   async byFolioSuffix(
     suffix: string,
+    kinds: readonly SaleKind[],
   ): Promise<Array<{ id: string; deliveryMethod: string | null }>> {
+    const wantsSales = kinds.includes('sales');
+    const wantsOrders = kinds.includes('orders');
+    if (!wantsSales && !wantsOrders) return [];
+    const kindFilter: Prisma.SaleWhereInput =
+      wantsSales && wantsOrders
+        ? {}
+        : { deliveryMethod: wantsSales ? null : { not: null } };
     return this.tenantPrisma.getClient().sale.findMany({
-      where: { folio: { endsWith: `-${suffix}` }, status: { not: 'DRAFT' } },
+      where: {
+        folio: { endsWith: `-${suffix}` },
+        status: { not: 'DRAFT' },
+        ...kindFilter,
+      },
       select: { id: true, deliveryMethod: true },
       take: 2,
     });

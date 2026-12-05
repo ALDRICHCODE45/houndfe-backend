@@ -157,6 +157,25 @@ describe('SearchService', () => {
     expect(w.quotations.byFolioSuffix).toHaveBeenCalledTimes(1);
   });
 
+  it('exact: digits-only folio asks the reader for the requested sale kinds only', async () => {
+    const w = world();
+    w.sales.byFolioSuffix.mockResolvedValue([
+      { id: 's1', deliveryMethod: null },
+    ]);
+    const res = await w.service.search(
+      { q: '88', scopes: ['sales'] },
+      abilityWith(['Sale']),
+    );
+    expect(w.sales.byFolioSuffix).toHaveBeenCalledWith('000088', ['sales']);
+    expect(res.exact?.scope).toBe('sales');
+
+    await w.service.search({ q: '88' }, abilityWith(['Sale']));
+    expect(w.sales.byFolioSuffix).toHaveBeenLastCalledWith('000088', [
+      'sales',
+      'orders',
+    ]);
+  });
+
   it('exact: tracking → shipments; orders-only callers get the order', async () => {
     const w = world();
     w.shipments.byTracking.mockResolvedValue([{ id: 'sh1', saleId: 's1' }]);
