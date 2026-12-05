@@ -93,7 +93,8 @@ export function buildCustomerHitsSql(
   const branch = rankedBranch({
     id: Prisma.sql`c."id"`,
     matchValue: petContains ? Prisma.sql`pet."name"` : undefined,
-    from: Prisma.sql`FROM "customers" c ${petJoin} WHERE c."tenantId" = ${tenantId}`,
+    // D14 / CLIENTES-01: archived customers never show up in the global search.
+    from: Prisma.sql`FROM "customers" c ${petJoin} WHERE c."tenantId" = ${tenantId} AND c."archivedAt" IS NULL`,
     fields: [
       ['name', rankSql(fullName, term, { words: true })],
       [

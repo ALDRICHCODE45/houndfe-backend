@@ -74,7 +74,7 @@ New fields:
 - `GET /customers/listing` row: `archivedAt: string | null`, right after `createdAt`.
 - `GET /customers` items: unchanged shape (archived ones are never there).
 
-Not covered here (other owners): the global search (`/search`) and the chatbot customer lookup still return archived customers; a sale can still be assigned to an archived customer if its id is already known.
+Global search, chatbot and POS sale assignment: see §6.
 
 ---
 
@@ -119,5 +119,55 @@ Not covered here (other owners): the global search (`/search`) and the chatbot c
 
 ## 5 · Not in this change
 
-- **CLIENTES-15** (statement period text and file names): the code lives in `src/sales/sales-customer-statement.controller.ts` (`estado-de-cuenta-<customerId>-…pdf`), `src/sales/customer-bulk-statements.naming.ts` (ZIP name), `src/sales/collection-receipt-pdf.controller.ts` (`comprobante-cobro-<id>.pdf`, same name for ticket and A4) and `src/pdf-generation/templates/report/customer-statement-a4.document.tsx` («(fecha final excluida)»). Outside this work unit's surfaces; pending.
+- **CLIENTES-15**: done in §7.
 - **CLIENTES-07** (sale price list in sale detail): another work unit.
+
+---
+
+## 6 · D14 follow-up — archived customers elsewhere (W3)
+
+| Path                                                                                                                 | Archived customer                                                                           |
+| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `GET /search` (`customers` scope)                                                                                    | **Hidden**, like `GET /customers`. It reappears after `restore`. `total` does not count it. |
+| `PUT /sales/:id/customer` (assign to a POS draft)                                                                    | **`409 CUSTOMER_ARCHIVED`**. Nothing changes on the draft.                                  |
+| Chatbot `GET /chatbot-api/customers/by-phone`, `PUT …/customers/by-phone`, checkout, cart evaluation, shipping quote | **Still found by phone** (see below).                                                       |
+
+`PUT /sales/:id/customer` with an archived customer:
+
+```http
+HTTP/1.1 409 Conflict
+{
+  "statusCode": 409,
+  "error": "CUSTOMER_ARCHIVED",
+  "message": "El cliente está archivado; restáuralo para asignarlo a una venta.",
+  "timestamp": "2026-12-05T18:00:00.000Z"
+}
+```
+
+- The check runs after `404 CUSTOMER_NOT_FOUND` and before any address or price-list work.
+- Exception: if the customer is **already** on this draft (archived meanwhile), sending it again still works, for example to change the shipping address.
+- UI suggestion: on `CUSTOMER_ARCHIVED`, offer «Restaurar cliente» (`POST /customers/:id/restore`, needs `update:Customer`) and then assign again. Archived customers are already hidden from `GET /customers` and `/search`, so this mostly happens with a stale id (an old link or an open tab).
+
+**Chatbot decision:** a returning customer who writes to the bot is still matched by phone, even when archived. The record is neither restored nor hidden. Hiding it would make the bot create a **duplicate** customer with the same phone, splitting the history and the open debt. `PUT customers/by-phone` updates the archived record and answers `status: "updated"`. It keeps `archivedAt`/`archivedBy` (the bot never restores). Bot sales and checkouts are linked to that customer as before. Staff see it with `?archived=include|only` in `GET /customers/listing` and can restore it.
+
+---
+
+## 7 · CLIENTES-15 — periodo y nombres de archivo
+
+The statement period stays half-open on the wire (`from` inclusive, `to` exclusive, `?from=2026-12-01&to=2027-01-01` = December). What the user **sees** is now the last included day.
+
+**PDF text** (statement A4): «Del 01 dic 2026 al **31 dic 2026 (ambos días incluidos)**». It used to say «al 01 ene 2027 (fecha final excluida)».
+
+**File names** (the `Content-Disposition` header):
+
+| Download                                 | Before                                                    | Now                                                                        |
+| ---------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `GET /customers/:id/statement/pdf`       | `estado-de-cuenta-<customerId>-2026-12-01-2027-01-01.pdf` | `Estado de cuenta - <Nombre Apellido> - 2026-12-01 al 2026-12-31.pdf`      |
+| `POST /customers/bulk/statements` (ZIP)  | `estados-de-cuenta-2026-12-01-2027-01-01.zip`             | `estados-de-cuenta-2026-12-01-al-2026-12-31.zip`                           |
+| `GET /collections/:id/pdf?format=ticket` | `comprobante-cobro-<collectionId>.pdf`                    | `Comprobante de cobro - <Nombre> - <first 8 chars of the id> - ticket.pdf` |
+| `GET /collections/:id/pdf?format=a4`     | same name as the ticket (one overwrote the other)         | `Comprobante de cobro - <Nombre> - <first 8 chars of the id> - A4.pdf`     |
+
+- Customer names are made safe for file names: accents are kept; `/ \ : * ? " < > |` become `-`; control characters are removed; the name is cut at 80 characters. Statement with no usable name: `cliente-<first 8 chars of the id>`. Receipt with a deleted customer: the name part is left out (`Comprobante de cobro - a0dcf33c - ticket.pdf`).
+- Header format: a pure-ASCII name keeps `attachment; filename="…"`. A name with accents or ñ adds an RFC 5987 value: `attachment; filename="Estado de cuenta - Ana Lopez - …pdf"; filename*=UTF-8''Estado%20de%20cuenta%20-%20Ana%20L%C3%B3pez%20-%20…pdf`. Browsers use `filename*`. If the frontend parses the header itself, read `filename*` first (percent-decode, UTF-8), then fall back to `filename`. `Content-Disposition` is already exposed by CORS.
+- ZIP entry names (`Ana López.pdf`, …), status codes, query params and PDF bytes did not change.
+- Not done: the layout note in the finding (page 1 half empty, payments start on page 2). That is a template pagination change, out of scope here.

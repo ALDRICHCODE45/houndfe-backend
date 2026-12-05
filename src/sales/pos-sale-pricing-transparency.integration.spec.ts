@@ -432,6 +432,44 @@ describeDb(
       });
     });
 
+    it('D14 — an ARCHIVED customer cannot be assigned to a draft (CUSTOMER_ARCHIVED); once restored it can', async () => {
+      const f = await fixture();
+      const customer = await db.customer.create({
+        data: {
+          tenantId: f.tenantId,
+          firstName: 'Archivada',
+          archivedAt: new Date('2026-12-05T18:00:00.000Z'),
+        },
+      });
+      const saleId = await f.draft();
+
+      await expect(
+        f.run(() =>
+          sales.assignCustomer(saleId, f.cashierId, {
+            customerId: customer.id,
+          } as never),
+        ),
+      ).rejects.toMatchObject({ code: 'CUSTOMER_ARCHIVED' });
+      const untouched = await db.sale.findUniqueOrThrow({
+        where: { id: saleId },
+      });
+      expect(untouched.customerId).toBeNull();
+
+      await db.customer.update({
+        where: { id: customer.id },
+        data: { archivedAt: null },
+      });
+      await f.run(() =>
+        sales.assignCustomer(saleId, f.cashierId, {
+          customerId: customer.id,
+        } as never),
+      );
+      const assigned = await db.sale.findUniqueOrThrow({
+        where: { id: saleId },
+      });
+      expect(assigned.customerId).toBe(customer.id);
+    });
+
     it('S2 — clearing the customer keeps a list the cashier chose explicitly', async () => {
       const f = await fixture();
       const croqueta = await f.product('Croqueta', 10_000, 8_000);

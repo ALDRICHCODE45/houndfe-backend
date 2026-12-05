@@ -9,6 +9,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -91,6 +92,17 @@ export class UpsertDeliveryZoneDto {
   @MinLength(1)
   @MaxLength(120)
   neighborhood?: string | null;
+}
+
+/**
+ * audit ENVIOS-04 — `POST /delivery-zones`: the PUT body plus the postal code.
+ * Creating never replaces: an active zone for the zip answers
+ * `409 DELIVERY_ZONE_ALREADY_EXISTS`.
+ */
+export class CreateDeliveryZoneDto extends UpsertDeliveryZoneDto {
+  @IsString()
+  @Matches(/^\d{5}$/, { message: 'zipCode must be exactly five digits' })
+  zipCode!: string;
 }
 
 export interface DeliveryZoneResponse {

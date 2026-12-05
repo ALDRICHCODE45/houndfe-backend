@@ -199,7 +199,7 @@ describe('CustomerBulkStatementsService', () => {
       `%PDF-${ID_C}`,
     ]);
     expect(result).toMatchObject({
-      filename: 'estados-de-cuenta-2026-11-01-2026-12-01.zip',
+      filename: 'estados-de-cuenta-2026-11-01-al-2026-11-30.zip',
       count: 3,
       entryNames: ['Ana López.pdf', 'ana López (2).pdf', 'Bruno.pdf'],
     });

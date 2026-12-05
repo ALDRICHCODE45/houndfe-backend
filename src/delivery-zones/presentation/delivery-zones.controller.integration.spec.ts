@@ -112,6 +112,128 @@ describeIfDb('DeliveryZonesController (PostgreSQL)', () => {
     expect(listBody.data[0].zipCode).toBe('06700');
   });
 
+  const post = (member: SeededMember, body: object) =>
+    request(server())
+      .post('/delivery-zones')
+      .set('Authorization', `Bearer ${member.token}`)
+      .send(body);
+
+  describe('POST /delivery-zones (audit ENVIOS-04: create never replaces)', () => {
+    it('creates a new zone (201, same body as PUT)', async () => {
+      const created = await post(managerA, {
+        zipCode: '06700',
+        type: 'SURCHARGE',
+        surchargeCents: 4500,
+        etaDays: 2,
+        neighborhood: 'Roma Norte',
+      }).expect(201);
+      expect(created.body).toMatchObject({
+        zipCode: '06700',
+        type: 'SURCHARGE',
+        surchargeCents: 4500,
+        etaDays: 2,
+        neighborhood: 'Roma Norte',
+        isActive: true,
+        approvedBy: { id: managerA.userId, displayName: 'Gerente A' },
+      });
+    });
+
+    it('409 DELIVERY_ZONE_ALREADY_EXISTS when the zip already has an active zone; the zone is untouched', async () => {
+      const original = await put(managerA, '06700', {
+        type: 'SURCHARGE',
+        surchargeCents: 4500,
+        etaDays: 2,
+        state: 'Ciudad de México',
+        municipality: 'Cuauhtémoc',
+        neighborhood: 'Roma Norte',
+      }).expect(200);
+
+      const res = await post(managerA, {
+        zipCode: '06700',
+        type: 'FREE',
+        etaDays: 1,
+      }).expect(409);
+      expect(res.body).toEqual({
+        statusCode: 409,
+        code: 'DELIVERY_ZONE_ALREADY_EXISTS',
+        message:
+          'This postal code already has a delivery zone; edit it instead',
+      });
+
+      const read = await request(server())
+        .get('/delivery-zones/06700')
+        .set('Authorization', `Bearer ${readerA.token}`)
+        .expect(200);
+      expect(read.body).toEqual(original.body);
+    });
+
+    it('the explicit replace (PUT) still overwrites an existing zone', async () => {
+      await put(managerA, '06700', { type: 'CARRIER_ONLY' }).expect(200);
+      await post(managerA, { zipCode: '06700', type: 'DENIED' }).expect(409);
+      const replaced = await put(managerA, '06700', { type: 'DENIED' }).expect(
+        200,
+      );
+      expect(replaced.body).toMatchObject({ zipCode: '06700', type: 'DENIED' });
+    });
+
+    it('a DEACTIVATED zone may be created again (reactivated with the new data)', async () => {
+      await put(managerA, '06700', { type: 'CARRIER_ONLY' }).expect(200);
+      await request(server())
+        .delete('/delivery-zones/06700')
+        .set('Authorization', `Bearer ${managerA.token}`)
+        .expect(200);
+      const created = await post(managerA, {
+        zipCode: '06700',
+        type: 'DENIED',
+      }).expect(201);
+      expect(created.body).toMatchObject({ type: 'DENIED', isActive: true });
+    });
+
+    it('another tenant with the same zip does not conflict', async () => {
+      await put(managerB, '06700', { type: 'CARRIER_ONLY' }).expect(200);
+      await post(managerA, { zipCode: '06700', type: 'DENIED' }).expect(201);
+    });
+
+    it('validates zipCode (5 digits) and the zone shape; manage:DeliveryZone required', async () => {
+      await post(managerA, { zipCode: '6700', type: 'DENIED' }).expect(400);
+      await post(managerA, { type: 'DENIED' }).expect(400);
+      const shape = await post(managerA, {
+        zipCode: '06700',
+        type: 'FREE',
+        surchargeCents: 100,
+        etaDays: 1,
+      }).expect(400);
+      expect((shape.body as { code: string }).code).toBe(
+        'INVALID_DELIVERY_ZONE',
+      );
+      await post(readerA, { zipCode: '06700', type: 'DENIED' }).expect(403);
+      expect(
+        await worldPrisma().deliveryZone.count({
+          where: { tenantId: tenantA },
+        }),
+      ).toBe(0);
+    });
+
+    it('a pending validation still wins (409 DELIVERY_ZONE_VALIDATION_PENDING)', async () => {
+      await worldPrisma().deliveryZoneValidation.create({
+        data: {
+          tenantId: tenantA,
+          zipCode: '06700',
+          state: 'CDMX',
+          municipality: 'Cuauhtémoc',
+          neighborhood: 'Roma Norte',
+        },
+      });
+      const res = await post(managerA, {
+        zipCode: '06700',
+        type: 'DENIED',
+      }).expect(409);
+      expect((res.body as { code: string }).code).toBe(
+        'DELIVERY_ZONE_VALIDATION_PENDING',
+      );
+    });
+  });
+
   it('rejects an inconsistent zone shape with 400 INVALID_DELIVERY_ZONE', async () => {
     const res = await put(managerA, '06700', {
       type: 'FREE',

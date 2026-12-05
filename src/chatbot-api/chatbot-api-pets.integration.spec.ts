@@ -363,6 +363,34 @@ d('chatbot-api by-phone + order history with pets (PostgreSQL)', () => {
       expect(res.body.message).toBe('Insufficient service scope');
     });
 
+    it('D14: an ARCHIVED customer is still found by phone and the bot upsert updates it (no duplicate, stays archived)', async () => {
+      const w = await world();
+      const archivedAt = new Date('2026-12-05T18:00:00.000Z');
+      await prisma.customer.update({
+        where: { id: w.customerId },
+        data: { archivedAt, archivedBy: w.userId },
+      });
+
+      const found = await byPhone(w.plain).expect(200);
+      expect(found.body.found).toBe(true);
+      expect(found.body.customer.customerId).toBe(w.customerId);
+
+      const writer = credentials.register(w.tenantId, ['customers:write']);
+      const upsert = await request(app.getHttpServer())
+        .put('/chatbot-api/customers/by-phone')
+        .set(auth(writer))
+        .send({ ...PHONE, firstName: 'Rosa', address: { street: 'Roma 1' } })
+        .expect(200);
+      expect(upsert.body.status).toBe('updated');
+      expect(upsert.body.customer.customerId).toBe(w.customerId);
+
+      const rows = await prisma.customer.findMany({
+        where: { tenantId: w.tenantId },
+        select: { id: true, archivedAt: true },
+      });
+      expect(rows).toEqual([{ id: w.customerId, archivedAt }]);
+    });
+
     it("tenant isolation: a customer with the same phone in another sucursal never shows this one's pets", async () => {
       const a = await world();
       const b = await world();

@@ -94,6 +94,17 @@ describe('search SQL builders', () => {
     expect(flat(without)).not.toContain('regexp_replace');
   });
 
+  it('customers scope never returns archived customers (D14 / CLIENTES-01)', () => {
+    for (const q of ['José', '5512345678', 'firulais']) {
+      const sql = buildCustomerHitsSql(TENANT, buildSearchTerm(q), 3, {
+        canReadPhone: true,
+      });
+      expect(flat(sql)).toMatch(
+        /FROM "customers" c .*WHERE c\."tenantId" = \? AND c\."archivedAt" IS NULL/,
+      );
+    }
+  });
+
   it('customers scope does not run for digit queries without read:CustomerPhone (S8)', () => {
     const phone = buildSearchTerm('5512345678');
     expect(customerScopeRuns(phone, { canReadPhone: false })).toBe(false);

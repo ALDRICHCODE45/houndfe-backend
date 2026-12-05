@@ -410,7 +410,7 @@ describeIfDb('Customer statement PDF (PostgreSQL)', () => {
     expect(rendered).toHaveLength(0);
   });
 
-  it('returns the PDF attachment with the fixed filename and no-store', async () => {
+  it('returns the PDF attachment named after the customer and the included period (CLIENTES-15), no-store', async () => {
     const b = await branch('EdoHttp');
     await sale(b, { confirmedAt: mxMidnight('2026-03-02') });
 
@@ -425,7 +425,8 @@ describeIfDb('Customer statement PDF (PostgreSQL)', () => {
 
     expect(res.headers['content-type']).toBe('application/pdf');
     expect(res.headers['content-disposition']).toBe(
-      `attachment; filename="estado-de-cuenta-${b.c1}-${FROM}-${TO}.pdf"`,
+      'attachment; filename="Estado de cuenta - Rosa Perez - 2026-03-01 al 2026-03-31.pdf"; ' +
+        "filename*=UTF-8''Estado%20de%20cuenta%20-%20Rosa%20P%C3%A9rez%20-%202026-03-01%20al%202026-03-31.pdf",
     );
     expect(res.headers['cache-control']).toBe('no-store');
     expect((res.body as Buffer).subarray(0, 4).toString()).toBe('%PDF');

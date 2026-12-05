@@ -21,8 +21,15 @@ import {
   type CollectionReceiptFormat,
 } from '../pdf-generation/pdf-generation.service';
 import { CollectionReadService } from './collection-read.service';
+import { sanitizeFileNameBase } from '../shared/zip';
+import { attachmentContentDisposition } from './customer-bulk-statements.naming';
+import type { CollectionReceiptDto } from './dto/customer-collection.dto';
 
 const FORMATS: readonly CollectionReceiptFormat[] = ['ticket', 'a4'];
+const FORMAT_LABEL: Record<CollectionReceiptFormat, string> = {
+  ticket: 'ticket',
+  a4: 'A4',
+};
 
 /**
  * customer-collection / T3 (S5) — `GET /collections/:collectionId/pdf?format=
@@ -67,9 +74,9 @@ export class CollectionReceiptPdfController {
 
     res.set({
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="${buildCollectionReceiptPdfFilename(
-        collectionId,
-      )}"`,
+      'Content-Disposition': attachmentContentDisposition(
+        buildCollectionReceiptPdfFilename(receipt, resolved),
+      ),
       'Cache-Control': 'no-store',
     });
     res.send(pdf);
@@ -89,7 +96,24 @@ export function resolveCollectionReceiptFormat(
   return format as CollectionReceiptFormat;
 }
 
-/** Fixed, user-data-free filename; the id is re-sanitized here. */
-export function buildCollectionReceiptPdfFilename(collectionId: string): string {
-  return `comprobante-cobro-${collectionId.replace(/[^a-zA-Z0-9-]/g, '')}.pdf`;
+/**
+ * audit CLIENTES-15 — `Comprobante de cobro - <customer name> - <first 8 chars
+ * of the collection id> - ticket|A4.pdf`: the ticket and the A4 of the same
+ * collection no longer share a name (the second overwrote the first), and the
+ * file carries the customer's name (sanitized; omitted when the customer was
+ * deleted or nothing usable is left). Header via
+ * `attachmentContentDisposition`.
+ */
+export function buildCollectionReceiptPdfFilename(
+  receipt: CollectionReceiptDto,
+  format: CollectionReceiptFormat,
+): string {
+  const shortId = receipt.collection.collectionId
+    .replace(/[^a-zA-Z0-9-]/g, '')
+    .slice(0, 8);
+  const name = sanitizeFileNameBase(receipt.collection.customer?.name ?? '', {
+    maxLength: 80,
+  });
+  const parts = ['Comprobante de cobro', name, shortId, FORMAT_LABEL[format]];
+  return `${parts.filter((part) => part.length > 0).join(' - ')}.pdf`;
 }

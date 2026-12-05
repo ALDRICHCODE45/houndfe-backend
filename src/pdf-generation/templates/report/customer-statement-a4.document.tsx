@@ -65,6 +65,16 @@ const PAYMENT_COLUMNS: readonly LedgerColumn[] = [
 const formatDay = (day: string): string =>
   formatA4Date(`${day}T00:00:00Z`, 'UTC');
 
+/**
+ * audit CLIENTES-15 — the statement period is half-open `[from, to)`; the
+ * PDF prints the last INCLUDED day («Del 01 dic 2026 al 31 dic 2026 (ambos
+ * días incluidos)»), the same period the POS screen shows.
+ */
+const lastIncludedDay = (to: string): string =>
+  new Date(Date.parse(`${to}T00:00:00Z`) - 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+
 const debtTone = (cents: number): A4Tone => (cents > 0 ? 'warning' : 'success');
 
 export function CustomerStatementA4Document({
@@ -257,8 +267,10 @@ function MetaBar({ statement }: { statement: CustomerStatementDto }) {
         {'Del '}
         <Text style={A4_STYLES.metaBarValue}>{formatDay(statement.from)}</Text>
         {' al '}
-        <Text style={A4_STYLES.metaBarValue}>{formatDay(statement.to)}</Text>
-        {' (fecha final excluida)'}
+        <Text style={A4_STYLES.metaBarValue}>
+          {formatDay(lastIncludedDay(statement.to))}
+        </Text>
+        {' (ambos días incluidos)'}
       </Text>
       <Text style={A4_STYLES.metaBarText}>
         {'Generado '}

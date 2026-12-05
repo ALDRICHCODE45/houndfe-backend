@@ -54,6 +54,7 @@ import { SALE_REPOSITORY } from './domain/sale.repository';
 import { ProductsService } from '../products/products.service';
 import {
   EntityNotFoundError,
+  EntityAlreadyExistsError,
   BusinessRuleViolationError,
   InsufficientPermissionsError,
 } from '../shared/domain/domain-error';
@@ -709,6 +710,25 @@ function linePetProps(
 /** pos-manager-approval / T2 (S4) — ORDER_DISCOUNT = ORDER, any other = LINE. */
 function exclusionScopeOf(type: string): PromotionExclusionScope {
   return type === 'ORDER_DISCOUNT' ? 'ORDER' : 'LINE';
+}
+
+/**
+ * audit-fixes D14 — `PUT /sales/:id/customer` with an archived customer.
+ * Extends `EntityAlreadyExistsError` (like `CustomerHasOpenDebtError`) so the
+ * shared `DomainExceptionFilter` answers 409 with its standard body
+ * `{ statusCode, error: 'CUSTOMER_ARCHIVED', message, timestamp }`.
+ */
+export const CUSTOMER_ARCHIVED = 'CUSTOMER_ARCHIVED';
+
+export class CustomerArchivedError extends EntityAlreadyExistsError {
+  constructor() {
+    super('Customer', CUSTOMER_ARCHIVED);
+    Object.assign(this, {
+      code: CUSTOMER_ARCHIVED,
+      message:
+        'El cliente está archivado; restáuralo para asignarlo a una venta.',
+    });
+  }
 }
 
 @Injectable()
@@ -3890,6 +3910,12 @@ export class SalesService {
         'CUSTOMER_NOT_FOUND',
         'CUSTOMER_NOT_FOUND',
       );
+    }
+    // audit-fixes D14 — an archived customer cannot be put on a POS draft
+    // (409 CUSTOMER_ARCHIVED; restore it first). The customer ALREADY on this
+    // draft (archived meanwhile) may be re-sent, e.g. to change the address.
+    if (customer.archivedAt && sale.customerId !== dto.customerId) {
+      throw new CustomerArchivedError();
     }
 
     // WU3 — seed the sale-level price list from

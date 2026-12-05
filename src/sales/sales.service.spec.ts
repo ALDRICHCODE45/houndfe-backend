@@ -20,6 +20,7 @@ import {
 import { Sale } from './domain/sale.entity';
 import {
   EntityNotFoundError,
+  EntityAlreadyExistsError,
   BusinessRuleViolationError,
 } from '../shared/domain/domain-error';
 import type { ProductsService } from '../products/products.service';
@@ -1698,6 +1699,61 @@ describe('SalesService', () => {
           customerId: '2bd9bf5e-5d8f-40fc-b2d7-e99e8cf1ba2f',
         }),
       ).rejects.toThrow('CUSTOMER_NOT_FOUND');
+    });
+
+    it('D14: refuses to assign an ARCHIVED customer with 409 CUSTOMER_ARCHIVED and changes nothing', async () => {
+      const sale = makeDraftSale();
+      saleRepo.findById.mockResolvedValue(sale);
+      const prismaClient = {
+        customer: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: draftResponse.customer.id,
+            archivedAt: new Date('2026-12-05T18:00:00.000Z'),
+          }),
+        },
+      };
+      tenantPrisma.getClient = jest.fn(() => prismaClient as never);
+
+      const attempt = service.assignCustomer(sale.id, sale.userId, {
+        customerId: draftResponse.customer.id,
+      });
+      await expect(attempt).rejects.toBeInstanceOf(EntityAlreadyExistsError);
+      await expect(attempt).rejects.toMatchObject({
+        code: 'CUSTOMER_ARCHIVED',
+      });
+      expect(saleRepo.save.mock.calls).toHaveLength(0);
+      expect(sale.customerId).toBeNull();
+    });
+
+    it('D14: re-assigning the archived customer ALREADY on the draft (e.g. to change the address) is allowed', async () => {
+      const sale = makeDraftSale({ customerId: draftResponse.customer.id });
+      saleRepo.findById.mockResolvedValue(sale);
+      const prismaClient = {
+        customer: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: draftResponse.customer.id,
+            archivedAt: new Date('2026-12-05T18:00:00.000Z'),
+          }),
+        },
+        customerAddress: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: draftResponse.shippingAddress.id,
+            customerId: draftResponse.customer.id,
+          }),
+        },
+        globalPriceList: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
+        },
+      };
+      tenantPrisma.getClient = jest.fn(() => prismaClient as never);
+      saleRepo.findDraftResponseById.mockResolvedValue(draftResponse as never);
+
+      await service.assignCustomer(sale.id, sale.userId, {
+        customerId: draftResponse.customer.id,
+        shippingAddressId: draftResponse.shippingAddress.id,
+      });
+
+      expect(saleRepo.save.mock.calls).toEqual([[sale]]);
     });
 
     it('clears customer and emits cleared events only on change', async () => {

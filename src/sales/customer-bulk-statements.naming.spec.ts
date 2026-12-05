@@ -7,9 +7,11 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   allocateStatementEntryNames,
+  attachmentContentDisposition,
   buildBulkStatementsZipFilename,
   businessWallClock,
   customerStatementDisplayName,
+  statementPeriodLastDay,
 } from './customer-bulk-statements.naming';
 
 const ID_A = '3f2a9c1e-0000-4000-8000-000000000001';
@@ -129,11 +131,28 @@ describe('allocateStatementEntryNames', () => {
   });
 });
 
-describe('buildBulkStatementsZipFilename', () => {
-  it('estados-de-cuenta-<from>-<to>.zip', () => {
+describe('statementPeriodLastDay (CLIENTES-15)', () => {
+  it('the last INCLUDED day of a half-open [from, to) period', () => {
+    expect(statementPeriodLastDay('2027-01-01')).toBe('2026-12-31');
+    expect(statementPeriodLastDay('2026-03-01')).toBe('2026-02-28');
+    expect(statementPeriodLastDay('2028-03-01')).toBe('2028-02-29');
+    expect(statementPeriodLastDay('2026-12-02')).toBe('2026-12-01');
+  });
+
+  it('returns a non-date value sanitized and unchanged otherwise', () => {
+    expect(statementPeriodLastDay('../2026-12-01"\r\n')).toBe('2026-11-30');
+    expect(statementPeriodLastDay('nope')).toBe('');
+  });
+});
+
+describe('buildBulkStatementsZipFilename (CLIENTES-15)', () => {
+  it('estados-de-cuenta-<from>-al-<last included day>.zip — the period the screen shows', () => {
+    expect(
+      buildBulkStatementsZipFilename({ from: '2026-12-01', to: '2027-01-01' }),
+    ).toBe('estados-de-cuenta-2026-12-01-al-2026-12-31.zip');
     expect(
       buildBulkStatementsZipFilename({ from: '2026-11-01', to: '2026-12-01' }),
-    ).toBe('estados-de-cuenta-2026-11-01-2026-12-01.zip');
+    ).toBe('estados-de-cuenta-2026-11-01-al-2026-11-30.zip');
   });
 
   it('re-sanitizes every component (header-safe)', () => {
@@ -142,7 +161,38 @@ describe('buildBulkStatementsZipFilename', () => {
         from: '2026-11-01"\r\n',
         to: '../2026-12-01',
       }),
-    ).toBe('estados-de-cuenta-2026-11-01-2026-12-01.zip');
+    ).toBe('estados-de-cuenta-2026-11-01-al-2026-11-30.zip');
+  });
+});
+
+describe('attachmentContentDisposition (CLIENTES-15)', () => {
+  it('plain ASCII names keep the classic single filename parameter', () => {
+    expect(attachmentContentDisposition('estados-de-cuenta-x.zip')).toBe(
+      'attachment; filename="estados-de-cuenta-x.zip"',
+    );
+  });
+
+  it('non-ASCII names get an ASCII fallback plus RFC 5987 filename*', () => {
+    expect(
+      attachmentContentDisposition(
+        'Estado de cuenta - Ana López - 2026-12-01 al 2026-12-31.pdf',
+      ),
+    ).toBe(
+      'attachment; filename="Estado de cuenta - Ana Lopez - 2026-12-01 al 2026-12-31.pdf"; ' +
+        "filename*=UTF-8''Estado%20de%20cuenta%20-%20Ana%20L%C3%B3pez%20-%202026-12-01%20al%202026-12-31.pdf",
+    );
+  });
+
+  it('never lets quotes, separators or control characters into the header', () => {
+    const header = attachmentContentDisposition('a"b\\c/d\r\nñ\u202e.pdf');
+    expect(header).not.toMatch(/[\r\n\u202e]/);
+    const fallback = /filename="([^"]*)"/.exec(header)?.[1] ?? '';
+    expect(fallback).toMatch(/^[\x20-\x7e]+$/);
+    expect(fallback).not.toMatch(/["\\/]/);
+    expect(header).toContain("filename*=UTF-8''");
+    expect(header.split("filename*=UTF-8''")[1]).toMatch(
+      /^[A-Za-z0-9%._~!$&+^`|-]+$/,
+    );
   });
 });
 

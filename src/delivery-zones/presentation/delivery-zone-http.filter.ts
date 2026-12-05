@@ -20,6 +20,7 @@ import {
 
 const STATUS: Record<DeliveryZoneErrorCode, HttpStatus> = {
   DELIVERY_ZONE_NOT_FOUND: HttpStatus.NOT_FOUND,
+  DELIVERY_ZONE_ALREADY_EXISTS: HttpStatus.CONFLICT,
   DELIVERY_ZONE_VALIDATION_NOT_FOUND: HttpStatus.NOT_FOUND,
   DELIVERY_ZONE_VALIDATION_PENDING: HttpStatus.CONFLICT,
   VERSION_CONFLICT: HttpStatus.CONFLICT,
@@ -30,6 +31,8 @@ const STATUS: Record<DeliveryZoneErrorCode, HttpStatus> = {
 
 const MESSAGES: Record<DeliveryZoneErrorCode, string> = {
   DELIVERY_ZONE_NOT_FOUND: 'Delivery zone not found',
+  DELIVERY_ZONE_ALREADY_EXISTS:
+    'This postal code already has a delivery zone; edit it instead',
   DELIVERY_ZONE_VALIDATION_NOT_FOUND: 'Delivery zone validation not found',
   DELIVERY_ZONE_VALIDATION_PENDING:
     'A validation is pending for this postal code; resolve it instead',

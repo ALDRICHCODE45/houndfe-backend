@@ -19,7 +19,9 @@ const CUSTOMER = '3f2a9c1e-0000-4000-8000-000000000001';
 const range = { from: '2026-03-01', to: '2026-04-01' };
 
 function world() {
-  const statement = { customer: { id: CUSTOMER } } as CustomerStatementDto;
+  const statement = {
+    customer: { id: CUSTOMER, name: 'Ana López' },
+  } as CustomerStatementDto;
   const pdf = Buffer.from('%PDF-1.3');
   const statementService = {
     getStatement: jest.fn().mockResolvedValue(statement),
@@ -75,8 +77,8 @@ describe('SalesCustomerStatementController', () => {
     ]);
   });
 
-  it('sends the rendered PDF with the unchanged headers', async () => {
-    const { statementService, pdfService, pdf } = world();
+  it('sends the rendered PDF named after the customer and the included period (CLIENTES-15)', async () => {
+    const { statementService, pdfService, pdf, statement } = world();
     const controller = new SalesCustomerStatementController(
       statementService as unknown as CustomerStatementService,
       pdfService as unknown as PdfGenerationService,
@@ -84,20 +86,45 @@ describe('SalesCustomerStatementController', () => {
     const res = { set: jest.fn(), send: jest.fn() };
     await controller.statementPdf(CUSTOMER, range, res as never);
 
+    expect(statementService.getStatement).toHaveBeenCalledTimes(1);
+    expect(pdfService.renderCustomerStatementPdf).toHaveBeenCalledWith(
+      statement,
+    );
     expect(res.set).toHaveBeenCalledWith({
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="estado-de-cuenta-${CUSTOMER}-2026-03-01-2026-04-01.pdf"`,
+      'Content-Disposition':
+        'attachment; filename="Estado de cuenta - Ana Lopez - 2026-03-01 al 2026-03-31.pdf"; ' +
+        "filename*=UTF-8''Estado%20de%20cuenta%20-%20Ana%20L%C3%B3pez%20-%202026-03-01%20al%202026-03-31.pdf",
       'Cache-Control': 'no-store',
     });
     expect(res.send).toHaveBeenCalledWith(pdf);
   });
 
-  it('filename stays user-data-free and re-sanitized', () => {
+  it('filename: customer name (sanitized) and the last INCLUDED day, never the exclusive bound', () => {
     expect(
-      buildCustomerStatementPdfFilename('a"b', {
-        from: '2026-03-01\r\n',
-        to: '2026-04-01',
-      }),
-    ).toBe('estado-de-cuenta-ab-2026-03-01-2026-04-01.pdf');
+      buildCustomerStatementPdfFilename(
+        { id: CUSTOMER, name: 'Audit Cliente 1 Auditoría' },
+        { from: '2026-12-01', to: '2027-01-01' },
+      ),
+    ).toBe(
+      'Estado de cuenta - Audit Cliente 1 Auditoría - 2026-12-01 al 2026-12-31.pdf',
+    );
+  });
+
+  it('filename re-sanitizes every component; an unusable name falls back to the short id', () => {
+    expect(
+      buildCustomerStatementPdfFilename(
+        { id: CUSTOMER, name: 'a"b/c' },
+        { from: '2026-03-01\r\n', to: '2026-04-01' },
+      ),
+    ).toBe('Estado de cuenta - a-b-c - 2026-03-01 al 2026-03-31.pdf');
+    expect(
+      buildCustomerStatementPdfFilename(
+        { id: CUSTOMER, name: '  \u200b ' },
+        range,
+      ),
+    ).toBe(
+      'Estado de cuenta - cliente-3f2a9c1e - 2026-03-01 al 2026-03-31.pdf',
+    );
   });
 });

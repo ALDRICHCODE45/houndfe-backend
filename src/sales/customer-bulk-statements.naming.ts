@@ -5,9 +5,13 @@
  *   sanitized for file names (accents kept, invalid characters replaced, no
  *   path separators) and disambiguated in ZIP order («Ana López (2).pdf»).
  *   Nothing usable left → `cliente-<first 8 chars of the id>.pdf`.
- * - ZIP name: `estados-de-cuenta-<from>-<to>.zip`, user-data-free (it goes
- *   into a response header), every component re-sanitized like the single
- *   statement filename.
+ * - ZIP name: `estados-de-cuenta-<from>-al-<last included day>.zip`
+ *   (audit CLIENTES-15: the period the screen shows, «1 – 31 dic», not the
+ *   exclusive `to` bound), user-data-free (it goes into a response header),
+ *   every component re-sanitized.
+ * - `attachmentContentDisposition`: the header for a download whose name may
+ *   carry a customer name (statement PDF, collection receipt): ASCII fallback
+ *   `filename="…"` plus RFC 5987 `filename*=UTF-8''…` when needed.
  * - DOS timestamps in a ZIP are wall-clock fields encoded from the server's
  *   local time; `businessWallClock` returns a Date whose LOCAL getters show
  *   the business-timezone wall time, so the files look right in Mexico
@@ -17,7 +21,7 @@
  *   locally and comes out shifted forward by the gap (+1 h, at most once a
  *   year, only on a server whose TZ observes DST; none with TZ=UTC).
  */
-import { createFileNameAllocator } from '../shared/zip';
+import { createFileNameAllocator, sanitizeFileNameBase } from '../shared/zip';
 
 export interface StatementEntryCustomer {
   id: string;
@@ -48,13 +52,56 @@ export function allocateStatementEntryNames(
   );
 }
 
+const DAY_MS = 86_400_000;
+
+/** Keeps digits and inner dashes only (header-safe date component). */
+function safeDay(value: string): string {
+  return value.replace(/[^0-9-]/g, '').replace(/^-+|-+$/g, '');
+}
+
+/**
+ * CLIENTES-15 — the last INCLUDED day (`YYYY-MM-DD`) of a half-open
+ * `[from, to)` statement period: `to` minus one calendar day. The input is
+ * re-sanitized; anything that is not a real date after that → `''`.
+ */
+export function statementPeriodLastDay(to: string): string {
+  const day = safeDay(to);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return '';
+  const epoch = Date.parse(`${day}T00:00:00.000Z`);
+  if (Number.isNaN(epoch)) return '';
+  return new Date(epoch - DAY_MS).toISOString().slice(0, 10);
+}
+
 export function buildBulkStatementsZipFilename(range: {
   from: string;
   to: string;
 }): string {
-  const safe = (value: string): string =>
-    value.replace(/[^0-9-]/g, '').replace(/^-+|-+$/g, '');
-  return `estados-de-cuenta-${safe(range.from)}-${safe(range.to)}.zip`;
+  return `estados-de-cuenta-${safeDay(range.from)}-al-${statementPeriodLastDay(range.to)}.zip`;
+}
+
+/** RFC 5987 `attr-char` percent-encoding (stricter than encodeURIComponent). */
+function encodeRfc5987(value: string): string {
+  return encodeURIComponent(value).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/**
+ * `Content-Disposition: attachment` for a (possibly non-ASCII) file name. The
+ * name is sanitized first (no quotes, separators or control characters); a
+ * pure printable-ASCII name keeps the classic single `filename="…"`, anything
+ * else adds an accent-stripped ASCII fallback plus `filename*=UTF-8''…`.
+ */
+export function attachmentContentDisposition(fileName: string): string {
+  const safe = sanitizeFileNameBase(fileName, { maxLength: 200 });
+  const ascii = safe
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/["\\]/g, '_');
+  if (ascii === safe) return `attachment; filename="${ascii}"`;
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeRfc5987(safe)}`;
 }
 
 /**

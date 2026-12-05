@@ -52,4 +52,16 @@ describe('DeliveryZoneHttpFilter', () => {
       message: 'Delivery zone not found',
     });
   });
+
+  it('audit ENVIOS-04: DELIVERY_ZONE_ALREADY_EXISTS is a 409 with the fixed envelope', () => {
+    const { status, body } = capture(
+      new DeliveryZoneError('DELIVERY_ZONE_ALREADY_EXISTS', 'internal message'),
+    );
+    expect(status).toBe(409);
+    expect(body).toEqual({
+      statusCode: 409,
+      code: 'DELIVERY_ZONE_ALREADY_EXISTS',
+      message: 'This postal code already has a delivery zone; edit it instead',
+    });
+  });
 });

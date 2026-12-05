@@ -210,13 +210,17 @@ describe('CustomerStatementA4Document', () => {
       'PERR800101AAA',
       'Rosa SA',
       'Sucursal Centro',
-      '01 nov 2026',
-      '01 dic 2026',
-      '(fecha final excluida)',
+      'Del 01 nov 2026 al 30 nov 2026 (ambos días incluidos)',
       '25 nov 2026, 12:00',
     ]) {
       expect(text).toContain(expected);
     }
+  });
+
+  it('CLIENTES-15: the period reads as the screen shows it (last included day), never «fecha final excluida»', () => {
+    const text = renderText(makeStatement());
+    expect(text).not.toContain('fecha final excluida');
+    expect(text).not.toContain('al 01 dic 2026');
   });
 
   it('prints «—» for missing contact and fiscal data', () => {

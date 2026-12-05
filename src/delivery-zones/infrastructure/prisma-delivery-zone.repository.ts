@@ -94,6 +94,18 @@ export class PrismaDeliveryZoneRepository implements IDeliveryZoneRepository {
           { validationId: pending.id },
         );
       }
+      if (command.mode === 'create') {
+        const existing = await db.deliveryZone.findFirst({
+          where: { tenantId, zipCode: command.zipCode, isActive: true },
+          select: { id: true },
+        });
+        if (existing !== null) {
+          throw new DeliveryZoneError(
+            'DELIVERY_ZONE_ALREADY_EXISTS',
+            'This postal code already has an active delivery zone',
+          );
+        }
+      }
       const data = {
         type: command.settings.type,
         surchargeCents: command.settings.surchargeCents,

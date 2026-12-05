@@ -15,6 +15,7 @@ import type {
 /** Stable, value-free store-side failure codes. */
 export type DeliveryZoneErrorCode =
   | 'DELIVERY_ZONE_NOT_FOUND'
+  | 'DELIVERY_ZONE_ALREADY_EXISTS'
   | 'DELIVERY_ZONE_VALIDATION_NOT_FOUND'
   | 'DELIVERY_ZONE_VALIDATION_PENDING'
   | 'VERSION_CONFLICT'
@@ -80,6 +81,13 @@ export interface UpsertDeliveryZoneCommand {
   neighborhood: string | null;
   actorUserId: string;
   actorIsSuperAdmin: boolean;
+  /**
+   * audit ENVIOS-04 — `create` (POST) refuses a postal code that already has
+   * an ACTIVE zone with `DELIVERY_ZONE_ALREADY_EXISTS`, checked under the
+   * per-postal-code lock; a deactivated zone is reactivated with the new
+   * data. `replace` (default, PUT) creates or overwrites as before.
+   */
+  mode?: 'create' | 'replace';
 }
 
 export interface IDeliveryZoneRepository {

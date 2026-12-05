@@ -3,6 +3,7 @@
  *
  *   GET    /delivery-zones            read:DeliveryZone    list/search
  *   GET    /delivery-zones/:zipCode   read:DeliveryZone    one zone (active or not)
+ *   POST   /delivery-zones            manage:DeliveryZone  create only (409 DELIVERY_ZONE_ALREADY_EXISTS)
  *   PUT    /delivery-zones/:zipCode   manage:DeliveryZone  create/replace + activate
  *   DELETE /delivery-zones/:zipCode   manage:DeliveryZone  deactivate (soft)
  *
@@ -18,6 +19,7 @@ import {
   Inject,
   NotFoundException,
   Param,
+  Post,
   Put,
   Query,
   Req,
@@ -38,6 +40,7 @@ import {
 } from '../domain/delivery-zone.repository';
 import { DeliveryZoneHttpFilter } from './delivery-zone-http.filter';
 import {
+  CreateDeliveryZoneDto,
   ListDeliveryZonesQueryDto,
   toDeliveryZoneResponse,
   UpsertDeliveryZoneDto,
@@ -124,12 +127,36 @@ export class DeliveryZonesController {
     return toDeliveryZoneResponse(zone);
   }
 
+  /**
+   * audit ENVIOS-04 — «Nueva zona»: create only. An ACTIVE zone for the zip
+   * answers `409 DELIVERY_ZONE_ALREADY_EXISTS` and nothing changes (the POS
+   * confirms and then uses the PUT replace). A deactivated zone is
+   * reactivated with the new data. `201` with the PUT response body.
+   */
+  @Post()
+  @RequirePermissions(['manage', 'DeliveryZone'])
+  async create(
+    @Body() body: CreateDeliveryZoneDto,
+    @Req() request: RequestWithUser,
+  ): Promise<DeliveryZoneResponse> {
+    return this.write(body.zipCode, body, request, 'create');
+  }
+
   @Put(':zipCode')
   @RequirePermissions(['manage', 'DeliveryZone'])
   async upsert(
     @Param('zipCode', ParseZipCodePipe) zipCode: string,
     @Body() body: UpsertDeliveryZoneDto,
     @Req() request: RequestWithUser,
+  ): Promise<DeliveryZoneResponse> {
+    return this.write(zipCode, body, request, 'replace');
+  }
+
+  private async write(
+    zipCode: string,
+    body: UpsertDeliveryZoneDto,
+    request: RequestWithUser,
+    mode: 'create' | 'replace',
   ): Promise<DeliveryZoneResponse> {
     const user = requireTenantActor(request);
     const settings = normalizeZoneSettings({
@@ -145,6 +172,7 @@ export class DeliveryZonesController {
       neighborhood: body.neighborhood ?? null,
       actorUserId: user.userId,
       actorIsSuperAdmin: user.isSuperAdmin === true,
+      mode,
     });
     return toDeliveryZoneResponse(zone);
   }

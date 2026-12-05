@@ -302,7 +302,7 @@ describeIfDb('POST /customers/bulk/statements (PostgreSQL)', () => {
 
     expect(res.headers['content-type']).toBe('application/zip');
     expect(res.headers['content-disposition']).toBe(
-      `attachment; filename="estados-de-cuenta-${FROM}-${TO}.zip"`,
+      'attachment; filename="estados-de-cuenta-2026-03-01-al-2026-03-31.zip"',
     );
     expect(res.headers['cache-control']).toBe('no-store');
     const zip = res.body as Buffer;
@@ -566,7 +566,7 @@ describeIfDb('POST /customers/bulk/statements (PostgreSQL)', () => {
     }).expect(200);
   });
 
-  it('the single statement route is unchanged: PDF attachment, fixed filename, 404 for a foreign customer', async () => {
+  it('the single statement route: PDF attachment named after the customer (CLIENTES-15), 404 for a foreign customer', async () => {
     const b = await branch('BulkEdoSingle');
     const other = await branch('BulkEdoSingleB');
     const id = await customer(b, 'Ana');
@@ -575,7 +575,7 @@ describeIfDb('POST /customers/bulk/statements (PostgreSQL)', () => {
     const res = await single(b, id).expect(200);
     expect(res.headers['content-type']).toBe('application/pdf');
     expect(res.headers['content-disposition']).toBe(
-      `attachment; filename="estado-de-cuenta-${id}-${FROM}-${TO}.pdf"`,
+      'attachment; filename="Estado de cuenta - Ana - 2026-03-01 al 2026-03-31.pdf"',
     );
     expect((res.body as Buffer).subarray(0, 4).toString()).toBe('%PDF');
     const notFound = await request(server())

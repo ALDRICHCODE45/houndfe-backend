@@ -395,6 +395,39 @@ describeIfDb('GET /search (PostgreSQL)', () => {
     expect(res.body.exact).toBeNull();
   });
 
+  it('customers scope hides archived customers (D14) and shows them again once restored', async () => {
+    const archivedId = randomUUID();
+    await prisma.customer.create({
+      data: {
+        id: archivedId,
+        tenantId: tenantA,
+        firstName: 'Zacarías',
+        lastName: 'Archivado',
+        archivedAt: new Date('2026-12-05T18:00:00.000Z'),
+      },
+    });
+    try {
+      const hidden = await search(full, {
+        q: 'zacarias archivado',
+        scopes: 'customers',
+      });
+      expect(group(hidden.body, 'customers').items).toEqual([]);
+      expect(group(hidden.body, 'customers').total).toBe(0);
+
+      await prisma.customer.update({
+        where: { id: archivedId },
+        data: { archivedAt: null },
+      });
+      const shown = await search(full, {
+        q: 'zacarias archivado',
+        scopes: 'customers',
+      });
+      expect(group(shown.body, 'customers').items[0].id).toBe(archivedId);
+    } finally {
+      await prisma.customer.delete({ where: { id: archivedId } });
+    }
+  });
+
   it('is accent- and case-insensitive both ways', async () => {
     const accented = await search(full, { q: 'CROQUETÁ', scopes: 'products' });
     expect(group(accented.body, 'products').items[0].id).toBe(ids.croquetas);
