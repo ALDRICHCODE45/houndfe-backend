@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException } from '@nestjs/common';
+import { BadRequestException, HttpException, Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import type {
@@ -307,5 +307,39 @@ describe('PasswordService — reset password (D23b)', () => {
     await expect(
       service.resetPassword(token, 'Nueva1234!'),
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('PasswordService — D-6 APP_WEB_URL', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('warns once at construction when APP_WEB_URL is unset (link stays relative)', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const { service, send } = await setup({ appWebUrl: undefined });
+    const boot = warn.mock.calls.filter(([m]) =>
+      String(m).includes('APP_WEB_URL'),
+    );
+    expect(boot).toHaveLength(1);
+    await service.requestReset('ana@example.test');
+    await service.requestReset('ana@example.test');
+    await flush();
+    expect(
+      warn.mock.calls.filter(([m]) => String(m).includes('APP_WEB_URL')),
+    ).toHaveLength(1);
+    expect(send.mock.calls[0][0].html).toContain(
+      'href="/reset-password?token=',
+    );
+  });
+
+  it('does not warn when APP_WEB_URL is set', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    await setup({ appWebUrl: 'https://pos.example.test' });
+    expect(
+      warn.mock.calls.filter(([m]) => String(m).includes('APP_WEB_URL')),
+    ).toHaveLength(0);
   });
 });

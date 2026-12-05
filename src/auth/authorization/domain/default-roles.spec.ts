@@ -181,3 +181,126 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
     );
   });
 });
+
+/**
+ * D-3 — the ops delta must take an EXISTING database seeded before audit
+ * wave 1 to exactly the new defaults. Frozen copy of prisma/seed.ts at
+ * 503fd976 (managerPermissionKeys / cashierPermissionKeys); Vendedor and
+ * Repartidor were never seeded there — their baseline is the dev-showcase
+ * roles (scripts/dev-showcase/org.cjs SELLER_GRANTS / DRIVER_GRANTS).
+ */
+const OLD_SEED: Record<string, string[]> = {
+  Manager: [
+    ...['create', 'read', 'update', 'delete'].map((a) => `Product:${a}`),
+    'ShippingSettings:read',
+    'ShippingSettings:update',
+    ...['create', 'read', 'update', 'delete'].map((a) => `Sale:${a}`),
+    ...['create', 'read', 'update', 'delete'].map((a) => `Customer:${a}`),
+    ...['create', 'read', 'update', 'delete'].map((a) => `Order:${a}`),
+    'Role:read',
+    ...['create', 'read', 'update', 'delete'].map((a) => `Brand:${a}`),
+    ...['create', 'read', 'update', 'delete'].map((a) => `Category:${a}`),
+    ...['create', 'read', 'update', 'delete'].map(
+      (a) => `TenantMembership:${a}`,
+    ),
+    'File:create',
+    'File:read',
+    'File:delete',
+    ...['create', 'read', 'update', 'delete'].map((a) => `Employee:${a}`),
+    'EmployeeSalary:create',
+    'EmployeeSalary:read',
+    'EmployeeDocument:create',
+    'EmployeeDocument:read',
+    'EmployeeDocument:delete',
+    ...['create', 'read', 'update', 'delete'].map(
+      (a) => `EmployeeTimeOff:${a}`,
+    ),
+    'EmployeeTimeOffMedical:read',
+    ...['create', 'read', 'update', 'delete'].map(
+      (a) => `EmployeeEmergencyContact:${a}`,
+    ),
+    'GlobalPriceList:read',
+    'SatKey:read',
+    'HumanDecision:read',
+    'HumanDecision:update',
+    'DeliveryZone:read',
+    'DeliveryZone:validate',
+    'DeliveryZone:manage',
+    'ChatbotRequest:read',
+    'ChatbotRequest:update',
+    'ChatbotRequestAssignment:update',
+    'ChatbotConversation:read',
+    'ChatbotEscalation:read',
+    'CustomerPhone:read',
+    'ChatbotSettings:read',
+    'ChatbotSettings:update',
+    'Backorder:read',
+    'Backorder:update',
+    'Shipment:read',
+    'Shipment:create',
+    'Shipment:delete',
+    'Shipment:manage',
+    'ShippingCharge:update',
+    'PosSettings:read',
+    'PosSettings:update',
+    'PriceOverride:validate',
+    'SalePromotion:delete',
+  ],
+  Cashier: [
+    'Sale:create',
+    'Sale:read',
+    'Product:read',
+    'Customer:read',
+    'Brand:read',
+    'Category:read',
+    'GlobalPriceList:read',
+    'HumanDecision:read',
+    'ChatbotRequest:read',
+    'ChatbotRequest:update',
+    'ChatbotConversation:read',
+    'Backorder:read',
+    'Shipment:read',
+    'Shipment:create',
+  ],
+  Vendedor: [
+    'Product:read',
+    'Category:read',
+    'Brand:read',
+    'Customer:read',
+    'Sale:read',
+    'GlobalPriceList:read',
+  ],
+  Repartidor: ['DeliveryRoute:read', 'DeliveryRoute:update'],
+};
+
+describe('D-3 — (old seed − obsolete) + ops delta = new defaults', () => {
+  const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
+  it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(
+    '%s',
+    (name, role) => {
+      const result = new Set([
+        ...OLD_SEED[name].filter((k) => !obsolete.has(k)),
+        ...keys(AUDIT_WAVE1_GRANTS[name] ?? []),
+      ]);
+      expect([...result].sort()).toEqual(keys(role.grants).sort());
+    },
+  );
+
+  it('D1 «abrir caja» minimum is in the Manager defaults', () => {
+    expect(keys(MANAGER_DEFAULT_GRANTS)).toEqual(
+      expect.arrayContaining([
+        'CashRegister:read',
+        'CashSession:create',
+        'CashSession:read',
+        'CashCount:create',
+      ]),
+    );
+  });
+
+  it('D-1 rank — the Manager holds every permission of the other default roles (so D1 «Usuarios» can manage them)', () => {
+    const manager = new Set(keys(MANAGER_DEFAULT_GRANTS));
+    for (const role of DEFAULT_TENANT_ROLES) {
+      for (const key of keys(role.grants)) expect(manager).toContain(key);
+    }
+  });
+});

@@ -42,6 +42,8 @@ POST /auth/password/forgot
 ${APP_WEB_URL}/reset-password?token=<token>
 ```
 
+`APP_WEB_URL` is required in production (boot validation). If it is unset elsewhere (dev/staging), the API logs one warning at boot and the link is relative (`/reset-password?token=…`), which a mail client cannot open. Set it in staging.
+
 **Frontend action:** add a public route `/reset-password` (no session). It reads `token` from the query string and should remove it from the address bar with `history.replaceState` right away. Add «¿Olvidaste tu contraseña?» on `/login`, pointing to a page that asks for the email.
 
 ## 3. Reset password (D23) — new
@@ -72,7 +74,12 @@ A link works only once. After a successful reset, the same link answers `PASSWOR
 - To give an **existing** person access to a sucursal, use the existing members flow: `POST /tenants/:tenantId/members`.
 - New: `roleId` must be a role **of the current sucursal**. A role from another sucursal, or the global Super Admin role, answers `400` `INVALID_TENANT_ROLE_SET`. That is the same code as `PATCH /admin/users/:id`.
 
-`DELETE /admin/users/:id` (deactivate) is now limited to members of the current sucursal (`404` otherwise). Only a super admin can deactivate a global super admin (`403` otherwise). This was needed because the Manager now has `delete:User` (§5).
+`DELETE /admin/users/:id` (deactivate) now has these rules, needed because the Manager has `delete:User` (§5):
+
+- The target must be a member of the current sucursal (`404` otherwise).
+- Only a super admin can deactivate a global super admin (`403`).
+- Nobody can deactivate themselves: `400` `CANNOT_DEACTIVATE_SELF`, the same as PATCH.
+- The account-takeover rules of §4e apply.
 
 ## 4b. Reactivate, set a password, inactive login (ADMIN-SISTEMA-03) — changed
 
@@ -87,6 +94,8 @@ The response is the same user object as before, with `isActive` updated.
 
 **Login of a deactivated account:** only when the password is **correct**, `POST /auth/login` now answers `401` `{ "error": "USER_INACTIVE", "message": "User account is inactive" }`. The frontend already maps this to «Tu cuenta está desactivada…». An unknown email or a wrong password stays `401` `INVALID_CREDENTIALS`, so a wrong guess learns nothing.
 
+The rules of §4e (`ACCOUNT_MANAGED_ELSEWHERE`, `INSUFFICIENT_RANK`) apply to `password`, `isActive` and `email`.
+
 ## 4c. Bank accounts: reactivate (ADMIN-SISTEMA-07) — changed
 
 `PATCH /admin/payment-details/:id` accepts `isActive` (boolean). `true` reactivates a deactivated account and bumps `updatedAt`, so the bot uses it again as the newest active account. `false` deactivates it, the same as `DELETE`. Same permission as before (`update:PaymentDetail`). Show «Reactivar» on inactive rows and hide «Desactivar…» there.
@@ -95,22 +104,44 @@ The response is the same user object as before, with `isActive` updated.
 
 `GET /users/assignable` items are now `{ id, name, email }`. Before, they were `{ id, name }`. Notifications can show the email and search by it. `GET /users/assignable-drivers` is unchanged.
 
+## 4e. Accounts managed elsewhere, and rank (security fix D-1) — changed
+
+Accounts are global: one login works in every sucursal where the person is a member. A tenant admin (anyone who is not a global super admin) gets `403` with one of these codes when changing someone else's **password**, **email** or **isActive**, or calling `DELETE`:
+
+| `message`                   | When                                                                                                                                                |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ACCOUNT_MANAGED_ELSEWHERE` | The person is also a member of **another** sucursal. Changing the **name** is refused too, because the name is also account-wide.                   |
+| `INSUFFICIENT_RANK`         | The person holds, in this sucursal, a permission the actor does not. A peer with the **same** permissions (for example another Manager) is allowed. |
+
+- What stays editable for a multi-sucursal person is tenant-scoped data only: their **roles in this sucursal** (`roleIds`, sending the unchanged `name`). Everything else needs a global super admin.
+- A self-edit is exempt, but self-deactivation is still refused.
+- Suggested copy:
+  - `ACCOUNT_MANAGED_ELSEWHERE`: «Esta persona también trabaja en otra sucursal; solo un administrador general puede cambiar su cuenta.»
+  - `INSUFFICIENT_RANK`: «No puedes cambiar la cuenta de alguien con más permisos que tú.»
+
 ## 5. Default roles and permissions (ADMIN-SISTEMA-02, D1, D2, D5, VENTAS-12, ROLES-18/19/22)
 
 **A new sucursal** (`POST /tenants`) is now created **with four roles**: `Manager`, `Cashier`, `Vendedor`, `Repartidor`. «Agregar miembro» therefore lists roles right away. The roles come with `isSystem: true`, so the list shows «Sistema» and hides «Eliminar…». Their permissions stay editable.
 
-Default grants added by owner decision (existing databases get them from §6):
+Wave-1 grant delta per role. This is exactly «new defaults − pre-wave-1 seed», pinned by `default-roles.spec.ts`; existing databases get it from §6:
 
-| Role     | Added                                                                                                                       | Decision      |
-| -------- | --------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Manager  | `read:Analytics` (Resumen)                                                                                                  | D1            |
-| Manager  | `create/read/update/delete:User` (Usuarios)                                                                                 | D1            |
-| Manager  | `read:CashRegister`, `create/read:CashSession`, `create:CashCount`, `create:CashIn`, `create:CashOut` (abrir y operar caja) | D1            |
-| Manager  | `read/create/delete/manage:Shipment` (guías)                                                                                | D1            |
-| Manager  | `read/update:ReceiptEvidence` (comprobantes)                                                                                | D1            |
-| Manager  | `create/read/update/delete:SaleComment`                                                                                     | D5, VENTAS-12 |
-| Cashier  | `create/read:SaleComment`                                                                                                   | D5, VENTAS-12 |
-| Vendedor | `create:Sale`, `update:Sale` (vender: crear borrador, agregar productos, cobrar)                                            | D2            |
+| Role       | Added                                                                                                                                   | Why                                                                                                                                                                                                                           |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Manager    | `read:Analytics`                                                                                                                        | D1 Resumen                                                                                                                                                                                                                    |
+| Manager    | `create/read/update/delete:User`                                                                                                        | D1 Usuarios                                                                                                                                                                                                                   |
+| Manager    | `read:CashRegister`, `create/read:CashSession`, `create:CashCount`                                                                      | D1 abrir caja                                                                                                                                                                                                                 |
+| Manager    | `create/update:CashRegister`, `read/update:CashHandover`, `create:CashVerification`, `create/read:CashClosing`, `read:CashSessionAudit` | cash supervision that production Managers already have («cortes, verificación y auditoría»)                                                                                                                                   |
+| Manager    | `create:CashIn`, `create:CashOut`, `create:CashHandover`, `create/read/update/delete:DeliveryRoute`                                     | D-1 rank: the Manager must hold every permission of the roles it manages (Cashier, Repartidor), otherwise D1 «Usuarios» can't manage them. Production Managers already run routes. **Owner may revisit Manager cash in/out.** |
+| Manager    | `read/create/delete/manage:Shipment`                                                                                                    | D1 guías (in the old seed, missing in production)                                                                                                                                                                             |
+| Manager    | `read/update:ReceiptEvidence`                                                                                                           | D1 comprobantes                                                                                                                                                                                                               |
+| Manager    | `create/read/update/delete:SaleComment`                                                                                                 | D5, VENTAS-12                                                                                                                                                                                                                 |
+| Cashier    | `update:Sale`                                                                                                                           | needed to add lines and charge; production Cashiers already have it                                                                                                                                                           |
+| Cashier    | `read:CashRegister`, `create/read:CashSession`, `create:CashCount`, `create:CashIn`, `create:CashOut`, `create/read:CashHandover`       | register operation; production Cashiers already have it                                                                                                                                                                       |
+| Cashier    | `create/read:SaleComment`                                                                                                               | D5, VENTAS-12                                                                                                                                                                                                                 |
+| Vendedor   | `create:Sale`, `update:Sale`                                                                                                            | D2                                                                                                                                                                                                                            |
+| Repartidor | —                                                                                                                                       | unchanged (`read/update:DeliveryRoute`)                                                                                                                                                                                       |
+
+Owner to decide (not granted): Manager `ShippingSupport`, the editorial product sheet (PRODUCTOS-13), procurement, quotations. Seeds never had these; production Managers got them by hand.
 
 - **ROLES-19:** the dead `Order` permissions (`create/read/update/delete/manage:Order`) are no longer granted, and the ops script removes them from every sucursal role. That is the subject the role editor hides. After the script runs, the Manager's counter matches what the editor shows.
 - **ROLES-22:** `read:HumanDecision` / `update:HumanDecision` are **still enforced**. `update` is what resolves «reposición» and «caducidad» chatbot requests (`src/chatbot-requests/domain/resolve-permissions.ts`), and `read` gates `GET /human-decisions*`. Keep them in the editor. Their backend descriptions are unchanged, because a registry hash pin in `src/procurement` would break. Suggested label: «Solicitudes de reposición y caducidad» (not «Decisiones pendientes»).

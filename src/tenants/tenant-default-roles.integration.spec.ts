@@ -177,4 +177,131 @@ describeDb('default tenant roles (PostgreSQL)', () => {
     const row = await db.user.findUniqueOrThrow({ where: { id: existingId } });
     expect(row.name).toBe('Existente');
   });
+
+  describe('D-1 — a Manager cannot take over accounts managed elsewhere or above them', () => {
+    async function person(tenantRoles: Array<[string, string]>) {
+      const id = randomUUID();
+      ownedUsers.push(id);
+      await db.user.create({
+        data: {
+          id,
+          name: 'Persona',
+          email: `${id}@roles.invalid`,
+          hashedPassword: await bcrypt.hash('Current123!', 4),
+          hashedRefreshToken: 'refresh',
+        },
+      });
+      for (const [tenantId, roleName] of tenantRoles) {
+        const role = await db.role.findFirstOrThrow({
+          where: { tenantId, name: roleName },
+        });
+        await db.tenantMembership.create({
+          data: { userId: id, tenantId, roleId: role.id },
+        });
+      }
+      return id;
+    }
+
+    function serviceFor(tenantId: string) {
+      const prisma = db as unknown as PrismaService;
+      return new AdminUserService(
+        new PrismaUserRepository(prisma),
+        {} as never,
+        prisma,
+        { getClient: () => db } as unknown as TenantPrismaService,
+        { get: () => ({ tenantId, isSuperAdmin: false }) } as never,
+      );
+    }
+
+    async function managerOf(tenantId: string) {
+      const id = await person([[tenantId, 'Manager']]);
+      const ability = await casl.createForUser(id, {
+        tenantId,
+        isSuperAdmin: false,
+      });
+      const actor = {
+        userId: id,
+        email: `${id}@roles.invalid`,
+        tenantId,
+        tenantSlug: 'x',
+        isSuperAdmin: false,
+      };
+      return { actor, ability };
+    }
+
+    it('refuses password and deactivation of a person who also works in another sucursal', async () => {
+      const a = await newTenant();
+      const b = await newTenant();
+      const target = await person([
+        [a.id, 'Cashier'],
+        [b.id, 'Cashier'],
+      ]);
+      const { actor, ability } = await managerOf(a.id);
+      const service = serviceFor(a.id);
+      await expect(
+        service.update(
+          target,
+          { name: 'Persona', password: 'Nueva1234!' },
+          actor,
+          ability,
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        message: 'ACCOUNT_MANAGED_ELSEWHERE',
+      });
+      await expect(
+        service.deactivate(target, actor, ability),
+      ).rejects.toMatchObject({ message: 'ACCOUNT_MANAGED_ELSEWHERE' });
+      const row = await db.user.findUniqueOrThrow({ where: { id: target } });
+      expect(row.isActive).toBe(true);
+      expect(row.hashedRefreshToken).toBe('refresh');
+      await expect(
+        bcrypt.compare('Current123!', row.hashedPassword),
+      ).resolves.toBe(true);
+    });
+
+    it('refuses a target whose role holds permissions the Manager lacks (INSUFFICIENT_RANK)', async () => {
+      const a = await newTenant();
+      const boss = await db.role.create({
+        data: { tenantId: a.id, name: `Dueño-${randomUUID()}` },
+      });
+      const roleUpdate = await db.permission.findUniqueOrThrow({
+        where: { subject_action: { subject: 'Role', action: 'update' } },
+      });
+      await db.rolePermission.create({
+        data: { roleId: boss.id, permissionId: roleUpdate.id },
+      });
+      const target = await person([[a.id, boss.name]]);
+      const { actor, ability } = await managerOf(a.id);
+      await expect(
+        serviceFor(a.id).update(
+          target,
+          { name: 'Persona', password: 'Nueva1234!' },
+          actor,
+          ability,
+        ),
+      ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+    });
+
+    it('allows a same-branch peer Manager and a Cashier of the same sucursal', async () => {
+      const a = await newTenant();
+      const peer = await person([[a.id, 'Manager']]);
+      const cashier = await person([[a.id, 'Cashier']]);
+      const { actor, ability } = await managerOf(a.id);
+      const service = serviceFor(a.id);
+      await service.update(
+        peer,
+        { name: 'Persona', password: 'Nueva1234!' },
+        actor,
+        ability,
+      );
+      await service.deactivate(cashier, actor, ability);
+      const peerRow = await db.user.findUniqueOrThrow({ where: { id: peer } });
+      expect(peerRow.hashedRefreshToken).toBeNull();
+      const cashierRow = await db.user.findUniqueOrThrow({
+        where: { id: cashier },
+      });
+      expect(cashierRow.isActive).toBe(false);
+    });
+  });
 });

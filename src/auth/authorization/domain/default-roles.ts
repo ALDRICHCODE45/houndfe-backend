@@ -75,13 +75,25 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('Analytics', 'read'),
   // D1 «Usuarios» (tenant-scoped in AdminUserService).
   ...g('User', 'create', 'read', 'update', 'delete'),
-  // D1 «abrir caja» + the cash supervision the Manager already performs.
-  ...CASH_OPERATION,
+  // D1 «abrir caja»: open a shift and count it. Cash in/out and handing
+  // the cash over stay with the Cashier (owner to decide for the Manager).
+  ...g('CashRegister', 'read'),
+  ...g('CashSession', 'create', 'read'),
+  ...g('CashCount', 'create'),
+  // Cash supervision production Managers already perform (manage registers,
+  // receive handovers, verify, close, audit).
   ...g('CashRegister', 'create', 'update'),
-  ...g('CashHandover', 'update'),
+  ...g('CashHandover', 'read', 'update'),
   ...g('CashVerification', 'create'),
   ...g('CashClosing', 'create', 'read'),
   ...g('CashSessionAudit', 'read'),
+  // D-1 rank: the Manager must hold every permission of the roles it
+  // manages (D1 «Usuarios»), so it also gets the Cashier's cash duties
+  // (owner may revisit) and the delivery routes production Managers run.
+  ...g('CashIn', 'create'),
+  ...g('CashOut', 'create'),
+  ...g('CashHandover', 'create'),
+  ...g('DeliveryRoute', 'create', 'read', 'update', 'delete'),
   // D1 «comprobantes» — transfer receipt evidence review.
   ...g('ReceiptEvidence', 'read', 'update'),
   // D5 / VENTAS-12 — comment sales.
@@ -147,7 +159,9 @@ export const DEFAULT_TENANT_ROLES: readonly DefaultRoleDefinition[] = [
 
 /**
  * Audit wave 1 delta for EXISTING databases (owner decisions D1, D2, D5;
- * VENTAS-12). Additive only; roles are matched by name, case-insensitively.
+ * VENTAS-12) = new defaults − the pre-wave-1 seed (pinned by
+ * default-roles.spec.ts, D-3). Additive only; roles matched by name,
+ * case-insensitively. Production roles that already hold a row skip it.
  */
 export const AUDIT_WAVE1_GRANTS: Readonly<
   Record<string, readonly RoleGrant[]>
@@ -155,16 +169,28 @@ export const AUDIT_WAVE1_GRANTS: Readonly<
   Manager: [
     ...g('Analytics', 'read'),
     ...g('User', 'create', 'read', 'update', 'delete'),
-    ...g('CashRegister', 'read'),
+    ...g('CashRegister', 'create', 'read', 'update'),
     ...g('CashSession', 'create', 'read'),
     ...g('CashCount', 'create'),
+    ...g('CashHandover', 'read', 'update'),
+    ...g('CashVerification', 'create'),
+    ...g('CashClosing', 'create', 'read'),
+    ...g('CashSessionAudit', 'read'),
+    // D-1 rank (Manager ⊇ Cashier, Repartidor).
     ...g('CashIn', 'create'),
     ...g('CashOut', 'create'),
+    ...g('CashHandover', 'create'),
+    ...g('DeliveryRoute', 'create', 'read', 'update', 'delete'),
+    // Already in the old seed, but missing in production roles (ROLES-02).
     ...g('Shipment', 'read', 'create', 'delete', 'manage'),
     ...g('ReceiptEvidence', 'read', 'update'),
     ...g('SaleComment', 'create', 'read', 'update', 'delete'),
   ],
-  Cashier: [...g('SaleComment', 'create', 'read')],
+  Cashier: [
+    ...g('Sale', 'update'),
+    ...CASH_OPERATION,
+    ...g('SaleComment', 'create', 'read'),
+  ],
   Vendedor: [...g('Sale', 'create', 'update')],
 };
 

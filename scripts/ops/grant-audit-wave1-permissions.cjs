@@ -6,12 +6,20 @@
 //
 //   1. Grants (additive) — roles matched by name per tenant, case-insensitive:
 //        Manager  — D1: read:Analytics; create/read/update/delete:User;
-//                   open & operate a register (read:CashRegister,
-//                   create/read:CashSession, create:CashCount, create:CashIn,
-//                   create:CashOut); guías (Shipment read/create/delete/
-//                   manage); comprobantes (read/update:ReceiptEvidence);
-//                   D5/VENTAS-12: create/read/update/delete:SaleComment
-//        Cashier  — D5/VENTAS-12: create/read:SaleComment
+//                   «abrir caja» (read:CashRegister, create/read:CashSession,
+//                   create:CashCount); cash supervision production Managers
+//                   already hold (create/update:CashRegister, read/update:
+//                   CashHandover, create:CashVerification, create/read:
+//                   CashClosing, read:CashSessionAudit); guías (Shipment
+//                   read/create/delete/manage); comprobantes (read/update:
+//                   ReceiptEvidence); D5/VENTAS-12: SaleComment c/r/u/d;
+//                   D-1 rank (Manager ⊇ the roles it manages): create:
+//                   CashIn/CashOut/CashHandover, DeliveryRoute c/r/u/d
+//        Cashier  — update:Sale and register operation (read:CashRegister,
+//                   create/read:CashSession, create:CashCount/CashIn/CashOut,
+//                   create/read:CashHandover), which production Cashiers
+//                   already hold; D5/VENTAS-12: create/read:SaleComment
+//      (= new defaults − the pre-wave-1 seed; default-roles.spec.ts pins it)
 //        Vendedor — D2: create/update:Sale (sell)
 //   2. ROLES-19 — revokes the dead `Order` grants from every tenant role
 //      (no route checks Order; the role editor hides it, so its counter
@@ -35,20 +43,40 @@ const { createRequire } = require('node:module');
 const g = (subject, ...actions) =>
   actions.map((action) => ({ subject, action }));
 
+const CASH_OPERATION = [
+  ...g('CashRegister', 'read'),
+  ...g('CashSession', 'create', 'read'),
+  ...g('CashCount', 'create'),
+  ...g('CashIn', 'create'),
+  ...g('CashOut', 'create'),
+  ...g('CashHandover', 'create', 'read'),
+];
+
 const ROLE_GRANTS = {
   Manager: [
     ...g('Analytics', 'read'),
     ...g('User', 'create', 'read', 'update', 'delete'),
-    ...g('CashRegister', 'read'),
+    ...g('CashRegister', 'create', 'read', 'update'),
     ...g('CashSession', 'create', 'read'),
     ...g('CashCount', 'create'),
+    ...g('CashHandover', 'read', 'update'),
+    ...g('CashVerification', 'create'),
+    ...g('CashClosing', 'create', 'read'),
+    ...g('CashSessionAudit', 'read'),
+    // D-1 rank (Manager ⊇ Cashier, Repartidor).
     ...g('CashIn', 'create'),
     ...g('CashOut', 'create'),
+    ...g('CashHandover', 'create'),
+    ...g('DeliveryRoute', 'create', 'read', 'update', 'delete'),
     ...g('Shipment', 'read', 'create', 'delete', 'manage'),
     ...g('ReceiptEvidence', 'read', 'update'),
     ...g('SaleComment', 'create', 'read', 'update', 'delete'),
   ],
-  Cashier: [...g('SaleComment', 'create', 'read')],
+  Cashier: [
+    ...g('Sale', 'update'),
+    ...CASH_OPERATION,
+    ...g('SaleComment', 'create', 'read'),
+  ],
   Vendedor: [...g('Sale', 'create', 'update')],
 };
 
@@ -60,15 +88,6 @@ const OBSOLETE_GRANTS = g(
   'delete',
   'manage',
 );
-
-const CASH_OPERATION = [
-  ...g('CashRegister', 'read'),
-  ...g('CashSession', 'create', 'read'),
-  ...g('CashCount', 'create'),
-  ...g('CashIn', 'create'),
-  ...g('CashOut', 'create'),
-  ...g('CashHandover', 'create', 'read'),
-];
 
 const DEFAULT_ROLES = [
   {
@@ -108,12 +127,18 @@ const DEFAULT_ROLES = [
       ...g('SalePromotion', 'delete'),
       ...g('Analytics', 'read'),
       ...g('User', 'create', 'read', 'update', 'delete'),
-      ...CASH_OPERATION,
+      ...g('CashRegister', 'read'),
+      ...g('CashSession', 'create', 'read'),
+      ...g('CashCount', 'create'),
       ...g('CashRegister', 'create', 'update'),
-      ...g('CashHandover', 'update'),
+      ...g('CashHandover', 'read', 'update'),
       ...g('CashVerification', 'create'),
       ...g('CashClosing', 'create', 'read'),
       ...g('CashSessionAudit', 'read'),
+      ...g('CashIn', 'create'),
+      ...g('CashOut', 'create'),
+      ...g('CashHandover', 'create'),
+      ...g('DeliveryRoute', 'create', 'read', 'update', 'delete'),
       ...g('ReceiptEvidence', 'read', 'update'),
       ...g('SaleComment', 'create', 'read', 'update', 'delete'),
     ],

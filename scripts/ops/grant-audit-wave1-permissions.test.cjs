@@ -39,10 +39,13 @@ test('grants the wave-1 deltas, matching role names case-insensitively', () => {
   const [centro] = plan.tenants;
   const byRole = Object.fromEntries(centro.roles.map((r) => [r.role, r]));
   assert.equal(byRole.Manager.add.length, ROLE_GRANTS.Manager.length);
-  assert.deepEqual(
-    byRole.Cashier.add.map((r) => `${r.action}:${r.subject}`),
-    ['create:SaleComment', 'read:SaleComment'],
+  assert.equal(byRole.Cashier.add.length, ROLE_GRANTS.Cashier.length);
+  assert.ok(
+    byRole.Cashier.add.some(
+      (r) => r.subject === 'SaleComment' && r.action === 'create',
+    ),
   );
+  assert.ok(byRole.Manager.add.some((r) => r.subject === 'Analytics'));
   assert.deepEqual(
     byRole.vendedor.add.map((r) => `${r.action}:${r.subject}`),
     ['create:Sale', 'update:Sale'],

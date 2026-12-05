@@ -67,7 +67,10 @@ export class AdminUserController {
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermissions(['delete', 'User'])
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.adminUserService.deactivate(id);
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: { user: AuthenticatedUser; ability: AppAbility },
+  ) {
+    return this.adminUserService.deactivate(id, request.user, request.ability);
   }
 }

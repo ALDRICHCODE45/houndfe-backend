@@ -30,3 +30,28 @@ it('passes the actual pre-mutation guard ability and trusted request actor', () 
     request.ability,
   );
 });
+
+it('D-2 — DELETE passes the trusted actor and ability to deactivate', async () => {
+  const service = { deactivate: jest.fn().mockResolvedValue(undefined) };
+  const controller = new AdminUserController(
+    service as unknown as AdminUserService,
+  );
+  const request = {
+    user: {
+      userId: 'actor',
+      email: 'actor@example.com',
+      tenantId: 'tenant',
+      tenantSlug: 'tenant',
+      isSuperAdmin: false,
+    },
+    ability: createMongoAbility<AppAbility>([
+      { action: 'delete', subject: 'User' },
+    ]),
+  };
+  await controller.remove('target', request);
+  expect(service.deactivate).toHaveBeenCalledWith(
+    'target',
+    request.user,
+    request.ability,
+  );
+});

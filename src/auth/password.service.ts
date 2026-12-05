@@ -74,6 +74,13 @@ export class PasswordService {
     private readonly config: ConfigService,
   ) {
     this.key = passwordResetKey(config.getOrThrow<string>('JWT_SECRET'));
+    // D-6: production requires APP_WEB_URL (env validation). Elsewhere the
+    // reset link falls back to a relative path — say so once, at boot.
+    if (!config.get<string>('APP_WEB_URL')) {
+      this.logger.warn(
+        'APP_WEB_URL is not set: password reset emails carry a relative link (/reset-password?token=…) that mail clients cannot open. Set it outside development.',
+      );
+    }
   }
 
   async changePassword(

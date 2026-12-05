@@ -57,6 +57,7 @@ describe('AuthModule OTP wiring', () => {
           provide: ConfigService,
           useValue: {
             getOrThrow: jest.fn().mockReturnValue('synthetic-test-key'),
+            get: jest.fn().mockReturnValue('https://pos.example.test'),
           },
         },
         { provide: JwtService, useValue: { signAsync: jest.fn() } },

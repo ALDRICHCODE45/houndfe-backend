@@ -607,75 +607,148 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
   });
 });
 
-describe('AdminUserService.deactivate — tenant scoping (D1 grants delete:User to Manager)', () => {
+describe('AdminUserService.deactivate — tenant scoping, rank and self (D-1, D-2)', () => {
+  type Grant = { subject: string; action: string };
   function setupDeactivate(opts: {
-    cls: { tenantId: string | null; isSuperAdmin: boolean };
-    membership?: { id: string } | null;
-    privileged?: { id: string } | null;
+    actor?: Partial<AuthenticatedUser>;
+    inTenant?: boolean;
+    otherTenant?: boolean;
+    privileged?: boolean;
+    targetGrants?: Grant[];
+    actorLacks?: Grant[];
   }) {
+    const actor: AuthenticatedUser = {
+      userId: 'admin-1',
+      email: 'admin@example.com',
+      tenantId: 'tenant-1',
+      tenantSlug: 'centro',
+      isSuperAdmin: false,
+      ...opts.actor,
+    };
     const user = { deactivate: jest.fn() };
     const save = jest.fn();
-    const membershipFindFirst = jest
+    const membershipFindFirst = jest.fn(
+      ({ where }: { where: { tenantId: unknown } }) =>
+        Promise.resolve(
+          typeof where.tenantId === 'string'
+            ? opts.inTenant === false
+              ? null
+              : { id: 'tm' }
+            : opts.otherTenant
+              ? { id: 'tm-other' }
+              : null,
+        ),
+    );
+    const roleFindFirst = jest
+      .fn()
+      .mockResolvedValue(opts.privileged ? { id: 'super' } : null);
+    const rolePermissionFindMany = jest
       .fn()
       .mockResolvedValue(
-        opts.membership === undefined ? { id: 'tm' } : opts.membership,
+        (opts.targetGrants ?? [{ subject: 'Sale', action: 'read' }]).map(
+          (permission) => ({ permission }),
+        ),
       );
-    const roleFindFirst = jest.fn().mockResolvedValue(opts.privileged ?? null);
+    const lacks = opts.actorLacks ?? [];
+    const ability = {
+      can: jest.fn(
+        (action: string, subject: string) =>
+          !lacks.some((g) => g.action === action && g.subject === subject),
+      ),
+    } as unknown as AppAbility;
     const service = new AdminUserService(
       { findById: jest.fn().mockResolvedValue(user), save } as any,
       {} as any,
-      { role: { findFirst: roleFindFirst } } as any,
       {
-        getClient: jest.fn().mockReturnValue({
-          tenantMembership: { findFirst: membershipFindFirst },
-        }),
+        role: { findFirst: roleFindFirst },
+        tenantMembership: { findFirst: membershipFindFirst },
+        rolePermission: { findMany: rolePermissionFindMany },
       } as any,
-      { get: jest.fn().mockReturnValue(opts.cls) } as any,
+      { getClient: jest.fn() } as any,
+      { get: jest.fn().mockReturnValue(actor) } as any,
     );
-    return { service, user, save, membershipFindFirst, roleFindFirst };
+    const run = (id = 'u1') => service.deactivate(id, actor, ability);
+    return { run, user, save, membershipFindFirst };
   }
 
-  it('deactivates a member of the current tenant', async () => {
-    const ctx = setupDeactivate({
-      cls: { tenantId: 'tenant-1', isSuperAdmin: false },
-    });
-    await ctx.service.deactivate('u1');
+  it('deactivates a single-branch member of the current tenant', async () => {
+    const ctx = setupDeactivate({});
+    await ctx.run();
     expect(ctx.membershipFindFirst).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { userId: 'u1', tenantId: 'tenant-1' },
       }),
     );
-    expect(ctx.user.deactivate).toHaveBeenCalled();
     expect(ctx.save).toHaveBeenCalledWith(ctx.user);
   });
 
   it('answers 404 for a user outside the current tenant, without writes', async () => {
-    const ctx = setupDeactivate({
-      cls: { tenantId: 'tenant-1', isSuperAdmin: false },
-      membership: null,
-    });
-    await expect(ctx.service.deactivate('u1')).rejects.toThrow(
-      'User with id "u1" not found',
-    );
+    const ctx = setupDeactivate({ inTenant: false });
+    await expect(ctx.run()).rejects.toThrow('User with id "u1" not found');
     expect(ctx.save).not.toHaveBeenCalled();
   });
 
   it('refuses a globally privileged target to a tenant actor (403)', async () => {
-    const ctx = setupDeactivate({
-      cls: { tenantId: 'tenant-1', isSuperAdmin: false },
-      privileged: { id: 'super' },
-    });
-    await expect(ctx.service.deactivate('u1')).rejects.toMatchObject({
+    const ctx = setupDeactivate({ privileged: true });
+    await expect(ctx.run()).rejects.toMatchObject({ status: 403 });
+    expect(ctx.save).not.toHaveBeenCalled();
+  });
+
+  it('D-1 — refuses a user who also belongs to another sucursal (403 ACCOUNT_MANAGED_ELSEWHERE)', async () => {
+    const ctx = setupDeactivate({ otherTenant: true });
+    await expect(ctx.run()).rejects.toMatchObject({
       status: 403,
+      message: 'ACCOUNT_MANAGED_ELSEWHERE',
     });
     expect(ctx.save).not.toHaveBeenCalled();
   });
 
-  it('keeps the global super-admin path unscoped', async () => {
+  it('D-1 — refuses a target holding permissions the actor lacks (403 INSUFFICIENT_RANK)', async () => {
     const ctx = setupDeactivate({
-      cls: { tenantId: null, isSuperAdmin: true },
+      targetGrants: [{ subject: 'Role', action: 'update' }],
+      actorLacks: [{ subject: 'Role', action: 'update' }],
     });
-    await ctx.service.deactivate('u1');
+    await expect(ctx.run()).rejects.toMatchObject({
+      status: 403,
+      message: 'INSUFFICIENT_RANK',
+    });
+    expect(ctx.save).not.toHaveBeenCalled();
+  });
+
+  it('D-1 — a same-branch peer Manager (same permissions) can be deactivated', async () => {
+    const grants = [
+      { subject: 'User', action: 'delete' },
+      { subject: 'Sale', action: 'delete' },
+    ];
+    const ctx = setupDeactivate({ targetGrants: grants });
+    await ctx.run();
+    expect(ctx.save).toHaveBeenCalled();
+  });
+
+  it('D-2 — refuses to deactivate yourself (400 CANNOT_DEACTIVATE_SELF)', async () => {
+    const ctx = setupDeactivate({});
+    await expect(ctx.run('admin-1')).rejects.toMatchObject({
+      status: 400,
+      message: 'CANNOT_DEACTIVATE_SELF',
+    });
+    expect(ctx.save).not.toHaveBeenCalled();
+  });
+
+  it('a global super admin bypasses branch and rank checks', async () => {
+    const ctx = setupDeactivate({
+      actor: { isSuperAdmin: true, tenantId: 'tenant-1' },
+      otherTenant: true,
+      actorLacks: [{ subject: 'Sale', action: 'read' }],
+    });
+    await ctx.run();
+    expect(ctx.save).toHaveBeenCalled();
+  });
+
+  it('keeps the global super-admin path (no tenant) unscoped', async () => {
+    const ctx = setupDeactivate({
+      actor: { isSuperAdmin: true, tenantId: null, tenantSlug: null },
+    });
+    await ctx.run();
     expect(ctx.membershipFindFirst).not.toHaveBeenCalled();
     expect(ctx.save).toHaveBeenCalled();
   });
@@ -733,6 +806,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     const ability = {
       can: jest.fn<boolean, [string, string]>().mockReturnValue(true),
     };
+    let targetGrants: Array<{ subject: string; action: string }> = [];
     const tx = {
       $queryRaw: jest
         .fn<Promise<{ id: string }[]>, [Prisma.Sql]>()
@@ -764,7 +838,28 @@ describe('AdminUserService atomic profile and role editing', () => {
               where.id.in.map((id) => ({ id, tenantId })),
           ),
       },
+      rolePermission: {
+        findMany: jest
+          .fn()
+          .mockImplementation(() =>
+            targetGrants.map((permission) => ({ permission })),
+          ),
+      },
       tenantMembership: {
+        findFirst: jest
+          .fn()
+          .mockImplementation(
+            ({
+              where,
+            }: {
+              where: { userId: string; tenantId: { not: string } };
+            }) =>
+              state.memberships.find(
+                (m) =>
+                  m.userId === where.userId &&
+                  m.tenantId !== where.tenantId.not,
+              ) ?? null,
+          ),
         findMany: jest
           .fn()
           .mockImplementation(({ where }: { where: Scope }) =>
@@ -868,12 +963,84 @@ describe('AdminUserService atomic profile and role editing', () => {
       update,
       updateAs,
       state: () => state,
+      singleBranch: () => {
+        state.memberships = state.memberships.filter(
+          (m) => m.tenantId === tenantId,
+        );
+      },
+      setTargetGrants: (grants: Array<{ subject: string; action: string }>) => {
+        targetGrants = grants;
+      },
     };
   }
 
-  describe('ADMIN-SISTEMA-03 — reactivate and set password', () => {
-    it('isActive: true reactivates (needs delete:User) and keeps sessions', async () => {
+  describe('D-1 — accounts managed elsewhere and rank', () => {
+    it.each([
+      ['password', { password: 'Nueva1234!' }],
+      ['email', { email: 'otro@example.com' }],
+      ['isActive', { isActive: true }],
+      ['name (global field)', { name: 'Otro Nombre' }],
+    ])(
+      'refuses %s on a user who also belongs to another sucursal (403 ACCOUNT_MANAGED_ELSEWHERE)',
+      async (_label, patch) => {
+        const s = setup();
+        await expect(
+          s.updateAs({ name: 'Old', ...patch } as UpdateUserDto),
+        ).rejects.toMatchObject({
+          status: 403,
+          message: 'ACCOUNT_MANAGED_ELSEWHERE',
+        });
+        expect(s.tx.user.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it('still allows tenant-scoped role changes on a multi-branch user (name unchanged)', async () => {
       const s = setup();
+      await expect(
+        s.updateAs({ name: 'Old', roleIds: [roleA] }),
+      ).resolves.toMatchObject({ name: 'Old' });
+    });
+
+    it('refuses password on a target holding permissions the actor lacks (403 INSUFFICIENT_RANK)', async () => {
+      const s = setup();
+      s.singleBranch();
+      s.setTargetGrants([{ subject: 'Role', action: 'update' }]);
+      s.ability.can.mockImplementation(
+        (action, subject) => !(action === 'update' && subject === 'Role'),
+      );
+      await expect(
+        s.updateAs({ name: 'Old', password: 'Nueva1234!' }),
+      ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+      expect(s.tx.user.update).not.toHaveBeenCalled();
+    });
+
+    it('a same-branch peer Manager (same permissions) can set the password', async () => {
+      const s = setup();
+      s.singleBranch();
+      s.setTargetGrants([
+        { subject: 'User', action: 'update' },
+        { subject: 'Sale', action: 'delete' },
+      ]);
+      await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
+      expect(s.state().user.hashedRefreshToken).toBeNull();
+    });
+
+    it('a global super admin may change a multi-branch user', async () => {
+      const s = setup();
+      s.actor.isSuperAdmin = true;
+      await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
+      expect(s.state().user.hashedRefreshToken).toBeNull();
+    });
+  });
+
+  describe('ADMIN-SISTEMA-03 — reactivate and set password', () => {
+    const setup1 = () => {
+      const s = setup();
+      s.singleBranch();
+      return s;
+    };
+    it('isActive: true reactivates (needs delete:User) and keeps sessions', async () => {
+      const s = setup1();
       await expect(
         s.updateAs({ name: 'Old', isActive: true }),
       ).resolves.toMatchObject({ isActive: true });
@@ -882,7 +1049,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     });
 
     it('isActive: false deactivates, revokes the refresh token and fails pending OTPs', async () => {
-      const s = setup();
+      const s = setup1();
       s.state().user.isActive = true;
       await expect(
         s.updateAs({ name: 'Old', isActive: false }),
@@ -892,7 +1059,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     });
 
     it('changing isActive without delete:User is 403 and writes nothing', async () => {
-      const s = setup();
+      const s = setup1();
       s.ability.can.mockImplementation(
         (action, subject) => !(action === 'delete' && subject === 'User'),
       );
@@ -903,7 +1070,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     });
 
     it('an admin cannot deactivate their own account (400 CANNOT_DEACTIVATE_SELF)', async () => {
-      const s = setup();
+      const s = setup1();
       s.state().user.isActive = true;
       await expect(
         s.update({ name: 'Old', isActive: false }),
@@ -915,7 +1082,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     });
 
     it('password: stores a new bcrypt hash, revokes the refresh token and fails pending OTPs', async () => {
-      const s = setup();
+      const s = setup1();
       await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
       const stored = s.state().user.hashedPassword;
       expect(stored).not.toBe('hash');
@@ -925,7 +1092,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     });
 
     it('password shorter than 8 is rejected before any write', async () => {
-      const s = setup();
+      const s = setup1();
       await expect(
         s.updateAs({ name: 'Old', password: 'short' }),
       ).rejects.toMatchObject({ status: 400 });
@@ -933,7 +1100,7 @@ describe('AdminUserService atomic profile and role editing', () => {
     });
 
     it('never returns credentials', async () => {
-      const s = setup();
+      const s = setup1();
       const result = await s.updateAs({ name: 'Old', password: 'Nueva1234!' });
       expect(result).not.toHaveProperty('hashedPassword');
       expect(result).not.toHaveProperty('hashedRefreshToken');

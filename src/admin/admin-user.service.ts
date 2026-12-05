@@ -31,7 +31,11 @@ import { EntityNotFoundError } from '../shared/domain/domain-error';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
-import type { AppAbility } from '../auth/authorization/domain/permission';
+import type {
+  AppAbility,
+  AppActions,
+  AppSubjects,
+} from '../auth/authorization/domain/permission';
 import {
   PaginationQueryDto,
   type UserSortField,
@@ -422,6 +426,16 @@ export class AdminUserService {
         const email =
           dto.email === undefined ? undefined : Email.create(dto.email).value;
         const emailChanged = email !== undefined && email !== stored.email;
+        // D-1: credentials, email and status are account-wide (global); the
+        // name too. Only tenant-scoped data (roles) stays editable for a
+        // person who also works in another sucursal.
+        const touchesAccount =
+          hashedPassword !== undefined || emailChanged || changesActive;
+        if (touchesAccount || user.name !== stored.name) {
+          await this.assertAccountManageable(tx, id, actor, ability, {
+            rank: touchesAccount,
+          });
+        }
         if (emailChanged) {
           const duplicate = await tx.user.findUnique({ where: { email } });
           if (duplicate && duplicate.id !== id)
@@ -476,22 +490,27 @@ export class AdminUserService {
 
   /**
    * Soft delete (deactivation). In a tenant context the target must be a
-   * member of that tenant, and only a super admin may deactivate a globally
-   * privileged account (same predicate as login) — D1 grants delete:User to
-   * the Manager, so this must not reach other sucursales' staff.
+   * member of that tenant; only a super admin may deactivate a globally
+   * privileged account (same predicate as login); nobody deactivates
+   * themselves (D-2); and the account must be manageable from here (D-1).
    */
-  async deactivate(id: string): Promise<void> {
-    const { tenantId, isSuperAdmin } = this.cls.get();
+  async deactivate(
+    id: string,
+    actor: AuthenticatedUser,
+    ability: AppAbility,
+  ): Promise<void> {
+    const { tenantId, isSuperAdmin } = actor;
+    if (actor.userId === id) {
+      throw new BadRequestException('CANNOT_DEACTIVATE_SELF');
+    }
     const user = await this.userRepo.findById(id);
     if (!user) throw new EntityNotFoundError('User', id);
 
     if (tenantId) {
-      const membership = await this.tenantPrisma
-        .getClient()
-        .tenantMembership.findFirst({
-          where: { userId: id, tenantId },
-          select: { id: true },
-        });
+      const membership = await this.prisma.tenantMembership.findFirst({
+        where: { userId: id, tenantId },
+        select: { id: true },
+      });
       if (!membership) throw new EntityNotFoundError('User', id);
     }
     if (!isSuperAdmin) {
@@ -512,8 +531,53 @@ export class AdminUserService {
       });
       if (privileged) throw new ForbiddenException();
     }
+    await this.assertAccountManageable(this.prisma, id, actor, ability, {
+      rank: true,
+    });
 
     user.deactivate();
     await this.userRepo.save(user);
+  }
+
+  /**
+   * D-1 — accounts are global, so a tenant actor may only touch account-wide
+   * fields (password, email, status, name) of a person who works ONLY in the
+   * actor's sucursal (`ACCOUNT_MANAGED_ELSEWHERE`), and — for password,
+   * email and status — whose permissions in this sucursal the actor also
+   * holds (`INSUFFICIENT_RANK`; a peer with the same permissions is fine).
+   * Global super admins and self-service edits are exempt.
+   */
+  private async assertAccountManageable(
+    client: Pick<
+      Prisma.TransactionClient,
+      'tenantMembership' | 'rolePermission'
+    >,
+    targetId: string,
+    actor: AuthenticatedUser,
+    ability: AppAbility,
+    opts: { rank: boolean },
+  ): Promise<void> {
+    const { tenantId } = actor;
+    if (actor.isSuperAdmin || !tenantId || actor.userId === targetId) return;
+    const elsewhere = await client.tenantMembership.findFirst({
+      where: { userId: targetId, tenantId: { not: tenantId } },
+      select: { id: true },
+    });
+    if (elsewhere) throw new ForbiddenException('ACCOUNT_MANAGED_ELSEWHERE');
+    if (!opts.rank) return;
+    const grants = await client.rolePermission.findMany({
+      where: {
+        role: { tenantMemberships: { some: { userId: targetId, tenantId } } },
+      },
+      select: { permission: { select: { subject: true, action: true } } },
+    });
+    const outranks = grants.some(
+      ({ permission }) =>
+        !ability.can(
+          permission.action as AppActions,
+          permission.subject as AppSubjects,
+        ),
+    );
+    if (outranks) throw new ForbiddenException('INSUFFICIENT_RANK');
   }
 }

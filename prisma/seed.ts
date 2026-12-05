@@ -1404,22 +1404,29 @@ async function main() {
       permissionKey('User', 'read'),
       permissionKey('User', 'update'),
       permissionKey('User', 'delete'),
-      // D1 «abrir caja» + the cash supervision of the sucursal.
+      // D1 «abrir caja» (open + count) and the cash supervision production
+      // Managers already perform.
       permissionKey('CashRegister', 'create'),
       permissionKey('CashRegister', 'read'),
       permissionKey('CashRegister', 'update'),
       permissionKey('CashSession', 'create'),
       permissionKey('CashSession', 'read'),
       permissionKey('CashCount', 'create'),
-      permissionKey('CashIn', 'create'),
-      permissionKey('CashOut', 'create'),
-      permissionKey('CashHandover', 'create'),
       permissionKey('CashHandover', 'read'),
       permissionKey('CashHandover', 'update'),
       permissionKey('CashVerification', 'create'),
       permissionKey('CashClosing', 'create'),
       permissionKey('CashClosing', 'read'),
       permissionKey('CashSessionAudit', 'read'),
+      // D-1 rank: the Manager holds every permission of the roles it manages
+      // (Cashier cash duties, Repartidor routes) so D1 «Usuarios» works.
+      permissionKey('CashIn', 'create'),
+      permissionKey('CashOut', 'create'),
+      permissionKey('CashHandover', 'create'),
+      permissionKey('DeliveryRoute', 'create'),
+      permissionKey('DeliveryRoute', 'read'),
+      permissionKey('DeliveryRoute', 'update'),
+      permissionKey('DeliveryRoute', 'delete'),
       // D1 «comprobantes» — transfer receipt evidence review.
       permissionKey('ReceiptEvidence', 'read'),
       permissionKey('ReceiptEvidence', 'update'),
