@@ -2748,6 +2748,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       include: {
         // quotation-sale-conversion / T1 — provenance link (S7).
         sourceQuotation: { select: { id: true, folio: true } },
+        // audit-fixes CLIENTES-07 — the sale's own price list.
+        globalPriceList: { select: { id: true, name: true } },
         customer: { select: { id: true, firstName: true, lastName: true } },
         user: { select: { id: true, name: true } },
         seller: { select: { id: true, name: true } },
@@ -2867,6 +2869,9 @@ export class PrismaSaleRepository implements ISaleRepository {
         : null,
       cashier: sale.user,
       seller: sale.seller,
+      // audit-fixes CLIENTES-07 — null = no list of its own (the service
+      // resolves the default list the sale was priced with).
+      priceList: sale.globalPriceList ?? null,
       // quotation-sale-conversion / T1 — present only for sales created
       // from a quotation (keeps every other detail byte-identical).
       // global-search / T5 (S10) — folio from the same nested select.

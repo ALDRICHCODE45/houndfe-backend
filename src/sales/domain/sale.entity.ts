@@ -373,6 +373,19 @@ export class Sale {
     return sale;
   }
 
+  /**
+   * audit-fixes D8 — a plain counter sale: POS channel, no «Pasar a pedido»
+   * delivery method and no carrier dispatch data.
+   */
+  isCounterSale(): boolean {
+    return (
+      this.channel === 'POS' &&
+      this._deliveryMethod === null &&
+      this._carrierName === null &&
+      this._trackingRef === null
+    );
+  }
+
   /** pos-orders-shipping / T2 — null for a plain counter sale. */
   get deliveryMethod(): SaleDeliveryMethod | null {
     return this._deliveryMethod;
@@ -444,9 +457,14 @@ export class Sale {
       throw new SaleNotCancellableError();
     }
 
+    // audit-fixes D8 / VENTAS-03 — a counter sale is born DELIVERED (the
+    // customer took the goods at the till). It stays cancellable: the
+    // controller already demands `delete:Sale` and a reason, the stock goes
+    // back through the journal and what was paid becomes a refund. Shipped
+    // sales and delivered orders / bot / carrier sales keep the guard.
     if (
       this.deliveryStatus === 'SHIPPED' ||
-      this.deliveryStatus === 'DELIVERED'
+      (this.deliveryStatus === 'DELIVERED' && !this.isCounterSale())
     ) {
       throw new SaleDeliveredCannotCancelError();
     }

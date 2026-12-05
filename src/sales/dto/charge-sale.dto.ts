@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
@@ -6,13 +6,21 @@ import {
   IsIn,
   IsInt,
   IsISO8601,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
+  Length,
   Min,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
+import {
+  MANUAL_PRICE_REASON_MAX,
+  MANUAL_PRICE_REASON_MIN,
+  ManagerApprovalDto,
+  trimReason,
+} from './manager-approval.dto';
 
 export class ChargePaymentEntryDto {
   @IsIn(['cash', 'card_credit', 'card_debit', 'transfer', 'credit'])
@@ -84,4 +92,22 @@ export class ChargeSaleDto {
   @IsOptional()
   @IsBoolean()
   delivery?: boolean;
+
+  // audit-fixes D9 / VENTAS-06 — a charge whose total is $0.00 is refused
+  // with 422 ZERO_TOTAL_APPROVAL_REQUIRED unless it carries a manager
+  // `approval { approverUserId, pin }` (same shape and verification as the
+  // manual price approval) plus a `reason` (3–200 chars, trimmed;
+  // APPROVAL_REASON_REQUIRED when missing). Ignored when the total is > 0.
+  // Neither field participates in the idempotency hash.
+  @IsOptional()
+  @Transform(trimReason)
+  @IsString()
+  @Length(MANUAL_PRICE_REASON_MIN, MANUAL_PRICE_REASON_MAX)
+  reason?: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ManagerApprovalDto)
+  approval?: ManagerApprovalDto;
 }

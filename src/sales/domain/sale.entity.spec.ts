@@ -315,7 +315,44 @@ describe('Sale Entity', () => {
       }
     });
 
-    it('rejects canceling a DELIVERED sale', () => {
+    // audit-fixes D8 / VENTAS-03 — «Permitir cancelar y reembolsar con
+    // motivo y permiso, regresando el producto al inventario»: a counter
+    // sale (POS, no «Pasar a pedido» method, no carrier) is born DELIVERED
+    // and is cancellable; the money paid becomes the refund obligation.
+    it('cancels a DELIVERED counter sale and refunds what was paid', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'CONFIRMED',
+        channel: 'POS',
+        deliveryStatus: 'DELIVERED',
+        items: [],
+        confirmedAt: new Date('2026-05-06T12:00:00.000Z'),
+        folio: 'A-2605-0001',
+        totalCents: 32120,
+        paidCents: 32120,
+        debtCents: 0,
+        paymentStatus: 'PAID',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const result = sale.cancel('CUSTOMER_REQUEST', { actorId: USER_ID });
+
+      expect(result.sale.status).toBe('CANCELED');
+      expect(result.refundedCents).toBe(32120);
+      expect(result.sale.cancelReason).toBe('CUSTOMER_REQUEST');
+      expect(result.sale.canceledByUserId).toBe(USER_ID);
+    });
+
+    it.each([
+      ['an ONLINE (bot) sale', { channel: 'ONLINE' as const }],
+      [
+        'a POS order («Pasar a pedido»)',
+        { deliveryMethod: 'OWN_ROUTE' as const },
+      ],
+      ['a sale shipped by a carrier', { carrierName: 'Estafeta' }],
+    ])('still rejects canceling a DELIVERED %s', (_label, extra) => {
       const sale = Sale.fromPersistence({
         id: BASE_SALE_ID,
         userId: USER_ID,
@@ -325,6 +362,7 @@ describe('Sale Entity', () => {
         confirmedAt: new Date('2026-05-06T12:00:00.000Z'),
         createdAt: new Date(),
         updatedAt: new Date(),
+        ...extra,
       });
 
       try {

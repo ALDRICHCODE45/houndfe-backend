@@ -1394,6 +1394,24 @@ export class SalesService {
    * freshly-opened draft has not been bound yet, the repricing pipeline
    * falls back to the default PUBLICO list via this method.
    */
+  /**
+   * audit-fixes CLIENTES-07 — `{ id, name }` of the default list (PUBLICO),
+   * the list a sale without its own list was priced with. Same lookup as
+   * `resolveDefaultGlobalPriceListId`.
+   */
+  private async resolveDefaultGlobalPriceList(): Promise<{
+    id: string;
+    name: string;
+  } | null> {
+    const row = await this.tenantPrisma.getClient().globalPriceList?.findFirst({
+      where: { isDefault: true },
+      select: { id: true, name: true },
+    });
+    return row && typeof row.name === 'string'
+      ? { id: row.id, name: row.name }
+      : null;
+  }
+
   private async resolveDefaultGlobalPriceListId(): Promise<string | null> {
     const prisma = this.tenantPrisma.getClient();
     const row = await prisma.globalPriceList.findFirst({
@@ -3071,6 +3089,8 @@ export class SalesService {
       customer: sale.customer,
       cashier: sale.cashier,
       seller: sale.seller,
+      // audit-fixes CLIENTES-07 — the list the sale was priced with.
+      priceList: sale.priceList ?? (await this.resolveDefaultGlobalPriceList()),
       // quotation-sale-conversion / T1 (S7) — only on quote-born sales.
       // global-search / T5 (S10) — quotationFolio next to it (null legacy).
       ...('quotationId' in sale && typeof sale.quotationId === 'string'
@@ -4573,6 +4593,12 @@ export class SalesService {
         );
       }
 
+      // audit-fixes D9 / VENTAS-06 — «Bloquearlo, salvo con autorización de
+      // gerente». Before the stock lock, capacity claim, folio and every
+      // money write, so a refusal leaves the draft untouched.
+      const zeroTotalApproval =
+        totalCents === 0 ? await this.gateZeroTotalCharge(dto) : null;
+
       const tenderedCents = normalizedPayments.reduce(
         (acc, payment) => acc + payment.amountCents,
         0,
@@ -4627,9 +4653,10 @@ export class SalesService {
         chargeValidationError('PAYMENT_AMOUNT_INVALID');
       }
 
-      if (tenderedCents < totalCents && tenderedCents > 0 && !hasCash) {
-        chargeValidationError('PAYMENT_AMOUNT_INSUFFICIENT');
-      }
+      // audit-fixes VENTAS-04 — a partial card / transfer tender with a
+      // customer is a sale with debt, exactly like a partial cash tender
+      // (the customer check above still applies). The former «cash only»
+      // PAYMENT_AMOUNT_INSUFFICIENT rule is gone.
 
       const paidCents = Math.min(tenderedCents, totalCents);
       const debtCents = totalCents - paidCents;
@@ -4762,6 +4789,27 @@ export class SalesService {
         });
       }
 
+      // audit-fixes D9 — who approved the $0.00 sale and why, committed with
+      // the confirmation (same ambient transaction).
+      if (zeroTotalApproval) {
+        await this.outboxWriter.publish(
+          this.tenantPrisma.getClient(),
+          tenantId,
+          'Sale',
+          saleId,
+          'sale.zero_total_approved',
+          {
+            saleId,
+            tenantId,
+            folio,
+            actorId,
+            approverUserId: zeroTotalApproval.approverUserId,
+            reason: zeroTotalApproval.reason,
+            approvedAt: confirmedAt.toISOString(),
+          },
+        );
+      }
+
       await this.publishSaleConfirmedEvent({
         saleId,
         tenantId,
@@ -4826,6 +4874,40 @@ export class SalesService {
 
       return payload;
     });
+  }
+
+  /**
+   * audit-fixes D9 / VENTAS-06 — a $0.00 charge needs a manager approval:
+   * no `approval` → ZERO_TOTAL_APPROVAL_REQUIRED; no `reason` →
+   * APPROVAL_REASON_REQUIRED (before any PIN, so no attempt is burnt); then
+   * the MANAGER_APPROVAL port verifies the approver (active member holding
+   * `validate:PriceOverride`, PIN with lockout). The sucursal threshold does
+   * not apply: $0.00 is always gated. Fails closed when the port is absent.
+   */
+  private async gateZeroTotalCharge(
+    dto: ChargeSaleDto,
+  ): Promise<{ approverUserId: string; reason: string }> {
+    if (!dto.approval) {
+      throw new BusinessRuleViolationError(
+        'ZERO_TOTAL_APPROVAL_REQUIRED',
+        'ZERO_TOTAL_APPROVAL_REQUIRED',
+        { totalCents: 0 },
+      );
+    }
+    const reason = dto.reason?.trim() ?? '';
+    if (reason === '') throw new ApprovalReasonRequiredError();
+    if (!this.managerApproval) {
+      throw new BusinessRuleViolationError(
+        'MANAGER_APPROVAL_UNAVAILABLE',
+        'MANAGER_APPROVAL_UNAVAILABLE',
+      );
+    }
+    await this.managerApproval.verify({
+      tenantId: this.tenantPrisma.getTenantId(),
+      approverUserId: dto.approval.approverUserId,
+      pin: dto.approval.pin,
+    });
+    return { approverUserId: dto.approval.approverUserId, reason };
   }
 
   async cancelSale(

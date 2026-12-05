@@ -189,6 +189,12 @@ export interface SaleDetailResponseDto {
   items: SaleDetailItemDto[];
   payments: SaleDetailPaymentDto[];
   timeline: SaleDetailTimelineEventDto[];
+  /**
+   * audit-fixes CLIENTES-07 — the price list the sale was priced with: the
+   * sale's own list (cashier choice or the customer's list), else the
+   * default list (PUBLICO). Null only when no default list exists.
+   */
+  priceList: { id: string; name: string } | null;
   /** Cancellation facts; all null and `refunds: []` unless canceled. */
   canceledAt: string | null;
   cancelReason: SaleCancelReason | null;

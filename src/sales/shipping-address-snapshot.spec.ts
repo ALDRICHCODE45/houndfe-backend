@@ -169,7 +169,21 @@ describe('sale shipping address snapshot writes', () => {
     const { service, sale, live, repo } = fixture();
     await service.assignCustomer(sale.id, sale.userId, assignment);
     live.street = 'Edited before charge';
-    await service.chargeDraft(sale.id, sale.userId, { payments: [] }, 'key');
+    // audit-fixes D9 — the empty draft totals $0.00, so the charge carries a
+    // manager approval.
+    Object.assign(service, {
+      managerApproval: { verify: jest.fn().mockResolvedValue(undefined) },
+    });
+    await service.chargeDraft(
+      sale.id,
+      sale.userId,
+      {
+        payments: [],
+        reason: 'Cortesía',
+        approval: { approverUserId: 'manager-1', pin: '1234' },
+      },
+      'key',
+    );
     expect(repo.persistChargeConfirmation).toHaveBeenCalledWith(
       expect.objectContaining({
         shippingAddressSnapshot: { ...snapshot, street: live.street },

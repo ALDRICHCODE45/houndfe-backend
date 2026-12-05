@@ -3100,6 +3100,184 @@ describe('SalesService', () => {
       ).rejects.toThrow('CUSTOMER_REQUIRED_FOR_CREDIT');
     });
 
+    // audit-fixes D9 / VENTAS-06 — «Bloquearlo, salvo con autorización de
+    // gerente»: a charge whose total is $0.00 needs `reason` + a manager
+    // `approval { approverUserId, pin }` verified by the MANAGER_APPROVAL
+    // port (validate:PriceOverride + PIN); the approval is audited in the
+    // `sale.zero_total_approved` outbox row of the same transaction.
+    describe('zero-total charge (D9)', () => {
+      const buildZeroDraft = (id: string) =>
+        Sale.fromPersistence({
+          id,
+          userId: 'user-1',
+          customerId: null,
+          status: 'DRAFT',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          items: [
+            {
+              id: `${id}-item-1`,
+              saleId: id,
+              productId: 'prod-1',
+              variantId: null,
+              productName: 'Arnés',
+              variantName: null,
+              quantity: 1,
+              unitPriceCents: 0,
+              unitPriceCurrency: 'MXN',
+              priceSource: 'custom',
+              customPriceCents: 0,
+            },
+          ],
+        });
+
+      const zeroService = (verify: jest.Mock) =>
+        new SalesService(
+          saleRepo,
+          productsService as unknown as ProductsService,
+          eventEmitter as unknown as EventEmitter2,
+          outboxWriter as unknown as OutboxWriterService,
+          tenantPrisma as TenantPrismaService,
+          saleCommentRepo,
+          posEvaluateUseCase as never,
+          paymentMethodResolver as never,
+          promotionUsageRepo,
+          undefined,
+          {
+            lockStock: jest.fn().mockResolvedValue(undefined),
+            charge: jest.fn().mockResolvedValue(undefined),
+            reverse: jest.fn(),
+          } as never,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { thresholdPercent: jest.fn().mockResolvedValue(null), verify },
+        );
+
+      const arrange = (id: string) => {
+        const sale = buildZeroDraft(id);
+        saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+        saleRepo.allocateNextFolio.mockResolvedValue('A-2605-000099');
+        saleRepo.persistChargeConfirmation.mockResolvedValue([]);
+        return sale;
+      };
+
+      it('rejects a $0.00 charge without approval with ZERO_TOTAL_APPROVAL_REQUIRED and writes nothing', async () => {
+        const verify = jest.fn();
+        const sale = arrange('sale-zero-no-approval');
+
+        await expect(
+          zeroService(verify).chargeDraft(
+            sale.id,
+            'user-1',
+            { method: 'cash', amountCents: 0 },
+            'idem-zero-1',
+          ),
+        ).rejects.toMatchObject({ code: 'ZERO_TOTAL_APPROVAL_REQUIRED' });
+        expect(verify).not.toHaveBeenCalled();
+        expect(saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+      });
+
+      it('requires the reason before checking any PIN (APPROVAL_REASON_REQUIRED)', async () => {
+        const verify = jest.fn();
+        const sale = arrange('sale-zero-no-reason');
+
+        await expect(
+          zeroService(verify).chargeDraft(
+            sale.id,
+            'user-1',
+            {
+              method: 'cash',
+              amountCents: 0,
+              approval: { approverUserId: 'mgr-1', pin: '1234' },
+            },
+            'idem-zero-2',
+          ),
+        ).rejects.toMatchObject({ code: 'APPROVAL_REASON_REQUIRED' });
+        expect(verify).not.toHaveBeenCalled();
+      });
+
+      it('propagates a rejected PIN and writes nothing', async () => {
+        const verify = jest
+          .fn()
+          .mockRejectedValue(
+            new BusinessRuleViolationError(
+              'APPROVAL_PIN_INVALID',
+              'APPROVAL_PIN_INVALID',
+            ),
+          );
+        const sale = arrange('sale-zero-bad-pin');
+
+        await expect(
+          zeroService(verify).chargeDraft(
+            sale.id,
+            'user-1',
+            {
+              method: 'cash',
+              amountCents: 0,
+              reason: 'Regalo de cortesía',
+              approval: { approverUserId: 'mgr-1', pin: '0000' },
+            },
+            'idem-zero-3',
+          ),
+        ).rejects.toMatchObject({ code: 'APPROVAL_PIN_INVALID' });
+        expect(saleRepo.persistChargeConfirmation).not.toHaveBeenCalled();
+      });
+
+      it('charges a $0.00 sale approved by a manager and audits approver + reason', async () => {
+        const verify = jest.fn().mockResolvedValue(undefined);
+        const sale = arrange('sale-zero-approved');
+
+        const result = await zeroService(verify).chargeDraft(
+          sale.id,
+          'user-1',
+          {
+            method: 'cash',
+            amountCents: 0,
+            reason: '  Regalo de cortesía  ',
+            approval: { approverUserId: 'mgr-1', pin: '1234' },
+          },
+          'idem-zero-4',
+        );
+
+        expect(result).toMatchObject({ totalCents: 0, paymentStatus: 'PAID' });
+        expect(verify).toHaveBeenCalledWith({
+          tenantId: 'tenant-1',
+          approverUserId: 'mgr-1',
+          pin: '1234',
+        });
+        expect(outboxWriter.publish).toHaveBeenCalledWith(
+          expect.anything(),
+          'tenant-1',
+          'Sale',
+          sale.id,
+          'sale.zero_total_approved',
+          expect.objectContaining({
+            saleId: sale.id,
+            actorId: 'user-1',
+            approverUserId: 'mgr-1',
+            reason: 'Regalo de cortesía',
+          }),
+        );
+      });
+
+      it('never asks for approval when the total is above $0.00', async () => {
+        const verify = jest.fn();
+        const sale = buildDraftSale('sale-nonzero');
+        setupHappyPathDraft(sale);
+
+        await zeroService(verify).chargeDraft(
+          sale.id,
+          'user-1',
+          { method: 'cash', amountCents: 2000 },
+          'idem-zero-5',
+        );
+
+        expect(verify).not.toHaveBeenCalled();
+      });
+    });
+
     it('allows full payment without customer and keeps PAID', async () => {
       const sale = buildDraftSale('sale-charge-full-no-customer');
       saleRepo.findByIdForUpdate.mockResolvedValue(sale);
@@ -3121,26 +3299,40 @@ describe('SalesService', () => {
       expect(result.debtCents).toBe(0);
     });
 
-    it('rejects card underpayment with PAYMENT_AMOUNT_INSUFFICIENT', async () => {
-      const sale = buildDraftSale(
-        'sale-charge-underpay',
-        'user-1',
-        'customer-1',
-      );
-      saleRepo.findByIdForUpdate.mockResolvedValue(sale);
-      productsService.getProductInfoForSale.mockResolvedValue({
-        unitPriceCents: 1000,
-      });
+    // audit-fixes VENTAS-04 — a partial card / transfer payment with a
+    // customer is a sale with debt, exactly like a partial cash payment.
+    it.each(['card_debit', 'card_credit', 'transfer'] as const)(
+      'charges a %s underpayment with a customer as PARTIAL with debt',
+      async (method) => {
+        const sale = buildDraftSale(
+          `sale-charge-underpay-${method}`,
+          'user-1',
+          'customer-1',
+        );
+        saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+        productsService.getProductInfoForSale.mockResolvedValue({
+          unitPriceCents: 1000,
+        });
+        productsService.chargeStock.mockResolvedValue([]);
+        saleRepo.allocateNextFolio.mockResolvedValue('A-2605-000015');
+        saleRepo.persistChargeConfirmation.mockResolvedValue([]);
 
-      await expect(
-        service.chargeDraft(
+        const result = await service.chargeDraft(
           sale.id,
           'user-1',
-          { method: 'card_debit', amountCents: 1500 },
-          'idem-underpay',
-        ),
-      ).rejects.toThrow('PAYMENT_AMOUNT_INSUFFICIENT');
-    });
+          { method, amountCents: 1500 },
+          `idem-underpay-${method}`,
+        );
+
+        expect(result).toMatchObject({
+          totalCents: 2000,
+          paidCents: 1500,
+          debtCents: 500,
+          changeDueCents: 0,
+          paymentStatus: 'PARTIAL',
+        });
+      },
+    );
 
     it('rejects non-cash overpayment with PAYMENT_AMOUNT_INVALID', async () => {
       const sale = buildDraftSale('sale-charge-overpay');
@@ -5465,21 +5657,55 @@ describe('SalesService', () => {
       expect(outboxWriter.publish).not.toHaveBeenCalled();
     });
 
-    it('propagates the delivered cancellation guard without side effects', async () => {
+    // audit-fixes D8 / VENTAS-03 — a delivered COUNTER sale is cancelled:
+    // stock reversed through the journal, refund rows for what was paid,
+    // actor + reason on the sale and in the `sale.canceled` outbox row.
+    it('cancels a delivered counter sale with restock, refund and audit', async () => {
       const sale = buildConfirmedSaleForCancel(
         'sale-cancel-delivered',
         'PARTIAL',
         'DELIVERED',
       );
       saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+      saleRepo.findOneWithRelations.mockResolvedValue({
+        payments: [{ paymentId: 'pay-1', method: 'cash', amountCents: 4500 }],
+      } as never);
 
-      await expect(
-        service.cancelSale(sale.id, 'user-1', { reason: 'ORDER_ERROR' }),
-      ).rejects.toThrow('SALE_DELIVERED_CANNOT_CANCEL');
+      const result = await service.cancelSale(sale.id, 'manager-1', {
+        reason: 'CUSTOMER_REQUEST',
+      });
 
-      expect(saleRepo.persistCancellation).not.toHaveBeenCalled();
-      expect(promotionUsageRepo.restoreForSale.mock.calls).toEqual([]);
-      expect(outboxWriter.publish).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        saleId: sale.id,
+        status: 'CANCELED',
+        refundedCents: 4500,
+      });
+      expect(saleRepo.persistCancellation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'CANCELED',
+          cancelReason: 'CUSTOMER_REQUEST',
+          canceledByUserId: 'manager-1',
+        }),
+        [
+          expect.objectContaining({
+            salePaymentId: 'pay-1',
+            amountCents: 4500,
+            reason: 'CUSTOMER_REQUEST',
+          }),
+        ],
+      );
+      expect(outboxWriter.publish).toHaveBeenCalledWith(
+        expect.anything(),
+        'tenant-1',
+        'Sale',
+        sale.id,
+        'sale.canceled',
+        expect.objectContaining({
+          actorId: 'manager-1',
+          reason: 'CUSTOMER_REQUEST',
+          refundedCents: 4500,
+        }),
+      );
     });
 
     it('cancels when actor differs from sale creator — tenant scope is sufficient (CRITICAL-2)', async () => {

@@ -161,10 +161,16 @@ export class SalesController {
 
   /**
    * DELETE /sales/drafts/:id — Delete a draft sale
+   *
+   * audit-fixes VENTAS-02 — gated by `update:Sale` (the permission that
+   * builds the draft), not `delete:Sale` (which also cancels CONFIRMED
+   * sales). The service only deletes the caller's OWN draft (ownership +
+   * `ensureDraft`), so a cashier can discard tabs without being able to
+   * cancel sales.
    */
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
-  @RequirePermissions(['delete', 'Sale'])
+  @RequirePermissions(['update', 'Sale'])
   deleteDraft(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: AuthenticatedUser,

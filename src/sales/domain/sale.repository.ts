@@ -711,6 +711,11 @@ export interface ISaleRepository {
     customer: { id: string; name: string } | null;
     cashier: { id: string; name: string };
     seller: { id: string; name: string } | null;
+    /**
+     * audit-fixes CLIENTES-07 — the sale's own price list; null = none (the
+     * service resolves the default list). Optional for narrow test doubles.
+     */
+    priceList?: { id: string; name: string } | null;
     /** Snapshot plus source status; null without a snapshot. Absent on older repository mocks. */
     shippingAddress?: SaleShippingAddressView | null;
     /** pay-in-store-pickup / T1 — null without a payment intent. Absent on older repository mocks. */

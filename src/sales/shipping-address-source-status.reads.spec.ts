@@ -176,6 +176,12 @@ describe('GET /sales/:id shipping address source status', () => {
     Object.assign(service, {
       saleRepo: repo,
       saleCommentsRepo: { findActiveBySale: jest.fn().mockResolvedValue([]) },
+      // audit-fixes CLIENTES-07 — default price list lookup of the detail.
+      tenantPrisma: {
+        getClient: () => ({
+          globalPriceList: { findFirst: jest.fn().mockResolvedValue(null) },
+        }),
+      },
     });
     const detail = await service.getSaleDetail(
       '11111111-1111-4111-8111-111111111111',
@@ -215,6 +221,12 @@ describe('GET /sales/:id shipping address source status', () => {
         }),
       },
       saleCommentsRepo: { findActiveBySale: jest.fn().mockResolvedValue([]) },
+      // audit-fixes CLIENTES-07 — default price list lookup of the detail.
+      tenantPrisma: {
+        getClient: () => ({
+          globalPriceList: { findFirst: jest.fn().mockResolvedValue(null) },
+        }),
+      },
     });
     const detail = await service.getSaleDetail(
       '11111111-1111-4111-8111-111111111111',
