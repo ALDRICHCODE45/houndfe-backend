@@ -25,6 +25,7 @@ function configuredResult(
       { priceListId: 'pl-a', name: 'Publico', isCatalogDefault: true },
     ],
     stockPresentationDefault: { mode: 'SYSTEM_STATUS', customQuantity: null },
+    whatsappNumber: '+5215512345678',
     updatedAt: UPDATED_AT,
     ...overrides,
   };
@@ -46,6 +47,7 @@ describe('toCatalogSettingsResponseDto', () => {
           mode: 'SYSTEM_STATUS',
           customQuantity: null,
         },
+        whatsappNumber: '+5215512345678',
         warnings: [],
         updatedAt: UPDATED_AT,
       });

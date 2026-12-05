@@ -10,7 +10,8 @@ import { PublicCatalogConfig } from '../services/public-catalog-config';
 /**
  * Public catalog v0 (S4) — the guarded tenant's branch card: name, public
  * phone, pickup address and hours (reusing `PickupLocationService.resolve`),
- * the pickup/delivery flags and the bot's WhatsApp number. The tenant is the
+ * the pickup/delivery flags and the store's WhatsApp number (D32: the
+ * owner-entered catalog number, else the bot's). The tenant is the
  * one `PublicTenantGuard` already admitted.
  */
 @Injectable()
@@ -34,7 +35,9 @@ export class GetPublicBranchUseCase {
       hours: location.hours,
       pickupAvailable: location.address !== null,
       deliveryAvailable: profile.deliveryAvailable,
-      whatsappNumber: this.config.botWhatsappNumber(),
+      // D32 — the owner-entered store number wins; the bot number is the
+      // fallback for branches that have not captured one.
+      whatsappNumber: profile.whatsappNumber ?? this.config.botWhatsappNumber(),
     };
   }
 }

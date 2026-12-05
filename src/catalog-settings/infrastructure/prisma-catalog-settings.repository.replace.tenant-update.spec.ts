@@ -44,6 +44,7 @@ interface TenantUpdateArgs {
     catalogRequiresPublishedEditorial: boolean;
     catalogStockPresentationDefault: StockMode;
     catalogStockPresentationDefaultCustomQty: number | null;
+    catalogWhatsappNumber?: string | null;
   };
 }
 
@@ -219,6 +220,34 @@ describe('PrismaCatalogSettingsRepository — replace tenant.update', () => {
         catalogRequiresPublishedEditorial: false,
         catalogStockPresentationDefault: 'CUSTOM_QUANTITY',
         catalogStockPresentationDefaultCustomQty: 7,
+        catalogWhatsappNumber: null,
+      });
+    });
+
+    it('D32: propagates the catalog WhatsApp number to tenant.update', async () => {
+      const mock = createMock();
+      baseStubs(mock, tenantReloaded());
+      const agg = makeAgg(false, 'SYSTEM_STATUS', null);
+      const withNumber = TenantCatalogSettings.fromPersistence({
+        tenant: {
+          tenantId: T,
+          isActive: true,
+          catalogPublished: false,
+          catalogRequiresPublishedEditorial: false,
+          catalogStockPresentationDefault: 'SYSTEM_STATUS',
+          catalogStockPresentationDefaultCustomQty: null,
+          catalogWhatsappNumber: '+5215512345678',
+          updatedAt: agg.updatedAt,
+        },
+        bindings: [],
+      });
+      await new PrismaCatalogSettingsRepository(createSvc(mock)).replace(
+        withNumber,
+        'user-1',
+      );
+      const calls = mock.tenant.update.mock.calls as Array<[TenantUpdateArgs]>;
+      expect(calls[0][0].data).toMatchObject({
+        catalogWhatsappNumber: '+5215512345678',
       });
     });
 
@@ -236,6 +265,7 @@ describe('PrismaCatalogSettingsRepository — replace tenant.update', () => {
         catalogRequiresPublishedEditorial: false,
         catalogStockPresentationDefault: 'HIDDEN',
         catalogStockPresentationDefaultCustomQty: null,
+        catalogWhatsappNumber: null,
       });
     });
   });

@@ -4,6 +4,9 @@ export interface PublicBranchDto {
   slug: string;
   address: string | null;
   phone: string | null;
-  /** Public catalog v0 (S5): the bot's single WhatsApp number, or null. */
+  /**
+   * Store WhatsApp number (E.164), or null: the branch's owner-entered
+   * catalog number (D32), else the bot's single number (S5).
+   */
   whatsappNumber?: string | null;
 }

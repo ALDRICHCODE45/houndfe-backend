@@ -7,7 +7,11 @@ const tenant = { id: 't1', slug: 'centro', name: 'Centro' };
 
 function build(opts: {
   location?: Awaited<ReturnType<PickupLocationService['resolve']>>;
-  profile?: { phone: string | null; deliveryAvailable: boolean };
+  profile?: {
+    phone: string | null;
+    deliveryAvailable: boolean;
+    whatsappNumber?: string | null;
+  };
   whatsapp?: string | null;
 }) {
   const resolve = jest.fn().mockResolvedValue(
@@ -86,6 +90,28 @@ describe('GetPublicBranchUseCase', () => {
       deliveryAvailable: false,
       whatsappNumber: null,
     });
+  });
+
+  it('D32: the owner-entered catalog WhatsApp number wins over the bot number', async () => {
+    const { useCase } = build({
+      profile: {
+        phone: null,
+        deliveryAvailable: false,
+        whatsappNumber: '+5215512345678',
+      },
+      whatsapp: '+5215500000000',
+    });
+    const result = await useCase.execute(tenant);
+    expect(result.whatsappNumber).toBe('+5215512345678');
+  });
+
+  it('D32: falls back to the bot number when the branch has none', async () => {
+    const { useCase } = build({
+      profile: { phone: null, deliveryAvailable: false, whatsappNumber: null },
+      whatsapp: '+5215500000000',
+    });
+    const result = await useCase.execute(tenant);
+    expect(result.whatsappNumber).toBe('+5215500000000');
   });
 
   it('pickupAvailable follows the address even when hours are missing', async () => {

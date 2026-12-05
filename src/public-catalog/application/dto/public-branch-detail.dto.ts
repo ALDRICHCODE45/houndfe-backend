@@ -17,6 +17,9 @@ export interface PublicBranchDetailDto {
   pickupAvailable: boolean;
   /** True when at least one active delivery zone is not DENIED. */
   deliveryAvailable: boolean;
-  /** The bot's single WhatsApp number (E.164), or null when unset. */
+  /**
+   * Store WhatsApp number (E.164): the owner-entered catalog number (D32),
+   * else the bot's single number, or null when neither is set.
+   */
   whatsappNumber: string | null;
 }

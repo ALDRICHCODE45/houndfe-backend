@@ -25,6 +25,7 @@ export const CATALOG_SETTINGS_CHANGED_FIELDS = [
   'publicPriceListIds',
   'catalogDefaultPriceListId',
   'stockPresentationDefault',
+  'whatsappNumber',
 ] as const;
 
 export type CatalogSettingsChangedField =

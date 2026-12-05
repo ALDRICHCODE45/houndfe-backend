@@ -490,6 +490,10 @@ model Tenant {
   // F1.WU1 — tenant stock-presentation default. Product null inherits this.
   catalogStockPresentationDefault          CatalogStockPresentation @default(SYSTEM_STATUS)
   catalogStockPresentationDefaultCustomQty Int?
+  // audit-fixes D32: owner-entered WhatsApp number for the online store
+  // ("Pedir por WhatsApp"); E.164, validated at the HTTP boundary. Null =
+  // fall back to PUBLIC_BOT_WHATSAPP. Field only; nothing is ever sent.
+  catalogWhatsappNumber String? @db.VarChar(16)
 
   procurementPurchaseOrders ProcurementPurchaseOrder[]
   procurementPurchaseOrderLines ProcurementPurchaseOrderLine[]
@@ -1471,6 +1475,8 @@ model InventoryAdjustmentReceipt {
 model GlobalPriceList {
   id        String   @id @default(uuid())
   name      String   @unique
+  // audit-fixes D33: name shown to customers (store, chatbot); null = `name`.
+  customerFacingName String? @db.VarChar(60)
   isDefault Boolean  @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

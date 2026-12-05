@@ -19,7 +19,10 @@ import type { PublicProductAttributeDto } from './public-product-attribute.dto';
 export interface PublicPriceContextDto {
   /** Selected public price-list ID (the context's `globalPriceListId`). */
   priceListId: string;
-  /** Human-readable price-context name. */
+  /**
+   * Customer-facing price-context name: the list's `customerFacingName`
+   * (D33), falling back to its internal name.
+   */
   name: string;
   /** True when the context is the tenant's catalog default. */
   isCatalogDefault: boolean;

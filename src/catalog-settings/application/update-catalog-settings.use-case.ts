@@ -191,6 +191,11 @@ export class UpdateCatalogSettingsUseCase {
       catalogStockPresentationDefault: stockPresentation.mode,
       catalogStockPresentationDefaultCustomQty:
         stockPresentation.customQuantity ?? null,
+      // D32: explicit null clears, omission keeps the current number.
+      catalogWhatsappNumber:
+        data.whatsappNumber !== undefined
+          ? data.whatsappNumber
+          : current.whatsappNumber,
       updatedAt: current.updatedAt,
     };
     return TenantCatalogSettings.fromPersistence({ tenant, bindings });

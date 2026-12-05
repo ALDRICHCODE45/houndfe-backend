@@ -255,6 +255,31 @@ describe('UpdateCatalogSettingsUseCase', () => {
     expect(persisted(kept.r)[0].catalogRequiresPublishedEditorial).toBe(true);
   });
 
+  it('D32: sets, keeps on omission, and clears the catalog WhatsApp number', async () => {
+    const set = run(settings([binding('gpl-1', true)]), {
+      whatsappNumber: '+5215512345678',
+    });
+    const response = await set.promise;
+    expect(persisted(set.r)[0].whatsappNumber).toBe('+5215512345678');
+    expect(response.whatsappNumber).toBe('+5215512345678');
+    const [, event] = set.emit.mock.calls[0] as [
+      string,
+      CatalogSettingsUpdatedEvent,
+    ];
+    expect(event.changedFields).toEqual(['whatsappNumber']);
+
+    const current = settings([binding('gpl-1', true)], {
+      catalogWhatsappNumber: '+5215512345678',
+    });
+    const kept = run(current, { catalogPublished: true });
+    expect((await kept.promise).whatsappNumber).toBe('+5215512345678');
+    expect(persisted(kept.r)[0].whatsappNumber).toBe('+5215512345678');
+
+    const cleared = run(current, { whatsappNumber: null });
+    expect((await cleared.promise).whatsappNumber).toBeNull();
+    expect(persisted(cleared.r)[0].whatsappNumber).toBeNull();
+  });
+
   it('resolves coverage before the write; a coverage read failure prevents replace', async () => {
     const { r, promise } = run(
       settings([binding('gpl-1', true)]),

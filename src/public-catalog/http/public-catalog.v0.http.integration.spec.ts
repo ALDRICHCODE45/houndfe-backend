@@ -565,6 +565,58 @@ describeIfDb('public catalog v0 over HTTP (PostgreSQL)', () => {
       env.PUBLIC_BOT_WHATSAPP = '+5215500000000';
       expect(await pick()).toMatchObject({ whatsappNumber: '+5215500000000' });
     });
+
+    it('D32: the owner-entered catalog WhatsApp number wins on /branch and /branches', async () => {
+      env.PUBLIC_BOT_WHATSAPP = '+5215500000000';
+      await prisma.tenant.update({
+        where: { id: tenantId },
+        data: { catalogWhatsappNumber: '+5215512345678' },
+      });
+      try {
+        const branch = await get(`/public/catalog/${slug}/branch`).expect(200);
+        expect(branch.body.whatsappNumber).toBe('+5215512345678');
+        const list = await get('/public/catalog/branches').expect(200);
+        const mine = (
+          list.body as { slug: string; whatsappNumber: string | null }[]
+        ).find((b) => b.slug === slug);
+        expect(mine?.whatsappNumber).toBe('+5215512345678');
+      } finally {
+        await prisma.tenant.update({
+          where: { id: tenantId },
+          data: { catalogWhatsappNumber: null },
+        });
+      }
+    });
+  });
+
+  describe('D33 customer-facing price-list name', () => {
+    afterEach(async () => {
+      await prisma.globalPriceList.update({
+        where: { id: listA },
+        data: { customerFacingName: null },
+      });
+    });
+
+    it('price-contexts and the product list priceContext show it, falling back to the internal name', async () => {
+      await prisma.globalPriceList.update({
+        where: { id: listA },
+        data: { customerFacingName: 'Precio regular' },
+      });
+      const contexts = await get(
+        `/public/catalog/${slug}/price-contexts`,
+      ).expect(200);
+      expect(contexts.body).toEqual([
+        { priceListId: listA, name: 'Precio regular', isCatalogDefault: true },
+        { priceListId: listB, name: `pc-v0-${listB}`, isCatalogDefault: false },
+      ]);
+      const products = await get(`/public/catalog/${slug}/products`).expect(
+        200,
+      );
+      expect(products.body.priceContext).toMatchObject({
+        priceListId: listA,
+        name: 'Precio regular',
+      });
+    });
   });
 
   describe('S6 share preview', () => {

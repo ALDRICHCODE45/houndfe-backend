@@ -14,6 +14,8 @@ export interface TenantBaseProps {
   catalogRequiresPublishedEditorial: boolean;
   catalogStockPresentationDefault: CatalogStockPresentationValue;
   catalogStockPresentationDefaultCustomQty: number | null;
+  /** audit-fixes D32: owner-entered store WhatsApp (E.164); absent = null. */
+  catalogWhatsappNumber?: string | null;
   updatedAt: Date;
 }
 export interface FromPersistenceInput {
@@ -34,6 +36,7 @@ export interface CatalogSettingsInternalResult {
     mode: CatalogStockPresentationValue;
     customQuantity: number | null;
   };
+  whatsappNumber: string | null;
   updatedAt: string;
 }
 export class CatalogSettingsInvariantError extends Error {
@@ -126,6 +129,9 @@ export class TenantCatalogSettings {
       customQuantity: this.tenant.catalogStockPresentationDefaultCustomQty,
     };
   }
+  get whatsappNumber(): string | null {
+    return this.tenant.catalogWhatsappNumber ?? null;
+  }
   get updatedAt() {
     return this.tenant.updatedAt;
   }
@@ -141,6 +147,7 @@ export class TenantCatalogSettings {
         isCatalogDefault: b.isCatalogDefault,
       })),
       stockPresentationDefault: this.stockPresentationDefault,
+      whatsappNumber: this.whatsappNumber,
       updatedAt: this.updatedAt.toISOString(),
     };
   }

@@ -104,6 +104,24 @@ describe('PrismaCatalogSettingsRepository — read/query', () => {
       });
     });
 
+    it('D32 — selects and maps the catalog WhatsApp number', async () => {
+      const mock = createMock();
+      mock.tenant.findUnique.mockResolvedValue({
+        ...tenantRow(),
+        catalogWhatsappNumber: '+5215512345678',
+      });
+      mock.tenantCatalogPriceList.findMany.mockResolvedValue([]);
+      const result = await new PrismaCatalogSettingsRepository(
+        createSvc(mock),
+      ).findByTenantId(T);
+      expect(mock.tenant.findUnique).toHaveBeenCalledWith({
+        where: { id: T },
+        select: expect.objectContaining({ catalogWhatsappNumber: true }),
+      });
+      expect(result?.whatsappNumber).toBe('+5215512345678');
+      expect(result?.toInternalResult().whatsappNumber).toBe('+5215512345678');
+    });
+
     it('T2 — queries bindings with explicit tenantId and ascending globalPriceListId', async () => {
       const mock = createMock();
       mock.tenant.findUnique.mockResolvedValue(tenantRow());

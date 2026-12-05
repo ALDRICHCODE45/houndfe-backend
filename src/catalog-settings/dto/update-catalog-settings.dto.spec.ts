@@ -252,6 +252,41 @@ describe('UpdateCatalogSettingsDto', () => {
     });
   });
 
+  describe('whatsappNumber (D32)', () => {
+    it.each([
+      ['+5215512345678', '+5215512345678'],
+      ['  +52 1 55-1234-5678 ', '+5215512345678'],
+      ['+52 (55) 1234.5678', '+525512345678'],
+    ])('accepts %p and normalizes it to %p', async (input, expected) => {
+      const { dto, errors } = await validateDto({ whatsappNumber: input });
+      expect(errors).toHaveLength(0);
+      expect(dto.whatsappNumber).toBe(expected);
+    });
+
+    it('explicit null or a blank string clears the number', async () => {
+      const nulled = await validateDto({ whatsappNumber: null });
+      expect(nulled.errors).toHaveLength(0);
+      expect(nulled.dto.whatsappNumber).toBeNull();
+      const blank = await validateDto({ whatsappNumber: '   ' });
+      expect(blank.errors).toHaveLength(0);
+      expect(blank.dto.whatsappNumber).toBeNull();
+    });
+
+    it.each([
+      ['5512345678'],
+      ['+0123456789'],
+      ['+52123'],
+      ['+5212345678901234'],
+      ['+52abc12345678'],
+      [5215512345678],
+      [true],
+    ])('rejects %p', async (input) => {
+      const { errors } = await validateDto({ whatsappNumber: input });
+      expect(errors[0]?.property).toBe('whatsappNumber');
+      expect(firstMessage(errors)).toContain('E.164');
+    });
+  });
+
   describe('unknown properties (forbidNonWhitelisted)', () => {
     it('rejects unknown top-level and nested properties', async () => {
       const { errors } = await validateDto({ catalogPublised: true });

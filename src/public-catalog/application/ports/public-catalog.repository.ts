@@ -163,6 +163,8 @@ export interface PublicBranchProfile {
   phone: string | null;
   /** At least one active delivery zone that is not DENIED. */
   deliveryAvailable: boolean;
+  /** audit-fixes D32: owner-entered store WhatsApp (E.164), or null. */
+  whatsappNumber?: string | null;
 }
 
 export interface IPublicCatalogRepository {

@@ -164,6 +164,18 @@ const PUBLISHED_DOCUMENT_INCLUDE = {
   editorialState: { select: { publishedDocument: true } },
 } as const;
 
+/**
+ * audit-fixes D33 — the price-list name a customer sees: the list's
+ * `customerFacingName` when set (non-blank), else its internal name.
+ */
+function customerFacingPriceListName(list: {
+  name: string;
+  customerFacingName?: string | null;
+}): string {
+  const label = list.customerFacingName?.trim();
+  return label ? label : list.name;
+}
+
 @Injectable()
 export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
   private readonly logger = new Logger(PrismaPublicCatalogRepository.name);
@@ -177,7 +189,14 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     // Uses raw PrismaService (NOT tenant-scoped) — global query
     const tenants = await this.prisma.tenant.findMany({
       where: { isActive: true, catalogPublished: true },
-      select: { id: true, name: true, slug: true, address: true, phone: true },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        address: true,
+        phone: true,
+        catalogWhatsappNumber: true,
+      },
       orderBy: { name: 'asc' },
     });
 
@@ -187,6 +206,7 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
       slug: t.slug,
       address: t.address,
       phone: t.phone,
+      whatsappNumber: t.catalogWhatsappNumber ?? null,
     }));
   }
 
@@ -197,14 +217,18 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
     const [tenant, zone] = await Promise.all([
       client.tenant.findUnique({
         where: { id: tenantId },
-        select: { phone: true },
+        select: { phone: true, catalogWhatsappNumber: true },
       }),
       client.deliveryZone.findFirst({
         where: { tenantId, isActive: true, type: { not: 'DENIED' } },
         select: { id: true },
       }),
     ]);
-    return { phone: tenant?.phone ?? null, deliveryAvailable: zone !== null };
+    return {
+      phone: tenant?.phone ?? null,
+      deliveryAvailable: zone !== null,
+      whatsappNumber: tenant?.catalogWhatsappNumber ?? null,
+    };
   }
 
   async listTenantPublicPriceContexts(
@@ -222,7 +246,7 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
         select: {
           globalPriceListId: true,
           isCatalogDefault: true,
-          globalPriceList: { select: { name: true } },
+          globalPriceList: { select: { name: true, customerFacingName: true } },
         },
         orderBy: [
           { isCatalogDefault: 'desc' },
@@ -233,7 +257,7 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
 
     return bindings.map((binding) => ({
       priceListId: binding.globalPriceListId,
-      name: binding.globalPriceList.name,
+      name: customerFacingPriceListName(binding.globalPriceList),
       isCatalogDefault: binding.isCatalogDefault,
     }));
   }
@@ -275,7 +299,7 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
       select: {
         globalPriceListId: true,
         isCatalogDefault: true,
-        globalPriceList: { select: { name: true } },
+        globalPriceList: { select: { name: true, customerFacingName: true } },
         tenant: {
           select: {
             id: true,
@@ -302,7 +326,7 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
       tenantId: binding.tenant.id,
       tenantSlug: binding.tenant.slug,
       globalPriceListId: binding.globalPriceListId,
-      name: binding.globalPriceList.name,
+      name: customerFacingPriceListName(binding.globalPriceList),
       isCatalogDefault: binding.isCatalogDefault,
       stockPresentationDefaults: {
         catalogStockPresentationDefault:

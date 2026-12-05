@@ -158,6 +158,7 @@ describeIfDb(
       tenantId: string;
       catalogPublished: boolean;
       catalogRequiresPublishedEditorial?: boolean;
+      whatsappNumber?: string | null;
       mode: StockMode;
       customQty: number | null;
       bindings: Array<{
@@ -188,6 +189,7 @@ describeIfDb(
             input.catalogRequiresPublishedEditorial ?? false,
           catalogStockPresentationDefault: input.mode,
           catalogStockPresentationDefaultCustomQty: input.customQty,
+          catalogWhatsappNumber: input.whatsappNumber ?? null,
           updatedAt: now,
         },
         bindings,
@@ -444,6 +446,37 @@ describeIfDb(
         (await repo.findByTenantId(tenantId))!
           .catalogRequiresPublishedEditorial,
       ).toBe(false);
+    });
+
+    // ── T6 — D32 catalog WhatsApp number: default null, persisted, cleared ─
+
+    it('T6 (D32): the catalog WhatsApp number defaults null, persists, and clears', async () => {
+      const prisma = integrationPrisma();
+      const tenantId = await seedTenant();
+      const gD = await seedGlobalPriceList('wa');
+      await seedBinding(tenantId, gD, true);
+      currentTenantId = tenantId;
+      expect((await repo.findByTenantId(tenantId))!.whatsappNumber).toBeNull();
+
+      const replaced = await repo.replace(
+        mkAggregate({
+          ...aggregateInput(tenantId, gD),
+          whatsappNumber: '+5215512345678',
+        }),
+        'actor-wa',
+      );
+      expect(replaced.whatsappNumber).toBe('+5215512345678');
+      expect(
+        (await repo.findByTenantId(tenantId))!.toInternalResult()
+          .whatsappNumber,
+      ).toBe('+5215512345678');
+      const row = await prisma.tenant.findUniqueOrThrow({
+        where: { id: tenantId },
+      });
+      expect(row.catalogWhatsappNumber).toBe('+5215512345678');
+
+      await repo.replace(mkAggregate(aggregateInput(tenantId, gD)), 'actor-wa');
+      expect((await repo.findByTenantId(tenantId))!.whatsappNumber).toBeNull();
     });
 
     function aggregateInput(tenantId: string, globalPriceListId: string) {

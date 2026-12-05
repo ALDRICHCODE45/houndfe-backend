@@ -503,9 +503,39 @@ describe('PrismaPublicCatalogRepository (WARNING-01 regression)', () => {
           slug: 'centro',
           address: 'Av. Juárez 123',
           phone: '+525512345678',
+          whatsappNumber: null,
         },
-        { id: 'b2', name: 'Norte', slug: 'norte', address: null, phone: null },
+        {
+          id: 'b2',
+          name: 'Norte',
+          slug: 'norte',
+          address: null,
+          phone: null,
+          whatsappNumber: null,
+        },
       ]);
+    });
+
+    it('D32: projects each branch catalog WhatsApp number', async () => {
+      mockTenantFindMany.mockResolvedValue([
+        {
+          id: 'b1',
+          name: 'Centro',
+          slug: 'centro',
+          address: null,
+          phone: null,
+          catalogWhatsappNumber: '+5215512345678',
+        },
+      ]);
+
+      const [branch] = await repo.findActiveBranches();
+
+      expect(mockTenantFindMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          select: expect.objectContaining({ catalogWhatsappNumber: true }),
+        }),
+      );
+      expect(branch.whatsappNumber).toBe('+5215512345678');
     });
   });
 });
@@ -1010,6 +1040,34 @@ describe('F2.WU6 resolveTenantCatalogContext', () => {
       repo.resolveTenantCatalogContext?.('ctx-tenant', 'gpl-9'),
     ).resolves.toMatchObject({ stockPresentationDefaults: STOCK_DEFAULTS });
     expect(findFirst).toHaveBeenCalledTimes(1);
+  });
+
+  it('D33: the context name is the customer-facing name, falling back to the internal name', async () => {
+    const { findFirst, repo } = setup({
+      ...OK,
+      globalPriceList: {
+        name: 'PUBLICO',
+        customerFacingName: 'Precio regular',
+      },
+    });
+    await expect(
+      repo.resolveTenantCatalogContext?.('ctx-tenant'),
+    ).resolves.toMatchObject({ name: 'Precio regular' });
+    expect(findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: expect.objectContaining({
+          globalPriceList: { select: { name: true, customerFacingName: true } },
+        }),
+      }),
+    );
+
+    findFirst.mockResolvedValue({
+      ...OK,
+      globalPriceList: { name: 'Mayoreo', customerFacingName: null },
+    });
+    await expect(
+      repo.resolveTenantCatalogContext?.('ctx-tenant'),
+    ).resolves.toMatchObject({ name: 'Mayoreo' });
   });
 
   it('collapses every miss into one null with exactly one lookup each', async () => {

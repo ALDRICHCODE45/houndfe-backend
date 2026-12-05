@@ -19,8 +19,12 @@ export class ListPublicBranchesUseCase {
   async execute(): Promise<PublicBranchDto[]> {
     const branches = await this.repo.findActiveBranches();
     if (!this.config) return branches;
-    // S5 — one global bot number, the same value on every branch.
-    const whatsappNumber = this.config.botWhatsappNumber();
-    return branches.map((branch) => ({ ...branch, whatsappNumber }));
+    // D32 — each branch's owner-entered number wins; S5's single bot number
+    // is the fallback for branches without one.
+    const botNumber = this.config.botWhatsappNumber();
+    return branches.map((branch) => ({
+      ...branch,
+      whatsappNumber: branch.whatsappNumber ?? botNumber,
+    }));
   }
 }

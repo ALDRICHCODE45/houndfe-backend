@@ -178,6 +178,41 @@ describe('PriceListsService', () => {
     });
   });
 
+  it('D33: create stores a trimmed customer-facing name (blank clears to null)', async () => {
+    const makeTx = () =>
+      ({
+        globalPriceList: {
+          create: jest.fn().mockResolvedValue({ id: 'gl-1', name: 'VIP' }),
+        },
+        product: { findMany: jest.fn().mockResolvedValue([]) },
+      }) as any;
+    const tx = makeTx();
+    const prisma = {
+      globalPriceList: { findUnique: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    } as any;
+    await makeCreateService(prisma as CreateFixture).create({
+      name: 'VIP',
+      customerFacingName: '  Precio cliente frecuente ',
+    });
+    expect(tx.globalPriceList.create).toHaveBeenCalledWith({
+      data: { name: 'VIP', customerFacingName: 'Precio cliente frecuente' },
+    });
+
+    const blankTx = makeTx();
+    const blankPrisma = {
+      globalPriceList: { findUnique: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn(async (cb: any) => cb(blankTx)),
+    } as any;
+    await makeCreateService(blankPrisma as CreateFixture).create({
+      name: 'VIP',
+      customerFacingName: '   ',
+    });
+    expect(blankTx.globalPriceList.create).toHaveBeenCalledWith({
+      data: { name: 'VIP', customerFacingName: null },
+    });
+  });
+
   it('create should reject duplicated global list name', async () => {
     const prisma = {
       globalPriceList: {
@@ -281,6 +316,68 @@ describe('PriceListsService', () => {
       service.update('gl-publico', { name: 'PUBLICO 2' }),
     ).rejects.toThrow(BusinessRuleViolationError);
     expect(prisma.globalPriceList.update).not.toHaveBeenCalled();
+  });
+
+  it('D33: update sets the customer-facing name even on the default PUBLICO list', async () => {
+    const prisma = {
+      globalPriceList: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 'gl-publico', isDefault: true }),
+        update: jest.fn().mockResolvedValue({
+          id: 'gl-publico',
+          name: 'PUBLICO',
+          customerFacingName: 'Precio regular',
+        }),
+      },
+    } as any;
+
+    const updated = await makeService(prisma).update('gl-publico', {
+      customerFacingName: ' Precio regular ',
+    });
+
+    expect(updated.customerFacingName).toBe('Precio regular');
+    expect(prisma.globalPriceList.update).toHaveBeenCalledWith({
+      where: { id: 'gl-publico' },
+      data: { customerFacingName: 'Precio regular' },
+    });
+  });
+
+  it('D33: renaming PUBLICO stays forbidden even alongside a customer-facing name', async () => {
+    const prisma = {
+      globalPriceList: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 'gl-publico', isDefault: true }),
+        update: jest.fn(),
+      },
+    } as any;
+
+    await expect(
+      makeService(prisma).update('gl-publico', {
+        name: 'Otro',
+        customerFacingName: 'Precio regular',
+      }),
+    ).rejects.toThrow(BusinessRuleViolationError);
+    expect(prisma.globalPriceList.update).not.toHaveBeenCalled();
+  });
+
+  it('D33: explicit null or blank clears the customer-facing name', async () => {
+    for (const value of [null, '  ']) {
+      const prisma = {
+        globalPriceList: {
+          findUnique: jest
+            .fn()
+            .mockResolvedValue({ id: 'gl-2', isDefault: false }),
+          update: jest.fn().mockResolvedValue({ id: 'gl-2' }),
+        },
+      } as any;
+      await makeService(prisma).update('gl-2', { customerFacingName: value });
+      expect(prisma.globalPriceList.update).toHaveBeenCalledWith({
+        where: { id: 'gl-2' },
+        data: { customerFacingName: null },
+      });
+    }
   });
 
   it('update should fail for missing list', async () => {

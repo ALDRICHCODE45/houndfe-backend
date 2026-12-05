@@ -29,6 +29,8 @@ export interface CatalogSettingsResponseDto {
     mode: CatalogStockPresentationValue;
     customQuantity: number | null;
   };
+  /** audit-fixes D32: store WhatsApp number (E.164), or null when unset. */
+  whatsappNumber: string | null;
   warnings: CatalogSettingsWarningCode[];
   updatedAt: string;
 }
@@ -76,6 +78,7 @@ export function toCatalogSettingsResponseDto(
       mode: result.stockPresentationDefault.mode,
       customQuantity: result.stockPresentationDefault.customQuantity,
     },
+    whatsappNumber: result.whatsappNumber,
     warnings: buildWarnings(result, coverage),
     updatedAt: result.updatedAt,
   };

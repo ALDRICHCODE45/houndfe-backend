@@ -3,7 +3,8 @@
  *
  * Pure DTO validation: every field is optional — omission is the only
  * absence, explicit `null` is rejected, except the intentionally
- * nullable `catalogDefaultPriceListId` — and strict at the HTTP
+ * nullable `catalogDefaultPriceListId` and `whatsappNumber` (D32) — and
+ * strict at the HTTP
  * boundary. Repository/domain-dependent rules — list
  * existence, default being public, publish-requires-default — belong to
  * the update use case and the settings aggregate. The global
@@ -20,6 +21,7 @@ import {
   IsObject,
   IsOptional,
   IsUUID,
+  Matches,
   Validate,
   ValidateIf,
   ValidateNested,
@@ -86,6 +88,23 @@ export class StockPresentationSettingDto {
 }
 
 /**
+ * audit-fixes D32 — E.164: `+`, a non-zero country digit, 8–15 digits in all
+ * (fits the `VARCHAR(16)` column).
+ */
+export const CATALOG_WHATSAPP_E164 = /^\+[1-9]\d{7,14}$/;
+
+/**
+ * Normalizes what the owner types: spaces, dashes, dots and parentheses are
+ * dropped (`+52 (55) 1234-5678` → `+525512345678`); a blank string clears
+ * the number (→ `null`). Non-strings pass through to fail validation.
+ */
+function transformWhatsappNumber({ value }: TransformFnParams): unknown {
+  if (typeof value !== 'string') return value;
+  const compact = value.replace(/[\s().-]/g, '');
+  return compact === '' ? null : compact;
+}
+
+/**
  * PATCH optionality: unlike `@IsOptional`, validation is skipped only
  * when the property is omitted (`undefined`), so an explicit `null`
  * is still type-checked and rejected on non-nullable PATCH fields.
@@ -112,7 +131,7 @@ export class UpdateCatalogSettingsDto {
 
   /**
    * Explicit `null` clears the default binding (this field keeps
-   * `@IsOptional` on purpose — it is the only nullable PATCH field).
+   * `@IsOptional` on purpose — nullable like `whatsappNumber`).
    * Membership in `publicPriceListIds` and the
    * publish-requires-default rule are use-case/domain concerns, not
    * DTO concerns.
@@ -126,4 +145,17 @@ export class UpdateCatalogSettingsDto {
   @ValidateNested()
   @Type(() => StockPresentationSettingDto)
   stockPresentationDefault?: StockPresentationSettingDto;
+
+  /**
+   * audit-fixes D32 — the store's «Pedir por WhatsApp» number, entered by the
+   * owner. Nullable: explicit `null` (or a blank string) clears it; omission
+   * keeps the current value. Stored normalized to E.164.
+   */
+  @Transform(transformWhatsappNumber)
+  @ValidateIf((_object, value) => value !== undefined && value !== null)
+  @Matches(CATALOG_WHATSAPP_E164, {
+    message:
+      'whatsappNumber must be an E.164 number: + country code and 8 to 15 digits (e.g. +5215512345678)',
+  })
+  whatsappNumber?: string | null;
 }

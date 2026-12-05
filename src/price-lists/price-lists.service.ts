@@ -12,6 +12,18 @@ import { UpdatePriceListDto } from './dto/update-price-list.dto';
 import { Prisma } from '@prisma/client';
 import { lockCatalogLifecycle } from '../catalog-editorial/infrastructure/prisma-catalog-lifecycle-gate';
 
+/**
+ * audit-fixes D33 — trims the customer-facing name; blank or `null` clears it.
+ * `undefined` (omitted) stays `undefined` so PATCH keeps the stored value.
+ */
+function normalizeCustomerFacingName(
+  value: string | null | undefined,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value?.trim() ?? '';
+  return trimmed === '' ? null : trimmed;
+}
+
 @Injectable()
 export class PriceListsService {
   constructor(
@@ -43,8 +55,14 @@ export class PriceListsService {
         throw new EntityAlreadyExistsError('GlobalPriceList', name);
       }
 
+      const customerFacingName = normalizeCustomerFacingName(
+        dto.customerFacingName,
+      );
       const createdGlobalList = await tx.globalPriceList.create({
-        data: { name },
+        data: {
+          name,
+          ...(customerFacingName !== undefined ? { customerFacingName } : {}),
+        },
       });
 
       const products = await tx.product.findMany({
@@ -127,7 +145,9 @@ export class PriceListsService {
       throw new EntityNotFoundError('GlobalPriceList', id);
     }
 
-    if (globalPriceList.isDefault) {
+    // D33: only a rename is protected on PUBLICO; its customer-facing name
+    // (e.g. «Precio regular») is exactly what the owner needs to set.
+    if (globalPriceList.isDefault && dto.name !== undefined) {
       throw new BusinessRuleViolationError(
         'Cannot rename the default PUBLICO price list',
         'DEFAULT_PRICE_LIST_PROTECTED',
@@ -150,10 +170,14 @@ export class PriceListsService {
       }
     }
 
+    const customerFacingName = normalizeCustomerFacingName(
+      dto.customerFacingName,
+    );
     return this.prisma.globalPriceList.update({
       where: { id },
       data: {
         ...(name ? { name } : {}),
+        ...(customerFacingName !== undefined ? { customerFacingName } : {}),
       },
     });
   }

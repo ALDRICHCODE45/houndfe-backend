@@ -526,6 +526,7 @@ it('validates requested lists after both gates and keeps the complete DTO', asyn
       { priceListId: 'public', name: 'Public', isCatalogDefault: true },
     ],
     stockPresentationDefault: { mode: 'SYSTEM_STATUS', customQuantity: null },
+    whatsappNumber: null,
     warnings: ['DEFAULT_CONTEXT_HAS_NO_VALID_PRICES'],
     updatedAt: date.toISOString(),
   });

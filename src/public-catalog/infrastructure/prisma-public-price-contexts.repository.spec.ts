@@ -30,7 +30,7 @@ describe('PrismaPublicCatalogRepository.listTenantPublicPriceContexts', () => {
       select: {
         globalPriceListId: true,
         isCatalogDefault: true,
-        globalPriceList: { select: { name: true } },
+        globalPriceList: { select: { name: true, customerFacingName: true } },
       },
       orderBy: [
         { isCatalogDefault: 'desc' },
@@ -73,6 +73,35 @@ describe('PrismaPublicCatalogRepository.listTenantPublicPriceContexts', () => {
       'name',
       'isCatalogDefault',
     ]);
+  });
+
+  it('D33: shows the customer-facing name and falls back to the internal name', async () => {
+    findMany.mockResolvedValue([
+      {
+        globalPriceListId: 'publico',
+        isCatalogDefault: true,
+        globalPriceList: {
+          name: 'PUBLICO',
+          customerFacingName: 'Precio regular',
+        },
+      },
+      {
+        globalPriceListId: 'mayoreo',
+        isCatalogDefault: false,
+        globalPriceList: { name: 'Mayoreo', customerFacingName: null },
+      },
+    ]);
+
+    await expect(repo.listTenantPublicPriceContexts(tenantId)).resolves.toEqual(
+      [
+        {
+          priceListId: 'publico',
+          name: 'Precio regular',
+          isCatalogDefault: true,
+        },
+        { priceListId: 'mayoreo', name: 'Mayoreo', isCatalogDefault: false },
+      ],
+    );
   });
 
   it('never invents a default when a published tenant has bindings without one', async () => {

@@ -34,6 +34,7 @@ export class PrismaCatalogSettingsRepository implements ICatalogSettingsReposito
         catalogRequiresPublishedEditorial: true,
         catalogStockPresentationDefault: true,
         catalogStockPresentationDefaultCustomQty: true,
+        catalogWhatsappNumber: true,
         updatedAt: true,
       },
     });
@@ -155,6 +156,7 @@ export class PrismaCatalogSettingsRepository implements ICatalogSettingsReposito
             | 'SYSTEM_STATUS_EXACT_LOW_STOCK',
           catalogStockPresentationDefaultCustomQty:
             settings.stockPresentationDefault.customQuantity,
+          catalogWhatsappNumber: settings.whatsappNumber,
         },
       });
 
@@ -201,6 +203,7 @@ export class PrismaCatalogSettingsRepository implements ICatalogSettingsReposito
       catalogStockPresentationDefault: tenant.catalogStockPresentationDefault,
       catalogStockPresentationDefaultCustomQty:
         tenant.catalogStockPresentationDefaultCustomQty,
+      catalogWhatsappNumber: tenant.catalogWhatsappNumber ?? null,
       updatedAt: tenant.updatedAt,
     };
     return TenantCatalogSettings.fromPersistence({
@@ -232,6 +235,7 @@ export class PrismaCatalogSettingsRepository implements ICatalogSettingsReposito
         catalogRequiresPublishedEditorial: true,
         catalogStockPresentationDefault: true,
         catalogStockPresentationDefaultCustomQty: true,
+        catalogWhatsappNumber: true,
         updatedAt: true,
       },
     });
