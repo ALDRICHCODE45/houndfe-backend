@@ -90,7 +90,7 @@ promotionNotices: Array<{
 ```
 
 - Reference = the line's current tier price in the quotation's list (PUBLICO when none / unpriced). When the new price lowers it **more than** the sucursal threshold (`GET /tenants/:tenantId/pos-settings`), the route answers **422** like the POS:
-  - `APPROVAL_REQUIRED` with `details { requestedReductionPercent, thresholdPercent, referencePriceCents, kind: 'PRICE_OVERRIDE', itemId, itemIds }` when `approval` is missing (nothing saved);
+  - `APPROVAL_REQUIRED` with `requestedReductionPercent, thresholdPercent, referencePriceCents, kind: 'PRICE_OVERRIDE', itemId, itemIds` at the ROOT of the error body (same ApprovalRequiredError and filter as the POS routes) when `approval` is missing (nothing saved);
   - `APPROVAL_REASON_REQUIRED` when `approval` comes without `reason` (checked before the PIN, so no attempt is burned);
   - `APPROVAL_NOT_ALLOWED` / `APPROVAL_PIN_NOT_SET` / `APPROVAL_PIN_INVALID {remainingAttempts}` / `APPROVAL_PIN_LOCKED {unlockAt}` from the PIN check.
 - Within the threshold, no threshold, a price increase or a line nothing can price: no approval (an `approval` sent anyway is ignored). Approvers list: same `GET /pos-settings/approvers` as the POS.
