@@ -114,6 +114,7 @@ describe('AdminRoleService — tenant scope and rank (re-verification #3)', () =
     actorHolds?: Grant[];
     duplicateName?: boolean;
     isSystem?: boolean;
+    holders?: Array<{ userId: string; grants: Grant[] }>;
   }) {
     const row = {
       id: 'role-1',
@@ -124,8 +125,8 @@ describe('AdminRoleService — tenant scope and rank (re-verification #3)', () =
         opts.roleTenantId === undefined ? 'tenant-1' : opts.roleTenantId,
       createdAt: new Date(),
       updatedAt: new Date(),
-      permissions: (opts.rolePerms ?? []).map((p, i) => ({
-        permission: { id: `p-${i}`, ...p, description: null },
+      permissions: (opts.rolePerms ?? []).map((p) => ({
+        permission: { id: `${p.action}:${p.subject}`, ...p, description: null },
       })),
     };
     const client = {
@@ -134,6 +135,34 @@ describe('AdminRoleService — tenant scope and rank (re-verification #3)', () =
         findFirst: jest
           .fn()
           .mockResolvedValue(opts.duplicateName ? { id: 'role-2' } : null),
+      },
+      tenantMembership: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue(
+            (opts.holders ?? []).map((h) => ({ userId: h.userId })),
+          ),
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+      rolePermission: {
+        findMany: jest.fn(
+          ({
+            where,
+          }: {
+            where: {
+              role: { tenantMemberships: { some: { userId: string } } };
+            };
+          }) => {
+            const uid = where.role.tenantMemberships.some.userId;
+            const grants =
+              uid === 'actor'
+                ? (opts.actorHolds ?? [])
+                : (opts.holders?.find((h) => h.userId === uid)?.grants ?? []);
+            return Promise.resolve(
+              grants.map((permission) => ({ permission })),
+            );
+          },
+        ),
       },
     };
     const roleRepo = {
@@ -280,5 +309,77 @@ describe('AdminRoleService — tenant scope and rank (re-verification #3)', () =
     const { service, roleRepo, ability } = setup({ isSystem: true });
     await expect(service.delete('role-1', ability)).rejects.toBeDefined();
     expect(roleRepo.delete).not.toHaveBeenCalled();
+  });
+
+  describe('demote-then-takeover through the role editor (L9 #1)', () => {
+    const manager: Grant[] = [
+      { subject: 'Sale', action: 'read' },
+      { subject: 'Role', action: 'update' },
+    ];
+    const peerHolder = { userId: 'peer', grants: manager };
+    const cashierHolder = {
+      userId: 'cashier',
+      grants: [{ subject: 'Sale', action: 'read' }],
+    };
+
+    it('removing a permission from a role held by a peer is 403 INSUFFICIENT_RANK', async () => {
+      const { service, roleRepo, ability } = setup({
+        rolePerms: [{ subject: 'Sale', action: 'read' }],
+        actorHolds: manager,
+        holders: [peerHolder],
+      });
+      await expect(
+        service.assignPermissions('role-1', { permissionIds: [] }, ability),
+      ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+      expect(roleRepo.assignPermissions).not.toHaveBeenCalled();
+    });
+
+    it('deleting a role held by a peer is 403 INSUFFICIENT_RANK', async () => {
+      const { service, roleRepo, ability } = setup({
+        actorHolds: manager,
+        holders: [peerHolder],
+      });
+      await expect(service.delete('role-1', ability)).rejects.toMatchObject({
+        message: 'INSUFFICIENT_RANK',
+      });
+      expect(roleRepo.delete).not.toHaveBeenCalled();
+    });
+
+    it('renaming a role held by a peer is 403 INSUFFICIENT_RANK', async () => {
+      const { service, roleRepo, ability } = setup({
+        actorHolds: manager,
+        holders: [peerHolder],
+      });
+      await expect(
+        service.update('role-1', { name: 'Otro' }, ability),
+      ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+      expect(roleRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('adding a permission the actor holds to a role held by a peer stays allowed', async () => {
+      const { service, roleRepo, ability } = setup({
+        rolePerms: [{ subject: 'Sale', action: 'read' }],
+        actorHolds: manager,
+        holders: [peerHolder],
+      });
+      await service.assignPermissions(
+        'role-1',
+        { permissionIds: ['read:Sale', 'update:Role'] },
+        ability,
+      );
+      expect(roleRepo.assignPermissions).toHaveBeenCalled();
+    });
+
+    it('removing from / deleting a role held only by outranked users is allowed', async () => {
+      const { service, roleRepo, ability } = setup({
+        rolePerms: [{ subject: 'Sale', action: 'read' }],
+        actorHolds: manager,
+        holders: [cashierHolder],
+      });
+      await service.assignPermissions('role-1', { permissionIds: [] }, ability);
+      await service.delete('role-1', ability);
+      expect(roleRepo.assignPermissions).toHaveBeenCalled();
+      expect(roleRepo.delete).toHaveBeenCalled();
+    });
   });
 });

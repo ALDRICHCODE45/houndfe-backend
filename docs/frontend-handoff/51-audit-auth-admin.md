@@ -150,6 +150,14 @@ In `PATCH /admin/users/{yourself}`:
 - Editing, renaming or deleting a role that **currently** holds a permission the actor lacks is also `403` `INSUFFICIENT_RANK`.
 - System roles still cannot be deleted.
 
+### Role editor holders, orphan accounts, member search (L9)
+
+- **Role holders.** In `PATCH /admin/roles/:id/permissions`, removing any permission from a role answers `403` `INSUFFICIENT_RANK` if **any other** holder of that role in this sucursal is not strictly outranked by the actor. The same applies to `PATCH /admin/roles/:id` with a new `name` and to `DELETE /admin/roles/:id`. Each holder is checked against their current full permission set in the sucursal. **Adding** permissions the actor holds stays allowed.
+- **Orphan accounts.** `POST /tenants/:tenantId/members` with an account that has **no membership anywhere** answers `403` `ACCOUNT_UNASSIGNED` (new code). Only a super admin can claim such an account. `POST /admin/users` never attaches existing accounts: an existing email is `409` `EMAIL_ALREADY_EXISTS` (§4).
+- **Member search.** `GET /tenants/:tenantId/eligible-users`: for a tenant admin, `search` must be a **full email**, matched exactly and ignoring case. Anything else returns an empty page (`data: []`, `total: 0`). Super admins keep the searchable list. UI: «Escribe el correo completo de la persona».
+- **Concurrency.** Membership `PATCH`/`DELETE` run the rank check and the write in one transaction that locks the target user's row.
+- **Known limitation.** The strict rank compares permission **rows** (`action:subject`), not their effective meaning. Example: a target holding `manage:X` counts as outranking an actor with `create/read/update/delete:X`. The rule errs on the safe side (refuses). Comparing effective abilities is a later improvement.
+
 ### Suggested copy
 
 | Code                        | Copy                                                                                                    |
@@ -157,6 +165,7 @@ In `PATCH /admin/users/{yourself}`:
 | `ACCOUNT_MANAGED_ELSEWHERE` | «Esta persona también trabaja en otra sucursal; solo un administrador general puede cambiar su cuenta.» |
 | `INSUFFICIENT_RANK`         | «No puedes cambiar a alguien con los mismos o más permisos que tú, ni dar permisos que no tienes.»      |
 | `USE_PASSWORD_CHANGE`       | «Cambia tu contraseña desde Mi perfil.»                                                                 |
+| `ACCOUNT_UNASSIGNED`        | «Esta cuenta no pertenece a ninguna sucursal; pide a un administrador general que la asigne.»           |
 
 ## 5. Default roles and permissions (ADMIN-SISTEMA-02, D1, D2, D5, VENTAS-12, ROLES-18/19/22)
 

@@ -309,4 +309,82 @@ describeDb('admin account & role escalation guards (PostgreSQL)', () => {
       (await db.role.findUniqueOrThrow({ where: { id: foreign } })).name,
     ).toBe('Cashier');
   });
+
+  it('L9 #1 role-editor demote — stripping or deleting a role held by a peer is 403; by a Cashier is allowed', async () => {
+    const a = await tenant();
+    const managerRole = await roleId(a, 'Manager');
+    await person([[a, managerRole]]); // the peer
+    const m = await manager(a);
+    const before = await db.rolePermission.count({
+      where: { roleId: managerRole },
+    });
+    const kept = await db.rolePermission.findMany({
+      where: { roleId: managerRole },
+      select: { permissionId: true },
+    });
+    await expect(
+      m.roles.assignPermissions(
+        managerRole,
+        { permissionIds: kept.slice(1).map((r) => r.permissionId) },
+        m.ability,
+      ),
+    ).rejects.toMatchObject({ status: 403, message: 'INSUFFICIENT_RANK' });
+    expect(
+      await db.rolePermission.count({ where: { roleId: managerRole } }),
+    ).toBe(before);
+
+    // A custom sub-role held by a peer Manager too: delete refused.
+    const sub = await db.role.create({
+      data: { tenantId: a, name: `Sub-${randomUUID()}` },
+    });
+    const peer2 = await person([
+      [a, managerRole],
+      [a, sub.id],
+    ]);
+    await expect(m.roles.delete(sub.id, m.ability)).rejects.toMatchObject({
+      message: 'INSUFFICIENT_RANK',
+    });
+    expect(await db.role.count({ where: { id: sub.id } })).toBe(1);
+    await db.tenantMembership.deleteMany({
+      where: { userId: peer2, roleId: sub.id },
+    });
+
+    // Held only by a Cashier: the Manager may delete it.
+    await person([
+      [a, await roleId(a, 'Cashier')],
+      [a, sub.id],
+    ]);
+    await m.roles.delete(sub.id, m.ability);
+    expect(await db.role.count({ where: { id: sub.id } })).toBe(0);
+  });
+
+  it('L9 #2 orphan account — attaching an account with no memberships is 403 ACCOUNT_UNASSIGNED', async () => {
+    const a = await tenant();
+    const m = await manager(a);
+    const orphan = await person([]);
+    await expect(
+      m.members.create(a, {
+        userId: orphan,
+        roleId: await roleId(a, 'Cashier'),
+      }),
+    ).rejects.toMatchObject({ status: 403, message: 'ACCOUNT_UNASSIGNED' });
+    expect(await db.tenantMembership.count({ where: { userId: orphan } })).toBe(
+      0,
+    );
+  });
+
+  it('L9 #3 eligible users — tenant admins only get an exact email match', async () => {
+    const a = await tenant();
+    const b = await tenant();
+    const elsewhere = await person([[b, await roleId(b, 'Cashier')]]);
+    const m = await manager(a);
+    const partial = await m.members.findEligibleUsers(a, {
+      search: 'sec.invalid',
+    });
+    expect(partial.data).toEqual([]);
+    const exact = await m.members.findEligibleUsers(a, {
+      search: `${elsewhere}@SEC.INVALID`,
+    });
+    expect(exact.data.map((u) => u.id)).toEqual([elsewhere]);
+  });
 });

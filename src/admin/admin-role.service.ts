@@ -31,8 +31,10 @@ import type {
   AppSubjects,
 } from '../auth/authorization/domain/permission';
 import {
+  assertAccountManageable,
   assertGrantsHeld,
   type RankActor,
+  type RankClient,
 } from '../auth/authorization/account-rank';
 
 type ScopedRoleRow = {
@@ -45,6 +47,7 @@ type ScopedRoleRow = {
   updatedAt: Date;
   permissions: Array<{
     permission: {
+      id: string;
       subject: string;
       action: string;
       description: string | null;
@@ -161,6 +164,9 @@ export class AdminRoleService {
   ): Promise<ReturnType<Role['toResponse']>> {
     const row = await this.loadScoped(id);
     this.assertOutranksRole(row, ability);
+    if (dto.name !== undefined && dto.name !== row.name) {
+      await this.assertOutranksHolders(row, ability);
+    }
 
     // Name uniqueness is per tenant (the DB unique is [tenantId, name]).
     if (dto.name && dto.name !== row.name) {
@@ -201,6 +207,12 @@ export class AdminRoleService {
     }
     // Escalation guard: only permissions the actor itself holds.
     assertGrantsHeld(this.actor(), ability, permissions);
+    // Demote-then-takeover guard: removing anything from a role reaches
+    // every holder, so the actor must strictly outrank each of them.
+    const kept = new Set(dto.permissionIds);
+    if (row.permissions.some((rp) => !kept.has(rp.permission.id))) {
+      await this.assertOutranksHolders(row, ability);
+    }
 
     // REPLACE strategy (atomic)
     await this.roleRepo.assignPermissions(roleId, dto.permissionIds);
@@ -214,6 +226,7 @@ export class AdminRoleService {
       throw new SystemRoleProtectedError(row.name);
     }
     this.assertOutranksRole(row, ability);
+    await this.assertOutranksHolders(row, ability);
 
     await this.roleRepo.delete(id);
   }
@@ -241,6 +254,34 @@ export class AdminRoleService {
       throw new EntityNotFoundError('Role', id);
     }
     return role;
+  }
+
+  /**
+   * L9 #1 — removing permissions from, renaming or deleting a role changes
+   * what every holder can do: the actor must strictly outrank each other
+   * holder (account-rank strict rule on the holder's CURRENT tenant set).
+   */
+  private async assertOutranksHolders(
+    row: ScopedRoleRow,
+    ability: AppAbility,
+  ): Promise<void> {
+    const actor = this.actor();
+    if (actor.isSuperAdmin || !row.tenantId) return;
+    const client = this.tenantPrisma.getClient();
+    const holders = await client.tenantMembership.findMany({
+      where: { roleId: row.id, tenantId: row.tenantId },
+      select: { userId: true },
+    });
+    const ids = [...new Set(holders.map((h) => h.userId))];
+    for (const userId of ids) {
+      await assertAccountManageable(
+        client as unknown as RankClient,
+        actor,
+        ability,
+        userId,
+        { rank: true },
+      );
+    }
   }
 
   /** Editing a role that holds permissions the actor lacks would demote others. */
