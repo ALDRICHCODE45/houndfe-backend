@@ -858,18 +858,22 @@ export class Quotation {
    * Derive the `appliedPromotions` snapshot from items that carry a
    * `promotionId`. Deduplicated by promotionId, discount summed across
    * all items that the promotion touched.
+   *
+   * audit COT-06 — the saving is the LINE total (`discountAmountCents` is
+   * per unit, so × quantity), never the discount of a single unit.
    */
   private computeAppliedPromotions() {
     const byPromo = new Map<string, { title: string; discountCents: number }>();
     for (const item of this._items) {
       if (!item.promotionId) continue;
       const existing = byPromo.get(item.promotionId);
+      const lineDiscountCents = item.discountAmountCents * item.quantity;
       if (existing) {
-        existing.discountCents += item.discountAmountCents;
+        existing.discountCents += lineDiscountCents;
       } else {
         byPromo.set(item.promotionId, {
           title: item.discountTitle ?? item.promotionId,
-          discountCents: item.discountAmountCents,
+          discountCents: lineDiscountCents,
         });
       }
     }

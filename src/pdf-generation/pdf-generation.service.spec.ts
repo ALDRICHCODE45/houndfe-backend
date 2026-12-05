@@ -784,6 +784,66 @@ describe('PdfGenerationService', () => {
       });
     });
 
+    // ── audit COT-09: notes + lines that explain the discount ────────
+
+    it('COT-09: maps each line at its pre-discount price with the whole-line discount, and passes the customer notes', async () => {
+      const quotation = {
+        ...makeQuotationResponse({
+          items: [
+            {
+              id: 'item-1',
+              productName: 'Paté Fancy Feast',
+              variantName: null,
+              quantity: 2,
+              // NET unit (after the 15% promo) + per-unit discount.
+              unitPriceCents: 2465,
+              discountAmountCents: 435,
+              discountTitle: 'Semana de la mascota',
+              promotionId: 'promo-15',
+              subtotalCents: 4930,
+            },
+          ],
+          subtotalCents: 5800,
+          discountCents: 870,
+          totalCents: 4930,
+        }),
+        customerNotes: 'Entrega en tienda, pago contra entrega.',
+      };
+      renderer.renderToStream.mockReturnValue(Readable.from(['pdf']));
+
+      await service.renderQuotationPdf(quotation as never, 'quotation-a4');
+
+      const props = renderer.renderToStream.mock.calls[0][0].props as Record<
+        string,
+        unknown
+      >;
+      expect(props.notes).toBe('Entrega en tienda, pago contra entrega.');
+      expect(props.items).toEqual([
+        {
+          productName: 'Paté Fancy Feast',
+          variantName: null,
+          quantity: 2,
+          unitPriceCents: 2900,
+          discountTitle: 'Semana de la mascota',
+          discountAmountCents: 870,
+          subtotalCents: 4930,
+        },
+      ]);
+    });
+
+    it('COT-09: passes null notes when the quotation has none', async () => {
+      renderer.renderToStream.mockReturnValue(Readable.from(['pdf']));
+      await service.renderQuotationPdf(
+        makeQuotationResponse() as never,
+        'quotation-a4',
+      );
+      const props = renderer.renderToStream.mock.calls[0][0].props as Record<
+        string,
+        unknown
+      >;
+      expect(props.notes).toBeNull();
+    });
+
     // ── global-search T1 (S5): persisted quotation folio ─────────────
 
     describe('persisted folio (global-search T1 / S5)', () => {

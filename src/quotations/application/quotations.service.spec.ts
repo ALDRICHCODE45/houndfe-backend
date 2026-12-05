@@ -1595,7 +1595,8 @@ describe('QuotationsService — WU2', () => {
 
       const result = await service.send(draft.id);
 
-      expect(result).toEqual({
+      // audit COT-05 — the answer is now the full quotation + sentTo.
+      expect(result).toMatchObject({
         id: draft.id,
         status: 'SENT',
         effectiveStatus: 'SENT',
@@ -1816,7 +1817,8 @@ describe('QuotationsService — WU2', () => {
 
       const result = await service.send(draft.id, false);
 
-      expect(result).toEqual({
+      // audit COT-05 — the answer is now the full quotation + sentTo.
+      expect(result).toMatchObject({
         id: draft.id,
         status: 'SENT',
         effectiveStatus: 'SENT',

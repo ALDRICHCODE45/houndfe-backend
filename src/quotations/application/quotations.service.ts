@@ -36,6 +36,7 @@
 import {
   Inject,
   Injectable,
+  Logger,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -87,6 +88,20 @@ import {
   type IMailer,
   type SendMailInput,
 } from '../../notifications/email/mailer.port';
+import {
+  MANAGER_APPROVAL,
+  type ManagerApprovalPort,
+} from '../../pos-settings/application/manager-approval.port';
+import {
+  ApprovalReasonRequiredError,
+  ApprovalRequiredError,
+} from '../../pos-settings/domain/manager-approval.errors';
+import {
+  exceedsApprovalThreshold,
+  reductionPercent,
+} from '../../sales/approval/manual-price-approval';
+import type { QuotationPromotionNoticeDto } from '../dto/quotation-response.dto';
+import { resolveQuotationExpiry } from '../domain/quotation-expiry';
 import { PdfGenerationService } from '../../pdf-generation/pdf-generation.service';
 import {
   QuotationEmail,
@@ -114,6 +129,13 @@ export interface UpdateQuotationItemQuantityInput {
 
 export interface OverrideQuotationItemPriceInput {
   unitPriceCents: number;
+  /**
+   * audit D17 / COT-07 — mandatory with `approval` when the new price lowers
+   * the line more than the sucursal threshold (APPROVAL_REASON_REQUIRED).
+   */
+  reason?: string;
+  /** audit D17 — `{ approverUserId, pin }` of the authorizing manager. */
+  approval?: { approverUserId: string; pin: string };
 }
 
 export interface SetQuotationExpiryInput {
@@ -130,13 +152,23 @@ export interface CancelQuotationInput {
  * payload is the wire shape with `effectiveStatus` updated, plus the
  * raw status code so the FE can route on a single typed field.
  */
-export interface SendQuotationResult {
+export type SendQuotationResult = QuotationResponseDto & {
   id: string;
   status: 'SENT';
   effectiveStatus: 'SENT';
   /** Recipient address the email was sent to (null when `sendEmail=false`). */
   sentTo: string | null;
+};
+
+/**
+ * audit D16 / D18 — non-persisted facts of ONE recompute, surfaced on the
+ * response of the request that ran it (`promotionNotices`).
+ */
+interface RecomputeOutcome {
+  notices: QuotationPromotionNoticeDto[];
 }
+
+const NO_OUTCOME: RecomputeOutcome = { notices: [] };
 
 @Injectable()
 export class QuotationsService {
@@ -164,7 +196,17 @@ export class QuotationsService {
      */
     @Optional()
     private readonly pdfService?: PdfGenerationService,
+    /**
+     * audit D17 / COT-07 — manager approval port (pos-settings), the same
+     * one the sales draft routes use. `@Optional()`: absent = no gate
+     * (legacy constructors / unit tests).
+     */
+    @Optional()
+    @Inject(MANAGER_APPROVAL)
+    private readonly managerApproval?: ManagerApprovalPort,
   ) {}
+
+  private readonly logger = new Logger(QuotationsService.name);
 
   // ──────────────────────────────────────────────────────────────────
   // Use cases
@@ -301,9 +343,7 @@ export class QuotationsService {
       chargeProductTaxesSnapshot: productInfo.chargeProductTaxes,
     });
 
-    await this.recomputePricingAndPromotions(draft, taxMetadataCache);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft, taxMetadataCache);
   }
 
   /**
@@ -333,9 +373,7 @@ export class QuotationsService {
     }
 
     draft.updateItemQuantity(itemId, input.quantity);
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -355,9 +393,7 @@ export class QuotationsService {
     }
 
     draft.removeItem(itemId);
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -373,6 +409,7 @@ export class QuotationsService {
     id: string,
     itemId: string,
     input: OverrideQuotationItemPriceInput,
+    actorUserId?: string,
   ): Promise<QuotationResponseDto> {
     const draft = await this.quotationRepo.findById(id);
     if (!draft) {
@@ -385,6 +422,9 @@ export class QuotationsService {
       );
     }
 
+    // audit D17 / COT-07 — authorize at quoting time, BEFORE any mutation.
+    await this.gateManualPrice(draft, itemId, input, actorUserId ?? null);
+
     draft.overrideItemPrice(itemId, {
       priceCents: input.unitPriceCents,
       priceSource: 'CUSTOM',
@@ -392,9 +432,7 @@ export class QuotationsService {
       customPriceCents: input.unitPriceCents,
     });
 
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -424,9 +462,7 @@ export class QuotationsService {
     await this.assertPromotionIsManual(promotionId);
 
     draft.optInManualPromotion(promotionId);
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -450,9 +486,7 @@ export class QuotationsService {
     }
 
     draft.optOutManualPromotion(promotionId);
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -477,9 +511,7 @@ export class QuotationsService {
     }
 
     draft.addVetoedPromotion(promotionId);
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -505,9 +537,7 @@ export class QuotationsService {
     }
 
     draft.removeVetoedPromotion(promotionId);
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -532,10 +562,12 @@ export class QuotationsService {
       );
     }
 
+    // audit COT-04 — a date-only value is the END of that day in the
+    // sucursal time zone; a full ISO instant is kept as sent.
     draft.setExpiry(
       input.expiresAt === null || input.expiresAt === undefined
         ? null
-        : new Date(input.expiresAt),
+        : resolveQuotationExpiry(input.expiresAt),
     );
     const persisted = await this.quotationRepo.save(draft);
     return this.toResponse(persisted);
@@ -676,10 +708,7 @@ export class QuotationsService {
     }
     draft.assignCustomer(customer.id, draft.globalPriceListId);
 
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -764,9 +793,7 @@ export class QuotationsService {
 
     draft.setGlobalPriceList(input.globalPriceListId ?? null, true);
 
-    await this.recomputePricingAndPromotions(draft);
-    const persisted = await this.quotationRepo.save(draft);
-    return this.toResponse(persisted);
+    return this.recomputeSaveAndRespond(draft);
   }
 
   /**
@@ -786,12 +813,74 @@ export class QuotationsService {
    * cross-tenant id returns `null` which we translate to 404.
    */
   async findOne(id: string): Promise<QuotationResponseDto> {
-    const draft = await this.quotationRepo.findById(id);
-    if (!draft) {
+    const loaded = await this.quotationRepo.findById(id);
+    if (!loaded) {
       throw new QuotationNotFoundError(id);
     }
-    const customer = await this.loadCustomerForWire(draft.customerId);
-    return this.toResponse(draft, customer);
+    const { quotation, outcome, refreshed } =
+      await this.refreshDraftOnRead(loaded);
+    const customer = await this.loadCustomerForWire(quotation.customerId);
+    return {
+      ...(await this.toResponse(quotation, customer, undefined, outcome)),
+      pricingRefreshed: refreshed,
+    };
+  }
+
+  /**
+   * audit COT-14 — an open (effective DRAFT) quotation is re-evaluated on
+   * read: a promotion that ended / was rescheduled / ran out, or a price-list
+   * change, is reflected the moment the draft is opened, not only after the
+   * next edit. When the recompute changes the draft it is persisted
+   * (self-heal) so the list, the PDF and the conversion read the same
+   * numbers. SENT / EXPIRED / CANCELLED / CONVERTED quotations are a frozen
+   * price promise and are never recomputed.
+   *
+   * A concurrent conversion / send that commits first makes the save fail
+   * with QUOTATION_NOT_DRAFT: the committed row is answered unchanged.
+   */
+  private async refreshDraftOnRead(loaded: Quotation): Promise<{
+    quotation: Quotation;
+    outcome: RecomputeOutcome;
+    refreshed: boolean;
+  }> {
+    if (loaded.status !== 'DRAFT' || loaded.getEffectiveStatus() !== 'DRAFT') {
+      return { quotation: loaded, outcome: NO_OUTCOME, refreshed: false };
+    }
+    const before = this.pricingFingerprint(loaded);
+    const outcome = await this.recomputePricingAndPromotions(loaded);
+    if (this.pricingFingerprint(loaded) === before) {
+      return { quotation: loaded, outcome, refreshed: false };
+    }
+    try {
+      const persisted = await this.quotationRepo.save(loaded);
+      return { quotation: persisted, outcome, refreshed: true };
+    } catch (error) {
+      if (!(error instanceof QuotationNotDraftError)) throw error;
+      const committed = await this.quotationRepo.findById(loaded.id);
+      if (!committed) throw new QuotationNotFoundError(loaded.id);
+      return { quotation: committed, outcome: NO_OUTCOME, refreshed: false };
+    }
+  }
+
+  /** Every persisted pricing fact of a draft (COT-14 change detection). */
+  private pricingFingerprint(quotation: Quotation): string {
+    return JSON.stringify({
+      items: quotation.items.map((item) => [
+        item.id,
+        item.quantity,
+        item.unitPriceCents,
+        item.priceSource,
+        item.appliedPriceListId,
+        item.discountType,
+        item.discountValue,
+        item.discountAmountCents,
+        item.promotionId,
+        item.taxableBaseCents,
+        item.ivaRateClassification,
+        item.chargeProductTaxesSnapshot,
+      ]),
+      optIns: quotation.optedInManualPromotionIds,
+    });
   }
 
   /**
@@ -801,10 +890,9 @@ export class QuotationsService {
    * (status / customerId / date range + sort). The service then walks
    * every row and surfaces the lazy `effectiveStatus` on each. SENT
    * drafts whose `expiresAt` is in the past collapse to EXPIRED on
-   * the wire — the upstream status filter still matches the
-   * *persisted* status (so a status='EXPIRED' filter would not
-   * surface expired-but-still-persisted-as-SENT rows today; that is
-   * an explicit WU3 follow-up if it becomes a user need).
+   * the wire — and (audit COT-03) the `status` filter matches that same
+   * EFFECTIVE status, so «Expiradas» lists them and «Borradores» /
+   * «Enviadas» no longer do.
    */
   async findAll(input: QuotationFindAllInput): Promise<QuotationListResult> {
     const page = Math.max(1, input.page ?? 1);
@@ -930,6 +1018,10 @@ export class QuotationsService {
       throw new QuotationHasNoItemsError(id);
     }
 
+    // audit COT-14 — the customer receives today's prices / promotions:
+    // re-evaluate before rendering (the SENT save below persists it).
+    await this.recomputePricingAndPromotions(draft);
+
     // Load the assigned customer — we need name + email for the
     // email body + recipient list. Resolved AFTER the status guard
     // so an unrenderable draft doesn't pay the customer roundtrip.
@@ -1014,7 +1106,10 @@ export class QuotationsService {
     const sent = draft.send();
     const persisted = await this.quotationRepo.save(sent);
 
+    // audit COT-05 — the full quotation (the FE replaces its cached copy
+    // with this answer) plus the recipient.
     return {
+      ...(await this.toResponse(persisted, customer)),
       id: persisted.id,
       status: 'SENT',
       effectiveStatus: 'SENT',
@@ -1160,7 +1255,7 @@ export class QuotationsService {
       string,
       ProductTaxMetadata
     >(),
-  ): Promise<void> {
+  ): Promise<RecomputeOutcome> {
     // (1) Clear prior PROMO-sourced discounts. Manual free-form
     //     discounts (promotionId === null) are skipped.
     for (const item of draft.items) {
@@ -1231,6 +1326,223 @@ export class QuotationsService {
       }
       item.recomputeTaxableBase();
     }
+
+    // (8) audit D16 / D18 — what the POS would apply that this quotation
+    //     cannot carry (yet), and promotions short of capacity.
+    return { notices: await this.buildPromotionNotices(result) };
+  }
+
+  /**
+   * audit D16 (COT-02) — the engine runs the SAME evaluation as the POS
+   * (BUY_X_GET_Y / ADVANCED / ORDER_DISCOUNT included), but the quotation
+   * line can only persist a per-unit discount: a whole-line reward or an
+   * order promotion cannot be stored without a schema change (reported in
+   * docs/frontend-handoff/56-audit-cotizaciones.md). Instead of silently
+   * quoting a higher price, each one is reported with its exact saving.
+   *
+   * audit D18 (COT-13) — a promotion the engine excluded because the cart
+   * demand exceeds its remaining capacity is reported with the remaining
+   * units (the partial discount itself is an engine change).
+   */
+  private async buildPromotionNotices(
+    result: Awaited<ReturnType<IPosEvaluatePromotionsUseCase['evaluate']>>,
+  ): Promise<QuotationPromotionNoticeDto[]> {
+    const notices: QuotationPromotionNoticeDto[] = [];
+    const rewards = new Map<
+      string,
+      { title: string; kind: 'BUY_X_GET_Y' | 'ADVANCED'; cents: number }
+    >();
+    for (const line of result.lines) {
+      if (line.kind !== 'buy-x-get-y' && line.kind !== 'advanced') continue;
+      const existing = rewards.get(line.promotionId);
+      if (existing) {
+        existing.cents += line.lineDiscountCents;
+      } else {
+        rewards.set(line.promotionId, {
+          title: line.discountTitle,
+          kind: line.kind === 'advanced' ? 'ADVANCED' : 'BUY_X_GET_Y',
+          cents: line.lineDiscountCents,
+        });
+      }
+    }
+    for (const [promotionId, reward] of rewards) {
+      notices.push({
+        code: 'PROMOTION_NOT_QUOTABLE',
+        promotionId,
+        title: reward.title,
+        kind: reward.kind,
+        discountCents: reward.cents,
+        remainingUnits: null,
+      });
+    }
+    if (result.order && result.order.discountAmountCents > 0) {
+      notices.push({
+        code: 'PROMOTION_NOT_QUOTABLE',
+        promotionId: result.order.promotionId,
+        title: result.order.discountTitle,
+        kind: 'ORDER_DISCOUNT',
+        discountCents: result.order.discountAmountCents,
+        remainingUnits: null,
+      });
+    }
+    const excluded = result.capacityExcludedPromotionIds ?? [];
+    if (excluded.length > 0) {
+      const rows = (await this.tenantPrisma.getClient().promotion.findMany({
+        where: { id: { in: [...excluded] } },
+        select: {
+          id: true,
+          title: true,
+          maxProductUnits: true,
+          consumedProductUnits: true,
+        },
+      })) as Array<{
+        id: string;
+        title: string;
+        maxProductUnits: number | null;
+        consumedProductUnits: number;
+      }>;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      for (const promotionId of excluded) {
+        const row = byId.get(promotionId);
+        notices.push({
+          code: 'PROMOTION_CAPACITY_INSUFFICIENT',
+          promotionId,
+          title: row?.title ?? promotionId,
+          kind: null,
+          discountCents: null,
+          remainingUnits:
+            row && row.maxProductUnits !== null
+              ? Math.max(0, row.maxProductUnits - row.consumedProductUnits)
+              : null,
+        });
+      }
+    }
+    return notices;
+  }
+
+  /** Recompute → save → wire, carrying the recompute's notices. */
+  private async recomputeSaveAndRespond(
+    draft: Quotation,
+    taxMetadataCache?: Map<string, ProductTaxMetadata>,
+  ): Promise<QuotationResponseDto> {
+    const outcome = await this.recomputePricingAndPromotions(
+      draft,
+      taxMetadataCache,
+    );
+    const persisted = await this.quotationRepo.save(draft);
+    return this.toResponse(persisted, null, undefined, outcome);
+  }
+
+  /**
+   * audit D17 / COT-07 (owner: «Autorizarlo al cotizar, con el PIN del
+   * gerente.») — the same gate the POS manual price uses
+   * (pos-manager-approval S2): reference = the line's CURRENT tier price in
+   * the quotation's list (default PUBLICO list when none / unpriced); a new
+   * unit price lowering it MORE than the sucursal threshold needs `reason`
+   * (checked first, so a missing reason never burns a PIN attempt) and
+   * `approval { approverUserId, pin }`, verified by the pos-settings port
+   * (membership + validate:PriceOverride + PIN lockout). Within the
+   * threshold, without threshold, a price increase, or a line nothing can
+   * price: no gate; an `approval` sent anyway is ignored.
+   *
+   * Audit trail: there is no quotation audit table yet
+   * (`quotation_manual_price_audits` — see handoff 56), so the decision is
+   * logged as one structured line (never the PIN).
+   */
+  private async gateManualPrice(
+    draft: Quotation,
+    itemId: string,
+    input: OverrideQuotationItemPriceInput,
+    actorUserId: string | null,
+  ): Promise<void> {
+    if (!this.managerApproval) return;
+    const item = draft.items.find((i) => i.id === itemId);
+    if (!item) return; // the entity raises QUOTATION_ITEM_NOT_FOUND next.
+    const tenantId = this.tenantPrisma.getTenantId();
+    if (!tenantId) return;
+    const thresholdPercent =
+      await this.managerApproval.thresholdPercent(tenantId);
+    if (thresholdPercent === null) return;
+    const reference = await this.resolveApprovalReferencePrice(draft, item);
+    if (
+      reference === null ||
+      !exceedsApprovalThreshold(
+        reference,
+        input.unitPriceCents,
+        thresholdPercent,
+      )
+    ) {
+      return;
+    }
+    const percent = reductionPercent(reference, input.unitPriceCents);
+    if (!input.approval) {
+      throw new ApprovalRequiredError({
+        requestedReductionPercent: percent,
+        thresholdPercent,
+        referencePriceCents: reference,
+        kind: 'PRICE_OVERRIDE',
+        itemId,
+        itemIds: [itemId],
+      });
+    }
+    const reason = input.reason?.trim();
+    if (!reason) throw new ApprovalReasonRequiredError();
+    await this.managerApproval.verify({
+      tenantId,
+      approverUserId: input.approval.approverUserId,
+      pin: input.approval.pin,
+    });
+    this.logger.log(
+      JSON.stringify({
+        event: 'quotation.manual_price.approved',
+        tenantId,
+        quotationId: draft.id,
+        quotationItemId: itemId,
+        actorUserId,
+        approverUserId: input.approval.approverUserId,
+        reason,
+        beforeUnitPriceCents: item.unitPriceCents,
+        afterUnitPriceCents: input.unitPriceCents,
+        referencePriceCents: reference,
+        reductionPercent: percent,
+        thresholdPercent,
+      }),
+    );
+  }
+
+  /**
+   * audit D17 — reference price of a quotation line for the approval gate:
+   * its tier price (current quantity) in the quotation list, else the
+   * default (PUBLICO) list; null when nothing prices it (never gated).
+   */
+  private async resolveApprovalReferencePrice(
+    draft: Quotation,
+    item: QuotationItem,
+  ): Promise<number | null> {
+    const defaultListId = await this.resolveDefaultGlobalPriceListId();
+    const lists = [
+      ...new Set(
+        [draft.globalPriceListId, defaultListId].filter(
+          (id): id is string => id !== null,
+        ),
+      ),
+    ];
+    for (const listId of lists) {
+      const prices = await this.productsService.batchResolvePriceMap([
+        {
+          productId: item.productId,
+          variantId: item.variantId,
+          priceListId: listId,
+          globalPriceListId: listId,
+          quantity: item.quantity,
+        },
+      ]);
+      const cents = prices
+        .get(`${item.productId}::${item.variantId ?? ''}::${listId}`)
+        ?.get(item.quantity);
+      if (cents !== undefined && cents > 0) return cents;
+    }
+    return null;
   }
 
   /**
@@ -1626,8 +1938,11 @@ export class QuotationsService {
     } | null = null,
     /** Pre-loaded linked-sale statuses (list path); loaded on demand otherwise. */
     saleStatuses?: ReadonlyMap<string, QuotationLinkedSaleStatus>,
+    /** audit D16 / D18 — notices of the recompute this request ran. */
+    outcome: RecomputeOutcome = NO_OUTCOME,
   ): Promise<QuotationResponseDto> {
     const wire = draft.toResponse();
+    await this.resolvePromotionTitles(wire);
     const sellerName = await this.loadSellerNameForWire(draft.sellerUserId);
     const saleId = draft.convertedSaleId;
     const statuses =
@@ -1638,7 +1953,43 @@ export class QuotationsService {
       customer,
       seller: { id: draft.sellerUserId, name: sellerName },
       saleStatus: saleId ? (statuses.get(saleId) ?? null) : null,
+      promotionNotices: outcome.notices,
     } as QuotationResponseDto;
+  }
+
+  /**
+   * audit COT-06 — the line's promotion title is not persisted, so a
+   * reloaded quotation used to show the promotion UUID as the card title.
+   * Resolve every missing title in ONE tenant-scoped query (only when a
+   * title is missing); a deleted promotion keeps the id fallback.
+   */
+  private async resolvePromotionTitles(
+    wire: ReturnType<Quotation['toResponse']>,
+  ): Promise<void> {
+    const missing = new Set<string>();
+    for (const item of wire.items) {
+      if (item.promotionId && !item.discountTitle)
+        missing.add(item.promotionId);
+    }
+    for (const promo of wire.appliedPromotions) {
+      if (promo.title === promo.promotionId) missing.add(promo.promotionId);
+    }
+    if (missing.size === 0) return;
+    const rows = (await this.tenantPrisma.getClient().promotion.findMany({
+      where: { id: { in: [...missing] } },
+      select: { id: true, title: true },
+    })) as Array<{ id: string; title: string }>;
+    const titles = new Map(rows.map((row) => [row.id, row.title]));
+    for (const item of wire.items) {
+      if (item.promotionId && !item.discountTitle) {
+        item.discountTitle = titles.get(item.promotionId) ?? null;
+      }
+    }
+    for (const promo of wire.appliedPromotions) {
+      if (promo.title === promo.promotionId) {
+        promo.title = titles.get(promo.promotionId) ?? promo.title;
+      }
+    }
   }
 
   /**

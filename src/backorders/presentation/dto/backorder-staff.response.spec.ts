@@ -103,8 +103,37 @@ describe('toBackorderStaff (contract v1 §9.1)', () => {
       cancelledBy: null,
       saleStatus: null,
       etaOverdue: false,
+      arrivalOverdue: true,
+      arrivalOverdueDays: 3,
       passedOverCount: 2,
     });
+  });
+
+  // audit D20 / COT-26 — a WAITING backorder whose estimated arrival already
+  // passed is flagged for the tray and the detail, whatever its etaStage.
+  it('arrivalOverdue only for WAITING rows whose estimatedAt passed, with whole days late', () => {
+    const past = at('2026-11-07T11:00:00.000Z');
+    const future = at('2026-11-25T00:00:00.000Z');
+    expect(project({ etaStage: 0, estimatedAt: past })).toMatchObject({
+      arrivalOverdue: true,
+      arrivalOverdueDays: 13,
+    });
+    expect(project({ etaStage: 1, estimatedAt: past }).arrivalOverdue).toBe(
+      true,
+    );
+    expect(project({ estimatedAt: future })).toMatchObject({
+      arrivalOverdue: false,
+      arrivalOverdueDays: 0,
+    });
+    expect(project({ estimatedAt: NOW }).arrivalOverdue).toBe(false);
+    for (const status of [
+      'RESERVED',
+      'CONFIRMED',
+      'CANCELLED',
+      'EXPIRED',
+    ] as const) {
+      expect(project({ status, estimatedAt: past }).arrivalOverdue).toBe(false);
+    }
   });
 
   it('names the customer from first and last name, phone null without one', () => {

@@ -44,6 +44,7 @@ import { PromotionsModule } from '../promotions/promotions.module';
 import { MailerModule } from '../notifications/email/mailer.module';
 import { PdfGenerationModule } from '../pdf-generation/pdf-generation.module';
 import { SalesModule } from '../sales/sales.module';
+import { PosSettingsModule } from '../pos-settings/pos-settings.module';
 import { QuotationSaleConversionController } from './controllers/quotation-sale-conversion.controller';
 import { QuotationSaleConversionService } from './application/quotation-sale-conversion.service';
 import { PrismaQuotationSaleConversionStore } from './infrastructure/prisma-quotation-sale-conversion.store';
@@ -59,6 +60,10 @@ import { PrismaQuotationSaleConversionStore } from './infrastructure/prisma-quot
     // recompute) and `SALE_REPOSITORY` (lock / delete). No cycle: SalesModule
     // never imports QuotationsModule.
     SalesModule,
+    // audit D17 / COT-07 — `MANAGER_APPROVAL` (threshold + PIN verify) for
+    // the manual price gate at quoting time. No cycle: PosSettingsModule
+    // imports only DatabaseModule + AuthModule.
+    PosSettingsModule,
   ],
   controllers: [QuotationsController, QuotationSaleConversionController],
   providers: [

@@ -25,10 +25,37 @@ import { QUOTATION_IVA_CLASSIFICATIONS } from '../domain/quotation-tax.types';
 export interface AppliedPromotionDto {
   /** ID of the promotion entity. */
   promotionId: string;
-  /** Human-readable promotion title (e.g. "10% off en jeans"). */
+  /**
+   * Human-readable promotion title (e.g. "10% off en jeans"). audit COT-06 —
+   * resolved from the promotion when the line snapshot has no title (a
+   * reloaded line), never the raw promotion id unless the promotion is gone.
+   */
   title: string;
-  /** Total discount in cents this promotion contributed across all items. */
+  /**
+   * Total discount in cents this promotion contributed across all items —
+   * audit COT-06: the LINE totals (per-unit discount × quantity), summed.
+   */
   discountCents: number;
+}
+
+/**
+ * audit D16 / D18 — a promotion fact of the CURRENT evaluation that the
+ * quotation does not (fully) reflect in its prices:
+ *   - `PROMOTION_NOT_QUOTABLE` (D16 / COT-02): the POS would apply it
+ *     (`kind` BUY_X_GET_Y / ADVANCED whole-line reward, or ORDER_DISCOUNT)
+ *     but a quotation cannot store it yet; `discountCents` is the exact
+ *     saving the customer would get at the counter.
+ *   - `PROMOTION_CAPACITY_INSUFFICIENT` (D18 / COT-13): the promotion was
+ *     left out because the quoted units exceed its remaining capacity;
+ *     `remainingUnits` = what is left (null when unknown / unlimited).
+ */
+export interface QuotationPromotionNoticeDto {
+  code: 'PROMOTION_NOT_QUOTABLE' | 'PROMOTION_CAPACITY_INSUFFICIENT';
+  promotionId: string;
+  title: string;
+  kind: 'BUY_X_GET_Y' | 'ADVANCED' | 'ORDER_DISCOUNT' | null;
+  discountCents: number | null;
+  remainingUnits: number | null;
 }
 
 export interface QuotationItemResponseDto {
@@ -46,7 +73,18 @@ export interface QuotationItemResponseDto {
   customPriceCents: number | null;
   discountType: 'amount' | 'percentage' | null;
   discountValue: number | null;
+  /** Per-UNIT discount in cents (0 when none). */
   discountAmountCents: number;
+  /**
+   * audit COT-06 — whole-line saving: `discountAmountCents × quantity`.
+   * This is what a promotion card / the PDF shows, never the single unit.
+   */
+  lineDiscountCents: number;
+  /**
+   * audit COT-09 — pre-discount unit price
+   * (`unitPriceCents + discountAmountCents`); `unitPriceCents` is NET.
+   */
+  grossUnitPriceCents: number;
   /**
    * WU4 — Human-readable discount title (e.g. "Cliente frecuente",
    * "Promo 2x1"). Mirrors `SaleDetailItemDto.discountTitle` so the
@@ -85,6 +123,9 @@ export class QuotationResponseDto {
    * and UTC month, like the sale folio `A-YYYYMM-NNNNNN`). Assigned at
    * creation (DRAFT included) and never changes; legacy quotations were
    * backfilled by creation order. Typed nullable only for defensive reads.
+   * audit D19 — creation happens only on an explicit user action (the
+   * first product / customer of «Nueva cotización», or «Pasar a
+   * cotización»), so the folio is assigned «al guardar».
    */
   folio: string | null;
   sellerUserId: string;
@@ -160,6 +201,18 @@ export class QuotationResponseDto {
   saleStatus: QuotationLinkedSaleStatus | null;
   /** When the conversion happened. Null unless converted. */
   convertedAt: Date | null;
+  /**
+   * audit D16 / D18 — notices of the evaluation THIS request ran (every
+   * DRAFT mutation and the DRAFT detail read). `[]` on list rows and on
+   * non-DRAFT quotations (never re-evaluated).
+   */
+  promotionNotices?: QuotationPromotionNoticeDto[];
+  /**
+   * audit COT-14 — `GET /quotations/:id` only: true when opening the DRAFT
+   * re-evaluated it and its prices / promotions changed (and were saved),
+   * e.g. a promotion ended or was rescheduled. Absent on other routes.
+   */
+  pricingRefreshed?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }

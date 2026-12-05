@@ -64,6 +64,15 @@ export interface BackorderStaff extends BackorderBot {
    * the new `estimatedAt` is in the past too: the POS highlights it.
    */
   etaOverdue: boolean;
+  /**
+   * audit D20 / COT-26 — `WAITING` and the estimated arrival (`estimatedAt`)
+   * already passed, whatever the re-estimate stage: the tray and the detail
+   * raise «Llegada vencida». Distinct from `etaOverdue` (only after the
+   * customer answered the overdue re-estimate).
+   */
+  arrivalOverdue: boolean;
+  /** Whole days since `estimatedAt` while `arrivalOverdue`; 0 otherwise. */
+  arrivalOverdueDays: number;
   /** Later backorders reserved while this one kept waiting (Q1). */
   passedOverCount: number;
 }
@@ -112,6 +121,21 @@ export function toBackorderStaff(
       source.status === 'WAITING' &&
       source.etaStage === 2 &&
       source.estimatedAt.getTime() < context.now.getTime(),
+    ...arrivalOverdue(source, context.now),
     passedOverCount: source.passedOverCount,
+  };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function arrivalOverdue(
+  source: Pick<BackorderStaffSource, 'status' | 'estimatedAt'>,
+  now: Date,
+): { arrivalOverdue: boolean; arrivalOverdueDays: number } {
+  const lateMs = now.getTime() - source.estimatedAt.getTime();
+  const overdue = source.status === 'WAITING' && lateMs > 0;
+  return {
+    arrivalOverdue: overdue,
+    arrivalOverdueDays: overdue ? Math.floor(lateMs / DAY_MS) : 0,
   };
 }

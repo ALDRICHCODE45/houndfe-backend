@@ -243,6 +243,9 @@ describe('QuotationA4Document — printed fields (kit composition)', () => {
       'Importe',
     ]);
     expect(rows).toHaveLength(1);
+    // audit COT-09 — the amount is the PRE-discount line (qty × unit) and the
+    // discount is explained under it, so Σ amounts = Subtotal and
+    // Subtotal − Descuentos = Total at a glance.
     expect(rows[0].cells).toEqual({
       description: {
         text: 'Collar clásico',
@@ -250,11 +253,81 @@ describe('QuotationA4Document — printed fields (kit composition)', () => {
         sub: 'Mediano / Negro',
       },
       qty: '2 × $125.00',
-      amount: { text: '$225.00', bold: true },
+      amount: { text: '$250.00', bold: true },
+    });
+    expect((rows[0] as { promo?: unknown }).promo).toEqual({
+      label: 'Descuento: Cliente frecuente',
+      amount: '-$25.00',
     });
     expect(emptyText).toBe('---');
     // The rendered ledger carries the same strings.
     expect(texts().join('|')).toContain('Mediano / Negro');
+  });
+
+  it('COT-09: a line without discount has no promo row and its amount is qty × unit', () => {
+    const table = treeOf({
+      ...baseProps,
+      items: [
+        {
+          productName: 'Hueso',
+          quantity: 3,
+          unitPriceCents: 1_000,
+          discountTitle: null,
+          discountAmountCents: 0,
+          subtotalCents: 3_000,
+        },
+      ],
+    }).find((el) => el.type === LedgerTable);
+    const { rows } = table?.props as {
+      rows: { cells: Record<string, unknown>; promo?: unknown }[];
+    };
+    expect(rows[0].promo).toBeUndefined();
+    expect(rows[0].cells.amount).toEqual({ text: '$30.00', bold: true });
+  });
+
+  it('COT-09: a discount without title is explained as «Descuento»', () => {
+    const table = treeOf({
+      ...baseProps,
+      items: [{ ...baseProps.items[0], discountTitle: null }],
+    }).find((el) => el.type === LedgerTable);
+    const { rows } = table?.props as { rows: { promo?: unknown }[] };
+    expect(rows[0].promo).toEqual({ label: 'Descuento', amount: '-$25.00' });
+  });
+
+  it('COT-09: prints the customer notes under «Notas» when present', () => {
+    const printed = texts({
+      ...baseProps,
+      notes: 'Entrega en tienda, pago contra entrega.',
+    });
+    expect(printed).toContain('Notas');
+    expect(printed).toContain('Entrega en tienda, pago contra entrega.');
+    expect(texts({ ...baseProps, notes: null })).not.toContain('Notas');
+    expect(texts({ ...baseProps, notes: '   ' })).not.toContain('Notas');
+  });
+
+  it('COT-04: prints dates in the sucursal time zone (America/Mexico_City), not UTC', () => {
+    const printed = texts({
+      ...baseProps,
+      quotation: {
+        ...baseProps.quotation,
+        // 20 dic 00:00 UTC = 19 dic 18:00 in Mexico City: the moment the
+        // system really expires it.
+        date: '2026-12-05T03:00:00.000Z',
+        expiresAt: '2026-12-20T00:00:00.000Z',
+      },
+    });
+    expect(printed).toContain('Fecha 04 dic 2026');
+    expect(printed).toContain('Válido hasta 19 dic 2026');
+    // End of the local day (what the editor will send) prints that day.
+    expect(
+      texts({
+        ...baseProps,
+        quotation: {
+          ...baseProps.quotation,
+          expiresAt: '2026-12-21T05:59:59.999Z',
+        },
+      }),
+    ).toContain('Válido hasta: 20 dic 2026');
   });
 
   it('keeps zero-item quotations renderable with the «---» placeholder', () => {
@@ -278,7 +351,7 @@ describe('QuotationA4Document — printed fields (kit composition)', () => {
       ...baseProps,
       quotation: {
         ...baseProps.quotation,
-        expiresAt: '2026-12-31T00:00:00.000Z',
+        expiresAt: '2026-12-31T12:00:00.000Z',
       },
     });
 

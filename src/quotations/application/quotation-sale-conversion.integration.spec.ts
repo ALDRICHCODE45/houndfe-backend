@@ -1139,10 +1139,16 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
         }),
       );
       expect(list.data.map((q) => q.id)).toEqual([converted]);
+      // audit COT-03 — the status filter follows the EFFECTIVE status: the
+      // lazily expired SENT quotation is listed under EXPIRED, not SENT.
       const sentOnly = await f.run(() =>
         quotations.findAll({ page: 1, limit: 20, status: ['SENT'] }),
       );
-      expect(sentOnly.data.map((q) => q.id)).toEqual([expired]);
+      expect(sentOnly.data.map((q) => q.id)).toEqual([]);
+      const expiredOnly = await f.run(() =>
+        quotations.findAll({ page: 1, limit: 20, status: ['EXPIRED'] }),
+      );
+      expect(expiredOnly.data.map((q) => q.id)).toEqual([expired]);
     });
   });
 

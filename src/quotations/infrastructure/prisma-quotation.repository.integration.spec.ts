@@ -208,13 +208,30 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
     });
   });
 
+  // Listed rows carry a folio like every real quotation (unique per tenant).
+  let folioSeq = 0;
+  const nextFolio = () =>
+    `C-209901-${String((folioSeq += 1)).padStart(6, '0')}`;
+  const savedDraft = (id: string) => {
+    const q = Quotation.create({ id, sellerUserId: userId });
+    q.addItem({
+      id: newItemId(),
+      quotationId: id,
+      productId: 'prod-test-001',
+      variantId: null,
+      productName: 'Listed Product',
+      variantName: null,
+      quantity: 1,
+      unitPriceCents: 1000,
+    });
+    return q;
+  };
+
   describe('findAll — pagination + tenant scoping', () => {
     it('returns paginated quotations scoped to the current tenant', async () => {
       // Seed 3 quotations for the baseline tenant
       for (let i = 0; i < 3; i++) {
-        await repo.save(
-          Quotation.create({ id: newQuotationId(), sellerUserId: userId }),
-        );
+        await repo.save(savedDraft(newQuotationId()));
       }
 
       const result = await repo.findAll({ page: 1, limit: 10 });
@@ -227,9 +244,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
 
     it('applies pagination (limit) correctly', async () => {
       for (let i = 0; i < 5; i++) {
-        await repo.save(
-          Quotation.create({ id: newQuotationId(), sellerUserId: userId }),
-        );
+        await repo.save(savedDraft(newQuotationId()));
       }
 
       const first = await repo.findAll({ page: 1, limit: 2 });
@@ -244,9 +259,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
     });
 
     it('applies multi-status OR (DRAFT,SENT) and excludes other statuses', async () => {
-      await repo.save(
-        Quotation.create({ id: newQuotationId(), sellerUserId: userId }),
-      );
+      await repo.save(savedDraft(newQuotationId()));
       await prisma.quotation.create({
         data: {
           id: newQuotationId(),
@@ -284,6 +297,61 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
       ]);
     });
 
+    it('COT-03: the status filter follows the EFFECTIVE status (lazy expiry)', async () => {
+      const past = new Date(Date.now() - 86_400_000);
+      const future = new Date(Date.now() + 86_400_000);
+      const seed = async (
+        status: 'DRAFT' | 'SENT' | 'CANCELLED' | 'EXPIRED',
+        expiresAt: Date | null,
+      ) => {
+        const id = newQuotationId();
+        await prisma.quotation.create({
+          data: {
+            id,
+            sellerUserId: userId,
+            tenantId,
+            status,
+            expiresAt,
+            folio: nextFolio(),
+            ...(status === 'CANCELLED'
+              ? { cancelReason: 'CUSTOMER_REQUEST' as const }
+              : {}),
+          },
+        });
+        return id;
+      };
+      const draftLive = await seed('DRAFT', future);
+      const draftNoExpiry = await seed('DRAFT', null);
+      const draftExpired = await seed('DRAFT', past);
+      const sentLive = await seed('SENT', null);
+      const sentExpired = await seed('SENT', past);
+      const persistedExpired = await seed('EXPIRED', past);
+      const cancelledPast = await seed('CANCELLED', past);
+
+      const ids = async (
+        status: Array<'DRAFT' | 'SENT' | 'CANCELLED' | 'EXPIRED'>,
+      ) =>
+        (await repo.findAll({ page: 1, limit: 50, status })).data
+          .map((q) => q.id)
+          .sort();
+
+      expect(await ids(['EXPIRED'])).toEqual(
+        [draftExpired, sentExpired, persistedExpired].sort(),
+      );
+      expect(await ids(['DRAFT'])).toEqual([draftLive, draftNoExpiry].sort());
+      expect(await ids(['SENT'])).toEqual([sentLive]);
+      expect(await ids(['CANCELLED'])).toEqual([cancelledPast]);
+      expect(await ids(['DRAFT', 'EXPIRED'])).toEqual(
+        [
+          draftLive,
+          draftNoExpiry,
+          draftExpired,
+          sentExpired,
+          persistedExpired,
+        ].sort(),
+      );
+    });
+
     it('applies multi-customer OR', async () => {
       const customerA = await prisma.customer.create({
         data: {
@@ -312,6 +380,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
             tenantId,
             customerId,
             status: 'DRAFT',
+            folio: nextFolio(),
             subtotalCents: 0,
             discountCents: 0,
             totalCents: 0,
@@ -372,6 +441,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
             tenantId,
             customerId,
             status: 'DRAFT',
+            folio: nextFolio(),
             subtotalCents: 0,
             discountCents: 0,
             totalCents: 0,
@@ -447,6 +517,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
             sellerUserId: userId,
             tenantId,
             status: 'DRAFT',
+            folio: nextFolio(),
             subtotalCents: totalCents,
             discountCents: 0,
             totalCents,
@@ -509,7 +580,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
   describe('cross-tenant isolation', () => {
     it('does NOT leak quotations belonging to a different tenant', async () => {
       const ownId = newQuotationId();
-      await repo.save(Quotation.create({ id: ownId, sellerUserId: userId }));
+      await repo.save(savedDraft(ownId));
 
       // Create a second tenant with its own user + quotation
       const otherTenantId = randomUUID();
@@ -539,6 +610,7 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
           sellerUserId: otherUserId,
           tenantId: otherTenantId,
           status: 'DRAFT',
+          folio: nextFolio(),
           subtotalCents: 0,
           discountCents: 0,
           totalCents: 0,

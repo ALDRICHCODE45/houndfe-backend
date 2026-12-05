@@ -505,6 +505,10 @@ export class QuotationItem {
       discountType: this._discountType,
       discountValue: this._discountValue,
       discountAmountCents: this._discountAmountCents,
+      // audit COT-06 / COT-09 — the whole-line saving and the pre-discount
+      // unit price, so a card / PDF line can show «2 × $29.00 − $8.70».
+      lineDiscountCents: this._discountAmountCents * this._quantity,
+      grossUnitPriceCents: this._unitPriceCents + this._discountAmountCents,
       // WU4 — surface the per-line discount title on the wire so the
       // PDF template + email body can render the discount column
       // verbatim (matches the Sale item contract).

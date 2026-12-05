@@ -143,6 +143,13 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       // tenant/month and rolled back together with a failed insert.
       // `createdAt` is pinned to the same instant so the folio month always
       // equals the row's UTC creation month (the backfill rule).
+      //
+      // audit D19 / COT-17 (owner: «el folio se asigna al guardar») — a row
+      // is only ever created by an explicit user action: the first real
+      // action of «Nueva cotización» (POST /quotations/drafts, sent by the
+      // POS with the first product / customer — FE 2026-12-05) or «Pasar a
+      // cotización» (POST /quotations/from-sale/:saleId). Opening the editor
+      // no longer creates a draft, so allocating at creation IS «al guardar».
       const createdAt = new Date();
       const folio = await allocateQuotationFolio(prisma, tenantId, createdAt);
       // `tenantId` rides along explicitly so a row can never land in the
@@ -315,7 +322,7 @@ export class PrismaQuotationRepository implements IQuotationRepository {
     const andClauses: Prisma.QuotationWhereInput[] = [];
 
     if (query.status?.length) {
-      andClauses.push({ status: { in: query.status } });
+      andClauses.push(this.effectiveStatusWhere(query.status, new Date()));
     }
 
     if (query.customerId?.length) {
@@ -382,6 +389,40 @@ export class PrismaQuotationRepository implements IQuotationRepository {
     }
 
     return andClauses.length === 1 ? andClauses[0] : { AND: andClauses };
+  }
+
+  /**
+   * audit COT-03 — the `status` filter matches the EFFECTIVE status the wire
+   * shows (`Quotation.getEffectiveStatus`): a DRAFT / SENT row whose
+   * `expiresAt` already passed is EXPIRED (it leaves the «Borradores» /
+   * «Enviadas» tabs and appears under «Expiradas»). CANCELLED and
+   * CONVERTED_TO_SALE are terminal and never lazily expire. OR between the
+   * requested statuses.
+   */
+  private effectiveStatusWhere(
+    statuses: ReadonlyArray<QuotationStatus>,
+    now: Date,
+  ): Prisma.QuotationWhereInput {
+    const notExpired: Prisma.QuotationWhereInput = {
+      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    };
+    const branches = [...new Set(statuses)].map(
+      (status): Prisma.QuotationWhereInput => {
+        if (status === 'EXPIRED') {
+          return {
+            OR: [
+              { status: 'EXPIRED' },
+              { status: { in: ['DRAFT', 'SENT'] }, expiresAt: { lte: now } },
+            ],
+          };
+        }
+        if (status === 'DRAFT' || status === 'SENT') {
+          return { AND: [{ status }, notExpired] };
+        }
+        return { status };
+      },
+    );
+    return branches.length === 1 ? branches[0] : { OR: branches };
   }
 
   // ============================================================

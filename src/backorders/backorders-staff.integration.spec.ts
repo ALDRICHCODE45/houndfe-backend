@@ -812,6 +812,8 @@ d('restock backorders — staff API (PostgreSQL)', () => {
         cancelledByKind: null,
         cancelReason: null,
         etaOverdue: false,
+        arrivalOverdue: false,
+        arrivalOverdueDays: 0,
         passedOverCount: 3,
         branchName: w.tenantName,
         customerFirstName: 'Mateo',

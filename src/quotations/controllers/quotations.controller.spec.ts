@@ -222,14 +222,22 @@ describe('QuotationsController', () => {
 
     it('PATCH /quotations/drafts/:id/items/:itemId/price delegates to overrideItemPrice', async () => {
       service.overrideItemPrice.mockResolvedValue({ id: 'q-1' });
-      const dto = { unitPriceCents: 2000 };
+      // audit D17 — the approval pair rides along with the acting user.
+      const dto = {
+        unitPriceCents: 2000,
+        reason: 'Cliente mayorista',
+        approval: { approverUserId: 'mgr-1', pin: '1234' },
+      };
 
-      const result = await controller.overrideItemPrice('q-1', 'item-1', dto);
+      const result = await controller.overrideItemPrice('q-1', 'item-1', dto, {
+        userId: 'user-1',
+      } as never);
 
       expect(service.overrideItemPrice).toHaveBeenCalledWith(
         'q-1',
         'item-1',
         dto,
+        'user-1',
       );
       expect(result).toEqual({ id: 'q-1' });
     });

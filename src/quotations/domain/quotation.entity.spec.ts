@@ -1247,3 +1247,60 @@ describe('Quotation Entity', () => {
     });
   });
 });
+
+describe('audit COT-06 — applied promotion savings are line totals', () => {
+  it('appliedPromotions[].discountCents sums per-unit discount × quantity across lines', () => {
+    const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+    const pate = newItemId();
+    const whiskas = newItemId();
+    q.addItem(validItemProps(pate, { quantity: 2, unitPriceCents: 2900 }));
+    q.addItem(
+      validItemProps(whiskas, {
+        productId: 'prod-002',
+        quantity: 3,
+        unitPriceCents: 1800,
+      }),
+    );
+    q.applyItemDiscount(pate, {
+      type: 'percentage',
+      percent: 15,
+      discountTitle: 'Semana de la mascota',
+      promotionId: 'promo-15',
+    });
+    q.applyItemDiscount(whiskas, {
+      type: 'percentage',
+      percent: 15,
+      discountTitle: 'Semana de la mascota',
+      promotionId: 'promo-15',
+    });
+
+    const wire = q.toResponse();
+
+    // 2 × 435 + 3 × 270 = 1680 (never the single-unit 435).
+    expect(wire.appliedPromotions).toEqual([
+      {
+        promotionId: 'promo-15',
+        title: 'Semana de la mascota',
+        discountCents: 1680,
+      },
+    ]);
+    expect(wire.discountCents).toBe(1680);
+  });
+
+  it('each item exposes lineDiscountCents = discountAmountCents × quantity', () => {
+    const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+    const id = newItemId();
+    q.addItem(validItemProps(id, { quantity: 2, unitPriceCents: 2900 }));
+    q.applyItemDiscount(id, {
+      type: 'percentage',
+      percent: 15,
+      promotionId: 'promo-15',
+    });
+
+    const [item] = q.toResponse().items;
+
+    expect(item.discountAmountCents).toBe(435);
+    expect(item.lineDiscountCents).toBe(870);
+    expect(item.grossUnitPriceCents).toBe(2900);
+  });
+});

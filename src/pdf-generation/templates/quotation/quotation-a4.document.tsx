@@ -13,7 +13,10 @@
  *     «Válido hasta» (only when an expiry was set).
  *   - Cliente: name («Público en General» when absent) and email.
  *   - Productos: ledger table — product name + variant, `qty × unit`, and
- *     the line amount (discount lines stay folded into the amount).
+ *     the PRE-discount line amount; a discounted line explains it in a
+ *     second row («Descuento: <título>  -$X») — audit COT-09, so Σ amounts =
+ *     Subtotal and Subtotal − Descuentos = Total at a glance.
+ *   - Notas: the customer notes of the quotation (audit COT-09), when set.
  *   - Totals: Subtotal / Descuentos / IVA incluido (only when the aggregate
  *     is known — a known zero still renders) and the accent «Total».
  *   - Closing: expiry line («Válido hasta: …» / «Sin fecha de expiración»),
@@ -72,7 +75,14 @@ export interface QuotationDocumentProps {
   };
   /** Seller display name (the person who brought in the client). */
   seller: { name: string } | null;
+  /**
+   * `LineItem` contract: `unitPriceCents` is the PRE-discount unit price,
+   * `discountAmountCents` the WHOLE-line discount and `subtotalCents` the
+   * net line (`quantity × unitPriceCents − discountAmountCents`).
+   */
   items: LineItem[];
+  /** audit COT-09 — customer-facing notes («Notas»); null/blank = none. */
+  notes?: string | null;
   totals: {
     subtotalCents: number;
     discountCents: number;
@@ -114,6 +124,7 @@ export function QuotationA4Document({
   seller,
   items,
   totals,
+  notes,
 }: QuotationDocumentProps) {
   const folio = `Folio #${quotation.id}`;
 
@@ -145,6 +156,7 @@ export function QuotationA4Document({
         <CustomerSection customer={customer} />
         <ItemsSection items={items} />
         <Totals {...totals} />
+        <NotesSection notes={notes ?? null} />
         <Closing
           expiresAt={quotation.expiresAt}
           brandName={business.companyName}
@@ -155,12 +167,13 @@ export function QuotationA4Document({
 }
 
 /**
- * Short Spanish date in the kit's one A4 format (`06 ago 2026`). Rendered in
- * UTC so a quote date never shifts by the server's time zone (an expiry set to
- * midnight UTC would otherwise display as the previous day).
+ * Short Spanish date in the kit's one A4 format (`06 ago 2026`), in the
+ * sucursal time zone (kit default, America/Mexico_City) — audit COT-04: the
+ * printed «Válido hasta» is the local day the system really expires it, never
+ * a UTC day the customer cannot rely on.
  */
 function formatQuotationDate(iso: string): string {
-  return formatA4Date(iso, 'UTC');
+  return formatA4Date(iso);
 }
 
 function metaItems(
@@ -209,18 +222,33 @@ function CustomerSection({
 
 /** Productos — ledger table; header repeats when the table spans pages. */
 function ItemsSection({ items }: { items: LineItem[] }) {
-  const rows: LedgerRowData[] = items.map((item, index) => ({
-    key: `${item.productName}-${index}`,
-    cells: {
-      description: {
-        text: item.productName,
-        bold: true,
-        sub: item.variantName ?? undefined,
+  const rows: LedgerRowData[] = items.map((item, index) => {
+    const discountCents = item.discountAmountCents ?? 0;
+    const title = item.discountTitle?.trim();
+    return {
+      key: `${item.productName}-${index}`,
+      cells: {
+        description: {
+          text: item.productName,
+          bold: true,
+          sub: item.variantName ?? undefined,
+        },
+        qty: `${formatQuantity(item.quantity)} × ${formatA4Money(item.unitPriceCents)}`,
+        amount: {
+          text: formatA4Money(Math.round(item.quantity * item.unitPriceCents)),
+          bold: true,
+        },
       },
-      qty: `${formatQuantity(item.quantity)} × ${formatA4Money(item.unitPriceCents)}`,
-      amount: { text: formatA4Money(item.subtotalCents), bold: true },
-    },
-  }));
+      ...(discountCents > 0
+        ? {
+            promo: {
+              label: title ? `Descuento: ${title}` : 'Descuento',
+              amount: `-${formatA4Money(discountCents)}`,
+            },
+          }
+        : {}),
+    };
+  });
 
   return (
     <A4Section title="Productos">
@@ -262,6 +290,17 @@ function Totals({
   }
   return (
     <A4TotalsBlock lines={lines} total={{ value: formatA4Money(totalCents) }} />
+  );
+}
+
+/** audit COT-09 — «Notas»: the customer notes, only when set (not blank). */
+function NotesSection({ notes }: { notes: string | null }) {
+  const text = notes?.trim();
+  if (!text) return null;
+  return (
+    <A4Section title="Notas">
+      <Text style={styles.notes}>{text}</Text>
+    </A4Section>
   );
 }
 
@@ -317,6 +356,12 @@ const styles = StyleSheet.create({
     color: A4_COLORS.muted,
   },
   closingStrong: { fontFamily: A4_FONTS.bold, color: A4_COLORS.ink },
+  notes: {
+    marginTop: px(2),
+    fontSize: px(12.5),
+    lineHeight: 1.45,
+    color: A4_COLORS.ink,
+  },
 });
 
 /**

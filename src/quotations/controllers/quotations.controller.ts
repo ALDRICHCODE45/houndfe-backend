@@ -225,6 +225,10 @@ export class QuotationsController {
    * unit price of an existing item. Sets `priceSource = 'CUSTOM'` so
    * subsequent recomputes skip the line (sticky). The recompute
    * re-applies any eligible AUTO promo on the NEW baseline.
+   *
+   * audit D17 — a price lowering the line more than the sucursal threshold
+   * answers 422 APPROVAL_REQUIRED unless the body carries `reason` +
+   * `approval { approverUserId, pin }` (same contract as the POS).
    */
   @Patch('drafts/:id/items/:itemId/price')
   @HttpCode(HttpStatus.OK)
@@ -233,8 +237,15 @@ export class QuotationsController {
     @Param('id', new ParseUUIDPipe()) id: string,
     @Param('itemId', new ParseUUIDPipe()) itemId: string,
     @Body() dto: OverrideQuotationItemPriceDto,
+    @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.quotationsService.overrideItemPrice(id, itemId, dto);
+    // audit D17 / COT-07 — `reason` + `approval` beyond the threshold.
+    return this.quotationsService.overrideItemPrice(
+      id,
+      itemId,
+      dto,
+      user?.userId,
+    );
   }
 
   // ── Manual promotions ──────────────────────────────────────────────

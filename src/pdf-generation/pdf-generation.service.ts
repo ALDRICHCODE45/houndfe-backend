@@ -561,15 +561,23 @@ export class PdfGenerationService implements OnModuleInit {
   private buildQuotationProps(
     quotation: QuotationResponseDto,
   ): QuotationDocumentProps {
-    const items: LineItem[] = quotation.items.map((item) => ({
-      productName: item.productName,
-      variantName: item.variantName,
-      quantity: item.quantity,
-      unitPriceCents: item.unitPriceCents,
-      discountTitle: item.discountTitle ?? null,
-      discountAmountCents: item.discountAmountCents ?? null,
-      subtotalCents: item.subtotalCents,
-    }));
+    // audit COT-09 — the quotation item carries the NET unit price and a
+    // PER-UNIT discount; the template's `LineItem` contract wants the
+    // pre-discount unit price and the WHOLE-line discount, so each line
+    // reads «2 × $29.00 = $58.00 · Descuento -$8.70» and the lines add up
+    // to the printed Subtotal.
+    const items: LineItem[] = quotation.items.map((item) => {
+      const perUnitDiscount = item.discountAmountCents ?? 0;
+      return {
+        productName: item.productName,
+        variantName: item.variantName,
+        quantity: item.quantity,
+        unitPriceCents: item.unitPriceCents + perUnitDiscount,
+        discountTitle: item.discountTitle ?? null,
+        discountAmountCents: perUnitDiscount * item.quantity,
+        subtotalCents: item.unitPriceCents * item.quantity,
+      };
+    });
 
     return {
       business: {
@@ -609,6 +617,7 @@ export class PdfGenerationService implements OnModuleInit {
         name: sellerDisplayName(quotation),
       },
       items,
+      notes: quotation.customerNotes ?? null,
       totals: {
         subtotalCents: quotation.subtotalCents,
         discountCents: quotation.discountCents,
