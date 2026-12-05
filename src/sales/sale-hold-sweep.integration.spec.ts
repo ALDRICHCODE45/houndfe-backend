@@ -46,6 +46,7 @@ import { noopNotificationEvents } from '../notifications/domain/notification-eve
 import { listNotificationRows } from '../notifications/infrastructure/notification-rows';
 import { ChatbotRequestNotifyConsumer } from '../notifications/outbox/chatbot-request-notify.consumer';
 import { SaleHoldSweepScheduler } from './sale-hold-sweep.scheduler';
+import { seedHoldCalendar } from './test-support/hold-calendar-world';
 import { SaleHoldSweepStore } from './sale-hold-sweep.store';
 
 const SKIP =
@@ -205,6 +206,8 @@ d('sale hold sweep (PostgreSQL)', () => {
     await prisma.tenant.create({
       data: { id: tenantId, name: 'Sucursal Sur', slug: `sweep-${tenantId}` },
     });
+    // Wall-clock hold (24 h, reminder 3 h before) whatever the real clock.
+    await seedHoldCalendar(prisma, tenantId);
     const cashier = await user(tenantId, 'Bot cashier', []);
     const staff = await user(tenantId, 'Mostrador', [
       'Sale:read',

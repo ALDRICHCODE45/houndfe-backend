@@ -34,6 +34,18 @@ import { DatabaseModule } from '../../shared/prisma/prisma.module';
 import { ChatbotApiModule } from '../chatbot-api.module';
 import { SERVICE_CREDENTIAL_REPOSITORY } from '../domain/service-credential.repository';
 import { BOT_AUDIT_LOG_REPOSITORY } from '../infrastructure/prisma-bot-audit-log.repository';
+import { createBusinessCalendar } from '../../chatbot-requests/domain/business-hours-calendar';
+import { businessHoldDeadline } from '../../sales/domain/sale-hold';
+import { SaleHoldService } from '../../sales/sale-hold.service';
+import { SaleHoldSweepScheduler } from '../../sales/sale-hold-sweep.scheduler';
+import {
+  ALWAYS_OPEN,
+  HOLD_TEST_TIME_ZONE,
+  holdWeek,
+  seedHoldCalendar,
+} from '../../sales/test-support/hold-calendar-world';
+import { TenantRunnerService } from '../../shared/tenant/tenant-runner.service';
+import type { OpeningDay } from '../../shipping/pickup/domain/opening-hours';
 
 const SKIP =
   process.env.SKIP_DB_INTEGRATION === '1' || !process.env.DATABASE_URL;
@@ -176,13 +188,18 @@ d('pay-in-store hold (PostgreSQL)', () => {
     return { userId, token };
   }
 
-  /** A sucursal with one priced product, the bot cashier, staff and a customer. */
-  async function sucursal() {
+  /**
+   * A sucursal with one priced product, the bot cashier, staff and a customer.
+   * Its chatbot attention calendar defaults to ALWAYS_OPEN, where the
+   * business-day hold is exactly 24 h and its reminder exactly 3 h before.
+   */
+  async function sucursal(days: OpeningDay[] = ALWAYS_OPEN) {
     const tenantId = randomUUID();
     tenantIds.push(tenantId);
     await prisma.tenant.create({
       data: { id: tenantId, name: 'Sucursal Norte', slug: `hold-${tenantId}` },
     });
+    await seedHoldCalendar(prisma, tenantId, days);
     const cashier = await user(tenantId, 'Bot cashier', []);
     const staff = await user(tenantId, 'Mostrador', [
       'Sale:read',
@@ -705,6 +722,166 @@ d('pay-in-store hold (PostgreSQL)', () => {
       expect(refused.status).toBe(409);
 
       expect(await saleFeed(s.tenantId)).toHaveLength(0);
+    });
+  });
+
+  /**
+   * pay-in-store-business-deadline / T1 (S1, S3) — Mon–Sat 09:00–19:00,
+   * Sunday closed (Mexico City, fixed -06:00). The hold is one business day:
+   * a Saturday 11:55 hold is due Monday 11:55, reminded 3 business hours
+   * earlier (Monday 09:00–11:55 + Saturday 18:55–19:00 = Saturday 18:55).
+   */
+  describe('business-time deadline (Sunday closed)', () => {
+    const MON_SAT = holdWeek(
+      [{ open: '09:00', close: '19:00' }],
+      ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'],
+    );
+    const MX_OFFSET = 6 * HOUR;
+    const DAY = 24 * HOUR;
+    /** The first `weekday` (0 = Sunday) at least `minDays` ahead, at hh:mm local. */
+    const upcoming = (weekday: number, hh: number, mm: number, minDays = 7) => {
+      const local = new Date(Date.now() - MX_OFFSET + minDays * DAY);
+      let day = Date.UTC(
+        local.getUTCFullYear(),
+        local.getUTCMonth(),
+        local.getUTCDate(),
+      );
+      while (new Date(day).getUTCDay() !== weekday) day += DAY;
+      return new Date(day + hh * HOUR + mm * 60_000 + MX_OFFSET);
+    };
+    const feedItems = (saleId: string, type: string) =>
+      prisma.chatbotFeedItem.findMany({ where: { saleId, type } });
+
+    it('a Saturday 11:55 hold is due Monday 11:55, reminded Saturday 18:55; checkout status and the sweep follow it', async () => {
+      const s = await sucursal(MON_SAT);
+      const key = `co-${randomUUID()}`;
+      const created = await http()
+        .post('/chatbot-api/checkouts')
+        .set('Authorization', `Bearer ${s.token}`)
+        .set('X-Idempotency-Key', key)
+        .send({
+          ...PHONE,
+          customer: { mode: 'existing', customerId: s.customerId },
+          sale: {
+            cashierUserId: s.cashierUserId,
+            items: [
+              {
+                productId: s.productId,
+                productName: 'Arena',
+                quantity: 1,
+                unitPriceCents: PRICE,
+              },
+            ],
+            expectedTotalCents: PRICE,
+            shipping: { mode: 'pickup' },
+          },
+        })
+        .expect(201);
+      const saleId = created.body.sale.saleId as string;
+      const saturday = upcoming(6, 11, 55);
+      const monday = new Date(saturday.getTime() + 2 * DAY);
+      const reminder = new Date(saturday.getTime() + 7 * HOUR);
+
+      // The bot route's use case, with the clock pinned to that Saturday.
+      const marked = await app
+        .get(TenantRunnerService, { strict: false })
+        .runWithTenant(s.tenantId, () =>
+          app.get(SaleHoldService).markPayInStore(saleId, saturday),
+        );
+      expect(marked).toEqual({
+        saleId,
+        folio: created.body.sale.folio,
+        paymentIntent: 'IN_STORE',
+        holdUntil: monday.toISOString(),
+        reminderAt: reminder.toISOString(),
+      });
+
+      const status = await http()
+        .get('/chatbot-api/checkouts/status')
+        .set('Authorization', `Bearer ${s.token}`)
+        .set('X-Idempotency-Key', key)
+        .expect(200);
+      expect(status.body.hold).toEqual({
+        paymentIntent: 'IN_STORE',
+        expiresAt: monday.toISOString(),
+        reminderAt: reminder.toISOString(),
+        stage: 0,
+        version: 1,
+      });
+
+      // The sweep fires the reminder at Saturday 18:55 (not Monday 08:55)…
+      const scheduler = app.get(SaleHoldSweepScheduler);
+      await scheduler.tick(new Date(reminder.getTime() - 1000));
+      expect(await feedItems(saleId, 'sale.pickup_reminder')).toHaveLength(0);
+      await scheduler.tick(new Date(reminder.getTime() + 1000));
+      expect(await feedItems(saleId, 'sale.pickup_reminder')).toHaveLength(1);
+      expect((await holdRow(saleId)).holdStage).toBe(1);
+
+      // …and expires the hold at Monday 11:55, not on the closed Sunday.
+      await scheduler.tick(new Date(monday.getTime() - 1000));
+      expect(await feedItems(saleId, 'sale.pickup_expired')).toHaveLength(0);
+      await scheduler.tick(new Date(monday.getTime() + 1000));
+      expect(await feedItems(saleId, 'sale.pickup_expired')).toHaveLength(1);
+      const row = await prisma.sale.findUniqueOrThrow({
+        where: { id: saleId },
+        select: { status: true, cancelReason: true, holdStage: true },
+      });
+      expect(row).toEqual({
+        status: 'CANCELED',
+        cancelReason: 'HOLD_EXPIRED',
+        holdStage: 2,
+      });
+    });
+
+    it('the bot route computes the hold on the tenant calendar (same response shape)', async () => {
+      const s = await sucursal(MON_SAT);
+      const { saleId } = await pickupSale(s);
+      const calendar = createBusinessCalendar({
+        timeZone: HOLD_TEST_TIME_ZONE,
+        days: MON_SAT,
+        closedDates: [],
+      });
+      const before = businessHoldDeadline(calendar, new Date());
+
+      const res = await markInStore(s, saleId).expect(200);
+
+      const after = businessHoldDeadline(calendar, new Date());
+      expect(Object.keys(res.body).sort()).toEqual(
+        ['folio', 'holdUntil', 'paymentIntent', 'reminderAt', 'saleId'].sort(),
+      );
+      const holdUntil = new Date(res.body.holdUntil).getTime();
+      expect(holdUntil).toBeGreaterThanOrEqual(before.expiresAt.getTime());
+      expect(holdUntil).toBeLessThanOrEqual(after.expiresAt.getTime());
+      const reminderAt = calendar.subtractBusinessMinutes(
+        new Date(holdUntil),
+        180,
+      );
+      expect(res.body.reminderAt).toBe(
+        reminderAt.getTime() > Date.now() ? reminderAt.toISOString() : null,
+      );
+    });
+
+    it('staff PATCH keeps the explicit deadline and puts the reminder 3 business hours before', async () => {
+      const s = await sucursal(MON_SAT);
+      const { saleId } = await pickupSale(s);
+      await markInStore(s, saleId).expect(200);
+      const monday = upcoming(1, 11, 55);
+
+      const res = await editHold(s.staff.token, saleId, {
+        expiresAt: monday.toISOString(),
+        expectedVersion: 1,
+      }).expect(200);
+
+      expect(res.body.hold).toEqual({
+        paymentIntent: 'IN_STORE',
+        expiresAt: monday.toISOString(),
+        // The Saturday before, 18:55 (Sunday is closed).
+        reminderAt: new Date(
+          monday.getTime() - 2 * DAY + 7 * HOUR,
+        ).toISOString(),
+        stage: 0,
+        version: 2,
+      });
     });
   });
 

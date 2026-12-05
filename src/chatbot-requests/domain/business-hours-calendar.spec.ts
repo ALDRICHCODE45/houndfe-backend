@@ -590,3 +590,87 @@ describe('receiptDeadline (margin 60)', () => {
     );
   });
 });
+
+describe('BusinessCalendar.wallTimeOnNextOpenDay (pay-in-store business deadline)', () => {
+  const next = (from: string, maxDays = 14, cal = mexico()) => {
+    const found = cal.wallTimeOnNextOpenDay(at(from), maxDays);
+    return found
+      ? { at: iso(found.at), ranges: found.ranges.map((r) => r.map(iso)) }
+      : null;
+  };
+
+  it('keeps the wall clock (seconds and ms too) on the next open local date', () => {
+    expect(next('2026-12-04T11:55:30.123-06:00')).toEqual({
+      at: iso(at('2026-12-05T11:55:30.123-06:00')),
+      ranges: [
+        [
+          iso(at('2026-12-05T09:00:00-06:00')),
+          iso(at('2026-12-05T19:00:00-06:00')),
+        ],
+      ],
+    });
+  });
+
+  it('skips a weekday without ranges and a closed date, using the LOCAL date', () => {
+    // Sat 23:30 local is already Sunday in UTC; the next open day is Monday.
+    expect(next('2026-12-05T23:30:00-06:00')?.at).toBe(
+      iso(at('2026-12-07T23:30:00-06:00')),
+    );
+    expect(
+      next('2026-12-05T11:55:00-06:00', 14, mexico(['2026-12-07']))?.at,
+    ).toBe(iso(at('2026-12-08T11:55:00-06:00')));
+  });
+
+  it('returns null when no open day is within maxDays (the bound is inclusive)', () => {
+    const closed = Array.from(
+      { length: 14 },
+      (_, i) => `2026-12-${String(8 + i).padStart(2, '0')}`,
+    );
+    expect(next('2026-12-07T10:00:00-06:00', 14, mexico(closed))).toBeNull();
+    expect(
+      next('2026-12-07T10:00:00-06:00', 14, mexico(closed.slice(0, 13)))?.at,
+    ).toBe(iso(at('2026-12-21T10:00:00-06:00')));
+  });
+});
+
+describe('BusinessCalendar.subtractBusinessMinutes', () => {
+  const back = (to: string, minutes: number, cal = mexico()) =>
+    iso(cal.subtractBusinessMinutes(at(to), minutes));
+
+  it('walks back inside the same range', () => {
+    expect(back('2026-12-07T15:00:00-06:00', 180)).toBe(
+      iso(at('2026-12-07T12:00:00-06:00')),
+    );
+  });
+
+  it('crosses into the previous open day (skipping a closed Sunday)', () => {
+    expect(back('2026-12-07T11:55:00-06:00', 180)).toBe(
+      iso(at('2026-12-05T18:55:00-06:00')),
+    );
+  });
+
+  it('an exact fit lands on the opening, not the previous close', () => {
+    expect(back('2026-12-07T12:00:00-06:00', 180)).toBe(
+      iso(at('2026-12-07T09:00:00-06:00')),
+    );
+  });
+
+  it('from outside hours starts at the last close before it', () => {
+    expect(back('2026-12-06T15:00:00-06:00', 60)).toBe(
+      iso(at('2026-12-05T18:00:00-06:00')),
+    );
+  });
+
+  it('is the inverse of addBusinessMinutes', () => {
+    const cal = mexico(['2026-12-12']);
+    const from = at('2026-12-11T17:20:00-06:00');
+    const to = cal.addBusinessMinutes(from, 500);
+    expect(iso(cal.subtractBusinessMinutes(to, 500))).toBe(iso(from));
+  });
+
+  it('rejects a negative amount', () => {
+    expect(() =>
+      mexico().subtractBusinessMinutes(at('2026-12-07T12:00:00Z'), -1),
+    ).toThrow(RangeError);
+  });
+});

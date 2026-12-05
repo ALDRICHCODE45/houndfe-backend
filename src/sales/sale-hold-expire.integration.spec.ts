@@ -40,6 +40,7 @@ import { createAppValidationPipe } from '../shared/listing/app-validation.pipe';
 import { DatabaseModule } from '../shared/prisma/prisma.module';
 import { NOTICE_NOTIFY_EVENT_TYPE } from '../notifications/domain/chatbot-request-notice';
 import { SaleHoldSweepScheduler } from './sale-hold-sweep.scheduler';
+import { seedHoldCalendar } from './test-support/hold-calendar-world';
 import { SaleHoldSweepStore } from './sale-hold-sweep.store';
 
 const SKIP =
@@ -201,6 +202,8 @@ d('POST /sales/:id/hold/expire (PostgreSQL)', () => {
     await prisma.tenant.create({
       data: { id: tenantId, name: BRANCH, slug: `expire-${tenantId}` },
     });
+    // Wall-clock hold (24 h, reminder 3 h before) whatever the real clock.
+    await seedHoldCalendar(prisma, tenantId);
     const cashier = await user(tenantId, 'Bot cashier', []);
     const staff = await user(tenantId, 'Mostrador', [
       'Sale:read',

@@ -2,11 +2,16 @@ import { HttpException, Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import { enqueuePickupExtended } from '../chatbot-requests/infrastructure/sale-feed-writes';
+import { loadSlaPolicy } from '../chatbot-requests/infrastructure/chatbot-sla-policy';
 import {
-  HOLD_DEFAULT_DURATION_MS,
+  BusinessCalendarError,
+  type BusinessCalendar,
+} from '../chatbot-requests/domain/business-hours-calendar';
+import {
   HOLD_STAGE,
   SALE_HOLD_SELECT,
-  holdReminderAt,
+  businessHoldDeadline,
+  businessHoldReminderAt,
   toSaleHoldView,
   type SaleHoldView,
 } from './domain/sale-hold';
@@ -64,8 +69,29 @@ export class SaleHoldService {
   ) {}
 
   /**
+   * pay-in-store-business-deadline: the tenant's «Atención del chatbot»
+   * calendar, loaded like the SLA policy (the SLA defaults while the tenant
+   * has no settings row). Null when the stored settings cannot form a
+   * calendar: the hold rules then fall back to wall-clock time (S2).
+   */
+  private async holdCalendar(): Promise<BusinessCalendar | null> {
+    try {
+      const policy = await loadSlaPolicy(
+        this.tenantPrisma.getClient(),
+        this.tenantPrisma.getTenantId(),
+      );
+      return policy.calendar;
+    } catch (error) {
+      if (error instanceof BusinessCalendarError) return null;
+      throw error;
+    }
+  }
+
+  /**
    * Bot: mark a CONFIRMED ONLINE PICKUP unpaid sale as pay-in-store with the
-   * default 24 h hold. Idempotent: a sale already marked IN_STORE (and still
+   * default hold of one business day (`businessHoldDeadline`: same time on
+   * the next open day, clamped to its last close; reminder 3 business hours
+   * before). Idempotent: a sale already marked IN_STORE (and still
    * eligible) returns its existing hold unchanged.
    */
   async markPayInStore(
@@ -74,7 +100,10 @@ export class SaleHoldService {
   ): Promise<PayInStoreResponse> {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.tenantPrisma.getTenantId();
-    const expiresAt = new Date(now.getTime() + HOLD_DEFAULT_DURATION_MS);
+    const { expiresAt, reminderAt } = businessHoldDeadline(
+      await this.holdCalendar(),
+      now,
+    );
 
     // One conditional write: eligibility is re-checked by the predicate, so
     // a concurrent payment or cancellation can never be overwritten.
@@ -92,7 +121,7 @@ export class SaleHoldService {
       data: {
         paymentIntent: 'IN_STORE',
         holdExpiresAt: expiresAt,
-        holdReminderAt: holdReminderAt(expiresAt, now),
+        holdReminderAt: reminderAt,
         holdStage: HOLD_STAGE.NONE,
         holdVersion: { increment: 1 },
       },
@@ -134,8 +163,9 @@ export class SaleHoldService {
 
   /**
    * Staff: move the deadline of an IN_STORE CONFIRMED unpaid sale (S5).
-   * Compare-and-set on `holdVersion` under a row lock; recomputes the
-   * reminder (S3), resets `holdStage` to 0 and bumps the version.
+   * Compare-and-set on `holdVersion` under a row lock; keeps the explicit
+   * deadline and recomputes the reminder 3 BUSINESS hours before it
+   * (`businessHoldReminderAt`), resets `holdStage` to 0 and bumps the version.
    *
    * T3: in the same transaction, tells the bot (`sale.pickup_extended`, one
    * per new hold version) when the sale has a customer to tell. The feed lock
@@ -151,7 +181,11 @@ export class SaleHoldService {
       throw saleHoldError(422, 'HOLD_EXPIRY_NOT_FUTURE');
 
     const tenantId = this.tenantPrisma.getTenantId();
-    const reminderAt = holdReminderAt(input.expiresAt, now);
+    const reminderAt = businessHoldReminderAt(
+      await this.holdCalendar(),
+      input.expiresAt,
+      now,
+    );
 
     const { view, previousExpiresAt } =
       await this.tenantPrisma.runInTransaction(async () => {

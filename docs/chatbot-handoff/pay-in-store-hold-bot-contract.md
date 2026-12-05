@@ -1,8 +1,8 @@
 # Chatbot ↔ backend: pay in store for pickup orders (T1, T2, T3)
 
-**Status:** T1-T3 deployed to production on 2026-11-18 (main 4eb9aa38); T6 (manual expiry, `sale.pickup_expired_review`, `previousHoldUntil`/`direction`, `branchName`) on main after that, deploy pending. Migrations `20261118010000_pay_in_store_hold` then `20261118020000_sale_feed_items` (T2 adds none). Task: `odd/tasks/pay-in-store-pickup.md` (S1–S6). The feed items `sale.pickup_reminder`, `sale.pickup_expired` and `sale.pickup_extended` (S6) are **built**: `sale.pickup_extended` is emitted by the staff deadline edit (T3); the reminder and the expiry items are emitted by the hold sweep (**T2, built**, see "Hold sweep (T2)").
+**Status:** T1-T3 deployed to production on 2026-11-18 (main 4eb9aa38); T6 (manual expiry, `sale.pickup_expired_review`, `previousHoldUntil`/`direction`, `branchName`) merged to main (75a754b3). **Business-time deadline** (`fix/pay-in-store-business-deadline`, task `odd/tasks/pay-in-store-business-deadline.md`, no migration, no shape change): `holdUntil` is one business day of the branch's «Atención del chatbot» calendar and `reminderAt` 3 business hours before it, see "Hold deadline" below. Migrations `20261118010000_pay_in_store_hold` then `20261118020000_sale_feed_items` (T2 adds none). Task: `odd/tasks/pay-in-store-pickup.md` (S1–S6). The feed items `sale.pickup_reminder`, `sale.pickup_expired` and `sale.pickup_extended` (S6) are **built**: `sale.pickup_extended` is emitted by the staff deadline edit (T3); the reminder and the expiry items are emitted by the hold sweep (**T2, built**, see "Hold sweep (T2)").
 
-**T6 / S12 (branch `feat/hold-expire-now`, not merged, no migration), all additive:** staff can expire a hold now from the POS («Vencer apartado ahora», `POST /sales/:id/hold/expire`): it runs the sweep's own decision, so `sale.pickup_expired` is now **also** emitted on a manual expiry (same payload, same once-per-`holdVersion` rule); a new item `sale.pickup_expired_review` tells you when an expiry did NOT cancel (payment or pending receipt), from the sweep and from the manual expiry; `sale.pickup_extended` gains `previousHoldUntil` and `direction`; every `sale.pickup_*` payload gains `branchName`. See "T6 / S12 changes" below.
+**T6 / S12 (on main since 75a754b3, no migration), all additive:** staff can expire a hold now from the POS («Vencer apartado ahora», `POST /sales/:id/hold/expire`): it runs the sweep's own decision, so `sale.pickup_expired` is now **also** emitted on a manual expiry (same payload, same once-per-`holdVersion` rule); a new item `sale.pickup_expired_review` tells you when an expiry did NOT cancel (payment or pending receipt), from the sweep and from the manual expiry; `sale.pickup_extended` gains `previousHoldUntil` and `direction`; every `sale.pickup_*` payload gains `branchName`. See "T6 / S12 changes" below.
 
 Source: `src/chatbot-api/presentation/pay-in-store.controller.ts`, `src/sales/sale-hold-expire.service.ts`, `src/sales/sale-hold-expire.integration.spec.ts`, `src/sales/sale-hold.service.ts`, `src/sales/sale-hold-sweep.store.ts`, `src/sales/domain/sale-hold-sweep.ts`, `src/chatbot-requests/infrastructure/sale-feed-writes.ts`, `src/chatbot-api/presentation/pay-in-store-hold.integration.spec.ts`, `src/chatbot-requests/chatbot-feed-sale-items.integration.spec.ts`, `src/sales/sale-hold-sweep.integration.spec.ts`.
 
@@ -42,8 +42,14 @@ Response `200`:
 }
 ```
 
-- `holdUntil` = now + **24 h** (fixed default, S5). Staff may move it per sale from the POS later.
-- `reminderAt` = `holdUntil − 3 h`, or `null` when the hold is 3 h or shorter (S3). The reminder itself arrives as a feed item (`sale.pickup_reminder`, below); the bot does not schedule anything.
+<a id="hold-deadline"></a>**Hold deadline (business time, owner decision 2026-12-05).** The branch's «Atención del chatbot» settings (opening hours, closed dates, time zone; the SLA defaults Mon–Sat 09:00–19:00 America/Mexico_City while the branch has saved none) are the calendar:
+
+- `holdUntil` = **one business day**: the same local wall-clock time on the **next open day** (the first date after today, in the branch's zone, whose weekday has hours and that is not a closed date). If that time is before the day's first opening or after its last close, `holdUntil` is that day's **last closing time**. A time inside a midday break is kept. Example (Sunday closed): Saturday 11:55 → Monday 11:55; Friday 20:30 → Saturday 19:00; Thursday 07:00 → Friday 19:00 (before the 09:00 opening).
+- `reminderAt` = `holdUntil` minus **3 business hours** on the same calendar (it may fall on an earlier open day: Monday 11:55 with 09:00 opening → Saturday 18:55), or `null` when that instant is not after now.
+- Fallback: no open day within 14 days → now + 24 h and reminder 3 h before (the previous rule).
+- Staff may move it per sale from the POS later (`PATCH /sales/:id/hold`, explicit deadline kept); the reminder of an edited hold is also 3 business hours before the new deadline.
+
+The response shape is unchanged; only the values differ from the old fixed 24 h / 3 h. The reminder itself arrives as a feed item (`sale.pickup_reminder`, below); the bot does not schedule anything.
 
 **Idempotent:** calling it again for a sale already marked (and still eligible) returns the **current** hold unchanged (`200`, same body unless staff moved the deadline meanwhile). Safe to retry after a timeout. No `X-Idempotency-Key` is needed.
 
@@ -111,7 +117,7 @@ They arrive on the same feed as the request items (`GET /chatbot-api/feed`, scop
 
 | `type` | Emitted when | `payload` | What you tell the customer |
 | --- | --- | --- | --- |
-| `sale.pickup_reminder` | `reminderAt` passed (3 h before `holdUntil`; never for a hold of 3 h or less), sale still unpaid. Sweep (T2) | `{saleId, folio, branchName, holdUntil, holdVersion, conversationRef}` | "Tu pedido {folio} se aparta hasta {holdUntil}; pasa a pagarlo" |
+| `sale.pickup_reminder` | `reminderAt` passed (3 business hours before `holdUntil`; never when that was already past when the hold was set), sale still unpaid. Sweep (T2) | `{saleId, folio, branchName, holdUntil, holdVersion, conversationRef}` | "Tu pedido {folio} se aparta hasta {holdUntil}; pasa a pagarlo" |
 | `sale.pickup_expired` | The hold lapsed unpaid, with no pending transfer receipt: the sale was cancelled (`HOLD_EXPIRED`) and its stock released. By the sweep at `holdUntil` (T2) **or by staff earlier with «Vencer apartado ahora» (T6)**; same payload either way | `{saleId, folio, branchName, holdVersion, conversationRef}` | "El apartado de {folio} venció y el pedido se canceló" |
 | `sale.pickup_expired_review` | **T6 / S12.** The hold lapsed (sweep at `holdUntil`, or staff manual expiry) but the sale has a partial payment or a `PENDING` transfer receipt: **not cancelled**, staff decide (S4) | `{saleId, folio, branchName, holdVersion, conversationRef}` | Your template for "venció el plazo; el equipo revisará su pago/comprobante" (owner-approved Meta template) |
 | `sale.pickup_extended` | Staff moved the deadline (`PATCH /sales/:id/hold`), in the same transaction; only for a sale with a customer. Informational | `{saleId, folio, branchName, holdUntil, previousHoldUntil, direction, holdVersion, conversationRef}` | `EXTENDED`: "Tu apartado de {folio} ahora vence {holdUntil}"; `SHORTENED`: "…ahora vence antes: {holdUntil}" |
@@ -140,7 +146,7 @@ You compose the wording (tú/usted); there is no fallback text. `holdUntil` is I
 | `DEFERRED_WINDOW_CLOSED` | **no**  | `422 OUTCOME_NOT_ALLOWED`: a hold notice delivered after the customer writes again is useless (the deadline may have passed). |
 | `DEFERRED_HUMAN_SESSION` | **no**  | `422 OUTCOME_NOT_ALLOWED`: during a human session ACK `STALE`; the attendee sees the hold in the POS.                        |
 
-One terminal outcome per delivery: the same `attemptId` with the same evidence replays `200`; a new `attemptId` afterwards is `409 OUTCOME_ALREADY_RECORDED`; the same `attemptId` with other evidence is `409 IDEMPOTENCY_CONFLICT`. The outcome is stored on the delivery (there is no request audit for a sale item). The reminder fires 21 h after a 24 h hold started, usually inside the customer's 24 h window; the expiry fires at 24 h, usually **outside** it: send it with an approved template or ACK `STALE`.
+One terminal outcome per delivery: the same `attemptId` with the same evidence replays `200`; a new `attemptId` afterwards is `409 OUTCOME_ALREADY_RECORDED`; the same `attemptId` with other evidence is `409 IDEMPOTENCY_CONFLICT`. The outcome is stored on the delivery (there is no request audit for a sale item). The reminder fires 3 business hours before `holdUntil` and the expiry at `holdUntil`, one business day after the hold started (more than 24 h over a closed day or a weekend): both may fall **outside** the customer's 24 h window; send them with an approved template or ACK `STALE`.
 
 **Not in `pending-deliveries`** (they are never deferred).
 

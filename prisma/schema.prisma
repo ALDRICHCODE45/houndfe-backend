@@ -1658,7 +1658,7 @@ model Sale {
   // pay-in-store-pickup / T1 — counter-payment hold of a bot PICKUP sale.
   // `paymentIntent` IN_STORE + `holdExpiresAt` set by the bot route; staff
   // move the deadline per sale (`holdVersion` is the compare-and-set token).
-  // `holdReminderAt` = expiry − 3 h, null when the hold is 3 h or shorter.
+  // `holdReminderAt` = expiry − 3 business hours on the branch chatbot attention calendar (null when already past); see src/sales/domain/sale-hold.ts.
   // `holdStage`: 0 none, 1 reminded, 2 expired (written by the T2 sweep).
   // Sales without an intent keep every hold column NULL/0 (no backfill).
   paymentIntent  SalePaymentIntent?

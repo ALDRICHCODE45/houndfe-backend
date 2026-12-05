@@ -146,14 +146,17 @@ function localToInstant(
 const keyOf = ({ y, m, d }: LocalDate): string =>
   `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 
-function nextDate({ y, m, d }: LocalDate): LocalDate {
-  const next = new Date(Date.UTC(y, m - 1, d + 1));
+function shiftDate({ y, m, d }: LocalDate, days: number): LocalDate {
+  const next = new Date(Date.UTC(y, m - 1, d + days));
   return {
     y: next.getUTCFullYear(),
     m: next.getUTCMonth() + 1,
     d: next.getUTCDate(),
   };
 }
+
+const nextDate = (date: LocalDate): LocalDate => shiftDate(date, 1);
+const previousDate = (date: LocalDate): LocalDate => shiftDate(date, -1);
 
 const CLOSED_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -291,6 +294,68 @@ export class BusinessCalendar {
     throw new BusinessCalendarError(
       'No business time within the calendar horizon',
     );
+  }
+
+  /**
+   * The instant from which `minutes` business minutes elapse until `to` (the
+   * mirror of `addBusinessMinutes`). Walking back, an exact fit lands on the
+   * opening of a range, not the close of the range before it. From outside
+   * hours the walk starts at the last close before `to`.
+   */
+  subtractBusinessMinutes(to: Date, minutes: number): Date {
+    if (!Number.isFinite(minutes) || minutes < 0) {
+      throw new RangeError('minutes must be a finite number >= 0');
+    }
+    let remaining = minutes * MINUTE;
+    const cursor = to.getTime();
+    let date = this.localDateOf(cursor);
+    for (let scanned = 0; scanned < MAX_SCAN_DAYS; scanned++) {
+      const intervals = this.intervalsOf(date);
+      for (let i = intervals.length - 1; i >= 0; i--) {
+        const [start, end] = intervals[i];
+        if (start >= cursor) continue;
+        const finish = Math.min(end, cursor);
+        const room = finish - start;
+        if (remaining <= room) return new Date(finish - remaining);
+        remaining -= room;
+      }
+      date = previousDate(date);
+    }
+    throw new BusinessCalendarError(
+      'No business time within the calendar horizon',
+    );
+  }
+
+  /**
+   * pay-in-store-business-deadline: the same local wall clock as `at`
+   * (seconds and ms kept) on the first local date AFTER `at`'s local date
+   * that has open ranges (a weekday with ranges, not a closed date), with that
+   * date's ranges as real instants. Scans at most `maxDays` dates (the last
+   * one included); null when none of them is open.
+   */
+  wallTimeOnNextOpenDay(
+    at: Date,
+    maxDays: number,
+  ): { at: Date; ranges: Array<[Date, Date]> } | null {
+    const ms = at.getTime();
+    const wall = wallClock(this.timeZone, ms);
+    let date: LocalDate = { y: wall.year, m: wall.month, d: wall.day };
+    for (let scanned = 0; scanned < maxDays; scanned++) {
+      date = nextDate(date);
+      const intervals = this.intervalsOf(date);
+      if (intervals.length === 0) continue;
+      const instant =
+        localToInstant(this.timeZone, date, wall.hour * 60 + wall.minute) +
+        wall.second * 1000 +
+        (((ms % 1000) + 1000) % 1000);
+      return {
+        at: new Date(instant),
+        ranges: intervals.map(
+          ([start, end]) => [new Date(start), new Date(end)] as [Date, Date],
+        ),
+      };
+    }
+    return null;
   }
 
   /** Business minutes inside `[from, to)`; 0 when `to` is not after `from`. */

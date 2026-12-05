@@ -5,9 +5,13 @@
  *
  *   1. candidates are read WITHOUT locks through the partial index
  *      `sales_hold_due_idx` (CONFIRMED, `holdStage` < 2, deadline set), due
- *      when the reminder is due (stage 0) or the deadline passed. The reminder
- *      is always exactly 3 h before the deadline, so the query bounds
- *      `holdExpiresAt <= now + 3 h` and stays on the index. Oldest deadline
+ *      when the reminder is due (stage 0) or the deadline passed. The
+ *      reminder is 3 BUSINESS hours before the deadline
+ *      (pay-in-store-business-deadline), so it can precede the deadline by
+ *      any wall-clock time (a closed weekend or holidays in between): the
+ *      query no longer bounds `holdExpiresAt` by `now + 3 h` and filters the
+ *      open holds of the partial index (unpaid pay-in-store sales only, a
+ *      small set) by both instants. Oldest deadline
  *      first, keyset (`holdExpiresAt`, id) so a caller pages past rows it
  *      could not act on;
  *   2. inside the tenant runner (sale use cases read the tenant from CLS) and
@@ -45,7 +49,7 @@ import { enqueueSaleHoldReviewNotice } from '../notifications/infrastructure/sal
 import { PrismaService } from '../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import { TenantRunnerService } from '../shared/tenant/tenant-runner.service';
-import { HOLD_REMINDER_LEAD_MS, HOLD_STAGE } from './domain/sale-hold';
+import { HOLD_STAGE } from './domain/sale-hold';
 import {
   planHoldStep,
   STAGE_AFTER,
@@ -158,14 +162,12 @@ export class SaleHoldSweepStore {
     after: HoldDueCursor | null,
     excluded: string[],
   ): Promise<HoldCandidate[]> {
-    const reminderHorizon = new Date(now.getTime() + HOLD_REMINDER_LEAD_MS);
     return this.prisma.$queryRaw<HoldCandidate[]>(Prisma.sql`
       SELECT s."id", s."tenantId", s."holdExpiresAt", s."holdStage",
              s."holdVersion", s."paymentIntent"::text AS "paymentIntent"
       FROM "sales" s
       WHERE s."status" = 'CONFIRMED' AND s."holdStage" < 2
         AND s."holdExpiresAt" IS NOT NULL
-        AND s."holdExpiresAt" <= ${reminderHorizon}
         AND (s."holdExpiresAt" <= ${now}
              OR (s."holdStage" = 0 AND s."holdReminderAt" IS NOT NULL
                  AND s."holdReminderAt" <= ${now}))

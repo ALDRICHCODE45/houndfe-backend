@@ -1,6 +1,7 @@
 /**
  * SaleHoldSweepScheduler — the clock of pay-in-store holds (pay-in-store-pickup
- * / T2; S2, S3, S4): the customer reminder 3 h before the deadline and, at the
+ * / T2; S2, S3, S4): the customer reminder (`holdReminderAt`, 3 business hours
+ * before the deadline) and, at the
  * deadline, the automatic cancellation of an unpaid hold (or a staff notice
  * when something was paid or a receipt is pending). Same pattern as the
  * schedule sweep: `@Interval`, bounded keyset-paged batches (due rows only,

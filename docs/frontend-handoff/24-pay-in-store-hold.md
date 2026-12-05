@@ -1,12 +1,20 @@
 # POS — pay-in-store hold of bot pickup orders ("Apartado")
 
-**Status:** T1, T2 and T3 on branch `feat/pay-in-store-hold`, **not merged, not pushed, not deployed**. T6 («Vencer apartado ahora», §6; `hold.expiredAt`, §1) on branch `feat/hold-expire-now`, not merged, **no migration**. Migrations `20261118010000_pay_in_store_hold` and `20261118020000_sale_feed_items` must be deployed first (T2 adds none). The hold sweep (T2) reminds the customer, auto-cancels unpaid holds at the deadline (`cancelReason: "HOLD_EXPIRED"`) and sends staff an in-app notice when it does not cancel (§4, §5). Task: `odd/tasks/pay-in-store-pickup.md`.
+**Status:** T1, T2 and T3 on main (4eb9aa38, deployed to production 2026-11-18). T6 («Vencer apartado ahora», §6; `hold.expiredAt`, §1) on main (75a754b3), **no migration**. Migrations `20261118010000_pay_in_store_hold` and `20261118020000_sale_feed_items` (T2 adds none). **Business-time deadline** (`fix/pay-in-store-business-deadline`, task `odd/tasks/pay-in-store-business-deadline.md`, no migration, **no shape change**): the default deadline is one business day of the branch's «Atención del chatbot» calendar and the reminder 3 business hours before it (§ "What it is"). The hold sweep (T2) reminds the customer, auto-cancels unpaid holds at the deadline (`cancelReason: "HOLD_EXPIRED"`) and sends staff an in-app notice when it does not cancel (§4, §5). Task: `odd/tasks/pay-in-store-pickup.md`.
 
 Shapes come from the code and its specs: `src/sales/sale-hold.controller.ts`, `src/sales/sale-hold.service.ts`, `src/sales/sale-hold-expire.service.ts`, `src/sales/sale-hold-expire.integration.spec.ts`, `src/sales/domain/sale-hold.ts`, `src/sales/domain/sale-hold-sweep.ts`, `src/notifications/domain/sale-hold-notice.ts`, `src/chatbot-api/presentation/pay-in-store-hold.integration.spec.ts`, `src/sales/sale-hold-sweep.integration.spec.ts` (real PostgreSQL). Nothing was sent to the dev API.
 
 ## What it is
 
-A WhatsApp customer orders for **store pickup** and says they will **pay at the counter**. The bot marks the sale `IN_STORE`; the backend holds the order (stock is already reserved at confirmation) until a deadline: **24 h by default**, changeable **per sale** from the POS (owner decisions S2/S5). The customer gets a reminder **3 h before** the deadline; with a deadline of 3 h or less there is no reminder (S3). When the deadline passes unpaid, the sale is cancelled automatically and the stock released (T2), unless a payment or a pending transfer receipt exists (then staff get a notice instead, S4).
+A WhatsApp customer orders for **store pickup** and says they will **pay at the counter**. The bot marks the sale `IN_STORE`; the backend holds the order (stock is already reserved at confirmation) until a deadline, changeable **per sale** from the POS (owner decisions S2/S5). The customer gets a reminder before the deadline (S3).
+
+**Default deadline: one business day** (owner decision 2026-12-05). The calendar is the branch's «Atención del chatbot» settings (opening hours, closed dates, time zone; the defaults Mon–Sat 09:00–19:00 America/Mexico_City while the branch saved none):
+
+- `expiresAt` = the same local time on the **next open day** (first date after today whose weekday has hours and that is not a closed date). If that time is before the day's first opening or after its last close, it is that day's **last closing time** (a time inside a midday break is kept). With Sunday closed: Saturday 11:55 → Monday 11:55; Friday 20:30 → Saturday 19:00; Thursday 07:00 → Friday 19:00.
+- `reminderAt` = `expiresAt` minus **3 business hours** (it can land on an earlier open day: Monday 11:55 → Saturday 18:55), or `null` when that instant is already past.
+- No open day within 14 days → the previous rule: now + 24 h, reminder 3 h before.
+
+So the badge's deadline can be more than 24 h away (a weekend or a holiday in between). When the deadline passes unpaid, the sale is cancelled automatically and the stock released (T2), unless a payment or a pending transfer receipt exists (then staff get a notice instead, S4).
 
 ## 1. Reading the hold: `hold` on GET `/sales/:id` and GET `/sales`
 
@@ -26,7 +34,7 @@ Additive key on the sale detail and on every row of the sales list. `null` for e
 | --- | --- |
 | `paymentIntent` | Always `"IN_STORE"` when `hold` is not null. |
 | `expiresAt` | The deadline (UTC ISO). Render in the sucursal time zone. |
-| `reminderAt` | When the customer reminder goes out (`expiresAt − 3 h`), or `null` when the hold is 3 h or shorter. |
+| `reminderAt` | When the customer reminder goes out (`expiresAt` minus 3 business hours of the branch calendar), or `null` when that instant was already past when the hold was set. |
 | `stage` | `0` nothing sent yet, `1` reminder stage done, `2` hold over (set by the sweep or by `POST /sales/:id/hold/expire`: expired and cancelled, closed because paid/cancelled, or handed to staff with a notice). Reset to `0` on every edit. The sweep never changes `version`. |
 | `version` | Send it back as `expectedVersion` when editing or expiring (§2, §6). |
 | `expiredAt` | **T6, present only** on a sale cancelled `HOLD_EXPIRED` (by the sweep or by «Vencer apartado ahora»): when the expiry was applied, equal to `canceledAt`. Absent on every other hold (live, paid, or expired without a cancel), so older readers see the exact previous shape. |
@@ -43,7 +51,7 @@ Show the badge **«Apartado · pagar en tienda · vence {fecha}»** only while t
 
 ### `channel` and `cancelReason` on GET `/sales` rows (T5)
 
-Branch `feat/sales-list-channel-cancel-reason`, not merged. Two additive keys on every row of `GET /sales` `data[]`, always present; no other field changes:
+On main (b0732658). Two additive keys on every row of `GET /sales` `data[]`, always present; no other field changes:
 
 ```json
 { "id": "…", "folio": "…", "status": "CANCELED", "channel": "ONLINE", "cancelReason": "HOLD_EXPIRED", "hold": { … } }
@@ -69,7 +77,7 @@ Request:
 - `expiresAt`: ISO 8601 with time and offset, **in the future**. Any length is accepted (there is no maximum).
 - `expectedVersion`: the `hold.version` you displayed.
 
-Response `200`: the full sale detail (same shape as `GET /sales/:id`) with the new `hold`: `expiresAt` updated, `reminderAt` recomputed (`expiresAt − 3 h`, or `null` if that is already past), `stage: 0`, `version + 1`. The change is logged with the acting user (`sale.hold.updated`) and the customer is told about the new deadline over WhatsApp (T3).
+Response `200`: the full sale detail (same shape as `GET /sales/:id`) with the new `hold`: `expiresAt` updated, `reminderAt` recomputed (`expiresAt` minus 3 business hours of the branch calendar, or `null` if that is already past; the explicit `expiresAt` is kept as sent), `stage: 0`, `version + 1`. The change is logged with the acting user (`sale.hold.updated`) and the customer is told about the new deadline over WhatsApp (T3).
 
 A hold the sweep left **uncancelled** at the deadline because a transfer receipt was pending (§5) is still editable (`CREDIT`, nothing paid): extending it restarts it (`stage: 0`, new reminder, swept again at the new deadline). That is one of the staff decisions of the notice.
 
@@ -184,4 +192,4 @@ If the sweep and a manual expiry hit the same sale at the same time, the sale is
 
 `hold` appears only on bot pickup sales after the bot calls `PATCH /chatbot-api/sales/:saleId/payment-intent` (see `docs/chatbot-handoff/pay-in-store-hold-bot-contract.md`). The base seed and `pnpm seed:showcase` create no holds.
 
-On the dev DB, `scripts/dev-showcase/pay-in-store-holds.cjs` (T5) creates two bot pickup sales in Sucursal Centro (`manager@houndfe.com`) through the real routes of the running API: one with a live 24 h hold (the badge) and one whose deadline is set ~1 min ahead with a partial cash payment, so the sweep raises `SALE_HOLD_REVIEW` (§5) on its next tick after the deadline. It prints the folios. How to run it: [dev-showcase-guide.md](../dev-showcase-guide.md) §6.
+On the dev DB, `scripts/dev-showcase/pay-in-store-holds.cjs` (T5) creates two bot pickup sales in Sucursal Centro (`manager@houndfe.com`) through the real routes of the running API: one with a live default hold (the badge; one business day) and one whose deadline is set ~1 min ahead with a partial cash payment, so the sweep raises `SALE_HOLD_REVIEW` (§5) on its next tick after the deadline. It prints the folios. How to run it: [dev-showcase-guide.md](../dev-showcase-guide.md) §6.
