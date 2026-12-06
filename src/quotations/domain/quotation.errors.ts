@@ -186,3 +186,30 @@ export class SaleNotDiscardableError extends BusinessRuleViolationError {
     super(`Sale ${saleId} cannot be converted to a quotation: ${code}`, code);
   }
 }
+
+// ── audit-decisions-r2 / T2 (S5) ────────────────────────────────────
+
+/** A promotion the quote applied that is no longer in force today. */
+export interface ExpiredQuotedPromotion {
+  promotionId: string;
+  title: string;
+  /** ISO instant the promotion stopped applying (end date / manual end). */
+  expiredAt: string;
+}
+
+/**
+ * The quotation applied promotion(s) that expired since it was quoted, and
+ * the conversion did not say whether to honor them. Answered as HTTP 409
+ * `{ code: 'EXPIRED_PROMOTIONS', promotions }` by
+ * `ExpiredPromotionsExceptionFilter`; the caller retries with
+ * `honorExpiredPromotions: true | false`. Nothing was written.
+ */
+export class QuotationExpiredPromotionsError extends BusinessRuleViolationError {
+  constructor(public readonly promotions: ExpiredQuotedPromotion[]) {
+    super(
+      `${promotions.length} quoted promotion(s) expired; choose whether to honor them`,
+      'EXPIRED_PROMOTIONS',
+      { promotions },
+    );
+  }
+}

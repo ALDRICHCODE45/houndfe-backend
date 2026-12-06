@@ -40,6 +40,7 @@ import { Quotation } from '../domain/quotation.entity';
 import {
   type ConversionLineProblem,
   QuotationAlreadyConvertedError,
+  QuotationExpiredPromotionsError,
   QuotationLinesUnavailableError,
   QuotationNotFoundError,
   SaleLinesUnavailableError,
@@ -50,7 +51,14 @@ import {
   type DroppedSaleAdjustment,
   mapQuotationLineToSaleLines,
   mapSaleLineToQuotationLine,
+  type QuotedLineSnapshot,
 } from '../domain/quotation-sale-conversion.mapper';
+import {
+  findExpiredQuotedPromotions,
+  quotedPromotionIds,
+  withFoldedOrderShare,
+  withoutQuotedDiscount,
+} from '../domain/quotation-expired-promotions';
 import type { QuotationResponseDto } from '../dto/quotation-response.dto';
 import { QuotationsService } from './quotations.service';
 import { PrismaQuotationSaleConversionStore } from '../infrastructure/prisma-quotation-sale-conversion.store';
@@ -95,6 +103,13 @@ export interface ConvertQuotationToSaleResult {
 export interface ConvertQuotationApprovalInput {
   reason?: string;
   approval?: { approverUserId: string; pin: string };
+  /**
+   * audit-decisions-r2 S5 — what to do with quoted promotions that EXPIRED
+   * since the quote: absent → EXPIRED_PROMOTIONS (409) listing them;
+   * true → keep the quoted discounts (exact quoted total); false → drop
+   * them and price the sale without them. Ignored when none expired.
+   */
+  honorExpiredPromotions?: boolean;
 }
 
 export interface SuppressedPromotion {
@@ -279,7 +294,14 @@ export class QuotationSaleConversionService {
     // pos-manager-approval / L8 — `reason` / `approval` are NOT part of the
     // fingerprint: a refused conversion rolls the slot back, so the same key
     // is retried with the approval; the PIN is never hashed or stored.
-    const requestHash = hashRequest({ quotationId });
+    // audit-decisions-r2 S5 — the flag IS part of the fingerprint (absent →
+    // dropped by JSON, so flag-less hashes are unchanged): the same key with
+    // a different choice is IDEMPOTENCY_KEY_CONFLICT, never a silent replay.
+    const honorExpired = approvalInput.honorExpiredPromotions;
+    const requestHash = hashRequest({
+      quotationId,
+      honorExpiredPromotions: honorExpired,
+    });
 
     return this.tenantPrisma.runInTransaction(async () => {
       const slot = await this.acquire(
@@ -320,11 +342,84 @@ export class QuotationSaleConversionService {
         throw new QuotationLinesUnavailableError(catalog.problems);
       }
 
-      const titles = await this.store.findPromotionTitles(
-        quotation.items
-          .map((item) => item.promotionId)
-          .filter((id): id is string => id !== null),
+      // audit-decisions-r2 S5 — quoted promotions no longer in force. With no
+      // choice from the caller the conversion stops here (the transaction
+      // rolls back: no sale, quotation untouched, slot released).
+      const expired = findExpiredQuotedPromotions(
+        quotation,
+        await this.store.findPromotionExpiryFacts(
+          quotedPromotionIds(quotation),
+        ),
+        now,
       );
+      if (expired.length > 0 && honorExpired === undefined) {
+        throw new QuotationExpiredPromotionsError(expired);
+      }
+      const expiredIds = new Set(expired.map((p) => p.promotionId));
+      const quotedOrder = quotation.appliedOrderPromotion;
+      const orderExpired =
+        quotedOrder?.promotionId != null &&
+        expiredIds.has(quotedOrder.promotionId);
+      // honor + expired ORDER promotion → its cents ride on the lines.
+      const orderShares =
+        orderExpired && honorExpired === true
+          ? quotation.orderDiscountShares()
+          : new Map<string, number>();
+      const resolved = quotation.items.map((item) => {
+        const snapshot = quotedLineSnapshot(item);
+        const lineExpired =
+          item.promotionId !== null && expiredIds.has(item.promotionId);
+        if (lineExpired && honorExpired === false) {
+          return {
+            item,
+            keepPromotion: false,
+            snapshot: withoutQuotedDiscount(
+              snapshot,
+              item.grossUnitPriceCents,
+            ),
+            netCents: item.grossUnitPriceCents * item.quantity,
+          };
+        }
+        const share = orderShares.get(item.id) ?? 0;
+        if (share > 0) {
+          return {
+            item,
+            keepPromotion: false,
+            snapshot: withFoldedOrderShare(snapshot, {
+              grossUnitPriceCents: item.grossUnitPriceCents,
+              lineDiscountCents: item.lineDiscountCents,
+              shareCents: share,
+            }),
+            netCents: item.lineNetCents - share,
+          };
+        }
+        return {
+          item,
+          // An expired line promotion the caller honors is never reproduced
+          // by the engine: go straight to the exact manual fallback.
+          keepPromotion: !lineExpired,
+          snapshot,
+          netCents: item.lineNetCents,
+        };
+      });
+      const carriedOrder = orderExpired ? null : quotedOrder;
+      // verify D1 — the opened sale must equal the quote (S5: minus the
+      // expired discounts the caller dropped).
+      const expectedTotalCents = Math.max(
+        0,
+        resolved.reduce((sum, line) => sum + line.netCents, 0) -
+          (carriedOrder?.discountAmountCents ?? 0),
+      );
+
+      const titles = await this.store.findPromotionTitles(
+        [
+          ...quotation.items.map((item) => item.promotionId),
+          quotedOrder?.promotionId ?? null,
+        ].filter((id): id is string => id !== null),
+      );
+      const orderTitle = quotedOrder?.promotionId
+        ? (titles.get(quotedOrder.promotionId) ?? null)
+        : null;
       const created = await this.salesService.openDraftFromQuotation({
         userId: actorUserId,
         customerId: quotation.customerId,
@@ -334,7 +429,7 @@ export class QuotationSaleConversionService {
         vetoedPromotionIds: quotation.vetoedPromotionIds,
         // audit-fixes D16 — the quoted ORDER promotion, kept on the sale when
         // the engine reproduces it (never applied twice).
-        quotedOrderPromotion: quotation.appliedOrderPromotion,
+        quotedOrderPromotion: carriedOrder,
         optedInManualPromotionIds: quotation.optedInManualPromotionIds,
         // pos-manager-approval / L8 — quoted custom prices (and manual
         // discounts carried to the sale) go through the manual price gate
@@ -345,17 +440,17 @@ export class QuotationSaleConversionService {
           approval: approvalInput.approval,
         },
         // verify D1 — the opened sale must equal the quote.
-        quotedTotalCents: quotation.recomputeTotals().totalCents,
-        lines: quotation.items.map((item) => {
+        quotedTotalCents: expectedTotalCents,
+        lines: resolved.map(({ item, snapshot, keepPromotion }) => {
           const facts = catalog.byLineId.get(item.id)!;
           // verify D2 — exact manual fallback (a reward may need 2 parts).
-          const [first, rest] = mapQuotationLineToSaleLines(item, {
+          const [first, rest] = mapQuotationLineToSaleLines(snapshot, {
             productName: facts.productName,
             variantName: facts.variantName,
             imageUrl: facts.imageUrl,
             promotionTitle: item.promotionId
               ? (titles.get(item.promotionId) ?? null)
-              : null,
+              : orderTitle,
             now,
           });
           return {
@@ -363,12 +458,11 @@ export class QuotationSaleConversionService {
             fallbackRestProps: rest ?? null,
             // T3 (D2) — kept as this promotion's line application when
             // the sale engine reproduces the quoted discount exactly.
-            quotedPromotionId: item.promotionId,
+            quotedPromotionId: keepPromotion ? item.promotionId : null,
             // audit-fixes D16 — a whole-line reward (BXGY / ADVANCED / D18
             // capped) is kept as the same reward on the sale.
-            quotedRewardDiscountCents: item.isReward
-              ? item.discountAmountCents
-              : null,
+            quotedRewardDiscountCents:
+              keepPromotion && item.isReward ? item.discountAmountCents : null,
             // pos-manager-approval / L8 — gate identity of the line.
             sourceLineId: item.id,
             manualQuotedPrice: item.priceSource === 'CUSTOM',
@@ -524,6 +618,22 @@ export class QuotationSaleConversionService {
 
     return { byLineId, problems };
   }
+}
+
+/** Plain copy of the quoted line fields the sale mapping reads. */
+function quotedLineSnapshot(item: Quotation['items'][number]): QuotedLineSnapshot {
+  return {
+    productId: item.productId,
+    variantId: item.variantId,
+    quantity: item.quantity,
+    unitPriceCents: item.unitPriceCents,
+    discountType: item.discountType,
+    discountValue: item.discountValue,
+    discountAmountCents: item.discountAmountCents,
+    promotionId: item.promotionId,
+    rewardKind: item.rewardKind,
+    rewardUnitCount: item.rewardUnitCount,
+  };
 }
 
 function hashRequest(payload: Record<string, unknown>): string {

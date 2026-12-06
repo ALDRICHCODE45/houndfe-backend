@@ -22,6 +22,7 @@ import { Prisma } from '@prisma/client';
 
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
+import type { PromotionExpiryFacts } from '../domain/quotation-expired-promotions';
 
 export type ConversionIdempotencyOperation =
   | 'quotation_from_sale'
@@ -227,5 +228,30 @@ export class PrismaQuotationSaleConversionStore {
       select: { id: true, title: true },
     });
     return new Map(rows.map((row) => [row.id, row.title]));
+  }
+
+  /**
+   * audit-decisions-r2 S5 — the facts that decide whether a quoted
+   * promotion is still in force (missing ids omitted).
+   */
+  async findPromotionExpiryFacts(
+    promotionIds: ReadonlyArray<string>,
+  ): Promise<PromotionExpiryFacts[]> {
+    const distinct = [...new Set(promotionIds)];
+    if (distinct.length === 0) return [];
+    return this.tenantPrisma.getClient().promotion.findMany({
+      where: {
+        id: { in: distinct },
+        tenantId: this.tenantPrisma.getTenantId(),
+      },
+      select: {
+        id: true,
+        title: true,
+        manuallyEnded: true,
+        startDate: true,
+        endDate: true,
+        updatedAt: true,
+      },
+    });
   }
 }

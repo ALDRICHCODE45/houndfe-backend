@@ -5,8 +5,11 @@
  *                                          (the draft sale is discarded)
  *   POST /quotations/:id/convert-to-sale   DRAFT/SENT quotation → POS DRAFT
  *                                          sale (quotation CONVERTED_TO_SALE);
- *                                          optional body { reason?, approval? }
- *                                          (pos-manager-approval L8)
+ *                                          optional body { reason?, approval?,
+ *                                          honorExpiredPromotions? }
+ *                                          (pos-manager-approval L8;
+ *                                          audit-decisions-r2 S5: 409
+ *                                          EXPIRED_PROMOTIONS without the flag)
  *
  * Both are write routes with side effects on two aggregates, so both require
  * the repository's `Idempotency-Key` header (same contract as
@@ -30,6 +33,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  UseFilters,
   UseGuards,
 } from '@nestjs/common';
 
@@ -42,6 +46,7 @@ import type { AuthenticatedUser } from '../../auth/interfaces/jwt-payload.interf
 import { QuotationSaleConversionService } from '../application/quotation-sale-conversion.service';
 import { CreateQuotationFromSaleDto } from '../dto/create-quotation-from-sale.dto';
 import { ConvertQuotationToSaleDto } from '../dto/convert-quotation-to-sale.dto';
+import { ExpiredPromotionsExceptionFilter } from './expired-promotions.filter';
 
 function requireIdempotencyKey(value: string | undefined): string {
   const key = value?.trim();
@@ -76,6 +81,7 @@ export class QuotationSaleConversionController {
   @Post(':id/convert-to-sale')
   @HttpCode(HttpStatus.CREATED)
   @RequirePermissions(['create', 'Sale'], ['update', 'Quotation'])
+  @UseFilters(ExpiredPromotionsExceptionFilter)
   convertToSale(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
@@ -88,7 +94,12 @@ export class QuotationSaleConversionController {
       id,
       user.userId,
       requireIdempotencyKey(idempotencyKey),
-      { reason: dto?.reason, approval: dto?.approval },
+      {
+        reason: dto?.reason,
+        approval: dto?.approval,
+        // audit-decisions-r2 S5 — the choice after a 409 EXPIRED_PROMOTIONS.
+        honorExpiredPromotions: dto?.honorExpiredPromotions,
+      },
     );
   }
 }
