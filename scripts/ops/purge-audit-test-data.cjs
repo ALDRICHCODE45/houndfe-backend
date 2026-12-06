@@ -28,8 +28,15 @@
 // Every other row whose text contains "audit" and is not selected is listed
 // too, so nothing is dropped silently.
 //
+// R7 (owner L11 «Devolver el stock»): kardex rows of SURVIVING products that
+// R4/R5 select are deleted too, and their delta is given back to the stock
+// counters (planStockRestore). A counter that would go negative or a bucket
+// that no longer exists refuses --apply.
+//
 // Default: dry run (read only). --apply deletes children first, in one
-// transaction, and checks every table lost exactly the planned rows.
+// Serializable transaction, checks every table lost exactly the planned rows,
+// then adjusts each counter (compare-and-set on the planned value) and checks
+// each moved by exactly the planned delta.
 // Refuses unless the DATABASE_URL host is localhost/127.0.0.1 and NODE_ENV is
 // not production.
 //
@@ -439,9 +446,11 @@ function nonAuditUserMentions(deleteByTable, nonAuditUserIds) {
 
 /**
  * R5: a surviving row whose plain-text column (no FK) holds the id of a row
- * the purge deletes. Selected when it was created on/after the audit day,
- * except stock movements of products that survive (deleting them breaks the
- * product's kardex balance chain and leaves the stock counter changed).
+ * the purge deletes. Selected when it was created on/after the audit day.
+ * R7: a stock movement of a product that survives is selected the same way,
+ * and its delta is given back to the stock counter (owner, L11: «Devolver el
+ * stock» — as if the audit's test sales never happened); see
+ * planStockRestore.
  *
  * @returns {{seed: true, rule: string} | {seed: false, reason: string}}
  */
@@ -462,8 +471,8 @@ function classifySoftRef(table, column, row, ctx) {
   }
   if (table === 'stock_movements' && !ctx.deletedIds.has(row.productId)) {
     return {
-      seed: false,
-      reason: `stock movement of surviving product ${row.productId} (delta ${row.delta}); ${column} → deleted ${targetTable}`,
+      seed: true,
+      rule: `R7 ${column} → deleted ${targetTable} (kardex of a surviving product; stock restored)`,
     };
   }
   const rule =
@@ -492,6 +501,144 @@ function followSetNull(table, childCols, row, ctx) {
     return null;
   }
   return `R6 ${id} → deleted row (SetNull FK; created on the audit day)`;
+}
+
+// ---------------------------------------------------------------------------
+// Stock restoration (owner L11: «Devolver el stock»)
+// ---------------------------------------------------------------------------
+//
+// Stock model (src/inventory/domain/stock-plan.ts, the single writer
+// src/inventory/infrastructure/stock-journal.writer.ts persist()):
+//   PRODUCT_UNTRACKED  products.quantity += delta (products.stockVersion + 1)
+//   LOT                lots.quantity += delta AND products.quantity += delta
+//                      (lot stockVersion + 1; the product total includes lots)
+//   VARIANT            variants.quantity += delta (variant stockVersion + 1);
+//                      products.quantity is not touched
+// Undoing a movement applies -delta to the same counter(s).
+
+/**
+ * Kardex rows in the delete set whose product survives the purge. With
+ * `existingProductIds`, rows of a product that no longer exists (R3b: the
+ * audit already deleted it) are left out: they have no counter to restore.
+ */
+function survivingProductMovements(deleteByTable, existingProductIds = null) {
+  const deletedProducts = new Set((deleteByTable.get('products') ?? []).map((r) => r.row.id));
+  return (deleteByTable.get('stock_movements') ?? [])
+    .map((r) => r.row)
+    .filter(
+      (m) =>
+        !deletedProducts.has(m.productId) &&
+        (!existingProductIds || existingProductIds.has(m.productId)),
+    );
+}
+
+/**
+ * Sums -delta per counter. Never clamps: a counter that would go negative, a
+ * bucket that no longer exists or a shape that is not a plain counter is a
+ * problem (the caller refuses to apply).
+ *
+ * @returns {{counters: object[], problems: string[]}} counters sorted by
+ *   table then id: {table, id, tenantId, productId, label, current, adjust,
+ *   next, bumpVersion, movementIds}
+ */
+function planStockRestore({ movements, products, variants, lots }) {
+  const product = new Map(products.map((p) => [p.id, p]));
+  const variant = new Map(variants.map((v) => [v.id, v]));
+  const lot = new Map(lots.map((l) => [l.id, l]));
+  const counters = new Map();
+  const problems = [];
+  const bump = (table, row, label, m, bumpVersion) => {
+    const key = `${table}:${row.id}`;
+    if (!counters.has(key)) {
+      counters.set(key, {
+        table,
+        id: row.id,
+        tenantId: row.tenantId,
+        productId: table === 'products' ? row.id : row.productId,
+        label,
+        current: Number(row.quantity),
+        adjust: 0,
+        bumpVersion: false,
+        movementIds: [],
+      });
+    }
+    const c = counters.get(key);
+    c.adjust -= Number(m.delta);
+    c.bumpVersion = c.bumpVersion || bumpVersion;
+    c.movementIds.push(m.id);
+  };
+  const bad = new Set();
+  for (const m of movements) {
+    const where = `stock movement ${m.id} (${m.bucketKind}, delta ${m.delta})`;
+    const fail = (why) => {
+      problems.push(`${where}: ${why}`);
+      bad.add(m.id);
+    };
+    if (!Number.isInteger(Number(m.delta))) {
+      fail('delta is not an integer');
+      continue;
+    }
+    const p = product.get(m.productId);
+    if (!p) {
+      fail(`product ${m.productId} not found`);
+      continue;
+    }
+    if (p.tenantId !== m.tenantId) {
+      fail(`product ${p.id} belongs to another tenant`);
+      continue;
+    }
+    if (m.bucketKind === 'PRODUCT_UNTRACKED') {
+      if (p.hasVariants) fail(`product ${p.id} now has variants (no untracked bucket)`);
+      else if (!p.useStock) fail(`product ${p.id} does not track stock`);
+    } else if (m.bucketKind === 'LOT') {
+      const l = lot.get(m.lotId);
+      if (!l || l.productId !== p.id) fail(`lot ${m.lotId} of product ${p.id} not found`);
+      else if (p.hasVariants) fail(`product ${p.id} now has variants (no lot bucket)`);
+    } else if (m.bucketKind === 'VARIANT') {
+      const v = variant.get(m.variantId);
+      if (!v || v.productId !== p.id) fail(`variant ${m.variantId} of product ${p.id} not found`);
+    } else {
+      fail(`unknown bucket kind ${m.bucketKind} — not a simple counter`);
+    }
+  }
+  for (const m of movements) {
+    if (bad.has(m.id)) continue;
+    const p = product.get(m.productId);
+    if (m.bucketKind === 'PRODUCT_UNTRACKED') {
+      bump('products', p, p.name, m, true);
+    } else if (m.bucketKind === 'LOT') {
+      const l = lot.get(m.lotId);
+      bump('lots', l, `${p.name} · lote ${l.lotNumber}`, m, true);
+      bump('products', p, p.name, m, false);
+    } else {
+      const v = variant.get(m.variantId);
+      bump('variants', v, `${p.name} · ${v.name}`, m, true);
+    }
+  }
+  const out = [...counters.values()]
+    .map((c) => ({ ...c, next: c.current + c.adjust }))
+    .sort((a, b) => a.table.localeCompare(b.table) || a.id.localeCompare(b.id));
+  for (const c of out) {
+    if (c.next < 0) {
+      problems.push(`${c.table} ${c.id} «${c.label}» would go negative: ${c.current} → ${c.next}`);
+    }
+    // Untracked portion of a product = quantity minus its lots (stock-plan.ts).
+    // Without lots it equals the counter, already checked above.
+    const lotsOf = c.table === 'products' ? lots.filter((l) => l.productId === c.id) : [];
+    if (lotsOf.length) {
+      const lotsNow = lotsOf.reduce((s, l) => s + Number(l.quantity), 0);
+      const lotsNext = lotsOf.reduce(
+        (s, l) => s + Number(l.quantity) + (counters.get(`lots:${l.id}`)?.adjust ?? 0),
+        0,
+      );
+      const before = c.current - lotsNow;
+      const after = c.next - lotsNext;
+      if (after < 0) {
+        problems.push(`untracked portion of products ${c.id} «${c.label}» would go negative: ${before} → ${after}`);
+      }
+    }
+  }
+  return { counters: out, problems };
 }
 
 /** The audit day: 00:00 UTC of the day the first audit user was created. */
@@ -894,6 +1041,33 @@ async function readState(db, schemaText) {
     if (!added) break;
   }
 
+  // Stock counters touched by the kardex rows of surviving products (R7).
+  const finalPlan = planPurge({ closure, seeds, rowKey, protect });
+  const candidates = survivingProductMovements(finalPlan.deleteByTable);
+  const candidateIds = [...new Set(candidates.map((m) => m.productId))].map((id) => [id]);
+  const stock = { products: [], variants: [], lots: [], laterMovements: [], existingProductIds: new Set() };
+  stock.products = candidateIds.length ? await fetchWhere(db, 'products', ['id'], candidateIds) : [];
+  stock.existingProductIds = new Set(stock.products.map((p) => p.id));
+  const restoreMovements = candidates.filter((m) => stock.existingProductIds.has(m.productId));
+  const productIds = [...stock.existingProductIds].map((id) => [id]);
+  if (productIds.length) {
+    stock.variants = await fetchWhere(db, 'variants', ['productId'], productIds);
+    stock.lots = await fetchWhere(db, 'lots', ['productId'], productIds);
+    // Surviving kardex rows written after a removed one: their balanceAfter
+    // snapshots still include the removed delta (reported, not rewritten).
+    const removed = new Set(restoreMovements.map((m) => m.id));
+    const firstRemoved = new Map();
+    for (const m of restoreMovements) {
+      const t = m.createdAt.getTime();
+      if (!firstRemoved.has(m.productId) || t < firstRemoved.get(m.productId)) {
+        firstRemoved.set(m.productId, t);
+      }
+    }
+    stock.laterMovements = (await fetchWhere(db, 'stock_movements', ['productId'], productIds)).filter(
+      (m) => !removed.has(m.id) && m.createdAt.getTime() > firstRemoved.get(m.productId),
+    );
+  }
+
   // Every row mentioning "audit" anywhere, to report what stays.
   const auditText = [];
   for (const c of textColumns) {
@@ -920,16 +1094,20 @@ async function readState(db, schemaText) {
     closure,
     protect,
     auditText,
+    stock,
   };
 }
 
 function buildPlan(state) {
-  return planPurge({
+  const plan = planPurge({
     closure: state.closure,
     seeds: state.seeds,
     rowKey: state.rowKey,
     protect: state.protect,
   });
+  const movements = survivingProductMovements(plan.deleteByTable, state.stock.existingProductIds);
+  plan.stock = { movements, ...planStockRestore({ movements, ...state.stock }) };
+  return plan;
 }
 
 // ---------------------------------------------------------------------------
@@ -970,7 +1148,8 @@ function printReport(state, plan, { apply, target }) {
   p(`R4 rows in other tenants whose ${[...CREATED_BY_COLUMNS].join('/')} (FK or plain text) is an R2 user.`);
   p('R3b stock_movements whose productName starts with «Audit» and whose product no longer exists.');
   p(`R6 SetNull children that are whole test records created on/after the audit day: ${[...SETNULL_FOLLOW].join(', ')}.`);
-  p('R5 rows created on/after the audit day whose plain-text id column (no FK) points at a deleted row (e.g. stock movements of deleted products, procurement audit/idempotency receipts), except stock movements of surviving products.');
+  p('R5 rows created on/after the audit day whose plain-text id column (no FK) points at a deleted row (e.g. stock movements of deleted products, procurement audit/idempotency receipts).');
+  p('R7 stock movements of SURVIVING products selected by R4/R5 (created on/after the audit day): deleted, and -delta given back to the stock counter (owner L11 «Devolver el stock»).');
   p('Dependents: every Cascade/Restrict/NoAction FK child, transitively. SetNull children survive (column nulled).');
   p('A root is excluded (needs decision) if it would take a protected row: another tenant, non-audit user, global/system role, permission/system catalog, or a row of another tenant created before the audit day.');
   p();
@@ -1030,6 +1209,26 @@ function printReport(state, plan, { apply, target }) {
   for (const l of plan.setNull) {
     p(`  ${l.table} ${pkText(l.table, l.row)} «${labelOf(l.row)}» [${scope(l.row)}] ${l.edge.childCols.join(',')} → NULL (was ${l.edge.parent} ${l.edge.childCols.map((c) => l.row[c]).join(',')})`);
   }
+  p();
+
+  const st = plan.stock;
+  const tenantOf = (id) => state.tenantSlug.get(id) ?? id;
+  p(`== Stock restoration (R7; ${st.movements.length} kardex row(s) of surviving products, ${st.counters.length} counter(s)) ==`);
+  p('  Model: PRODUCT_UNTRACKED → products.quantity; LOT → lots.quantity + products.quantity; VARIANT → variants.quantity. Each counter gets -Σdelta; stockVersion +1 as the journal writer does.');
+  for (const m of [...st.movements].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))) {
+    const bucket = m.variantId ? ` variant ${m.variantId}` : m.lotId ? ` lot ${m.lotId}` : '';
+    p(`  - ${m.id} ${m.createdAt.toISOString()} ${m.type} ${m.bucketKind}${bucket} «${m.productName}${m.variantLabel ? ` · ${m.variantLabel}` : ''}» delta ${m.delta} ${m.groupType} ${m.groupId} by «${m.actorDisplayName}» [${tenantOf(m.tenantId)}]`);
+  }
+  p('  Counters (current → new):');
+  for (const c of st.counters) {
+    p(`    ${c.table} ${c.id} «${c.label}» [${tenantOf(c.tenantId)}]: ${c.current} → ${c.next} (${c.adjust >= 0 ? '+' : ''}${c.adjust}; ${c.movementIds.length} movement(s))`);
+  }
+  const later = new Map();
+  for (const m of state.stock.laterMovements) later.set(m.productId, (later.get(m.productId) ?? 0) + 1);
+  p(`  Surviving kardex rows written after a removed one (their balanceAfter still includes the removed delta; not rewritten): ${state.stock.laterMovements.length}`);
+  for (const [productId, n] of [...later].sort()) p(`    product ${productId}: ${n}`);
+  p(`  Problems (any problem refuses --apply) (${st.problems.length}):`);
+  for (const x of st.problems) p(`    STOP ${x}`);
   p();
 
   const mentions = nonAuditUserMentions(plan.deleteByTable, state.nonAuditUserIds);
@@ -1095,7 +1294,7 @@ function printReport(state, plan, { apply, target }) {
   p();
   const usersDel = plan.deleteByTable.get('users')?.length ?? 0;
   p(
-    `${apply ? 'Deleted' : 'Would delete'}: ${plan.doomed.size} row(s) in ${plan.deleteByTable.size} table(s) (${usersDel} user(s), tenant ${plan.deleteByTable.has('tenants') ? AUDIT_TENANT_SLUG : 'none'}); ${plan.setNull.length} surviving row(s) nulled; ${plan.excludedRoots.length} root(s) need a decision.`,
+    `${apply ? 'Deleted' : 'Would delete'}: ${plan.doomed.size} row(s) in ${plan.deleteByTable.size} table(s) (${usersDel} user(s), tenant ${plan.deleteByTable.has('tenants') ? AUDIT_TENANT_SLUG : 'none'}); ${plan.setNull.length} surviving row(s) nulled; ${plan.excludedRoots.length} root(s) need a decision; ${st.counters.length} stock counter(s) ${apply ? 'restored' : 'to restore'} (${st.movements.length} kardex row(s), ${st.problems.length} stock problem(s)).`,
   );
   console.log(out.join('\n'));
 }
@@ -1109,7 +1308,72 @@ async function countTable(db, table) {
   return r.n;
 }
 
+const COUNTER_TABLES = new Set(['products', 'variants', 'lots']);
+
+async function readCounter(db, table, id) {
+  const rows = await db.$queryRawUnsafe(
+    `SELECT quantity::int AS quantity FROM ${q(table)} WHERE id = $1`,
+    id,
+  );
+  return rows.length ? rows[0].quantity : null;
+}
+
+/**
+ * Applies the planned counter adjustments (compare-and-set on the planned
+ * current value) and checks every counter moved by exactly the planned delta
+ * and the total equals -Σdelta of the removed kardex rows.
+ */
+async function applyStockRestore(tx, stock) {
+  if (stock.problems.length) {
+    throw new OpsError('STOCK_RESTORE_REFUSED', stock.problems.join('; '));
+  }
+  for (const c of stock.counters) {
+    if (!COUNTER_TABLES.has(c.table)) throw new OpsError('STOCK_RESTORE_REFUSED', `table ${c.table}`);
+    const rows = await tx.$queryRawUnsafe(
+      `UPDATE ${q(c.table)}
+          SET quantity = quantity + $1::int,
+              "stockVersion" = "stockVersion" + $2::int,
+              "updatedAt" = now()
+        WHERE id = $3 AND "tenantId" = $4 AND quantity = $5::int
+        RETURNING quantity::int AS quantity`,
+      c.adjust,
+      c.bumpVersion ? 1 : 0,
+      c.id,
+      c.tenantId,
+      c.current,
+    );
+    if (rows.length !== 1 || rows[0].quantity !== c.next) {
+      throw new OpsError(
+        'COUNTER_MISMATCH',
+        `${c.table} ${c.id}: planned ${c.current} → ${c.next}, updated ${rows.length} row(s)${rows.length ? ` to ${rows[0].quantity}` : ''} — rolled back`,
+      );
+    }
+  }
+  let applied = 0;
+  for (const c of stock.counters) {
+    const after = await readCounter(tx, c.table, c.id);
+    if (after === null || after - c.current !== c.adjust) {
+      throw new OpsError(
+        'COUNTER_MISMATCH',
+        `${c.table} ${c.id}: moved ${after === null ? 'n/a' : after - c.current}, planned ${c.adjust} — rolled back`,
+      );
+    }
+    applied += after - c.current;
+  }
+  // Every removed movement counts once per counter it moved (LOT moves two).
+  const expected = stock.movements.reduce(
+    (s, m) => s - Number(m.delta) * (m.bucketKind === 'LOT' ? 2 : 1),
+    0,
+  );
+  if (applied !== expected) {
+    throw new OpsError('COUNTER_MISMATCH', `counters moved ${applied}, planned ${expected} — rolled back`);
+  }
+}
+
 async function applyPlan(tx, state, plan) {
+  if (plan.stock.problems.length) {
+    throw new OpsError('STOCK_RESTORE_REFUSED', plan.stock.problems.join('; '));
+  }
   const tables = [...plan.deleteByTable.keys()];
   const rowByKey = new Map();
   for (const rows of plan.deleteByTable.values()) for (const r of rows) rowByKey.set(r.key, r.row);
@@ -1141,6 +1405,7 @@ async function applyPlan(tx, state, plan) {
       );
     }
   }
+  await applyStockRestore(tx, plan.stock);
 }
 
 async function main() {
@@ -1163,7 +1428,12 @@ async function main() {
     const schemaText = fs.readFileSync(path.join(appRoot, 'prisma', 'schema.prisma'), 'utf8');
     if (!args.apply) {
       const state = await readState(prisma, schemaText);
-      printReport(state, buildPlan(state), { apply: false, target });
+      const plan = buildPlan(state);
+      printReport(state, plan, { apply: false, target });
+      if (plan.stock.problems.length) {
+        console.error(`REFUSED: ${plan.stock.problems.length} stock problem(s); --apply would stop.`);
+        process.exitCode = 1;
+      }
       return;
     }
     await prisma.$transaction(
@@ -1185,6 +1455,7 @@ module.exports = {
   AUDIT_NAME_RE,
   NAMED_ROOTS,
   OpsError,
+  applyStockRestore,
   assertSafeTarget,
   collectClosure,
   deletionSteps,
@@ -1202,7 +1473,9 @@ module.exports = {
   parseArgs,
   parsePrismaSchema,
   planPurge,
+  planStockRestore,
   reconcileEdges,
+  survivingProductMovements,
   tupleWhere,
 };
 

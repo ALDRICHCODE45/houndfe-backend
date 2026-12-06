@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  applyStockRestore,
   assertSafeTarget,
   auditDayStart,
   classifySoftRef,
@@ -22,7 +23,9 @@ const {
   parseArgs,
   parsePrismaSchema,
   planPurge,
+  planStockRestore,
   reconcileEdges,
+  survivingProductMovements,
   tupleWhere,
 } = require('./purge-audit-test-data.cjs');
 
@@ -459,7 +462,7 @@ test('deletionSteps: a Cascade link inside a real row cycle is broken; a Restric
 // Plain-text references (R4/R5) and followed SetNull children (R6)
 // --------------------------------------------------------------------------
 
-test('classifySoftRef: rows of the audit day follow; older rows and kardex of surviving products need a decision', () => {
+test('classifySoftRef: rows of the audit day follow (kardex of surviving products too, with stock restored); older rows need a decision', () => {
   const ctx = {
     auditTenantId: T_AUDIT,
     windowStart: DAY,
@@ -487,12 +490,174 @@ test('classifySoftRef: rows of the audit day follow; older rows and kardex of su
     { id: 'm', tenantId: T_CENTRO, productId: 'p-real', actorId: 'u-audit', delta: -2, createdAt: AFTER },
     ctx,
   );
-  assert.equal(kardex.seed, false);
-  assert.match(kardex.reason, /surviving product p-real \(delta -2\)/);
+  // Owner (L11): «Devolver el stock» — deleted and its delta given back.
+  assert.equal(kardex.seed, true);
+  assert.match(kardex.rule, /^R7 actorId → deleted users .*stock restored/);
+  const oldKardex = classifySoftRef(
+    'stock_movements',
+    'groupId',
+    { id: 'm0', tenantId: T_CENTRO, productId: 'p-real', groupId: 's1', delta: -1, createdAt: BEFORE },
+    ctx,
+  );
+  assert.equal(oldKardex.seed, false);
+  assert.match(oldKardex.reason, /before the audit day/);
   assert.equal(
     classifySoftRef('stock_movements', 'productId', { id: 'm2', tenantId: T_CENTRO, productId: 'p-audit', createdAt: AFTER }, ctx).seed,
     true,
   );
+});
+
+// --------------------------------------------------------------------------
+// Stock restoration (owner L11: «Devolver el stock»)
+// --------------------------------------------------------------------------
+
+const mv = (id, bucketKind, delta, extra = {}) => ({
+  id,
+  tenantId: T_CENTRO,
+  productId: 'p1',
+  variantId: null,
+  lotId: null,
+  bucketKind,
+  delta,
+  type: 'SALE',
+  groupId: 's1',
+  ...extra,
+});
+const STOCK = {
+  products: [
+    { id: 'p1', tenantId: T_CENTRO, name: 'Croqueta', quantity: 10, useStock: true, hasVariants: false },
+    { id: 'p2', tenantId: T_CENTRO, name: 'Collar', quantity: 0, useStock: true, hasVariants: true },
+    { id: 'p3', tenantId: T_CENTRO, name: 'Vacuna', quantity: 5, useStock: true, hasVariants: false },
+  ],
+  variants: [{ id: 'v1', productId: 'p2', tenantId: T_CENTRO, name: 'Rojo', quantity: 3 }],
+  lots: [{ id: 'l1', productId: 'p3', tenantId: T_CENTRO, lotNumber: 'A1', quantity: 2 }],
+};
+
+test('survivingProductMovements: kardex rows in the delete set whose product is not deleted', () => {
+  const del = new Map([
+    ['products', [{ key: 'products:p-audit', row: { id: 'p-audit' } }]],
+    [
+      'stock_movements',
+      [
+        { key: 'stock_movements:a', row: { id: 'a', productId: 'p-audit' } },
+        { key: 'stock_movements:b', row: { id: 'b', productId: 'p1' } },
+      ],
+    ],
+  ]);
+  assert.deepEqual(survivingProductMovements(del).map((m) => m.id), ['b']);
+  // R3b kardex of a product the audit already deleted: no counter to restore.
+  assert.deepEqual(survivingProductMovements(del, new Set(['p2'])).map((m) => m.id), []);
+  assert.deepEqual(survivingProductMovements(del, new Set(['p1'])).map((m) => m.id), ['b']);
+  assert.deepEqual(survivingProductMovements(new Map()), []);
+});
+
+test('planStockRestore: sums -delta per counter (untracked product, variant, lot + its product)', () => {
+  const r = planStockRestore({
+    movements: [
+      mv('m1', 'PRODUCT_UNTRACKED', -2),
+      mv('m2', 'PRODUCT_UNTRACKED', -1),
+      mv('m3', 'PRODUCT_UNTRACKED', 1, { type: 'SALE_CANCELLATION' }),
+      mv('m4', 'VARIANT', -2, { productId: 'p2', variantId: 'v1' }),
+      mv('m5', 'LOT', -1, { productId: 'p3', lotId: 'l1' }),
+    ],
+    ...STOCK,
+  });
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(
+    r.counters.map((c) => [c.table, c.id, c.current, c.adjust, c.next, c.movementIds.length]),
+    [
+      ['lots', 'l1', 2, 1, 3, 1],
+      ['products', 'p1', 10, 2, 12, 3],
+      ['products', 'p3', 5, 1, 6, 1],
+      ['variants', 'v1', 3, 2, 5, 1],
+    ],
+  );
+  // A variant movement never touches the product counter (the writer leaves it).
+  assert.ok(!r.counters.some((c) => c.id === 'p2'));
+});
+
+test('planStockRestore: a counter that would go negative is a problem, never clamped', () => {
+  const r = planStockRestore({
+    movements: [
+      mv('m1', 'PRODUCT_UNTRACKED', 15, { type: 'ADJUSTMENT' }),
+      mv('m2', 'VARIANT', 4, { productId: 'p2', variantId: 'v1', type: 'ADJUSTMENT' }),
+    ],
+    ...STOCK,
+  });
+  assert.equal(r.problems.length, 2);
+  assert.match(r.problems.join('\n'), /products p1 .*10 → -5/);
+  assert.match(r.problems.join('\n'), /variants v1 .*3 → -1/);
+  // The untracked portion (quantity minus lots) is guarded too.
+  const u = planStockRestore({
+    movements: [mv('m1', 'PRODUCT_UNTRACKED', 4, { productId: 'p3', type: 'ADJUSTMENT' })],
+    ...STOCK,
+  });
+  assert.match(u.problems.join('\n'), /untracked .*p3.*3 → -1/);
+});
+
+test('planStockRestore: a missing bucket or a non-counter shape stops instead of guessing', () => {
+  const r = planStockRestore({
+    movements: [
+      mv('m1', 'VARIANT', -1, { productId: 'p2', variantId: 'v-gone' }),
+      mv('m2', 'LOT', -1, { productId: 'p3', lotId: 'l-gone' }),
+      mv('m3', 'PRODUCT_UNTRACKED', -1, { productId: 'p-gone' }),
+      mv('m4', 'PRODUCT_UNTRACKED', -1, { productId: 'p2' }), // product now has variants
+      mv('m5', 'WAREHOUSE', -1),
+      mv('m6', 'VARIANT', -1, { productId: 'p1', variantId: 'v1' }), // variant of another product
+    ],
+    ...STOCK,
+  });
+  assert.deepEqual(r.counters, []);
+  assert.equal(r.problems.length, 6);
+  const untracked = planStockRestore({
+    movements: [mv('m1', 'PRODUCT_UNTRACKED', -1)],
+    ...STOCK,
+    products: [{ ...STOCK.products[0], useStock: false }],
+  });
+  assert.match(untracked.problems[0], /does not track stock/);
+});
+
+function fakeCounterTx(quantities, { drift = 0 } = {}) {
+  const updates = [];
+  return {
+    updates,
+    async $queryRawUnsafe(sql, ...params) {
+      if (sql.trim().startsWith('UPDATE')) {
+        const [adjust, , id, , expected] = params;
+        updates.push({ id, adjust });
+        if (quantities.get(id) !== expected) return [];
+        quantities.set(id, quantities.get(id) + adjust + drift);
+        return [{ quantity: quantities.get(id) - drift }];
+      }
+      return [{ quantity: quantities.get(params[0]) }];
+    },
+  };
+}
+
+test('applyStockRestore: compare-and-set per counter and applied deltas must equal the planned ones', async () => {
+  const stock = {
+    movements: [mv('m1', 'PRODUCT_UNTRACKED', -2), mv('m5', 'LOT', -1, { productId: 'p3', lotId: 'l1' })],
+    ...planStockRestore({
+      movements: [mv('m1', 'PRODUCT_UNTRACKED', -2), mv('m5', 'LOT', -1, { productId: 'p3', lotId: 'l1' })],
+      ...STOCK,
+    }),
+  };
+  const ok = new Map([['p1', 10], ['p3', 5], ['l1', 2]]);
+  await applyStockRestore(fakeCounterTx(ok), stock);
+  assert.deepEqual([...ok], [['p1', 12], ['p3', 6], ['l1', 3]]);
+  // The counter changed since the plan: nothing matches the compare-and-set.
+  await assert.rejects(applyStockRestore(fakeCounterTx(new Map([['p1', 9], ['p3', 5], ['l1', 2]])), stock), {
+    code: 'COUNTER_MISMATCH',
+  });
+  // Something else moved the counter inside the transaction.
+  await assert.rejects(
+    applyStockRestore(fakeCounterTx(new Map([['p1', 10], ['p3', 5], ['l1', 2]]), { drift: 1 }), stock),
+    { code: 'COUNTER_MISMATCH' },
+  );
+  // Planned problems refuse before any write.
+  const tx = fakeCounterTx(new Map());
+  await assert.rejects(applyStockRestore(tx, { ...stock, problems: ['x'] }), { code: 'STOCK_RESTORE_REFUSED' });
+  assert.equal(tx.updates.length, 0);
 });
 
 test('followSetNull: only whole test records of the audit day', () => {
