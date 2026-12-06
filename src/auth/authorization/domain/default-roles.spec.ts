@@ -290,6 +290,34 @@ const OLD_SEED: Record<string, string[]> = {
   Repartidor: ['DeliveryRoute:read', 'DeliveryRoute:update'],
 };
 
+/**
+ * R3-default-rank-superset-unpinned — strict rank (account-rank.ts) over
+ * DEFAULT_TENANT_ROLES, by name: the factory Manager holds every grant of
+ * the Repartidor, the Vendedor and the Cashier, and strictly more.
+ */
+describe('D-1 rank — Manager ⊋ every other factory role in DEFAULT_TENANT_ROLES', () => {
+  const grantsOf = (name: string) => {
+    const role = DEFAULT_TENANT_ROLES.find((r) => r.name === name);
+    if (!role) throw new Error(`${name} is not a default role`);
+    return new Set(keys(role.grants));
+  };
+
+  it.each(['Repartidor', 'Vendedor', 'Cashier'])('Manager ⊋ %s', (name) => {
+    const manager = grantsOf('Manager');
+    const other = grantsOf(name);
+    expect([...other].filter((k) => !manager.has(k))).toEqual([]);
+    expect(manager.size).toBeGreaterThan(other.size);
+  });
+
+  it('covers every non-Manager default role', () => {
+    expect(
+      DEFAULT_TENANT_ROLES.map((r) => r.name)
+        .filter((n) => n !== 'Manager')
+        .sort(),
+    ).toEqual(['Cashier', 'Repartidor', 'Vendedor']);
+  });
+});
+
 describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta = new defaults', () => {
   const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
   it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(

@@ -20,7 +20,12 @@
 //   Rank preservation (account-rank.ts, strict rank): every other role of the
 //   tenant that already held ALL pre-r2 permissions of Repartidor or Vendedor
 //   (it outranked or equalled it) also gets the rows newly added to that
-//   role, so editing its users keeps working. `manage:<Subject>` and
+//   role, so editing its users keeps working. R1-001: the pre-r2 baseline is
+//   the FACTORY pre-r2 set of that role (grant-audit-wave1-permissions.cjs
+//   DEFAULT_ROLES = defaults − r2 delta) PLUS whatever the tenant's current
+//   role holds besides the r2 delta, so a tenant that trimmed its Repartidor
+//   never lets a smaller helper role (e.g. only read:DeliveryRoute) qualify
+//   for read:CustomerPhone. `manage:<Subject>` and
 //   `manage:all` count as holding the row (CASL). A role missing any pre-r2
 //   permission is never granted anything. Manager rows never propagate (it is
 //   the top factory role): custom roles that held every pre-r2 Manager
@@ -39,6 +44,11 @@
 
 const path = require('node:path');
 const { createRequire } = require('node:module');
+// Factory pre-r2 roles; pinned to DEFAULT_TENANT_ROLES − AUDIT_R2_GRANTS by
+// src/auth/authorization/domain/default-roles.spec.ts. Side-effect free.
+const {
+  DEFAULT_ROLES: FACTORY_PRE_R2_ROLES,
+} = require('./grant-audit-wave1-permissions.cjs');
 
 const g = (subject, ...actions) =>
   actions.map((action) => ({ subject, action }));
@@ -188,7 +198,13 @@ function planGrants({ tenants, permissions }) {
         );
         continue;
       }
-      const preRows = pre.map((k) => {
+      // R1-001 — baseline = factory pre-r2 set ∪ the tenant's current pre-r2.
+      const factoryPre = (
+        FACTORY_PRE_R2_ROLES.find((r) => r.name === target)?.grants ?? []
+      )
+        .map(keyOf)
+        .filter((k) => !delta.has(k));
+      const preRows = [...new Set([...factoryPre, ...pre])].map((k) => {
         const [subject, action] = k.split(':');
         return { subject, action };
       });

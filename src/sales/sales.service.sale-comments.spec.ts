@@ -11,8 +11,8 @@
  *     no request at all → no comments (fail closed).
  */
 import { AbilityBuilder, createMongoAbility } from '@casl/ability';
-import type { ClsService } from 'nestjs-cls';
-import { CLS_REQ } from 'nestjs-cls';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { ClsService, CLS_REQ } from 'nestjs-cls';
 import { SalesService } from './sales.service';
 import type { AppAbility } from '../auth/authorization/domain/permission';
 import {
@@ -160,6 +160,31 @@ describe('SalesService.getSaleDetail — read:SaleComment gates the comments (S1
     const detail = await service.getSaleDetail(SALE_ID);
     expect(commentEvents(detail)).toEqual([]);
     expect(comments.findActiveBySale).not.toHaveBeenCalled();
+  });
+
+  // R3-cls-outside-context — the REAL ClsService (nestjs-cls 6) with no
+  // active context (cron jobs, event handlers, sale-hold sweep): get(CLS_REQ)
+  // must not throw and the detail must carry no comments (fail closed).
+  it('with the real ClsService and no active CLS context, it does not throw and fails closed', async () => {
+    const cls = new ClsService(new AsyncLocalStorage());
+    expect(cls.isActive()).toBe(false);
+    const { service, comments } = build(cls);
+    const detail = await service.getSaleDetail(SALE_ID);
+    expect(commentEvents(detail)).toEqual([]);
+    expect(detail.timeline.map((e) => e.type)).toContain('SALE_REGISTERED');
+    expect(comments.findActiveBySale).not.toHaveBeenCalled();
+  });
+
+  it('with the real ClsService inside a context that holds the request ability, it reads it', async () => {
+    const cls = new ClsService(new AsyncLocalStorage());
+    const { service } = build(cls);
+    const detail = await cls.run(async () => {
+      cls.set(CLS_REQ, {
+        ability: abilityOf([{ subject: 'SaleComment', action: 'read' }]),
+      });
+      return service.getSaleDetail(SALE_ID);
+    });
+    expect(commentEvents(detail)).toHaveLength(1);
   });
 
   it('manage:all (super admin) sees the comments', async () => {

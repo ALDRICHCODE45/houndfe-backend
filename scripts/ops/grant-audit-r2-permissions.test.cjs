@@ -9,8 +9,15 @@ const {
   parseArgs,
   planGrants,
 } = require('./grant-audit-r2-permissions.cjs');
+// Factory pre-r2 roles (pinned to DEFAULT_TENANT_ROLES − r2 delta by
+// default-roles.spec.ts).
+const { DEFAULT_ROLES } = require('./grant-audit-wave1-permissions.cjs');
 
-const all = Object.values(ROLE_GRANTS).flat();
+const factory = (name) => DEFAULT_ROLES.find((r) => r.name === name).grants;
+const all = [
+  ...Object.values(ROLE_GRANTS).flat(),
+  ...DEFAULT_ROLES.flatMap((r) => r.grants),
+];
 const idOf = (p) => `perm-${p.subject}-${p.action}`;
 const perm = (subject, action) => ({ id: idOf({ subject, action }), subject, action });
 // Pre-r2 rows the fixtures use, plus the r2 delta and the CASL wildcards.
@@ -131,25 +138,28 @@ test('parses flags; dry run by default', () => {
 });
 
 // ── MEDIUM-1: rank preservation ────────────────────────────────────────────
-const DRIVER_PRE = ids('read:DeliveryRoute', 'update:DeliveryRoute');
-const SELLER_PRE = ids('read:Product', 'create:Sale', 'read:Sale');
-const MANAGER_PRE = [
-  ...DRIVER_PRE,
-  ...SELLER_PRE,
-  ...ids('create:DeliveryRoute', 'read:Analytics', 'read:SaleComment'),
-];
+// The factory pre-r2 sets (wave-1 DEFAULT_ROLES).
+const DRIVER_PRE = factory('Repartidor').map(idOf);
+const SELLER_PRE = factory('Vendedor').map(idOf);
+const MANAGER_PRE = factory('Manager').map(idOf);
 const rankOf = (plan, roleName) =>
   plan.tenants[0].rankGrants.filter((r) => r.role === roleName);
 
 test('MEDIUM-1: a custom role that held all pre-r2 Repartidor/Vendedor permissions gets their new ones', () => {
+  const without = (...drop) => {
+    const gone = new Set(ids(...drop));
+    return MANAGER_PRE.filter((id) => !gone.has(id));
+  };
   const plan = planGrants({
     tenants: [
       tenant('centro', [
-        role('Manager', MANAGER_PRE, true),
+        // A production Manager that lost the phone row (pre-r2 drift).
+        role('Manager', without('read:CustomerPhone'), true),
         role('Repartidor', DRIVER_PRE, true),
         role('Vendedor', SELLER_PRE, true),
-        // «Gerente» copied the Manager grants (minus read:SaleComment).
-        role('Gerente', MANAGER_PRE.filter((id) => id !== idOf({ subject: 'SaleComment', action: 'read' }))),
+        // «Gerente» copied the Manager grants (minus read:SaleComment and the
+        // phone row).
+        role('Gerente', without('read:SaleComment', 'read:CustomerPhone')),
       ]),
     ],
     permissions,
@@ -253,6 +263,55 @@ test('L12: Manager grants never propagate; custom roles above it are only report
       /Gerente held every pre-r2 permission of Manager/.test(w),
     ),
   );
+});
+
+// ── R1-001: the rank baseline includes the FACTORY pre-r2 set ─────────────
+test('R1-001: a trimmed tenant Repartidor never lets a smaller helper role qualify', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        // The tenant trimmed its Repartidor down to read:DeliveryRoute only.
+        role('Repartidor', ids('read:DeliveryRoute'), true),
+        // Holds the trimmed set, but not the factory pre-r2 Repartidor set
+        // (read + update:DeliveryRoute): it never outranked the factory role.
+        role('Ayudante', ids('read:DeliveryRoute')),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(rankOf(plan, 'Ayudante'), []);
+  assert.equal(plan.totals.rank, 0);
+});
+
+test('R1-001: a trimmed tenant Vendedor still propagates to a role holding the full factory set', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Vendedor', ids('read:Product'), true),
+        role('Mostrador', SELLER_PRE),
+        role('Consulta', ids('read:Product', 'read:Sale')),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(
+    rankOf(plan, 'Mostrador').map((r) => keysOf(r.add)),
+    [['read:SaleComment']],
+  );
+  assert.deepEqual(rankOf(plan, 'Consulta'), []);
+});
+
+test('R1-001: a role must also hold what the tenant added to its target role pre-r2', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Repartidor', [...DRIVER_PRE, ...ids('read:Sale')], true),
+        role('Chofer', DRIVER_PRE),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(rankOf(plan, 'Chofer'), []);
 });
 
 // ── LOW-3: role matching ───────────────────────────────────────────────────

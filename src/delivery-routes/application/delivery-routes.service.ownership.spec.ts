@@ -468,4 +468,58 @@ describe('DeliveryRoutesService — start:DeliveryRoute starts own routes only (
     await service.start({ userId: MANAGER, ability: managerAbility() }, route.id);
     expect(repo.save.mock.calls).toHaveLength(1);
   });
+
+  // R3-start-gate-create-without-update / R1-002 — `create` alone is not the
+  // route-manager start path: starting any route needs create + update.
+  const createWithoutUpdate = (startOwnAs?: string): AppAbility => {
+    const { can, build } = new AbilityBuilder<AppAbility>(createMongoAbility);
+    can('create', 'DeliveryRoute');
+    can('read', 'DeliveryRoute');
+    if (startOwnAs) {
+      can('start', 'DeliveryRoute', { driverUserId: startOwnAs });
+    }
+    return build();
+  };
+
+  it.each([
+    ['another driver route', MANAGER],
+    ['a route assigned to them', ASSIGNED_DRIVER],
+  ])(
+    'Given create:DeliveryRoute WITHOUT update nor start, when they start %s, then 403 and nothing is written',
+    async (_case, userId) => {
+      const route = await buildRoute('DRAFT');
+      const { service, repo, saleRepo } = makeService(route);
+      await expect(
+        service.start({ userId, ability: createWithoutUpdate() }, route.id),
+      ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+      expect(writesOf(repo, saleRepo)).toBe(0);
+      expect(route.status).toBe('DRAFT');
+    },
+  );
+
+  it('Given create + start WITHOUT update, when they start another driver route, then 403 and nothing is written', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo, saleRepo } = makeService(route);
+    await expect(
+      service.start(
+        { userId: OTHER_DRIVER, ability: createWithoutUpdate(OTHER_DRIVER) },
+        route.id,
+      ),
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+    expect(writesOf(repo, saleRepo)).toBe(0);
+  });
+
+  it('Given create + start WITHOUT update, when they start a route assigned to them, then the own-route start applies (allowed)', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo } = makeService(route);
+    await service.start(
+      {
+        userId: ASSIGNED_DRIVER,
+        ability: createWithoutUpdate(ASSIGNED_DRIVER),
+      },
+      route.id,
+    );
+    expect(repo.save.mock.calls).toHaveLength(1);
+    expect(route.status).toBe('ACTIVE');
+  });
 });

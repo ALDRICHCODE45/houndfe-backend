@@ -360,7 +360,13 @@ export class DeliveryRoutesService {
     // before. audit-decisions-r2 / T1 (S3) — otherwise the caller needs
     // `start:DeliveryRoute` «Iniciar mis rutas asignadas», checked against
     // the route below (own route only). Denial before any lock or write.
-    const asRouteManager = ctx.ability.can('create', 'DeliveryRoute');
+    // R3/R1-002 — the manager path needs create AND update explicitly: a
+    // role with create but without update is not a route manager here (it
+    // could never pass the create + update instance check), so it falls back
+    // to its own-route `start`, if it holds it.
+    const asRouteManager =
+      ctx.ability.can('create', 'DeliveryRoute') &&
+      ctx.ability.can('update', 'DeliveryRoute');
     if (!asRouteManager && !ctx.ability.can('start', 'DeliveryRoute')) {
       throw new InsufficientPermissionsError();
     }
