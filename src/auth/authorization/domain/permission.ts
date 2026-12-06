@@ -777,9 +777,9 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
   // TenantCatalogSettings permissions (online-catalog-publishing / WU3).
   // Publishing a tenant and exposing price contexts are go-live controls,
   // not content editing: exactly `read` + `update`, and never implied by
-  // `update:Product` (design ADR-5). No role receives these rows
-  // automatically — access requires an explicit role-permission grant or
-  // global `manage:all`. PermissionSeeder auto-upserts on boot.
+  // `update:Product` (design ADR-5). Since audit-decisions-r2 L12 (owner)
+  // the factory Manager receives both rows (removable from Admin → Roles);
+  // no other default role does. PermissionSeeder auto-upserts on boot.
   {
     subject: 'TenantCatalogSettings',
     action: 'read',

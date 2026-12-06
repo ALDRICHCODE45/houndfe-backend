@@ -101,6 +101,9 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // Manager does too. It only ever starts the Manager's OWN routes; starting
   // any route stays under create + update:DeliveryRoute.
   ...g('DeliveryRoute', 'start'),
+  // audit-decisions-r2 L12 (owner) — online catalog settings; removable from
+  // Admin → Roles.
+  ...g('TenantCatalogSettings', 'read', 'update'),
   // D1 «comprobantes» — transfer receipt evidence review.
   ...g('ReceiptEvidence', 'read', 'update'),
   // D5 / VENTAS-12 — comment sales.
@@ -212,15 +215,21 @@ export const AUDIT_WAVE1_GRANTS: Readonly<
 };
 
 /**
- * audit-decisions-r2 delta for EXISTING databases (S1, S3, S4) = new defaults −
- * wave-1 defaults (pinned by default-roles.spec.ts). Additive only; roles
- * matched by name, case-insensitively. Applied by
- * scripts/ops/grant-audit-r2-permissions.cjs, AFTER the wave-1 script.
+ * audit-decisions-r2 delta for EXISTING databases (S1, S3, S4, L12) = new
+ * defaults − wave-1 defaults (pinned by default-roles.spec.ts). Additive only.
+ * Applied by scripts/ops/grant-audit-r2-permissions.cjs, AFTER the wave-1
+ * script; it matches the factory role (isSystem + exact name, else a unique
+ * case-insensitive name) and preserves rank: every role that held all pre-r2
+ * permissions of Repartidor/Vendedor also gets their new rows.
  */
 export const AUDIT_R2_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
   {
-    // D-1 rank (Manager ⊇ Repartidor).
-    Manager: [...g('DeliveryRoute', 'start')],
+    Manager: [
+      // D-1 rank (Manager ⊇ Repartidor).
+      ...g('DeliveryRoute', 'start'),
+      // L12 (owner) — online catalog settings, removable from Roles.
+      ...g('TenantCatalogSettings', 'read', 'update'),
+    ],
     Repartidor: [...g('DeliveryRoute', 'start'), ...g('CustomerPhone', 'read')],
     // S1 — keeps seeing sale comments now that read:SaleComment gates them
     // (Manager and Cashier already hold it).

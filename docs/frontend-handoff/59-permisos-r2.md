@@ -1,8 +1,8 @@
-# 59 — Permisos, ronda 2 (S1–S4)
+# 59 — Permisos, ronda 2 (S1–S4 y L12)
 
-Fuente: `odd/tasks/audit-decisions-r2.md` T1 (S1, S2, S3, S4). Mensajes FE `fa8ae611` (S1, S2) y `56c19755` (S3, S4).
+Fuente: `odd/tasks/audit-decisions-r2.md` T1 (S1, S2, S3, S4) y Log L12. Mensajes FE `fa8ae611` (S1, S2), `56c19755` (S3, S4) y `ca5ccaf2` (L12: «El Gerente de fábrica trae read/update:TenantCatalogSettings y se puede quitar»).
 
-**Estado:** hecho en la rama `feat/audit-decisions-r2`. **Sin commit, sin push, sin deploy.**
+**Estado:** hecho en la rama `feat/audit-decisions-r2`, commit `18c6c6ba` más las correcciones de la verificación de seguridad y L12 (commit siguiente en la misma rama). **Sin push, sin deploy.**
 No hay migración. La fila nueva `start:DeliveryRoute` la crea el `PermissionSeeder` cuando arranca la API. Para dar los permisos a los roles de sucursales que ya existen está `scripts/ops/grant-audit-r2-permissions.cjs`: hace un dry-run por defecto y solo escribe con `--apply`. Todavía no se corrió contra ninguna base.
 
 ---
@@ -18,7 +18,8 @@ No hay migración. La fila nueva `start:DeliveryRoute` la crea el `PermissionSee
 | 5 | Rol de fábrica **Repartidor** | `read`, `update:DeliveryRoute` | + `start:DeliveryRoute`, + `read:CustomerPhone` | El repartidor ve el teléfono completo del cliente en sus paradas (`+52…`, antes salía enmascarado `55 **** 5678`). Se le puede quitar desde Roles. |
 | 6 | Rol de fábrica **Gerente** | — | + `start:DeliveryRoute` | Lo necesita por la regla de rango: el Gerente tiene que tener todos los permisos de los roles que administra para poder gestionar a los repartidores en «Usuarios». Para él no cambia nada en la práctica, porque ya inicia cualquier ruta con `create`. |
 | 7 | **`read:SaleComment` ahora controla los comentarios** de `GET /sales/:id` (y de toda respuesta que devuelva el detalle de la venta: `PATCH /sales/:id/due-date`, `PUT`/`DELETE /sales/:id/seller`, `PATCH /sales/:id/hold` y `POST /sales/:id/hold/expire`) | cualquiera con `read:Sale` veía los eventos `COMMENT` del `timeline` | sin `read:SaleComment` el `timeline` llega **sin eventos `COMMENT`**. La forma de la respuesta no cambia: `timeline` sigue siendo un arreglo con los demás eventos y no se agrega ningún campo | Mostrar los comentarios y su sección solo con `read:SaleComment`. No es un 403: la venta se sigue viendo, solo sin comentarios. |
-| 8 | Rol de fábrica **Vendedor** | sin `SaleComment` | + `read:SaleComment` | Sigue viendo los comentarios como antes. Gerente y Cajero ya lo tenían. No cambia el rango. |
+| 8 | Rol de fábrica **Vendedor** | sin `SaleComment` | + `read:SaleComment` | Sigue viendo los comentarios como antes. Gerente y Cajero ya lo tenían. Para que nadie pierda rango, el script de ops también se lo da a los roles que ya tenían todos los permisos del Vendedor (ver «Rango» abajo). |
+| 10 | Rol de fábrica **Gerente** (L12) | sin `TenantCatalogSettings` | + `read:TenantCatalogSettings`, + `update:TenantCatalogSettings` | El Gerente de fábrica ya puede ver y publicar el catálogo en línea de su sucursal (`/tenants/:tenantId/catalog-settings`). Se le puede quitar desde Roles. Ningún otro rol de fábrica lo trae. |
 | 9 | Ajustes de puesta en marcha (S2) | ya funcionaban con su permiso en la sucursal propia (ver §3) | sin cambios de código. Ahora hay pruebas que lo fijan | Nada. Si un gerente ve 403 o 404 en producción, la causa es su rol en los datos o un `tenantId` de otra sucursal en la URL (ver §3). |
 
 ### Sucursales que ya existen
@@ -31,9 +32,11 @@ node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>]          # dry
 node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>] --apply  # escribe
 ```
 
-Solo agrega permisos. Nunca quita nada, nunca crea roles y no toca roles personalizados. Busca los roles por nombre sin distinguir mayúsculas: `Repartidor` recibe `start:DeliveryRoute` y `read:CustomerPhone`, `Manager` recibe `start:DeliveryRoute` y `Vendedor` recibe `read:SaleComment`.
+Solo agrega permisos. Nunca quita nada y nunca crea roles. `Repartidor` recibe `start:DeliveryRoute` y `read:CustomerPhone`, `Manager` recibe `start:DeliveryRoute`, `read:TenantCatalogSettings` y `update:TenantCatalogSettings`, y `Vendedor` recibe `read:SaleComment`. Para encontrar cada rol usa el rol de sistema (`isSystem`) con el nombre exacto. Si no existe, acepta una coincidencia por nombre sin distinguir mayúsculas solo si es única. Si hay varias, lo informa como ambiguo y no toca ninguna.
 
-**Hasta que se corra el script en una sucursal que ya existe, su Vendedor deja de ver los comentarios de las ventas.** Lo mismo pasa con cualquier rol personalizado que tenga `read:Sale` sin `read:SaleComment`: hay que darle el permiso desde Roles si debe verlos.
+**Rango.** La regla de rango es estricta: para editar a un usuario o un rol hay que tener todos sus permisos. Al sumar permisos a Repartidor y Vendedor, un rol personalizado que antes los superaba (por ejemplo un «Gerente» copiado del Manager, o un Manager renombrado) quedaría por debajo y recibiría 403 `INSUFFICIENT_RANK`. Para evitarlo, el script le da los permisos nuevos de Repartidor o Vendedor a **todo rol de la sucursal que ya tenía todos los permisos previos de ese rol** (`manage:X` y `manage:all` cuentan). Un rol al que le falta aunque sea uno no recibe nada. El dry-run muestra cada uno de estos permisos extra con una línea `WARNING rank preservation`. Los permisos nuevos del Manager no se propagan, porque es el rol de fábrica más alto: el script solo avisa qué roles personalizados tenían todos los permisos previos del Manager, para revisarlos en Roles.
+
+**Hasta que se corra el script en una sucursal que ya existe, su Vendedor deja de ver los comentarios de las ventas y su Gerente sigue sin el catálogo en línea.** Lo mismo pasa con cualquier rol personalizado que tenga `read:Sale` sin `read:SaleComment`: hay que darle el permiso desde Roles si debe verlos.
 
 ---
 
@@ -56,7 +59,7 @@ Lo reproduje con el `PermissionsGuard` y la `CaslAbilityFactory` **reales** dela
 | Envíos: horario | `GET`/`PUT /tenants/:tenantId/opening-hours` | `read`/`update:ShippingSettings` | funciona con el permiso | 404 salvo `manage:all` |
 | Punto de venta | `GET`/`PUT /tenants/:tenantId/pos-settings` | `read`/`update:PosSettings` | funciona con el permiso | 404 salvo `manage:all` |
 
-Resultado: **el único camino que pedía `manage:all` era usar el `tenantId` de otra sucursal.** Un gerente de fábrica con `update:ShippingSettings` ya puede editar cajas, origen y horario de su propia sucursal, y con `update:PosSettings` el punto de venta. Lo único que el Gerente de fábrica **no** tiene es `TenantCatalogSettings`, a propósito (go-live: «ningún rol lo recibe automáticamente»). Para el catálogo en línea hay que asignárselo desde Roles.
+Resultado: **el único camino que pedía `manage:all` era usar el `tenantId` de otra sucursal.** Un gerente de fábrica con `update:ShippingSettings` ya puede editar cajas, origen y horario de su propia sucursal, y con `update:PosSettings` el punto de venta. Antes de L12 lo único que el Gerente de fábrica no tenía era `TenantCatalogSettings` (go-live: «ningún rol lo recibe automáticamente»). Con L12 el Gerente de fábrica lo trae (fila 10 de la tabla); en sucursales que ya existen llega con el script de ops.
 
 Si en producción «un gerente tiene `update:ShippingSettings` y no le sirve», revisar:
 
@@ -85,7 +88,7 @@ Los permisos de las rutas no cambian. Ahora hay pruebas que cubren que quien tie
 - `create`/`read`/`update`/`delete:Category` y `manage:Category`: categorías (`/categories`).
 - `create`/`read`/`update`/`delete:GlobalPriceList` y `manage:GlobalPriceList`: listas de precios (`/price-lists`).
 - `read:SatKey`: catálogo SAT.
-- `read`/`update:TenantCatalogSettings`: catálogo en línea (`/tenants/:tenantId/catalog-settings`).
+- `read`/`update:TenantCatalogSettings`: catálogo en línea (`/tenants/:tenantId/catalog-settings`). **Desde esta ronda (L12) el Gerente de fábrica los trae; se pueden quitar desde Roles.**
 
 **Inventario y compras**
 - `read:InventoryJournal`: existencias por producto y movimientos (`/inventory/*`).
@@ -166,3 +169,9 @@ Los permisos de las rutas no cambian. Ahora hay pruebas que cubren que quien tie
 
 - Ya no queda ningún permiso visible sin efecto: `read:SaleComment` controla los comentarios desde esta ronda.
 - **Las filas `manage:X` por sujeto** (`manage:Product`, `manage:Sale`, `manage:Customer`, `manage:Employee`, etc.): ninguna ruta las pide explícitamente; solo sirven como comodín de CASL («todas las acciones de X»). Ningún rol de fábrica las tiene. Se pueden dejar como atajo o etiquetarlas en el FE como «Todo sobre X».
+
+---
+
+## 6. Problema conocido, previo y sin cambios en esta ronda
+
+- **`delete:DeliveryRoute` solo ya convierte a quien lo tiene en gestor de rutas.** La `CaslAbilityFactory` decide «gestor de rutas» si el rol tiene `create` **o** `delete:DeliveryRoute`. Un rol personalizado con `delete:DeliveryRoute` y sin `create` recibe las reglas sin condición de dueño (ve y actualiza cualquier ruta, no solo las suyas). Ningún rol de fábrica está en ese caso (Gerente tiene los dos; Repartidor ninguno). Es anterior a esta ronda y no se tocó. Mientras tanto, no armar roles con `delete:DeliveryRoute` sin `create:DeliveryRoute`.

@@ -65,6 +65,21 @@ node scripts/ops/grant-audit-wave1-permissions.cjs [--tenant <slug>] --apply
 - Super Admin is never touched. It fails closed if a Permission row is missing, so boot the API once first.
 - Offline planning test: `node --test scripts/ops/grant-audit-wave1-permissions.test.cjs`.
 
+## grant-audit-r2-permissions.cjs
+
+Owner decisions round 2 (odd/tasks/audit-decisions-r2.md T1: S1, S3, S4, L12) for databases whose factory roles predate them. Same definitions as `prisma/seed.ts` and new sucursales (`AUDIT_R2_GRANTS` in `src/auth/authorization/domain/default-roles.ts`, pinned by `default-roles.spec.ts`). Contract: `docs/frontend-handoff/59-permisos-r2.md`. Run it after the API booted once with this release and after `grant-audit-wave1-permissions.cjs`.
+
+```sh
+node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>]          # dry run
+node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>] --apply
+```
+
+- It only adds grants: Repartidor gets `start:DeliveryRoute` and `read:CustomerPhone`; Manager gets `start:DeliveryRoute` and `read`/`update:TenantCatalogSettings`; Vendedor gets `read:SaleComment`.
+- Role matching: the system role (`isSystem`) with the exact name. Without one, a case-insensitive name match is used only when it is unique; several matches are printed as `AMBIGUOUS` and skipped.
+- Rank preservation: any other role of the sucursal that already held **every** pre-r2 permission of Repartidor or Vendedor also gets the rows newly added to that role, so the strict rank rule (`account-rank.ts`) keeps letting it manage those users. `manage:<Subject>` and `manage:all` count as holding a row. A role missing any pre-r2 permission gets nothing. The dry run prints each of these extra grants under a `WARNING rank preservation` line. Manager rows never propagate: custom roles that held every pre-r2 Manager permission are only reported with a `WARNING`.
+- Never revokes, never creates roles, never touches Super Admin. Fails closed if a Permission row is missing. Idempotent; `--apply` writes in one transaction.
+- Offline planning test: `node --test scripts/ops/grant-audit-r2-permissions.test.cjs`.
+
 ## normalize-payment-methods-d11.cjs
 
 Owner D11 «Efectivo, Tarjeta, Transferencia y Vales» (VENTAS-16), on the tenant catalog `payment_methods`. Contract: `docs/frontend-handoff/58-audit-schema.md` §D31/§D11. Run it after `prisma migrate deploy`, because it needs the `VOUCHER` category.

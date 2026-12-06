@@ -12,10 +12,35 @@ const {
 
 const all = Object.values(ROLE_GRANTS).flat();
 const idOf = (p) => `perm-${p.subject}-${p.action}`;
-const permissions = [
-  ...new Map(all.map((p) => [idOf(p), { id: idOf(p), ...p }])).values(),
+const perm = (subject, action) => ({ id: idOf({ subject, action }), subject, action });
+// Pre-r2 rows the fixtures use, plus the r2 delta and the CASL wildcards.
+const extra = [
+  perm('DeliveryRoute', 'read'),
+  perm('DeliveryRoute', 'update'),
+  perm('DeliveryRoute', 'create'),
+  perm('DeliveryRoute', 'manage'),
+  perm('Sale', 'read'),
+  perm('Sale', 'create'),
+  perm('Product', 'read'),
+  perm('Analytics', 'read'),
+  perm('all', 'manage'),
 ];
-const role = (name, held = []) => ({ id: `r-${name}`, name, permissionIds: held });
+const permissions = [
+  ...new Map(
+    [...all.map((p) => ({ id: idOf(p), ...p })), ...extra].map((p) => [p.id, p]),
+  ).values(),
+];
+const ids = (...keys) =>
+  keys.map((k) => {
+    const [action, subject] = k.split(':');
+    return idOf({ subject, action });
+  });
+const role = (name, held = [], isSystem = false) => ({
+  id: `r-${name}`,
+  name,
+  isSystem,
+  permissionIds: held,
+});
 const tenant = (slug, roles) => ({ id: `t-${slug}`, slug, roles });
 const keysOf = (rows) => rows.map((r) => `${r.action}:${r.subject}`);
 
@@ -29,10 +54,14 @@ test('S3/S4: Repartidor gets start:DeliveryRoute + read:CustomerPhone, Manager s
     'start:DeliveryRoute',
     'read:CustomerPhone',
   ]);
-  assert.deepEqual(keysOf(byRole.Manager.add), ['start:DeliveryRoute']);
+  assert.deepEqual(keysOf(byRole.Manager.add), [
+    'start:DeliveryRoute',
+    'read:TenantCatalogSettings',
+    'update:TenantCatalogSettings',
+  ]);
   // Roles outside the delta are never touched.
   assert.equal(byRole.Cashier, undefined);
-  assert.equal(plan.totals.add, 3);
+  assert.equal(plan.totals.add, 5);
 });
 
 test('S1: Vendedor gets read:SaleComment (comments are now gated by it)', () => {
@@ -55,6 +84,14 @@ test('is idempotent: held grants are reported, not re-added', () => {
   assert.equal(driver.alreadyHeld.length, 2);
   assert.equal(plan.totals.add, 0);
   assert.deepEqual(plan.tenants[0].missingRoles, ['Manager', 'Vendedor']);
+});
+
+test('L12: the factory Manager gets read/update:TenantCatalogSettings', () => {
+  assert.deepEqual(keysOf(ROLE_GRANTS.Manager), [
+    'start:DeliveryRoute',
+    'read:TenantCatalogSettings',
+    'update:TenantCatalogSettings',
+  ]);
 });
 
 test('is additive only: never revokes nor creates roles', () => {
@@ -91,4 +128,170 @@ test('parses flags; dry run by default', () => {
   });
   assert.throws(() => parseArgs(['--nope']), /unknown argument/);
   assert.throws(() => parseArgs(['--tenant']), /needs a value/);
+});
+
+// ── MEDIUM-1: rank preservation ────────────────────────────────────────────
+const DRIVER_PRE = ids('read:DeliveryRoute', 'update:DeliveryRoute');
+const SELLER_PRE = ids('read:Product', 'create:Sale', 'read:Sale');
+const MANAGER_PRE = [
+  ...DRIVER_PRE,
+  ...SELLER_PRE,
+  ...ids('create:DeliveryRoute', 'read:Analytics', 'read:SaleComment'),
+];
+const rankOf = (plan, roleName) =>
+  plan.tenants[0].rankGrants.filter((r) => r.role === roleName);
+
+test('MEDIUM-1: a custom role that held all pre-r2 Repartidor/Vendedor permissions gets their new ones', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Manager', MANAGER_PRE, true),
+        role('Repartidor', DRIVER_PRE, true),
+        role('Vendedor', SELLER_PRE, true),
+        // «Gerente» copied the Manager grants (minus read:SaleComment).
+        role('Gerente', MANAGER_PRE.filter((id) => id !== idOf({ subject: 'SaleComment', action: 'read' }))),
+      ]),
+    ],
+    permissions,
+  });
+  const gerente = rankOf(plan, 'Gerente');
+  assert.deepEqual(
+    gerente.map((r) => [r.via, keysOf(r.add)]),
+    [
+      ['Repartidor', ['start:DeliveryRoute', 'read:CustomerPhone']],
+      ['Vendedor', ['read:SaleComment']],
+    ],
+  );
+  // The factory Manager already gets start directly; via Repartidor it only
+  // still needs read:CustomerPhone (no duplicated row).
+  assert.deepEqual(
+    rankOf(plan, 'Manager').map((r) => [r.via, keysOf(r.add)]),
+    [['Repartidor', ['read:CustomerPhone']]],
+  );
+  assert.equal(plan.totals.rank, 4);
+});
+
+test('MEDIUM-1: never grants to a role that did not hold the full pre-r2 set', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Repartidor', DRIVER_PRE, true),
+        role('Vendedor', SELLER_PRE, true),
+        role('Ayudante', ids('read:DeliveryRoute')),
+        role('Caja chica', ids('read:Product', 'read:Sale')),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(plan.tenants[0].rankGrants, []);
+  assert.equal(plan.totals.rank, 0);
+});
+
+test('MEDIUM-1: an exact peer (equal set) keeps the tie; manage:X counts as holding X', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Repartidor', DRIVER_PRE, true),
+        role('Chofer', DRIVER_PRE),
+        role('Jefe de rutas', ids('manage:DeliveryRoute', 'read:CustomerPhone')),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(
+    rankOf(plan, 'Chofer').map((r) => keysOf(r.add)),
+    [['start:DeliveryRoute', 'read:CustomerPhone']],
+  );
+  // Outranks via manage:DeliveryRoute, which already covers start; it holds
+  // the phone row: nothing to add.
+  assert.deepEqual(rankOf(plan, 'Jefe de rutas'), []);
+});
+
+test('MEDIUM-1: idempotent — a second run after apply plans nothing', () => {
+  const r2 = (name) => ROLE_GRANTS[name].map(idOf);
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Repartidor', [...DRIVER_PRE, ...r2('Repartidor')], true),
+        role('Chofer', [...DRIVER_PRE, ...r2('Repartidor')]),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(plan.tenants[0].rankGrants, []);
+  assert.equal(plan.totals.add + plan.totals.rank, 0);
+});
+
+test('MEDIUM-1: an empty pre-r2 set never propagates (it would match every role)', () => {
+  const plan = planGrants({
+    tenants: [tenant('centro', [role('Repartidor', [], true), role('Otro', SELLER_PRE)])],
+    permissions,
+  });
+  assert.deepEqual(plan.tenants[0].rankGrants, []);
+  assert.ok(
+    plan.tenants[0].warnings.some((w) => /Repartidor.*no pre-r2 permissions/.test(w)),
+  );
+});
+
+test('L12: Manager grants never propagate; custom roles above it are only reported', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Manager', MANAGER_PRE, true),
+        role('Gerente', MANAGER_PRE),
+      ]),
+    ],
+    permissions,
+  });
+  const gerente = rankOf(plan, 'Gerente');
+  assert.equal(
+    gerente.some((r) => r.via === 'Manager'),
+    false,
+  );
+  assert.ok(
+    plan.tenants[0].warnings.some((w) =>
+      /Gerente held every pre-r2 permission of Manager/.test(w),
+    ),
+  );
+});
+
+// ── LOW-3: role matching ───────────────────────────────────────────────────
+test('LOW-3: prefers the system role with the exact name over a case variant', () => {
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('REPARTIDOR', DRIVER_PRE),
+        role('Repartidor', DRIVER_PRE, true),
+      ]),
+    ],
+    permissions,
+  });
+  const driver = plan.tenants[0].roles.find((r) => r.target === 'Repartidor');
+  assert.equal(driver.roleId, 'r-Repartidor');
+  assert.deepEqual(plan.tenants[0].ambiguous, []);
+});
+
+test('LOW-3: several case-insensitive matches and no system role → ambiguous, skipped', () => {
+  const plan = planGrants({
+    tenants: [tenant('centro', [role('repartidor'), role('REPARTIDOR')])],
+    permissions,
+  });
+  assert.equal(
+    plan.tenants[0].roles.some((r) => r.target === 'Repartidor'),
+    false,
+  );
+  assert.deepEqual(plan.tenants[0].ambiguous, [
+    { name: 'Repartidor', candidates: ['repartidor', 'REPARTIDOR'] },
+  ]);
+  assert.equal(plan.totals.add, 0);
+});
+
+test('LOW-3: a unique case-insensitive match is still used (non-system)', () => {
+  const plan = planGrants({
+    tenants: [tenant('centro', [role('vendedor', SELLER_PRE)])],
+    permissions,
+  });
+  const [seller] = plan.tenants[0].roles;
+  assert.equal(seller.role, 'vendedor');
+  assert.deepEqual(keysOf(seller.add), ['read:SaleComment']);
 });

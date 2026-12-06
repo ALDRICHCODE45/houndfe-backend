@@ -360,13 +360,29 @@ describe('audit-decisions-r2 — Repartidor grants', () => {
     expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DeliveryRoute:delete');
   });
 
-  it('the r2 delta is exactly Manager start, Repartidor start and phone, Vendedor read:SaleComment', () => {
+  it('L12 — the factory Manager gets read/update:TenantCatalogSettings (removable from Roles); no other default role does', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of [
+        'TenantCatalogSettings:read',
+        'TenantCatalogSettings:update',
+      ]) {
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+      }
+    }
+  });
+
+  it('the r2 delta is exactly Manager start + catalog settings, Repartidor start and phone, Vendedor read:SaleComment', () => {
     expect(
       Object.fromEntries(
         Object.entries(AUDIT_R2_GRANTS).map(([k, v]) => [k, keys(v)]),
       ),
     ).toEqual({
-      Manager: ['DeliveryRoute:start'],
+      Manager: [
+        'DeliveryRoute:start',
+        'TenantCatalogSettings:read',
+        'TenantCatalogSettings:update',
+      ],
       Repartidor: ['DeliveryRoute:start', 'CustomerPhone:read'],
       Vendedor: ['SaleComment:read'],
     });

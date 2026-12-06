@@ -48,7 +48,7 @@ const CALLERS: Record<
   string,
   { tenantId: string | null; isSuperAdmin: boolean; grants: Grant[] }
 > = {
-  // The factory Manager role, as seeded (no TenantCatalogSettings row).
+  // The factory Manager role, as seeded (L12: with TenantCatalogSettings).
   manager: {
     tenantId: OWN,
     isSuperAdmin: false,
@@ -291,8 +291,17 @@ describe('go-live settings — real permission on the own sucursal (S2)', () => 
     },
   );
 
-  it('the factory Manager has no TenantCatalogSettings grant (catalog is 403)', async () => {
-    const res = await call('manager', CATALOG_WRITE[0], OWN);
-    expect(res.status).toBe(403);
+  // audit-decisions-r2 L12 (owner): the factory Manager now brings
+  // read/update:TenantCatalogSettings (removable from Admin → Roles).
+  it('the factory Manager can use the online catalog settings of its own sucursal', async () => {
+    for (const route of [...CATALOG_READ, ...CATALOG_WRITE]) {
+      const res = await call('manager', route, OWN);
+      expect(res.status).toBeLessThan(300);
+    }
+  });
+
+  it('the factory Manager still gets 404 on another sucursal catalog settings', async () => {
+    const res = await call('manager', CATALOG_WRITE[0], OTHER);
+    expect(res.status).toBe(404);
   });
 });

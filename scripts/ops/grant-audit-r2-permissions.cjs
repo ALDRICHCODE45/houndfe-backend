@@ -1,24 +1,38 @@
 // Ops › audit-decisions-r2 role grants, for databases whose factory roles
 // predate the second round of owner decisions (odd/tasks/audit-decisions-r2.md
-// T1, S1 + S3 + S4). prisma/seed.ts and TenantsService.create use the same
-// definitions (src/auth/authorization/domain/default-roles.ts
+// T1, S1 + S3 + S4 + L12). prisma/seed.ts and TenantsService.create use the
+// same definitions (src/auth/authorization/domain/default-roles.ts
 // AUDIT_R2_GRANTS; default-roles.spec.ts pins this file to it).
 //
-//   Grants (additive only) — roles matched by name per tenant,
-//   case-insensitive:
+//   Grants (additive only), per tenant, to the factory role:
 //     Repartidor — S3: start:DeliveryRoute («Iniciar mis rutas asignadas»,
 //                  own routes only); S4: read:CustomerPhone
 //     Manager    — start:DeliveryRoute (D-1 rank: the Manager holds every
-//                  permission of the roles it manages)
+//                  permission of the roles it manages); L12:
+//                  read/update:TenantCatalogSettings (removable from Roles)
 //     Vendedor   — S1: read:SaleComment (it now gates the sale comments; the
 //                  Vendedor saw them before. Manager and Cashier hold it.)
 //
-// Never revokes, never creates roles, never touches Super Admin or custom
-// roles. Run from the app root AFTER the API booted once with this release
-// (the PermissionSeeder upserts the start:DeliveryRoute row; this script
-// fails closed if it is missing) and AFTER grant-audit-wave1-permissions.cjs
-// (which creates the factory roles of a roleless sucursal). Without --apply it
-// only reads and prints the plan.
+//   Role matching: the system role with the exact name (isSystem = true);
+//   otherwise a case-insensitive name match only when it is unique. Several
+//   matches are reported as ambiguous and skipped (never guessed).
+//
+//   Rank preservation (account-rank.ts, strict rank): every other role of the
+//   tenant that already held ALL pre-r2 permissions of Repartidor or Vendedor
+//   (it outranked or equalled it) also gets the rows newly added to that
+//   role, so editing its users keeps working. `manage:<Subject>` and
+//   `manage:all` count as holding the row (CASL). A role missing any pre-r2
+//   permission is never granted anything. Manager rows never propagate (it is
+//   the top factory role): custom roles that held every pre-r2 Manager
+//   permission are only reported. The dry run prints each extra grant with a
+//   WARNING line.
+//
+// Never revokes, never creates roles, never touches Super Admin (tenantless).
+// One transaction with --apply; idempotent. Run from the app root AFTER the
+// API booted once with this release (the PermissionSeeder upserts the
+// start:DeliveryRoute row; this script fails closed if it is missing) and
+// AFTER grant-audit-wave1-permissions.cjs (which creates the factory roles of
+// a roleless sucursal). Without --apply it only reads and prints the plan.
 //
 //   node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>] [--apply]
 'use strict';
@@ -30,10 +44,16 @@ const g = (subject, ...actions) =>
   actions.map((action) => ({ subject, action }));
 
 const ROLE_GRANTS = {
-  Manager: [...g('DeliveryRoute', 'start')],
+  Manager: [
+    ...g('DeliveryRoute', 'start'),
+    ...g('TenantCatalogSettings', 'read', 'update'),
+  ],
   Repartidor: [...g('DeliveryRoute', 'start'), ...g('CustomerPhone', 'read')],
   Vendedor: [...g('SaleComment', 'read')],
 };
+
+/** Top factory role: its new rows are never propagated (only reported). */
+const TOP_ROLE = 'Manager';
 
 const USAGE =
   'node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>] [--apply]';
@@ -65,18 +85,34 @@ function parseArgs(argv) {
 }
 
 const keyOf = (p) => `${p.subject}:${p.action}`;
-const findRole = (roles, name) =>
-  roles.find((r) => r.name.toLowerCase() === name.toLowerCase());
+
+/**
+ * LOW-3 — the factory role: isSystem + exact name; else a unique
+ * case-insensitive match. Returns { role } | { ambiguous: names } | {}.
+ */
+function findTargetRole(roles, name) {
+  const system = roles.filter((r) => r.isSystem && r.name === name);
+  if (system.length === 1) return { role: system[0] };
+  if (system.length > 1) return { ambiguous: system.map((r) => r.name) };
+  const lower = name.toLowerCase();
+  const byName = roles.filter((r) => r.name.toLowerCase() === lower);
+  if (byName.length === 1) return { role: byName[0] };
+  if (byName.length > 1) return { ambiguous: byName.map((r) => r.name) };
+  return {};
+}
 
 /**
  * Pure planning.
  *
  * @param {{ tenants: { id: string, slug: string,
- *             roles: { id: string, name: string, permissionIds: string[] }[] }[],
+ *             roles: { id: string, name: string, isSystem: boolean,
+ *                      permissionIds: string[] }[] }[],
  *           permissions: { id: string, subject: string, action: string }[] }} input
+ *   `permissions` must include every row the roles hold (rank comparison).
  */
 function planGrants({ tenants, permissions }) {
   const idByKey = new Map(permissions.map((p) => [keyOf(p), p.id]));
+  const permById = new Map(permissions.map((p) => [p.id, p]));
   const required = [...new Set(Object.values(ROLE_GRANTS).flat().map(keyOf))];
   const missing = required.filter((key) => !idByKey.has(key));
   if (missing.length > 0) {
@@ -86,27 +122,114 @@ function planGrants({ tenants, permissions }) {
     );
   }
 
-  const totals = { add: 0 };
+  /** CASL semantics: the exact row, manage:<Subject> or manage:all. */
+  const covers = (heldKeys, p) =>
+    heldKeys.has(keyOf(p)) ||
+    heldKeys.has(`${p.subject}:manage`) ||
+    heldKeys.has('all:manage');
+  const heldKeysOf = (role) =>
+    new Set(
+      role.permissionIds
+        .map((id) => permById.get(id))
+        .filter(Boolean)
+        .map(keyOf),
+    );
+
+  const totals = { add: 0, rank: 0 };
   const planned = tenants.map((tenant) => {
     const roles = [];
     const missingRoles = [];
-    for (const [roleName, grants] of Object.entries(ROLE_GRANTS)) {
-      const role = findRole(tenant.roles, roleName);
-      if (!role) {
-        missingRoles.push(roleName);
+    const ambiguous = [];
+    const rankGrants = [];
+    const warnings = [];
+    /** roleId → permissionIds already planned (direct or rank) this tenant. */
+    const plannedIds = new Map();
+    const plan = (roleId, id) => {
+      if (!plannedIds.has(roleId)) plannedIds.set(roleId, new Set());
+      plannedIds.get(roleId).add(id);
+    };
+
+    const targets = [];
+    for (const [target, grants] of Object.entries(ROLE_GRANTS)) {
+      const found = findTargetRole(tenant.roles, target);
+      if (found.ambiguous) {
+        ambiguous.push({ name: target, candidates: found.ambiguous });
         continue;
       }
+      if (!found.role) {
+        missingRoles.push(target);
+        continue;
+      }
+      const role = found.role;
       const held = new Set(role.permissionIds);
       const add = [];
       const alreadyHeld = [];
       for (const grant of grants) {
         const row = { ...grant, permissionId: idByKey.get(keyOf(grant)) };
-        (held.has(row.permissionId) ? alreadyHeld : add).push(row);
+        if (held.has(row.permissionId)) {
+          alreadyHeld.push(row);
+        } else {
+          add.push(row);
+          plan(role.id, row.permissionId);
+        }
       }
       totals.add += add.length;
-      roles.push({ role: role.name, roleId: role.id, add, alreadyHeld });
+      roles.push({ target, role: role.name, roleId: role.id, add, alreadyHeld });
+      targets.push({ target, role, grants });
     }
-    return { tenantId: tenant.id, slug: tenant.slug, roles, missingRoles };
+
+    // MEDIUM-1 — rank preservation.
+    for (const { target, role: targetRole, grants } of targets) {
+      const delta = new Set(grants.map(keyOf));
+      const pre = [...heldKeysOf(targetRole)].filter((k) => !delta.has(k));
+      if (pre.length === 0) {
+        warnings.push(
+          `${targetRole.name} (${target}) has no pre-r2 permissions; rank preservation skipped for it`,
+        );
+        continue;
+      }
+      const preRows = pre.map((k) => {
+        const [subject, action] = k.split(':');
+        return { subject, action };
+      });
+      for (const other of tenant.roles) {
+        if (other.id === targetRole.id) continue;
+        const otherKeys = heldKeysOf(other);
+        if (!preRows.every((p) => covers(otherKeys, p))) continue;
+        if (target === TOP_ROLE) {
+          warnings.push(
+            `${other.name} held every pre-r2 permission of ${targetRole.name}; not granted (${TOP_ROLE} is the top factory role), review it in Roles`,
+          );
+          continue;
+        }
+        const add = [];
+        for (const grant of grants) {
+          const id = idByKey.get(keyOf(grant));
+          if (covers(otherKeys, grant)) continue;
+          if (plannedIds.get(other.id)?.has(id)) continue;
+          add.push({ ...grant, permissionId: id });
+          plan(other.id, id);
+        }
+        if (add.length === 0) continue;
+        totals.rank += add.length;
+        rankGrants.push({
+          role: other.name,
+          roleId: other.id,
+          via: target,
+          add,
+        });
+      }
+    }
+
+    return {
+      tenantId: tenant.id,
+      slug: tenant.slug,
+      roles,
+      rankGrants,
+      missingRoles,
+      ambiguous,
+      warnings,
+    };
   });
   return { tenants: planned, totals };
 }
@@ -134,6 +257,7 @@ async function readState(prisma, args) {
         select: {
           id: true,
           name: true,
+          isSystem: true,
           permissions: { select: { permissionId: true } },
         },
       },
@@ -142,9 +266,8 @@ async function readState(prisma, args) {
   if (args.tenant && tenants.length === 0) {
     throw new OpsError('TENANT_NOT_FOUND', `tenant "${args.tenant}"`);
   }
-  const keys = Object.values(ROLE_GRANTS).flat();
+  // Every row: rank preservation compares whole permission sets.
   const permissions = await prisma.permission.findMany({
-    where: { OR: keys.map(({ subject, action }) => ({ subject, action })) },
     select: { id: true, subject: true, action: true },
   });
   return {
@@ -154,6 +277,7 @@ async function readState(prisma, args) {
       roles: t.roles.map((r) => ({
         id: r.id,
         name: r.name,
+        isSystem: r.isSystem,
         permissionIds: r.permissions.map((p) => p.permissionId),
       })),
     })),
@@ -175,19 +299,37 @@ function printPlan(plan, apply) {
         console.log(`  ${role.role}: already has ${row.action}:${row.subject}`);
       }
     }
+    for (const rank of tenant.rankGrants) {
+      console.log(
+        `  WARNING rank preservation: ${rank.role} held every pre-r2 permission of ${rank.via}; it also gets its new rows so it keeps outranking it`,
+      );
+      for (const row of rank.add) {
+        console.log(
+          `  ${rank.role}: ${w('would add', 'added')} ${row.action}:${row.subject} (rank, via ${rank.via})`,
+        );
+      }
+    }
+    for (const warning of tenant.warnings) {
+      console.log(`  WARNING ${warning}`);
+    }
+    for (const { name, candidates } of tenant.ambiguous) {
+      console.log(
+        `  ${name}: AMBIGUOUS, no system role and several name matches (${candidates.join(', ')}); skipped`,
+      );
+    }
     for (const name of tenant.missingRoles) {
       console.log(`  ${name}: role not found, skipped`);
     }
   }
   console.log(
-    `${apply ? 'Done' : 'Would do'}: +${plan.totals.add} grant(s) across ${plan.tenants.length} tenant(s).`,
+    `${apply ? 'Done' : 'Would do'}: +${plan.totals.add} grant(s) +${plan.totals.rank} rank-preservation grant(s) across ${plan.tenants.length} tenant(s).`,
   );
 }
 
 async function applyPlan(prisma, plan) {
   await prisma.$transaction(async (tx) => {
     for (const tenant of plan.tenants) {
-      for (const role of tenant.roles) {
+      for (const role of [...tenant.roles, ...tenant.rankGrants]) {
         for (const row of role.add) {
           const data = { roleId: role.roleId, permissionId: row.permissionId };
           await tx.rolePermission.upsert({
@@ -232,7 +374,7 @@ async function main() {
   }
 }
 
-module.exports = { ROLE_GRANTS, parseArgs, planGrants };
+module.exports = { ROLE_GRANTS, findTargetRole, parseArgs, planGrants };
 
 if (require.main === module) {
   main().then(

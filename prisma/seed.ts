@@ -1431,6 +1431,10 @@ async function main() {
       permissionKey('DeliveryRoute', 'delete'),
       // audit-decisions-r2 (S3) — D-1 rank: own routes only.
       permissionKey('DeliveryRoute', 'start'),
+      // audit-decisions-r2 L12 (owner) — online catalog settings; removable
+      // from Admin → Roles.
+      permissionKey('TenantCatalogSettings', 'read'),
+      permissionKey('TenantCatalogSettings', 'update'),
       // D1 «comprobantes» — transfer receipt evidence review.
       permissionKey('ReceiptEvidence', 'read'),
       permissionKey('ReceiptEvidence', 'update'),
