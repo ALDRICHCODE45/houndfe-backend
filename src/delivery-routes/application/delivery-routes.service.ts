@@ -356,8 +356,14 @@ export class DeliveryRoutesService {
     ctx: DeliveryRouteRequestContext,
     routeId: string,
   ): Promise<DeliveryRouteResponseDto> {
-    // D-4 — route management needs the route-manager permission.
-    this.assertRouteManager(ctx.ability);
+    // D-4 — a route manager (create:DeliveryRoute) starts any route, as
+    // before. audit-decisions-r2 / T1 (S3) — otherwise the caller needs
+    // `start:DeliveryRoute` «Iniciar mis rutas asignadas», checked against
+    // the route below (own route only). Denial before any lock or write.
+    const asRouteManager = ctx.ability.can('create', 'DeliveryRoute');
+    if (!asRouteManager && !ctx.ability.can('start', 'DeliveryRoute')) {
+      throw new InsufficientPermissionsError();
+    }
     const tenantId = this.requireTenantId();
     // The DRAFT→ACTIVE transition is a full-replacement save, so it must run
     // under the same route lock as every other writer: without it a transfer
@@ -365,7 +371,11 @@ export class DeliveryRoutesService {
     // by the start write.
     await this.runWithRouteLocks(tenantId, [routeId], async (routes) => {
       const existing = routes.get(routeId)!;
-      this.assertInstancePermission(ctx.ability, existing.driverUserId);
+      if (asRouteManager) {
+        this.assertInstancePermission(ctx.ability, existing.driverUserId);
+      } else {
+        this.assertOwnRouteStart(ctx, existing.driverUserId);
+      }
       existing.start({ actorUserId: ctx.userId });
       await this.repo.save(existing);
     });
@@ -795,6 +805,28 @@ export class DeliveryRoutesService {
     if (
       !ability.can('read', typedInstance) ||
       !ability.can('update', typedInstance)
+    ) {
+      throw new InsufficientPermissionsError();
+    }
+  }
+
+  /**
+   * audit-decisions-r2 / T1 (S3) — the own-route start path: the route must
+   * be assigned to the caller (explicit id match, defense in depth behind the
+   * CASL `{ driverUserId }` condition on `start`), and the caller must be
+   * able to read it (the response discloses the route). 403 otherwise.
+   */
+  private assertOwnRouteStart(
+    ctx: DeliveryRouteRequestContext,
+    driverUserId: string,
+  ): void {
+    const instance = caslSubject('DeliveryRoute', {
+      driverUserId,
+    }) as unknown as AppSubjects;
+    if (
+      driverUserId !== ctx.userId ||
+      !ctx.ability.can('start', instance) ||
+      !ctx.ability.can('read', instance)
     ) {
       throw new InsufficientPermissionsError();
     }

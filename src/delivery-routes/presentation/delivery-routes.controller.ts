@@ -17,7 +17,10 @@
  *   GET    /delivery-routes/:id                        → read:DeliveryRoute
  *   PATCH  /delivery-routes/:id                        → update:DeliveryRoute
  *   DELETE /delivery-routes/:id                        → delete:DeliveryRoute
- *   POST   /delivery-routes/:id/start                  → update:DeliveryRoute
+ *   POST   /delivery-routes/:id/start                  → read:DeliveryRoute at the
+ *                                                        guard; the service needs
+ *                                                        create+update (any route)
+ *                                                        or start (own route, r2 S3)
  *   POST   /delivery-routes/:id/cancel                 → update:DeliveryRoute
  *   POST   /delivery-routes/:id/stops                  → update:DeliveryRoute
  *   POST   /delivery-routes/:id/stops/:stopId/check-in → update:DeliveryRoute
@@ -151,9 +154,16 @@ export class DeliveryRoutesController {
     return this.deliveryRoutesService.delete(this.context(user, req), id);
   }
 
+  /**
+   * audit-decisions-r2 / T1 (S3) — the coarse gate is `read`, which both
+   * start paths already needed: a route manager (create + update, any route,
+   * unchanged) or a holder of `start:DeliveryRoute` on a route assigned to
+   * them. The service decides; the guard's instance check already rejects a
+   * driver on a foreign route.
+   */
   @Post(':id/start')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions(['update', 'DeliveryRoute'])
+  @RequirePermissions(['read', 'DeliveryRoute'])
   start(
     @Param('id', new ParseUUIDPipe()) id: string,
     @CurrentUser() user: AuthenticatedUser,

@@ -9615,8 +9615,10 @@ describe('SalesService', () => {
         },
       ]);
 
+      // audit-decisions-r2 (S1): comments need read:SaleComment.
       const result = await service.getSaleDetail(
         'b5e2b8fd-bdfd-471f-b687-ec340d578885',
+        { can: (a: string, sub: string) => a === 'read' && sub === 'SaleComment' },
       );
 
       expect(result).not.toHaveProperty('shippingChargeCents');
@@ -9661,8 +9663,10 @@ describe('SalesService', () => {
         },
       ]);
 
+      // audit-decisions-r2 (S1): comments need read:SaleComment.
       const result = await service.getSaleDetail(
         'b5e2b8fd-bdfd-471f-b687-ec340d578885',
+        { can: (a: string, sub: string) => a === 'read' && sub === 'SaleComment' },
       );
 
       expect(result.timeline.some((event) => event.type === 'COMMENT')).toBe(

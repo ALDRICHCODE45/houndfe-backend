@@ -27,6 +27,10 @@ export type AppActions =
   // (`export:Customer`). Checked as an EXPLICIT row: `manage:Customer` does
   // not imply it (see src/customers/bulk/customer-export.permission.ts).
   | 'export'
+  // audit-decisions-r2 / T1 (S3) — `start:DeliveryRoute` «Iniciar mis rutas
+  // asignadas». Only ever matches the caller's own routes
+  // (casl-ability.factory.ts); managing routes stays under create.
+  | 'start'
   | 'manage';
 
 /** All possible subjects (resources) in the application. */
@@ -132,6 +136,14 @@ export type AppSubjects =
  * mongo query against the instance object.
  */
 export type AppAbility = MongoAbility<[AppActions, AppSubjects], any>;
+
+/**
+ * audit-decisions-r2 / T1 (S1) — subjects that stay registered (their rows
+ * and old RolePermission links keep resolving) but gate nothing, so the role
+ * editor must not offer them: GET /admin/permissions filters them out.
+ * `Order` is dead since ROLES-19 (no route checks it).
+ */
+export const HIDDEN_PERMISSION_SUBJECTS: readonly AppSubjects[] = ['Order'];
 
 /** Permission definition structure. */
 export interface PermissionDefinition {
@@ -749,6 +761,17 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'DeliveryRoute',
     action: 'delete',
     description: 'Hard-delete a route that is still in DRAFT and has no stops',
+  },
+  // audit-decisions-r2 / T1 (S3) — «Iniciar mis rutas asignadas»: DRAFT →
+  // ACTIVE on a route whose driverUserId is the caller, and only that. The
+  // CASL factory always emits it with the `{ driverUserId }` condition; a
+  // route manager starts any route through create + update:DeliveryRoute
+  // (unchanged). Defaults: Repartidor and Manager (D-1 rank). Existing
+  // databases: scripts/ops/grant-audit-r2-permissions.cjs.
+  {
+    subject: 'DeliveryRoute',
+    action: 'start',
+    description: 'Iniciar mis rutas asignadas',
   },
 
   // TenantCatalogSettings permissions (online-catalog-publishing / WU3).

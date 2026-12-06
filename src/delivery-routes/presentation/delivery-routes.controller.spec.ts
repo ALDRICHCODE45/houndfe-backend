@@ -93,3 +93,45 @@ describe('DeliveryRoutesController — S3 transfer endpoint', () => {
     ).toThrow(/PermissionsGuard must attach request.ability/);
   });
 });
+
+/**
+ * audit-decisions-r2 / T1 (S3) — `POST /delivery-routes/:id/start` is no
+ * longer gated by the coarse `update:DeliveryRoute`: a driver holding only
+ * `start:DeliveryRoute` (+ read) must reach the service, which decides
+ * between the route-manager path (create + update, any route — unchanged)
+ * and the own-route start path (start, own route only). The coarse gate is
+ * `read:DeliveryRoute`, which both paths already needed (the response
+ * discloses the route; the guard's instance check rejects a foreign route
+ * for a driver before the service runs).
+ */
+describe('DeliveryRoutesController — start gate (S3)', () => {
+  it('start requires exactly read:DeliveryRoute at the guard', () => {
+    const handler = Object.getOwnPropertyDescriptor(
+      DeliveryRoutesController.prototype,
+      'start',
+    )?.value as object;
+    expect(Reflect.getMetadata(PERMISSIONS_KEY, handler)).toEqual([
+      ['read', 'DeliveryRoute'],
+    ]);
+  });
+
+  it('every other route-scoped write keeps update:DeliveryRoute', () => {
+    for (const name of [
+      'update',
+      'cancel',
+      'addStop',
+      'checkInStop',
+      'skipStop',
+      'reorderStops',
+      'transferStop',
+    ] as const) {
+      const handler = Object.getOwnPropertyDescriptor(
+        DeliveryRoutesController.prototype,
+        name,
+      )?.value as object;
+      expect(Reflect.getMetadata(PERMISSIONS_KEY, handler)).toEqual([
+        ['update', 'DeliveryRoute'],
+      ]);
+    }
+  });
+});

@@ -90,6 +90,16 @@ export class CaslAbilityFactory {
       !isRouteManager && permissions.some((p) => p.subject === 'DeliveryRoute');
 
     for (const permission of permissions) {
+      // audit-decisions-r2 / T1 (S3) — `start:DeliveryRoute` «Iniciar mis
+      // rutas asignadas» is NEVER unconditional, whoever holds it: it is
+      // emitted below with the `{ driverUserId }` condition. A route manager
+      // starts any route through create + update, not through this row.
+      if (
+        permission.subject === 'DeliveryRoute' &&
+        permission.action === 'start'
+      ) {
+        continue;
+      }
       // Driver-only callers on DeliveryRoute read/update get the
       // conditional rules emitted further down; skip the
       // unconditional emit here so the condition is the ONLY
@@ -117,6 +127,14 @@ export class CaslAbilityFactory {
       );
       if (canRead) can('read', 'DeliveryRoute', { driverUserId: userId });
       if (canUpdate) can('update', 'DeliveryRoute', { driverUserId: userId });
+    }
+
+    if (
+      permissions.some(
+        (p) => p.subject === 'DeliveryRoute' && p.action === 'start',
+      )
+    ) {
+      can('start', 'DeliveryRoute', { driverUserId: userId });
     }
 
     return build();

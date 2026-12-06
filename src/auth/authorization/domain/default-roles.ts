@@ -8,8 +8,9 @@
  *     these lists by default-roles.spec.ts — the seed cannot import app code
  *     that is not side-effect free, and older pin specs parse its text);
  *   - TenantsService.create, which seeds them into every new sucursal;
- *   - scripts/ops/grant-audit-wave1-permissions.cjs, for existing databases
- *     (its delta lists are pinned by the same spec).
+ *   - scripts/ops/grant-audit-wave1-permissions.cjs and
+ *     scripts/ops/grant-audit-r2-permissions.cjs, for existing databases
+ *     (their delta lists are pinned by the same spec).
  *
  * Authorization is always by permission, never by role name (owner rule S4).
  * The names only identify the factory rows; they are marked `isSystem` so
@@ -96,6 +97,10 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('CashOut', 'create'),
   ...g('CashHandover', 'create'),
   ...g('DeliveryRoute', 'create', 'read', 'update', 'delete'),
+  // audit-decisions-r2 (S3) — D-1 rank: the Repartidor holds it, so the
+  // Manager does too. It only ever starts the Manager's OWN routes; starting
+  // any route stays under create + update:DeliveryRoute.
+  ...g('DeliveryRoute', 'start'),
   // D1 «comprobantes» — transfer receipt evidence review.
   ...g('ReceiptEvidence', 'read', 'update'),
   // D5 / VENTAS-12 — comment sales.
@@ -128,11 +133,19 @@ export const SELLER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('Customer', 'read'),
   ...g('Sale', 'create', 'read', 'update'),
   ...g('GlobalPriceList', 'read'),
+  // audit-decisions-r2 (S1) — read:SaleComment now gates the comments of the
+  // sale detail; the Vendedor kept seeing them before, so it keeps the row.
+  ...g('SaleComment', 'read'),
 ];
 
 /** Delivery driver: only its routes (ownership enforced by the service). */
 export const DRIVER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('DeliveryRoute', 'read', 'update'),
+  // audit-decisions-r2 (S3) — «Iniciar mis rutas asignadas» (own routes only).
+  ...g('DeliveryRoute', 'start'),
+  // audit-decisions-r2 (S4) — unmasked customer phones on its stops
+  // (removable from Admin → Roles).
+  ...g('CustomerPhone', 'read'),
 ];
 
 export const DEFAULT_TENANT_ROLES: readonly DefaultRoleDefinition[] = [
@@ -197,6 +210,22 @@ export const AUDIT_WAVE1_GRANTS: Readonly<
   ],
   Vendedor: [...g('Sale', 'create', 'update')],
 };
+
+/**
+ * audit-decisions-r2 delta for EXISTING databases (S1, S3, S4) = new defaults −
+ * wave-1 defaults (pinned by default-roles.spec.ts). Additive only; roles
+ * matched by name, case-insensitively. Applied by
+ * scripts/ops/grant-audit-r2-permissions.cjs, AFTER the wave-1 script.
+ */
+export const AUDIT_R2_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
+  {
+    // D-1 rank (Manager ⊇ Repartidor).
+    Manager: [...g('DeliveryRoute', 'start')],
+    Repartidor: [...g('DeliveryRoute', 'start'), ...g('CustomerPhone', 'read')],
+    // S1 — keeps seeing sale comments now that read:SaleComment gates them
+    // (Manager and Cashier already hold it).
+    Vendedor: [...g('SaleComment', 'read')],
+  };
 
 /**
  * ROLES-19 — `Order` is a dead subject (no route checks it; the role editor

@@ -106,6 +106,35 @@ class TestJwtAuthGuard implements CanActivate {
       return true;
     }
 
+    // audit-decisions-r2 (S1): the factory Manager (holds every
+    // EmployeeTimeOff action) and a role that can approve but not cancel.
+    if (token === 'timeoff-manager') {
+      req.user = {
+        userId: 'user-mgr',
+        tenantId: 'tenant-1',
+        tenantSlug: 'centro',
+        isSuperAdmin: false,
+        permissions: [
+          'create:EmployeeTimeOff',
+          'read:EmployeeTimeOff',
+          'update:EmployeeTimeOff',
+          'delete:EmployeeTimeOff',
+        ],
+      };
+      return true;
+    }
+
+    if (token === 'timeoff-delete-only') {
+      req.user = {
+        userId: 'user-hr',
+        tenantId: 'tenant-1',
+        tenantSlug: 'centro',
+        isSuperAdmin: false,
+        permissions: ['delete:EmployeeTimeOff'],
+      };
+      return true;
+    }
+
     if (token === 'timeoff-read-only') {
       req.user = {
         userId: 'user-cashier',
@@ -254,7 +283,7 @@ describe('EmployeeTimeOffController auth integration', () => {
       .expect(403);
   });
 
-  it('POST cancel → 403 when user lacks update:EmployeeTimeOff', async () => {
+  it('POST cancel → 403 when user lacks delete:EmployeeTimeOff', async () => {
     await request(app.getHttpServer())
       .post(`/admin/employees/${EMPLOYEE_ID}/time-off/${TIME_OFF_ID}/cancel`)
       .set('Authorization', 'Bearer no-timeoff-perms')
@@ -290,7 +319,7 @@ describe('EmployeeTimeOffController auth integration', () => {
       .expect(403);
   });
 
-  it('POST cancel → 403 for read-only user (needs update)', async () => {
+  it('POST cancel → 403 for read-only user (needs delete)', async () => {
     await request(app.getHttpServer())
       .post(`/admin/employees/${EMPLOYEE_ID}/time-off/${TIME_OFF_ID}/cancel`)
       .set('Authorization', 'Bearer timeoff-read-only')
@@ -337,6 +366,32 @@ describe('EmployeeTimeOffController auth integration', () => {
       .send({ decision: 'APPROVED' })
       .expect(201);
     expect(service.review).toHaveBeenCalledTimes(1);
+  });
+
+  // ---------- audit-decisions-r2 (S1): cancel is delete:EmployeeTimeOff ----------
+
+  it('POST cancel → 200 for a holder of delete:EmployeeTimeOff alone', async () => {
+    await request(app.getHttpServer())
+      .post(`/admin/employees/${EMPLOYEE_ID}/time-off/${TIME_OFF_ID}/cancel`)
+      .set('Authorization', 'Bearer timeoff-delete-only')
+      .expect(200);
+    expect(service.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('POST cancel → 403 for a holder of update without delete (approves, cannot cancel)', async () => {
+    await request(app.getHttpServer())
+      .post(`/admin/employees/${EMPLOYEE_ID}/time-off/${TIME_OFF_ID}/cancel`)
+      .set('Authorization', 'Bearer timeoff-full-crud')
+      .expect(403);
+    expect(service.cancel).not.toHaveBeenCalled();
+  });
+
+  it('POST cancel → 200 for the factory Manager (previous behavior kept)', async () => {
+    await request(app.getHttpServer())
+      .post(`/admin/employees/${EMPLOYEE_ID}/time-off/${TIME_OFF_ID}/cancel`)
+      .set('Authorization', 'Bearer timeoff-manager')
+      .expect(200);
+    expect(service.cancel).toHaveBeenCalledTimes(1);
   });
 
   it('GET pending-approvals → 200 for super-admin (manage:all bypass)', async () => {

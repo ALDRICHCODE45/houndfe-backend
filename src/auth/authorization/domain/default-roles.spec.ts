@@ -7,6 +7,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PERMISSION_REGISTRY } from './permission';
 import {
+  AUDIT_R2_GRANTS,
   AUDIT_WAVE1_GRANTS,
   CASHIER_DEFAULT_GRANTS,
   DEFAULT_TENANT_ROLES,
@@ -180,13 +181,20 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
     expect(script.OBSOLETE_GRANTS).toEqual(plain(OBSOLETE_ROLE_GRANTS));
   });
 
-  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES (roleless sucursales)', () => {
+  // audit-decisions-r2 — the wave-1 script creates the WAVE-1 defaults for a
+  // roleless sucursal; grant-audit-r2-permissions.cjs then adds the r2 delta
+  // (run order: wave 1, then r2). New sucursales get the current defaults
+  // from TenantsService.create.
+  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2 delta (roleless sucursales)', () => {
     expect(script.DEFAULT_ROLES).toEqual(
-      DEFAULT_TENANT_ROLES.map((r) => ({
-        name: r.name,
-        description: r.description,
-        grants: plain(r.grants),
-      })),
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const r2 = new Set(keys(AUDIT_R2_GRANTS[r.name] ?? []));
+        return {
+          name: r.name,
+          description: r.description,
+          grants: plain(r.grants.filter((gr) => !r2.has(grantKey(gr)))),
+        };
+      }),
     );
   });
 });
@@ -282,7 +290,7 @@ const OLD_SEED: Record<string, string[]> = {
   Repartidor: ['DeliveryRoute:read', 'DeliveryRoute:update'],
 };
 
-describe('D-3 — (old seed − obsolete) + ops delta = new defaults', () => {
+describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta = new defaults', () => {
   const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
   it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(
     '%s',
@@ -290,6 +298,7 @@ describe('D-3 — (old seed − obsolete) + ops delta = new defaults', () => {
       const result = new Set([
         ...OLD_SEED[name].filter((k) => !obsolete.has(k)),
         ...keys(AUDIT_WAVE1_GRANTS[name] ?? []),
+        ...keys(AUDIT_R2_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -315,5 +324,62 @@ describe('D-3 — (old seed − obsolete) + ops delta = new defaults', () => {
         expect(manager.size).toBeGreaterThan(new Set(keys(role.grants)).size);
       }
     }
+  });
+});
+
+/**
+ * audit-decisions-r2 / T1 (S3, S4) — the factory Repartidor starts its own
+ * routes and sees customer phones; the Manager keeps the D-1 rank (it holds
+ * every permission of the roles it manages, so it gets start:DeliveryRoute
+ * too). Existing databases: scripts/ops/grant-audit-r2-permissions.cjs.
+ */
+describe('audit-decisions-r2 — Repartidor grants', () => {
+  const r2Script =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-audit-r2-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+    };
+
+  it('S3 — the factory Repartidor gets start:DeliveryRoute', () => {
+    expect(keys(DRIVER_DEFAULT_GRANTS)).toContain('DeliveryRoute:start');
+  });
+
+  it('S4 — the factory Repartidor gets read:CustomerPhone', () => {
+    expect(keys(DRIVER_DEFAULT_GRANTS)).toContain('CustomerPhone:read');
+  });
+
+  it('S1 — the factory Vendedor gets read:SaleComment (keeps seeing comments now that it gates them)', () => {
+    expect(keys(SELLER_DEFAULT_GRANTS)).toContain('SaleComment:read');
+    // Rank rule: Manager and Cashier already hold it.
+    expect(keys(MANAGER_DEFAULT_GRANTS)).toContain('SaleComment:read');
+    expect(keys(CASHIER_DEFAULT_GRANTS)).toContain('SaleComment:read');
+  });
+
+  it('S3 — the Repartidor still cannot manage routes (no create/delete)', () => {
+    expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DeliveryRoute:create');
+    expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DeliveryRoute:delete');
+  });
+
+  it('the r2 delta is exactly Manager start, Repartidor start and phone, Vendedor read:SaleComment', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(AUDIT_R2_GRANTS).map(([k, v]) => [k, keys(v)]),
+      ),
+    ).toEqual({
+      Manager: ['DeliveryRoute:start'],
+      Repartidor: ['DeliveryRoute:start', 'CustomerPhone:read'],
+      Vendedor: ['SaleComment:read'],
+    });
+  });
+
+  it('the r2 ops script mirrors AUDIT_R2_GRANTS', () => {
+    expect(r2Script.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(AUDIT_R2_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
   });
 });

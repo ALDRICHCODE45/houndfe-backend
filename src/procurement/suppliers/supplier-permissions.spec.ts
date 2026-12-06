@@ -47,7 +47,9 @@ describe('supplier permission registry', () => {
         // audit-fixes D3: additive read:ProductCost (cost and margins).
         String(p.subject) !== 'ProductCost' &&
         // customers-bulk-actions / T1: additive export:Customer row only.
-        !(String(p.subject) === 'Customer' && String(p.action) === 'export'),
+        !(String(p.subject) === 'Customer' && String(p.action) === 'export') &&
+        // audit-decisions-r2 / T1 (S3): additive start:DeliveryRoute row only.
+        !(String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start'),
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

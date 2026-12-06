@@ -72,10 +72,17 @@ export class EmployeeTimeOffController {
     return this.timeOffService.review(employeeId, timeOffId, dto, user.userId);
   }
 
-  /** POST /admin/employees/:employeeId/time-off/:timeOffId/cancel */
+  /**
+   * POST /admin/employees/:employeeId/time-off/:timeOffId/cancel
+   *
+   * audit-decisions-r2 / T1 (S1) — cancelling a request is
+   * `delete:EmployeeTimeOff` («Delete time-off requests»), no longer
+   * `update` (which stays approve/reject). Every seeded role holding
+   * `update:EmployeeTimeOff` (Manager) also holds `delete`.
+   */
   @Post('admin/employees/:employeeId/time-off/:timeOffId/cancel')
   @HttpCode(HttpStatus.OK)
-  @RequirePermissions(['update', 'EmployeeTimeOff'])
+  @RequirePermissions(['delete', 'EmployeeTimeOff'])
   cancel(
     @Param('employeeId', ParseUUIDPipe) employeeId: string,
     @Param('timeOffId', ParseUUIDPipe) timeOffId: string,

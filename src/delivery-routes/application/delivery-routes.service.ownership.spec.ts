@@ -407,3 +407,65 @@ describe('DeliveryRoutesService — route management needs create:DeliveryRoute 
     expect(repo.save.mock.calls).toHaveLength(1);
   });
 });
+
+/**
+ * audit-decisions-r2 / T1 (S3) — `start:DeliveryRoute` «Iniciar mis rutas
+ * asignadas»: a driver holding it starts ONLY a route assigned to them.
+ * Route managers keep starting any route through `create:DeliveryRoute` +
+ * `update:DeliveryRoute` (previous behavior, pinned by the D-4 block above).
+ */
+describe('DeliveryRoutesService — start:DeliveryRoute starts own routes only (S3)', () => {
+  const starterAbility = (userId: string): AppAbility => {
+    const { can, build } = new AbilityBuilder<AppAbility>(createMongoAbility);
+    can('read', 'DeliveryRoute', { driverUserId: userId });
+    can('update', 'DeliveryRoute', { driverUserId: userId });
+    can('start', 'DeliveryRoute', { driverUserId: userId });
+    return build();
+  };
+
+  it('Given the assigned driver holding start, when they start their DRAFT route, then it is allowed', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo } = makeService(route);
+    await service.start(
+      { userId: ASSIGNED_DRIVER, ability: starterAbility(ASSIGNED_DRIVER) },
+      route.id,
+    );
+    expect(repo.save.mock.calls).toHaveLength(1);
+    expect(route.status).toBe('ACTIVE');
+  });
+
+  it('Given another driver holding start, when they start a route assigned to someone else, then 403 and nothing is written', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo, saleRepo } = makeService(route);
+    await expect(
+      service.start(
+        { userId: OTHER_DRIVER, ability: starterAbility(OTHER_DRIVER) },
+        route.id,
+      ),
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+    expect(writesOf(repo, saleRepo)).toBe(0);
+  });
+
+  it('Given the assigned driver holding start, when they try any other management action, then it is still 403', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo, saleRepo } = makeService(route);
+    const owner = {
+      userId: ASSIGNED_DRIVER,
+      ability: starterAbility(ASSIGNED_DRIVER),
+    };
+    await expect(
+      service.update(owner, route.id, { notes: 'x' }),
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+    await expect(service.cancel(owner, route.id)).rejects.toBeInstanceOf(
+      InsufficientPermissionsError,
+    );
+    expect(writesOf(repo, saleRepo)).toBe(0);
+  });
+
+  it('Given a route manager WITHOUT start, when they start another driver route, then it is still allowed (previous behavior)', async () => {
+    const route = await buildRoute('DRAFT');
+    const { service, repo } = makeService(route);
+    await service.start({ userId: MANAGER, ability: managerAbility() }, route.id);
+    expect(repo.save.mock.calls).toHaveLength(1);
+  });
+});

@@ -49,7 +49,9 @@ describe('purchase-order permission registry', () => {
           'ProductCost',
         ].includes(p.subject) &&
         // customers-bulk-actions / T1: additive export:Customer row only.
-        !(p.subject === 'Customer' && p.action === 'export'),
+        !(p.subject === 'Customer' && p.action === 'export') &&
+        // audit-decisions-r2 / T1 (S3): additive start:DeliveryRoute row only.
+        !(p.subject === 'DeliveryRoute' && p.action === 'start'),
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

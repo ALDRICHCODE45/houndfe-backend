@@ -14,6 +14,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { ClsService, CLS_REQ } from 'nestjs-cls';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'crypto';
@@ -843,7 +844,29 @@ export class SalesService {
     // without it). The TS `?` only serves direct test constructors.
     @Inject(MANAGER_APPROVAL)
     private readonly managerApproval?: ManagerApprovalPort,
+    // audit-decisions-r2 / T1 (S1) — the current request, to read the
+    // ability the PermissionsGuard attached when a caller does not pass it
+    // explicitly (mutation responses that return the sale detail).
+    @Optional()
+    private readonly cls?: ClsService,
   ) {}
+
+  /**
+   * audit-decisions-r2 / T1 (S1) — `read:SaleComment` gates the COMMENT
+   * events of the sale detail. The explicit caller wins; otherwise the
+   * ability of the current request (set by PermissionsGuard). No ability at
+   * all (no HTTP request) → no comments: fail closed.
+   */
+  private canReadSaleComments(caller?: OrderCaller | null): boolean {
+    const ability =
+      caller ??
+      (
+        this.cls?.get(CLS_REQ) as
+          | { ability?: OrderCaller }
+          | undefined
+      )?.ability;
+    return ability?.can('read', 'SaleComment') === true;
+  }
 
   private now(): Date {
     return this.clock ? this.clock() : new Date();
@@ -3318,7 +3341,11 @@ export class SalesService {
       throw new NotFoundException('Sale not found');
     }
 
-    const comments = await this.saleCommentsRepo.findActiveBySale(saleId);
+    // S1 (r2) — without read:SaleComment the comments are not even read:
+    // the timeline keeps its shape, just without COMMENT events.
+    const comments = this.canReadSaleComments(caller)
+      ? await this.saleCommentsRepo.findActiveBySale(saleId)
+      : [];
 
     return {
       id: sale.id,

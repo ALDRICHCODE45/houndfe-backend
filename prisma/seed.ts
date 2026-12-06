@@ -1429,6 +1429,8 @@ async function main() {
       permissionKey('DeliveryRoute', 'read'),
       permissionKey('DeliveryRoute', 'update'),
       permissionKey('DeliveryRoute', 'delete'),
+      // audit-decisions-r2 (S3) — D-1 rank: own routes only.
+      permissionKey('DeliveryRoute', 'start'),
       // D1 «comprobantes» — transfer receipt evidence review.
       permissionKey('ReceiptEvidence', 'read'),
       permissionKey('ReceiptEvidence', 'update'),
@@ -1489,12 +1491,18 @@ async function main() {
       permissionKey('Sale', 'read'),
       permissionKey('Sale', 'update'),
       permissionKey('GlobalPriceList', 'read'),
+      // audit-decisions-r2 (S1) — read:SaleComment gates sale comments now.
+      permissionKey('SaleComment', 'read'),
     ];
 
     // Delivery driver: only its own routes (ownership enforced by the service).
     const driverPermissionKeys: SeedPermissionKey[] = [
       permissionKey('DeliveryRoute', 'read'),
       permissionKey('DeliveryRoute', 'update'),
+      // audit-decisions-r2 (S3) — «Iniciar mis rutas asignadas».
+      permissionKey('DeliveryRoute', 'start'),
+      // audit-decisions-r2 (S4) — unmasked customer phones (removable).
+      permissionKey('CustomerPhone', 'read'),
     ];
 
     for (const [roles, roleKeys] of [

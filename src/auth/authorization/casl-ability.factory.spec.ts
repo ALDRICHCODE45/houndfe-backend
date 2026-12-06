@@ -1,6 +1,7 @@
 import { CaslAbilityFactory } from './casl-ability.factory';
 import { subject as caslSubject } from '@casl/ability';
 import type { PrismaService } from '../../shared/prisma/prisma.service';
+import type { AppSubjects } from './domain/permission';
 
 type MockPrismaService = {
   user: { findUnique: jest.Mock };
@@ -220,6 +221,71 @@ describe('CaslAbilityFactory — tenant-scoped ability resolution', () => {
       expect(ability.can('read', matching)).toBe(true);
       expect(ability.can('update', matching)).toBe(false);
     });
+  });
+});
+
+// audit-decisions-r2 / T1 (S3) — `start:DeliveryRoute` «Iniciar mis rutas
+// asignadas» only ever matches the caller's own routes, for EVERY holder
+// (a route manager starts any route through create:DeliveryRoute, not
+// through this permission).
+describe('CaslAbilityFactory — start:DeliveryRoute is own-route only (S3)', () => {
+  const build = async (
+    userId: string,
+    permissions: Array<{ action: string; subject: string }>,
+  ) => {
+    const prisma = {
+      tenantMembership: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue([
+            { role: { permissions: permissions.map((permission) => ({ permission })) } },
+          ]),
+      },
+    };
+    const factory = new CaslAbilityFactory(prisma as unknown as PrismaService);
+    return factory.createForUser(userId, {
+      tenantId: 'tenant-a',
+      isSuperAdmin: false,
+    });
+  };
+  // Type-only bridge (same as the service): CASL types `can`'s subject as
+  // `AppSubjects`; the tagged object drives the runtime condition matcher.
+  const own = caslSubject('DeliveryRoute', {
+    driverUserId: 'driver-1',
+  }) as unknown as AppSubjects;
+  const foreign = caslSubject('DeliveryRoute', {
+    driverUserId: 'driver-2',
+  }) as unknown as AppSubjects;
+
+  it('Given a driver holding start, then start matches only their own route', async () => {
+    const ability = await build('driver-1', [
+      { action: 'read', subject: 'DeliveryRoute' },
+      { action: 'update', subject: 'DeliveryRoute' },
+      { action: 'start', subject: 'DeliveryRoute' },
+    ]);
+    expect(ability.can('start', 'DeliveryRoute')).toBe(true);
+    expect(ability.can('start', own)).toBe(true);
+    expect(ability.can('start', foreign)).toBe(false);
+  });
+
+  it('Given a route manager holding start, then start is still own-route only (managing stays with create)', async () => {
+    const ability = await build('driver-1', [
+      { action: 'create', subject: 'DeliveryRoute' },
+      { action: 'read', subject: 'DeliveryRoute' },
+      { action: 'start', subject: 'DeliveryRoute' },
+    ]);
+    expect(ability.can('start', own)).toBe(true);
+    expect(ability.can('start', foreign)).toBe(false);
+    // The manager rules stay unconditional (previous behavior).
+    expect(ability.can('read', foreign)).toBe(true);
+  });
+
+  it('Given a driver without start, then no start rule exists', async () => {
+    const ability = await build('driver-1', [
+      { action: 'read', subject: 'DeliveryRoute' },
+      { action: 'update', subject: 'DeliveryRoute' },
+    ]);
+    expect(ability.can('start', own)).toBe(false);
   });
 });
 
