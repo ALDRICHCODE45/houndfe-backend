@@ -15,7 +15,7 @@ import * as bcrypt from 'bcrypt';
 import { normalizeTestDatabaseUrl } from '../../test/integration/setup/test-database-url';
 import type { PrismaService } from '../shared/prisma/prisma.service';
 import type { SendMailInput } from '../notifications/email/mailer.port';
-import type { CaslAbilityFactory } from './authorization/casl-ability.factory';
+import { CaslAbilityFactory } from './authorization/casl-ability.factory';
 import { AuthService } from './auth.service';
 import { PrismaUserRepository } from './infrastructure/prisma-user.repository';
 import {
@@ -63,7 +63,7 @@ describeDb('D23 password change / recovery (PostgreSQL)', () => {
       new PrismaUserRepository(prisma),
       new JwtService(),
       config,
-      {} as CaslAbilityFactory,
+      new CaslAbilityFactory(prisma),
       prisma,
       {} as LoginOtpService,
     );

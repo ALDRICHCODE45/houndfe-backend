@@ -99,6 +99,15 @@ export interface UserPermissionsResponse {
   permissionCodes: string[];
 }
 
+/**
+ * SMOKE-02 — refresh additively returns the caller's CURRENT permissions
+ * (same shape as GET /auth/me/permissions) so grants/revocations made after
+ * login reach the session without a re-login.
+ */
+export interface RefreshResponse extends AuthTokens, UserPermissionsResponse {
+  user: ReturnType<User['toResponse']>;
+}
+
 /** First membership per tenant id, preserving order (ROLES-08). */
 function uniqueByTenant<T extends { tenant: { id: string } }>(rows: T[]): T[] {
   const seen = new Set<string>();
@@ -417,7 +426,7 @@ export class AuthService {
     return tokens;
   }
 
-  async refreshTokens(refreshToken: string): Promise<AuthTokens> {
+  async refreshTokens(refreshToken: string): Promise<RefreshResponse> {
     let payload: JwtTokenPayload;
     try {
       payload = await this.jwtService.verifyAsync<JwtTokenPayload>(
@@ -453,7 +462,20 @@ export class AuthService {
     );
     await this.updateRefreshTokenHash(user.id, tokens.refreshToken);
 
-    return tokens;
+    // SMOKE-02: computed fresh from the DB for the token's tenant. A removed
+    // membership yields [] (refresh itself keeps its pre-existing behaviour).
+    const permissions =
+      (await this.caslAbilityFactory.getEffectivePermissions(user.id, {
+        tenantId: authContext.tenantId,
+        isSuperAdmin: authContext.isSuperAdmin,
+      })) ?? [];
+
+    return {
+      ...tokens,
+      user: user.toResponse(),
+      permissions,
+      permissionCodes: permissions.map((p) => `${p.action}:${p.subject}`),
+    };
   }
 
   /**

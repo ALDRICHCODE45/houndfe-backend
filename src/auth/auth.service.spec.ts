@@ -117,6 +117,9 @@ describe('AuthService - login multi-tenant flow', () => {
       jwtService,
       prisma,
       otp,
+      caslAbilityFactory: caslAbilityFactory as unknown as {
+        getEffectivePermissions: jest.Mock;
+      },
     };
   };
 
@@ -572,7 +575,9 @@ describe('AuthService - login multi-tenant flow', () => {
       tenantSlug: 'centro',
       isSuperAdmin: false,
     });
-    await expect(service.refreshTokens('old-final-refresh')).resolves.toEqual({
+    await expect(
+      service.refreshTokens('old-final-refresh'),
+    ).resolves.toMatchObject({
       accessToken: 'access-token',
       refreshToken: 'refresh-token',
     });
@@ -580,6 +585,88 @@ describe('AuthService - login multi-tenant flow', () => {
       secret: 'JWT_REFRESH_SECRET',
     });
     expect(otp.issue).not.toHaveBeenCalled();
+  });
+
+  it('SMOKE-02: refresh returns the CURRENT tenant permissions and user, computed fresh for the token tenant', async () => {
+    const { service, userRepo, jwtService, caslAbilityFactory } =
+      createService();
+    const hashedRefreshToken = await bcrypt.hash('final-refresh', 4);
+    userRepo.findById.mockResolvedValue(createMockUser({ hashedRefreshToken }));
+    jwtService.verifyAsync.mockResolvedValue({
+      sub: 'user-1',
+      email: 'john@example.com',
+      tenantId: 'tenant-1',
+      tenantSlug: 'centro',
+      isSuperAdmin: false,
+    });
+    caslAbilityFactory.getEffectivePermissions.mockResolvedValue([
+      { action: 'read', subject: 'Product' },
+      { action: 'read', subject: 'ProductCost' },
+    ]);
+
+    await expect(service.refreshTokens('final-refresh')).resolves.toEqual({
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      user: {
+        id: 'user-1',
+        email: 'john@example.com',
+        name: 'John',
+        isActive: true,
+      },
+      permissions: [
+        { action: 'read', subject: 'Product' },
+        { action: 'read', subject: 'ProductCost' },
+      ],
+      permissionCodes: ['read:Product', 'read:ProductCost'],
+    });
+    expect(caslAbilityFactory.getEffectivePermissions).toHaveBeenCalledWith(
+      'user-1',
+      { tenantId: 'tenant-1', isSuperAdmin: false },
+    );
+  });
+
+  it('SMOKE-02: refresh after the membership was removed still rotates tokens but returns empty permissions', async () => {
+    const { service, userRepo, jwtService, caslAbilityFactory } =
+      createService();
+    const hashedRefreshToken = await bcrypt.hash('final-refresh', 4);
+    userRepo.findById.mockResolvedValue(createMockUser({ hashedRefreshToken }));
+    jwtService.verifyAsync.mockResolvedValue({
+      sub: 'user-1',
+      email: 'john@example.com',
+      tenantId: 'tenant-gone',
+      tenantSlug: 'gone',
+      isSuperAdmin: false,
+    });
+    caslAbilityFactory.getEffectivePermissions.mockResolvedValue([]);
+
+    await expect(service.refreshTokens('final-refresh')).resolves.toMatchObject(
+      { permissions: [], permissionCodes: [] },
+    );
+  });
+
+  it('SMOKE-02: refresh for a global super-admin token returns manage:all', async () => {
+    const { service, userRepo, jwtService, caslAbilityFactory } =
+      createService();
+    const hashedRefreshToken = await bcrypt.hash('final-refresh', 4);
+    userRepo.findById.mockResolvedValue(createMockUser({ hashedRefreshToken }));
+    jwtService.verifyAsync.mockResolvedValue({
+      sub: 'user-1',
+      email: 'john@example.com',
+      tenantId: null,
+      tenantSlug: null,
+      isSuperAdmin: true,
+    });
+    caslAbilityFactory.getEffectivePermissions.mockResolvedValue([
+      { action: 'manage', subject: 'all' },
+    ]);
+
+    await expect(service.refreshTokens('final-refresh')).resolves.toMatchObject(
+      { permissionCodes: ['manage:all'] },
+    );
+    expect(caslAbilityFactory.getEffectivePermissions).toHaveBeenCalledWith(
+      'user-1',
+      { tenantId: null, isSuperAdmin: true },
+    );
   });
 
   it.each(['missing user', 'disabled', 'missing hash', 'wrong hash'])(

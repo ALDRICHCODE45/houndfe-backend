@@ -22,6 +22,7 @@ import {
   type RegistrationResponse,
   type LoginResponse,
   type AuthTokens,
+  type RefreshResponse,
   type UserPermissionsResponse,
 } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
@@ -145,7 +146,7 @@ export class AuthController {
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  refresh(@Body() dto: RefreshTokenDto): Promise<AuthTokens> {
+  refresh(@Body() dto: RefreshTokenDto): Promise<RefreshResponse> {
     return this.authService.refreshTokens(dto.refreshToken);
   }
 

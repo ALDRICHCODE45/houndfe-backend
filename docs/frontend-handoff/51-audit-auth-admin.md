@@ -271,3 +271,31 @@ POST and PATCH return the member; `GET /admin/tenants/:tenantId/members` returns
 Login, `/auth/me` and the sucursal picker still show each sucursal once (§7).
 
 Frontend action: «Editar rol del miembro» becomes «Editar roles» with a multi-select sending `roleIds`; «Agregar miembro» can send `roleIds` too. The delete confirmation can name the person with `user.name` (ADMIN-SISTEMA-16, second half).
+
+## 9. Refresh returns current permissions (SMOKE-02) — changed
+
+`POST /auth/refresh` (body `{ "refreshToken": "…" }`) now also returns, **additively**, the caller's current permissions for the sucursal in the token — read fresh from the database on every refresh — plus the user:
+
+```json
+{
+  "accessToken": "…",
+  "refreshToken": "…",
+  "user": {
+    "id": "…",
+    "email": "…",
+    "name": "…",
+    "isActive": true,
+    "createdAt": "…"
+  },
+  "permissions": [
+    { "action": "read", "subject": "Product" },
+    { "action": "read", "subject": "ProductCost" }
+  ],
+  "permissionCodes": ["read:Product", "read:ProductCost"]
+}
+```
+
+- `permissions` / `permissionCodes` have exactly the shape and order of `GET /auth/me/permissions` (sorted by action, then subject). Global Super Admin (no sucursal) → `["manage:all"]`.
+- A permission granted to (or removed from) the user's role after login now shows up on the next refresh — no re-login needed. Frontend action: on every successful refresh, replace the stored `permissionCodes` (and `user`) with the response values, then re-evaluate guards / menus.
+- Unchanged: token lifetimes, rotation (the old refresh token stops working), and the `401` for an invalid / revoked refresh token or a deactivated user.
+- Membership removed from the token's sucursal: refresh **still succeeds** (as before; it does not re-check membership) but returns `permissions: []` and `permissionCodes: []`. Every guarded endpoint already answers `403` for that sucursal, so treat an empty list as "no access here" and send the user to the sucursal picker / login.
