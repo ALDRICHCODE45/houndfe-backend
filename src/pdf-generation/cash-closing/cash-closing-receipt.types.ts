@@ -54,7 +54,16 @@ export interface CashClosingReceiptSale {
   readonly refundsCents: number;
   readonly cashNetCents: number;
   readonly firstOccurredAt: string;
+  /**
+   * smoke SMOKE-03 — sale status frozen with the cut; `null` on lines frozen
+   * before it (printed without marks, as before).
+   */
+  readonly saleStatus: CashClosingReceiptSaleStatus | null;
+  /** smoke SMOKE-03 — refund still owed when frozen; `null` on older lines. */
+  readonly pendingRefundCents: number | null;
 }
+
+export type CashClosingReceiptSaleStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELED';
 
 /** audit-fixes CAJA-11 — one manual cash entry (CASH_IN) or exit (CASH_OUT). */
 export interface CashClosingReceiptManualMovement {

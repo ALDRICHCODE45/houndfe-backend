@@ -272,4 +272,169 @@ describe('cash audit fixes CAJA-08/11/14 (PostgreSQL)', () => {
       ),
     ).toEqual(['Nota original', 'Nota posterior']);
   }, 60_000);
+
+  it('SMOKE-03: marks a cancelled sale with its pending refund in the cut, cash math unchanged', async () => {
+    const cashier = await member('Audit Cajero');
+    const supervisor = await member('Audit Supervisor');
+    const register = await prisma.cashRegister.create({
+      data: { tenantId: TENANT, name: `Audit Caja ${randomUUID()}` },
+    });
+    // Cash: +200.00 paid, −50.00 refund settled here → 150.00 expected.
+    const session = await prisma.cashSession.create({
+      data: {
+        tenantId: TENANT,
+        registerId: register.id,
+        cashierUserId: cashier.userId,
+        openingCents: 0,
+        status: 'SUBMITTED',
+        openedAt: new Date('2026-12-05T14:00:00.000Z'),
+        frozenAt: new Date('2026-12-05T20:00:00.000Z'),
+        submittedAt: new Date('2026-12-05T20:05:00.000Z'),
+        drawerReleasedAt: new Date('2026-12-05T20:10:00.000Z'),
+        expectedJson: {
+          cashExpectedCents: 15000,
+          frozenAt: '2026-12-05T20:00:00.000Z',
+          channels: [
+            {
+              channelKey: 'CASH',
+              channelLabel: 'Efectivo',
+              method: 'CASH',
+              expectedCents: 15000,
+            },
+          ],
+        },
+      },
+    });
+    const sale = await prisma.sale.create({
+      data: {
+        tenantId: TENANT,
+        userId: cashier.userId,
+        status: 'CANCELED',
+        channel: 'POS',
+        folio: 'A-202612-000028',
+        canceledAt: new Date('2026-12-05T16:00:00.000Z'),
+        cancelReason: 'CUSTOMER_REQUEST',
+      },
+    });
+    const payment = await prisma.salePayment.create({
+      data: {
+        tenantId: TENANT,
+        saleId: sale.id,
+        method: 'CASH',
+        amountCents: 20000,
+      },
+    });
+    const refund = await prisma.saleRefund.create({
+      data: {
+        tenantId: TENANT,
+        saleId: sale.id,
+        salePaymentId: payment.id,
+        method: 'CASH',
+        amountCents: 20000,
+        reason: 'CUSTOMER_REQUEST',
+        settledCents: 5000,
+      },
+    });
+    const settlement = await prisma.saleRefundSettlement.create({
+      data: {
+        tenantId: TENANT,
+        saleRefundId: refund.id,
+        settledByUserId: cashier.userId,
+        amountCents: 5000,
+        method: 'CASH',
+        settledAt: new Date('2026-12-05T16:05:00.000Z'),
+      },
+    });
+    const base = {
+      tenantId: TENANT,
+      sessionId: session.id,
+      method: 'CASH' as const,
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      actorUserId: cashier.userId,
+    };
+    await prisma.cashMovement.createMany({
+      data: [
+        {
+          ...base,
+          kind: 'SALE_PAYMENT',
+          deltaCents: 20000,
+          sourceType: 'PAYMENT',
+          sourceId: payment.id,
+          occurredAt: new Date('2026-12-05T15:00:00.000Z'),
+        },
+        {
+          ...base,
+          kind: 'REFUND_SETTLEMENT',
+          deltaCents: -5000,
+          sourceType: 'REFUND',
+          sourceId: settlement.id,
+          occurredAt: new Date('2026-12-05T16:05:00.000Z'),
+        },
+      ],
+    });
+    const lines = [{ channelKey: 'CASH', amountCents: 15000 }];
+    await prisma.cashCount.createMany({
+      data: [
+        {
+          tenantId: TENANT,
+          sessionId: session.id,
+          kind: 'DECLARATION',
+          revision: 1,
+          actorUserId: cashier.userId,
+          linesJson: lines,
+        },
+        {
+          tenantId: TENANT,
+          sessionId: session.id,
+          kind: 'VERIFICATION',
+          revision: 1,
+          actorUserId: supervisor.userId,
+          linesJson: lines,
+        },
+      ],
+    });
+    await prisma.cashHandover.create({
+      data: {
+        tenantId: TENANT,
+        sourceSessionId: session.id,
+        kind: 'WITHDRAWAL',
+        recipientUserId: supervisor.userId,
+        createdByUserId: cashier.userId,
+        declaredCents: 15000,
+        receivedCents: 15000,
+        receivedAt: new Date('2026-12-05T20:08:00.000Z'),
+        receivedByUserId: supervisor.userId,
+        createdAt: new Date('2026-12-05T20:07:00.000Z'),
+      },
+    });
+
+    const closed = await application().execute(
+      supervisor,
+      { kind: 'CLOSE', sessionId: session.id },
+      `close-${randomUUID()}`,
+    );
+    const snapshot = closed.snapshot as Record<string, unknown>;
+
+    expect(snapshot.sales).toEqual([
+      {
+        saleId: sale.id,
+        saleFolio: 'A-202612-000028',
+        paymentsCents: 20000,
+        changeCents: 0,
+        refundsCents: 5000,
+        cashNetCents: 15000,
+        firstOccurredAt: '2026-12-05T15:00:00.000Z',
+        saleStatus: 'CANCELED',
+        pendingRefundCents: 15000,
+      },
+    ]);
+    // Regression: the money is counted exactly as before (frozen expected).
+    expect(snapshot).toMatchObject({
+      openingCents: 0,
+      expectedCents: 15000,
+      declaredCents: 15000,
+      verifiedCents: 15000,
+    });
+  }, 60_000);
 });

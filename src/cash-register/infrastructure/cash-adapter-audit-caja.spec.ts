@@ -135,14 +135,21 @@ function movement(
 function seedSalesAndMovements(host: Host): void {
   const tenantId = host.tenantId;
   host.db.sales.push(
-    { id: 'sale-a', tenantId, folio: 'A-202612-000011' },
-    { id: 'sale-b', tenantId, folio: 'A-202612-000013' },
+    { id: 'sale-a', tenantId, folio: 'A-202612-000011', status: 'CONFIRMED' },
+    { id: 'sale-b', tenantId, folio: 'A-202612-000013', status: 'CANCELED' },
   );
   host.db.salePayments.push(
     { id: 'pay-a', tenantId, saleId: 'sale-a' },
     { id: 'pay-b', tenantId, saleId: 'sale-b' },
   );
-  host.db.saleRefunds.push({ id: 'ref-b', tenantId, saleId: 'sale-b' });
+  // Sale B was cancelled: 149.00 to refund, 50.00 settled so far.
+  host.db.saleRefunds.push({
+    id: 'ref-b',
+    tenantId,
+    saleId: 'sale-b',
+    amountCents: 14900,
+    settledCents: 5000,
+  });
   host.db.saleRefundSettlements.push({
     id: 'set-b',
     tenantId,
@@ -338,6 +345,8 @@ describe('CAJA-11 — sale identity on movements and in the cut', () => {
         refundsCents: 0,
         cashNetCents: 12400,
         firstOccurredAt: '2026-01-01T10:01:00.000Z',
+        saleStatus: 'CONFIRMED',
+        pendingRefundCents: 0,
       },
       {
         saleId: 'sale-b',
@@ -347,6 +356,8 @@ describe('CAJA-11 — sale identity on movements and in the cut', () => {
         refundsCents: 5000,
         cashNetCents: -5000,
         firstOccurredAt: '2026-01-01T10:02:00.000Z',
+        saleStatus: 'CANCELED',
+        pendingRefundCents: 9900,
       },
     ]);
     expect(snapshot.manualMovements).toEqual([

@@ -1350,7 +1350,10 @@ describe('closing receipt audit fixes (CAJA-08/11/19)', () => {
     );
 
     expect(receipt.snapshot.declarationNoteHistory).toEqual(HISTORY);
-    expect(receipt.snapshot.sales).toEqual(SALES);
+    // SMOKE-03 keys are absent on these older lines → null.
+    expect(receipt.snapshot.sales).toEqual([
+      { ...SALES[0], saleStatus: null, pendingRefundCents: null },
+    ]);
     expect(receipt.snapshot.manualMovements).toEqual(MANUAL);
   });
 
@@ -1421,6 +1424,84 @@ describe('closing receipt audit fixes (CAJA-08/11/19)', () => {
     expect(text).toContain('$50.50');
     expect(text).toContain(UNNAMED_USER_LABEL);
     expect(text).not.toMatch(UUID_PATTERN);
+  });
+
+  const CANCELED_SALE = {
+    saleId: 'sale-c',
+    saleFolio: 'A-202612-000028',
+    paymentsCents: 20000,
+    changeCents: 0,
+    refundsCents: 0,
+    cashNetCents: 20000,
+    firstOccurredAt: '2026-01-15T17:30:00.000Z',
+    saleStatus: 'CANCELED',
+    pendingRefundCents: 20000,
+  };
+
+  it('SMOKE-03: parses the sale status and pending refund; older lines read null', () => {
+    const receipt = parseCashClosingReceipt(
+      auditDocument({ sales: toCashJson([...SALES, CANCELED_SALE]) }),
+    );
+
+    expect(receipt.snapshot.sales).toEqual([
+      { ...SALES[0], saleStatus: null, pendingRefundCents: null },
+      CANCELED_SALE,
+    ]);
+  });
+
+  it.each([
+    ['an unknown sale status', { saleStatus: 'VOID' }],
+    ['a text pending refund', { pendingRefundCents: '1' }],
+  ])('SMOKE-03: fails closed on %s', (_case, over) => {
+    expect(() =>
+      parseCashClosingReceipt(
+        auditDocument({ sales: toCashJson([{ ...CANCELED_SALE, ...over }]) }),
+      ),
+    ).toThrow(CashClosingSnapshotParseError);
+  });
+
+  it('SMOKE-03: marks a cancelled sale and its pending refund', () => {
+    const text = renderText(
+      parseCashClosingReceipt(
+        auditDocument({ sales: toCashJson([...SALES, CANCELED_SALE]) }),
+      ),
+    );
+
+    expect(text).toContain('A-202612-000028');
+    expect(text).toContain('Cancelada');
+    expect(text).toContain('Reembolso pendiente $200.00');
+    // The confirmed sale is printed as before.
+    expect(text.match(/Cancelada/g)).toHaveLength(1);
+  });
+
+  it('SMOKE-03: older sale lines without status print without marks', () => {
+    const text = renderText(
+      parseCashClosingReceipt(auditDocument({ sales: toCashJson(SALES) })),
+    );
+
+    expect(text).toContain('A-202612-000011');
+    expect(text).not.toContain('Cancelada');
+    expect(text).not.toContain('Reembolso pendiente');
+  });
+
+  it('SMOKE-03: a settled cancelled sale prints no pending refund', () => {
+    const text = renderText(
+      parseCashClosingReceipt(
+        auditDocument({
+          sales: toCashJson([
+            {
+              ...CANCELED_SALE,
+              refundsCents: 20000,
+              cashNetCents: 0,
+              pendingRefundCents: 0,
+            },
+          ]),
+        }),
+      ),
+    );
+
+    expect(text).toContain('Cancelada');
+    expect(text).not.toContain('Reembolso pendiente');
   });
 
   it('CAJA-11: says so when the cut has no sales or manual movements', () => {

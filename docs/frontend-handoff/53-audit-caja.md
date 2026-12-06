@@ -133,3 +133,31 @@ UI suggestion for `/pos/caja/recepciones`: after `POST /cash-handovers/:id/recei
 - The last row of «Detalle por canal» is now «Total en efectivo» (it always summed cash only); the hint says cards and transfers are not summed.
 - Custody/handover labels in Spanish: «Fondo retenido» / «Retiro» (no `FLOAT`/`WITHDRAWAL`).
 - The technical session reference (`SES-67BE01E4`) is no longer printed (the folio, register and opening time identify the cut).
+
+## 6 · SMOKE-03 — cancelled sales and pending refunds in the cut
+
+Smoke finding: the cut listed a cancelled sale (`A-202612-000028`) as a normal sale («Reembolsos $0.00», no «Cancelada» mark).
+
+### Closing snapshot — `snapshot.sales[]` (2 new keys per line, additive)
+
+```jsonc
+{
+  "saleId": "…",
+  "saleFolio": "A-202612-000028",
+  "paymentsCents": 20000,
+  "changeCents": 0,
+  "refundsCents": 5000,            // unchanged meaning: refunds SETTLED from this session's drawer
+  "cashNetCents": 15000,           // unchanged
+  "firstOccurredAt": "…",
+  // NEW
+  "saleStatus": "CANCELED",        // "CONFIRMED" | "CANCELED" (a "DRAFT" is not expected but is not rejected)
+  "pendingRefundCents": 15000      // refund still owed to the customer when the cut was closed (Σ amount − settled over the sale's refunds), 0 when none
+}
+```
+
+- Both values are **frozen at close time** (a refund settled later does not change an old cut).
+- Lines of cuts closed before this change do **not** have these keys: render them as before (no mark, no pending amount). Do not assume `CONFIRMED`.
+- UI suggestion: badge «Cancelada» next to the folio when `saleStatus === "CANCELED"`; «Reembolso pendiente $X» when `pendingRefundCents > 0`.
+- **No change to the cash math**: `expectedCents`, `declaredCents`, `channels[]`, `cashNetCents` and the differences are computed exactly as before (from the ledger movements). A pending refund is informative only; it is not subtracted from the drawer.
+- `GET /cash-sessions/:id` → `movements[]` is unchanged (it carries `saleId`/`saleFolio` only, no sale state); open the sale (`/pos/ventas/:saleId`) for its live status.
+- PDF (`GET /cash-closings/:id/pdf`), «Ventas de la sesión»: a cancelled sale shows «Cancelada» under the folio; a pending refund shows «Reembolso pendiente $X» under «Devoluciones», with a hint that it is not subtracted from the cash.

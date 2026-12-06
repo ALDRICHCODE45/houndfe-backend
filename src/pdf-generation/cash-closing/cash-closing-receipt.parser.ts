@@ -32,6 +32,7 @@ import type {
   CashClosingReceiptHandover,
   CashClosingReceiptManualMovement,
   CashClosingReceiptSale,
+  CashClosingReceiptSaleStatus,
   CashClosingReceiptSnapshot,
 } from './cash-closing-receipt.types';
 
@@ -251,7 +252,26 @@ function parseSale(value: unknown, field: string): CashClosingReceiptSale {
       raw.firstOccurredAt,
       `${field}.firstOccurredAt`,
     ),
+    // smoke SMOKE-03 — absent on lines frozen before it.
+    saleStatus:
+      raw.saleStatus === undefined
+        ? null
+        : readSaleStatus(raw.saleStatus, `${field}.saleStatus`),
+    pendingRefundCents:
+      raw.pendingRefundCents === undefined
+        ? null
+        : readInteger(raw.pendingRefundCents, `${field}.pendingRefundCents`),
   };
+}
+
+function readSaleStatus(
+  value: unknown,
+  field: string,
+): CashClosingReceiptSaleStatus {
+  if (value === 'DRAFT' || value === 'CONFIRMED' || value === 'CANCELED') {
+    return value;
+  }
+  return fail(field);
 }
 
 function parseManualMovement(

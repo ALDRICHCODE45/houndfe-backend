@@ -10,13 +10,18 @@
  *     and the net effect on the physical cash drawer. A customer
  *     collection's change cannot be attributed to one sale and is not listed
  *     (it is still part of the expected cash, as before).
+ *     smoke SMOKE-03: each line also freezes the sale's status at close time
+ *     (`saleStatus`, so a cancelled sale is not read as a normal one) and
+ *     the refund still owed to the customer (`pendingRefundCents`: Σ
+ *     `amountCents − settledCents` over the sale's refunds). Informative
+ *     only — the cash totals keep coming from the ledger movements.
  *   - `manualMovements`: the CASH_IN / CASH_OUT entries with reason, author
  *     and time.
  *
  * All values are plain JSON (ISO strings, integer cents) so the frozen
  * snapshot never points back to mutable rows.
  */
-import type { CashCount, CashMovement } from '@prisma/client';
+import type { CashCount, CashMovement, SaleStatus } from '@prisma/client';
 import type { TenantClient } from './cash-adapter-client';
 import { resolveMovementSales } from './cash-adapter-sale-refs';
 import { userNames } from './cash-adapter-storage';
@@ -37,6 +42,10 @@ export interface ClosingSaleLine {
   readonly refundsCents: number;
   readonly cashNetCents: number;
   readonly firstOccurredAt: string;
+  /** SMOKE-03 — the sale status when the cut was frozen. */
+  readonly saleStatus: SaleStatus;
+  /** SMOKE-03 — refund still owed to the customer when the cut was frozen. */
+  readonly pendingRefundCents: number;
 }
 
 export interface ClosingManualMovement {
@@ -63,6 +72,41 @@ function byTimeThenId<T extends { occurredAt: Date; id: string }>(
     left.occurredAt.getTime() - right.occurredAt.getTime() ||
     left.id.localeCompare(right.id)
   );
+}
+
+/**
+ * SMOKE-03 — status and pending refund of the listed sales (two batched,
+ * tenant-scoped reads). Every listed sale exists: its line was resolved
+ * from the same tenant's `sales` rows.
+ */
+async function saleStates(
+  tx: TenantClient,
+  tenantId: string,
+  saleIds: readonly string[],
+): Promise<{
+  status: Map<string, SaleStatus>;
+  pending: Map<string, number>;
+}> {
+  if (saleIds.length === 0) {
+    return { status: new Map(), pending: new Map() };
+  }
+  const sales = await tx.sale.findMany({
+    where: { tenantId, id: { in: [...saleIds] } },
+    select: { id: true, status: true },
+  });
+  const refunds = await tx.saleRefund.findMany({
+    where: { tenantId, saleId: { in: [...saleIds] } },
+    select: { saleId: true, amountCents: true, settledCents: true },
+  });
+  const pending = new Map<string, number>();
+  for (const refund of refunds) {
+    const owed = Math.max(0, refund.amountCents - refund.settledCents);
+    pending.set(refund.saleId, (pending.get(refund.saleId) ?? 0) + owed);
+  }
+  return {
+    status: new Map(sales.map((sale) => [sale.id, sale.status])),
+    pending,
+  };
 }
 
 export async function buildClosingExtras(
@@ -129,6 +173,7 @@ export async function buildClosingExtras(
     }
     lines.set(ref.saleId, line);
   }
+  const state = await saleStates(tx, tenantId, [...lines.keys()]);
 
   return {
     declarationNoteHistory: noted.map((count) => ({
@@ -138,7 +183,11 @@ export async function buildClosingExtras(
       actorName: nameOf(count.actorUserId),
       createdAt: count.createdAt.toISOString(),
     })),
-    sales: [...lines.values()],
+    sales: [...lines.values()].map((line) => ({
+      ...line,
+      saleStatus: state.status.get(line.saleId) ?? 'CONFIRMED',
+      pendingRefundCents: state.pending.get(line.saleId) ?? 0,
+    })),
     manualMovements: manual.map((movement) => ({
       movementId: movement.id,
       kind: movement.kind as 'CASH_IN' | 'CASH_OUT',

@@ -497,14 +497,28 @@ const SALE_COLUMNS: readonly LedgerColumn[] = [
 ];
 
 function saleRow(sale: CashClosingReceiptSale): LedgerRowData {
+  // smoke SMOKE-03 — a cancelled sale is marked and the refund still owed is
+  // shown; lines frozen before it (`null`) print as before.
+  const folio = sale.saleFolio ?? 'Venta sin folio';
+  const pending = sale.pendingRefundCents ?? 0;
   return {
     key: sale.saleId,
     cells: {
-      folio: { text: sale.saleFolio ?? 'Venta sin folio', bold: true },
+      folio:
+        sale.saleStatus === 'CANCELED'
+          ? { text: folio, bold: true, sub: 'Cancelada', tone: 'warning' }
+          : { text: folio, bold: true },
       at: formatA4DateTime(sale.firstOccurredAt),
       payments: formatA4Money(sale.paymentsCents),
       change: formatA4Money(sale.changeCents),
-      refunds: formatA4Money(sale.refundsCents),
+      refunds:
+        pending > 0
+          ? {
+              text: formatA4Money(sale.refundsCents),
+              sub: `Reembolso pendiente ${formatA4Money(pending)}`,
+              tone: 'warning',
+            }
+          : formatA4Money(sale.refundsCents),
       cash: formatA4Money(sale.cashNetCents),
     },
   };
@@ -518,13 +532,17 @@ function SalesSection({ snapshot }: { snapshot: CashClosingReceiptSnapshot }) {
     return null;
   }
   const count = snapshot.sales.length;
+  // SMOKE-03 — explain the pending refund only when one is printed.
+  const anyPending = snapshot.sales.some(
+    (sale) => (sale.pendingRefundCents ?? 0) > 0,
+  );
   return (
     <A4Section
       title="Ventas de la sesión"
       aside={
         count === 0 ? undefined : `${count} ${count === 1 ? 'venta' : 'ventas'}`
       }
-      hint="Cobrado incluye todos los métodos de pago; «Efecto en efectivo» es lo que la venta movió en el cajón (cobros en efectivo menos cambio y devoluciones en efectivo)."
+      hint={`Cobrado incluye todos los métodos de pago; «Efecto en efectivo» es lo que la venta movió en el cajón (cobros en efectivo menos cambio y devoluciones en efectivo).${anyPending ? ' El reembolso pendiente es lo que aún se debe al cliente al cerrar el corte; no se resta del efectivo.' : ''}`}
     >
       <LedgerTable
         columns={SALE_COLUMNS}
