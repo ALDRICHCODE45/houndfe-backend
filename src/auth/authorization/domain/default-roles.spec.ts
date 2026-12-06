@@ -400,7 +400,7 @@ describe('audit-decisions-r2 — Repartidor grants', () => {
     }
   });
 
-  it('the r2 delta is exactly Manager start + catalog settings, Repartidor start and phone, Vendedor read:SaleComment', () => {
+  it('the r2 delta is exactly Manager start + catalog settings + driver cash, Repartidor start, phone and hand over, Cashier receive, Vendedor read:SaleComment', () => {
     expect(
       Object.fromEntries(
         Object.entries(AUDIT_R2_GRANTS).map(([k, v]) => [k, keys(v)]),
@@ -410,10 +410,36 @@ describe('audit-decisions-r2 — Repartidor grants', () => {
         'DeliveryRoute:start',
         'TenantCatalogSettings:read',
         'TenantCatalogSettings:update',
+        'DriverCashHandover:create',
+        'DriverCashHandover:update',
+        'DriverCashCustody:read',
       ],
-      Repartidor: ['DeliveryRoute:start', 'CustomerPhone:read'],
+      Repartidor: [
+        'DeliveryRoute:start',
+        'CustomerPhone:read',
+        'DriverCashHandover:create',
+      ],
+      Cashier: ['DriverCashHandover:update'],
       Vendedor: ['SaleComment:read'],
     });
+  });
+
+  it('S9 — driver cash: Repartidor hands over (and reads its balance), Cashier receives, Manager holds all (rank)', () => {
+    expect(keys(DRIVER_DEFAULT_GRANTS)).toContain('DriverCashHandover:create');
+    expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DriverCashHandover:update');
+    expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DriverCashCustody:read');
+    expect(keys(CASHIER_DEFAULT_GRANTS)).toContain('DriverCashHandover:update');
+    expect(keys(CASHIER_DEFAULT_GRANTS)).not.toContain('DriverCashCustody:read');
+    expect(keys(MANAGER_DEFAULT_GRANTS)).toEqual(
+      expect.arrayContaining([
+        'DriverCashHandover:create',
+        'DriverCashHandover:update',
+        'DriverCashCustody:read',
+      ]),
+    );
+    expect(keys(SELLER_DEFAULT_GRANTS).some((k) => k.startsWith('DriverCash'))).toBe(
+      false,
+    );
   });
 
   it('the r2 ops script mirrors AUDIT_R2_GRANTS', () => {

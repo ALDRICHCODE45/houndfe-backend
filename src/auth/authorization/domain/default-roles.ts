@@ -104,6 +104,10 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // audit-decisions-r2 L12 (owner) — online catalog settings; removable from
   // Admin → Roles.
   ...g('TenantCatalogSettings', 'read', 'update'),
+  // audit-decisions-r2 (S9, L4) — driver cash: hand over (D-1 rank with the
+  // Repartidor), receive (D-1 rank with the Cashier) and the custody list.
+  ...g('DriverCashHandover', 'create', 'update'),
+  ...g('DriverCashCustody', 'read'),
   // D1 «comprobantes» — transfer receipt evidence review.
   ...g('ReceiptEvidence', 'read', 'update'),
   // D5 / VENTAS-12 — comment sales.
@@ -126,6 +130,8 @@ export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...CASH_OPERATION,
   // D5 / VENTAS-12 — comment sales.
   ...g('SaleComment', 'create', 'read'),
+  // audit-decisions-r2 (S9) — receive driver cash into the open session.
+  ...g('DriverCashHandover', 'update'),
 ];
 
 /** D2 «Vendedor: que pueda vender» — sells, no inventory, no cash. */
@@ -149,6 +155,9 @@ export const DRIVER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // audit-decisions-r2 (S4) — unmasked customer phones on its stops
   // (removable from Admin → Roles).
   ...g('CustomerPhone', 'read'),
+  // audit-decisions-r2 (S9) — hand over the cash collected without a
+  // register and read its own balance «en manos».
+  ...g('DriverCashHandover', 'create'),
 ];
 
 export const DEFAULT_TENANT_ROLES: readonly DefaultRoleDefinition[] = [
@@ -215,12 +224,12 @@ export const AUDIT_WAVE1_GRANTS: Readonly<
 };
 
 /**
- * audit-decisions-r2 delta for EXISTING databases (S1, S3, S4, L12) = new
+ * audit-decisions-r2 delta for EXISTING databases (S1, S3, S4, S9, L12) = new
  * defaults − wave-1 defaults (pinned by default-roles.spec.ts). Additive only.
  * Applied by scripts/ops/grant-audit-r2-permissions.cjs, AFTER the wave-1
  * script; it matches the factory role (isSystem + exact name, else a unique
  * case-insensitive name) and preserves rank: every role that held all pre-r2
- * permissions of Repartidor/Vendedor also gets their new rows.
+ * permissions of Repartidor/Cashier/Vendedor also gets their new rows.
  */
 export const AUDIT_R2_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
   {
@@ -229,8 +238,18 @@ export const AUDIT_R2_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
       ...g('DeliveryRoute', 'start'),
       // L12 (owner) — online catalog settings, removable from Roles.
       ...g('TenantCatalogSettings', 'read', 'update'),
+      // S9 — driver cash (D-1 rank ⊇ Repartidor + Cashier) and custody list.
+      ...g('DriverCashHandover', 'create', 'update'),
+      ...g('DriverCashCustody', 'read'),
     ],
-    Repartidor: [...g('DeliveryRoute', 'start'), ...g('CustomerPhone', 'read')],
+    Repartidor: [
+      ...g('DeliveryRoute', 'start'),
+      ...g('CustomerPhone', 'read'),
+      // S9 — hand over cash collected without a register; own balance.
+      ...g('DriverCashHandover', 'create'),
+    ],
+    // S9 — receive driver cash into the open session.
+    Cashier: [...g('DriverCashHandover', 'update')],
     // S1 — keeps seeing sale comments now that read:SaleComment gates them
     // (Manager and Cashier already hold it).
     Vendedor: [...g('SaleComment', 'read')],

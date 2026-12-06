@@ -95,12 +95,20 @@ const makeService = (route: DeliveryRoute | null) => {
     }),
   };
   const tenantPrisma = { getTenantId: () => TENANT_ID };
+  // S9 — custody recorder, same transaction as the payment.
+  const driverCash = {
+    recordStopCollection: jest.fn(() => {
+      steps.push(`custody:${inTx}`);
+      return Promise.resolve();
+    }),
+  };
   const service = new DeliveryStopPaymentsService(
     repo as never,
     sales as never,
     tenantPrisma as never,
+    driverCash as never,
   );
-  return { service, repo, sales, steps };
+  return { service, repo, sales, steps, driverCash };
 };
 
 const DTO = { method: 'cash' as const, amountCents: 16400 };
@@ -146,11 +154,51 @@ describe('DeliveryStopPaymentsService.collect (D24)', () => {
       'lock:true',
       'find:true',
       'pay:true',
+      'custody:true',
       'tx:end',
     ]);
     expect(repo.lockRoutesForShare).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: TENANT_ID, routeIds: [route.id] }),
     );
+  });
+
+  it('S9 — Given no cash session, when the driver collects, then the payment ids go to the custody ledger in the SAME transaction', async () => {
+    const route = await buildRoute();
+    const { service, driverCash } = makeService(route);
+    await service.collect(
+      { userId: DRIVER, ability: driverAbility(DRIVER) },
+      route.id,
+      route.stops[0].id,
+      DTO,
+      'idem-1',
+    );
+    expect(driverCash.recordStopCollection).toHaveBeenCalledWith({
+      routeId: route.id,
+      stopId: route.stops[0].id,
+      saleId: 'sale-24',
+      collectorUserId: DRIVER,
+      paymentIds: ['pay-1'],
+    });
+  });
+
+  it('S9 — Given a cash session, when the driver collects, then the money goes to that register and never to custody', async () => {
+    const route = await buildRoute();
+    const { service, driverCash, steps } = makeService(route);
+    await service.collect(
+      { userId: DRIVER, ability: driverAbility(DRIVER) },
+      route.id,
+      route.stops[0].id,
+      { ...DTO, cashSessionId: 'session-1' },
+      'idem-1',
+    );
+    expect(driverCash.recordStopCollection).not.toHaveBeenCalled();
+    expect(steps).toEqual([
+      'tx:begin',
+      'lock:true',
+      'find:true',
+      'pay:true',
+      'tx:end',
+    ]);
   });
 
   it('Given a driver who is not assigned, when they collect, then 403 and no payment is recorded', async () => {

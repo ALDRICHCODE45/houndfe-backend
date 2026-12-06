@@ -79,6 +79,8 @@ describe('cash-register-closing schema + migration drift guard (T2)', () => {
       'REFUND_SETTLEMENT',
       'CASH_IN',
       'CASH_OUT',
+      // S9 (audit-decisions-r2): driver custody handed to a cashier's open session.
+      'DRIVER_HANDOVER',
     ]);
     expect(enumMembers('CashCountKind')).toEqual([
       'DECLARATION',

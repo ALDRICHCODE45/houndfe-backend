@@ -17,6 +17,8 @@ import {
   assertValidCashMovement,
   cashRuleViolation,
   expectedCashCents,
+  planDriverHandoverMovement,
+  POOLED_CASH_CHANNEL,
   resolveCashChannel,
   type CashMovement as DomainCashMovement,
 } from '../domain';
@@ -130,6 +132,43 @@ export async function recordRefund(
     sourceId: input.settlementId,
   };
   assertValidCashMovement(movement);
+  await persistLedgerMovements(tx, tenantId, session, input.actorId, {
+    movements: [movement],
+    occurredAt: input.occurredAt,
+  });
+}
+
+/**
+ * audit-decisions-r2 / T7 (S9) — driver cash handed to the cashier: one
+ * positive CASH DRIVER_HANDOVER movement into the actor's own OPEN session,
+ * keyed by the handover id (source uniqueness fails closed on a replay).
+ */
+export async function recordDriverHandover(
+  tx: TenantClient,
+  tenantId: string,
+  input: {
+    sessionId: string;
+    actorId: string;
+    handoverId: string;
+    receivedCents: number;
+    occurredAt: Date;
+  },
+): Promise<void> {
+  const session = await requireSessionForLedger(
+    tx,
+    tenantId,
+    input.sessionId,
+    input.actorId,
+  );
+  const movement = planDriverHandoverMovement({
+    sessionId: session.id,
+    handoverId: input.handoverId,
+    receivedCents: input.receivedCents,
+    cashChannel: POOLED_CASH_CHANNEL,
+  });
+  if (!movement) {
+    return;
+  }
   await persistLedgerMovements(tx, tenantId, session, input.actorId, {
     movements: [movement],
     occurredAt: input.occurredAt,

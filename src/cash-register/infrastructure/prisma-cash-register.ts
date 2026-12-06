@@ -5,7 +5,8 @@
  * One cohesive Prisma-backed provider implements BOTH parent-owned ports:
  *
  *   ICashApplication  — execute(command) / query(query)
- *   ICashLedger       — assertOpenSession / recordPayments / recordRefund
+ *   ICashLedger       — assertOpenSession / recordPayments / recordRefund /
+ *                       recordDriverHandover (audit-decisions-r2 S9)
  *
  * The parent binds `CASH_APPLICATION` and `CASH_LEDGER` to this same
  * injectable. The behavior lives in dependency-coherent `cash-adapter-*.ts`
@@ -75,6 +76,7 @@ import {
   assertOpenSession as ledgerAssertOpenSession,
   recordPayments as ledgerRecordPayments,
   recordRefund as ledgerRecordRefund,
+  recordDriverHandover as ledgerRecordDriverHandover,
 } from './cash-adapter-ledger';
 import { manualMovement } from './cash-adapter-movements';
 import { openSession } from './cash-adapter-opening';
@@ -255,6 +257,22 @@ export class PrismaCashRegisterApplication
     const tenantId = this.tenantPrisma.getTenantId();
     const tx = this.tenantPrisma.getClient();
     await ledgerRecordRefund(tx, tenantId, input);
+  }
+
+  async recordDriverHandover(input: {
+    sessionId: string;
+    actorId: string;
+    handoverId: string;
+    receivedCents: number;
+    occurredAt: Date;
+  }): Promise<void> {
+    requireAmbientTransaction(
+      this.tenantPrisma.isInTransaction(),
+      'recordDriverHandover',
+    );
+    const tenantId = this.tenantPrisma.getTenantId();
+    const tx = this.tenantPrisma.getClient();
+    await ledgerRecordDriverHandover(tx, tenantId, input);
   }
 
   // ── Idempotency helpers ─────────────────────────────────────────────

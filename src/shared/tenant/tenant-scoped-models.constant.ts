@@ -115,6 +115,11 @@ export const TENANT_SCOPED_MODELS = new Set([
   'CashHandover',
   'CashClosing',
   'CashCommand',
+  // audit-decisions-r2 / T7 (S9) — driver cash custody and driver → cashier
+  // handovers. Same fail-open allowlist semantics: without these entries a
+  // custody balance or a handover receipt could resolve another tenant's row.
+  'DriverCashCustody',
+  'DriverCashHandover',
   // Inventory journal (O1 / T5). Same fail-open allowlist semantics: without
   // these entries movement reads and adjustment-receipt replays would not
   // auto-inject `tenantId`, so another tenant's kardex or cached adjustment

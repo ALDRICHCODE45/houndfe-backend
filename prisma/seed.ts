@@ -1435,6 +1435,11 @@ async function main() {
       // from Admin → Roles.
       permissionKey('TenantCatalogSettings', 'read'),
       permissionKey('TenantCatalogSettings', 'update'),
+      // audit-decisions-r2 (S9, L4) — driver cash: hand over and receive
+      // (D-1 rank with Repartidor and Cashier) and the custody list.
+      permissionKey('DriverCashHandover', 'create'),
+      permissionKey('DriverCashHandover', 'update'),
+      permissionKey('DriverCashCustody', 'read'),
       // D1 «comprobantes» — transfer receipt evidence review.
       permissionKey('ReceiptEvidence', 'read'),
       permissionKey('ReceiptEvidence', 'update'),
@@ -1483,6 +1488,8 @@ async function main() {
       // D5 / VENTAS-12 — comment sales.
       permissionKey('SaleComment', 'create'),
       permissionKey('SaleComment', 'read'),
+      // audit-decisions-r2 (S9) — receive driver cash into the open session.
+      permissionKey('DriverCashHandover', 'update'),
     ];
 
     // D2 «Vendedor: que pueda vender» — sells, no inventory, no cash.
@@ -1507,6 +1514,8 @@ async function main() {
       permissionKey('DeliveryRoute', 'start'),
       // audit-decisions-r2 (S4) — unmasked customer phones (removable).
       permissionKey('CustomerPhone', 'read'),
+      // audit-decisions-r2 (S9) — hand over route cash; own balance.
+      permissionKey('DriverCashHandover', 'create'),
     ];
 
     for (const [roles, roleKeys] of [

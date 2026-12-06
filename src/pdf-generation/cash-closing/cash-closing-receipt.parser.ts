@@ -31,6 +31,7 @@ import type {
   CashClosingReceiptDeclarationNote,
   CashClosingReceiptHandover,
   CashClosingReceiptManualMovement,
+  CashClosingReceiptDriverHandover,
   CashClosingReceiptSale,
   CashClosingReceiptSaleStatus,
   CashClosingReceiptSnapshot,
@@ -293,6 +294,40 @@ function parseManualMovement(
   };
 }
 
+function parseDriverHandover(
+  value: unknown,
+  field: string,
+): CashClosingReceiptDriverHandover {
+  const raw = readObject(value, field);
+  return {
+    movementId: readNonEmptyString(raw.movementId, `${field}.movementId`),
+    handoverId: readNonEmptyString(raw.handoverId, `${field}.handoverId`),
+    driverUserId: readNullableNonEmptyString(
+      raw.driverUserId,
+      `${field}.driverUserId`,
+    ),
+    driverName: readOptionalText(raw.driverName, `${field}.driverName`),
+    receivedByUserId: readNonEmptyString(
+      raw.receivedByUserId,
+      `${field}.receivedByUserId`,
+    ),
+    receivedByName: readOptionalText(
+      raw.receivedByName,
+      `${field}.receivedByName`,
+    ),
+    expectedCents: readNullableInteger(
+      raw.expectedCents,
+      `${field}.expectedCents`,
+    ),
+    declaredCents: readNullableInteger(
+      raw.declaredCents,
+      `${field}.declaredCents`,
+    ),
+    receivedCents: readInteger(raw.receivedCents, `${field}.receivedCents`),
+    occurredAt: readIsoString(raw.occurredAt, `${field}.occurredAt`),
+  };
+}
+
 function parseSnapshot(
   raw: Record<string, unknown>,
 ): CashClosingReceiptSnapshot {
@@ -366,6 +401,15 @@ function parseSnapshot(
             raw.manualMovements,
             'snapshot.manualMovements',
             parseManualMovement,
+          ),
+    // audit-decisions-r2 S9 — absent on snapshots frozen before it.
+    driverHandovers:
+      raw.driverHandovers === undefined
+        ? null
+        : readOptionalList(
+            raw.driverHandovers,
+            'snapshot.driverHandovers',
+            parseDriverHandover,
           ),
     verificationNotes: readOptionalText(
       raw.verificationNotes,

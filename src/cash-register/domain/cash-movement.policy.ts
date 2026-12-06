@@ -7,6 +7,8 @@
  *   - REFUND_SETTLEMENT negative, source REFUND (actual settlement only)
  *   - CASH_IN           positive CASH, source MANUAL, reason required
  *   - CASH_OUT          negative CASH, source MANUAL, reason required
+ *   - DRIVER_HANDOVER   positive CASH, source DRIVER_HANDOVER (one per
+ *                       received driver handover; audit-decisions-r2 S9)
  *
  * This blocks arbitrary credit/source injection through manual endpoints and
  * gives `sourceType` + `sourceId` as the replay/idempotency key (the adapter
@@ -37,6 +39,7 @@ export const CASH_MOVEMENT_SIGNS: Readonly<
   REFUND_SETTLEMENT: 'NEGATIVE',
   CASH_IN: 'POSITIVE',
   CASH_OUT: 'NEGATIVE',
+  DRIVER_HANDOVER: 'POSITIVE',
 };
 
 export const CASH_MOVEMENT_SOURCES: Readonly<
@@ -47,6 +50,7 @@ export const CASH_MOVEMENT_SOURCES: Readonly<
   REFUND_SETTLEMENT: 'REFUND',
   CASH_IN: 'MANUAL',
   CASH_OUT: 'MANUAL',
+  DRIVER_HANDOVER: 'DRIVER_HANDOVER',
 };
 
 export function assertValidCashMovement(movement: CashMovement): void {
@@ -89,6 +93,13 @@ export function assertValidCashMovement(movement: CashMovement): void {
       CASH_RULE_CODES.CHANGE_NOT_CASH,
       'customer change is always physical cash',
       { method: movement.method },
+    );
+  }
+  if (movement.kind === 'DRIVER_HANDOVER' && movement.method !== 'CASH') {
+    throw cashRuleViolation(
+      CASH_RULE_CODES.MANUAL_MOVEMENT_NOT_CASH,
+      'a driver cash handover is always physical cash',
+      { kind: movement.kind, method: movement.method },
     );
   }
   if (expectedSource === 'MANUAL') {
@@ -186,6 +197,44 @@ export function planChangeMovement(
   };
   assertValidCashMovement(change);
   return change;
+}
+
+export interface PlanDriverHandoverMovementInput {
+  readonly sessionId: string;
+  readonly handoverId: string;
+  readonly receivedCents: number;
+  /** The pooled cash channel (`POOLED_CASH_CHANNEL`). */
+  readonly cashChannel: CashChannel;
+}
+
+/**
+ * audit-decisions-r2 / T7 (S9) — the single positive CASH movement of a
+ * received driver handover (pooled cash channel). `sourceId` is the handover
+ * id, so a replayed receipt can never count the money twice. A zero receipt
+ * moves no money and returns `null` (the CHECK forbids a zero delta).
+ */
+export function planDriverHandoverMovement(
+  input: PlanDriverHandoverMovementInput,
+): CashMovement | null {
+  assertNonEmptyText(input.sessionId, 'sessionId');
+  assertNonEmptyText(input.handoverId, 'handoverId');
+  assertNonNegativeCents(input.receivedCents, 'receivedCents');
+  assertStorageRangeCents(input.receivedCents, 'receivedCents');
+  if (input.receivedCents === 0) {
+    return null;
+  }
+  const movement: CashMovement = {
+    sessionId: input.sessionId,
+    deltaCents: input.receivedCents,
+    method: 'CASH',
+    channelKey: input.cashChannel.channelKey,
+    channelLabel: input.cashChannel.channelLabel,
+    kind: 'DRIVER_HANDOVER',
+    sourceType: 'DRIVER_HANDOVER',
+    sourceId: input.handoverId,
+  };
+  assertValidCashMovement(movement);
+  return movement;
 }
 
 export interface CashChargePaymentInput {

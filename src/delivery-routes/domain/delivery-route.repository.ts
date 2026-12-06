@@ -102,6 +102,12 @@ export interface DeliveryRouteReadModel {
   updatedAt: Date;
   driver: { id: string; name: string; email: string } | null;
   /**
+   * audit-decisions-r2 / T7 (S9, L4) — driver cash collected on this route
+   * and still IN_HANDS (not yet received by a cashier). Attached by the
+   * service (`loadPendingCashByRoute`); absent = 0.
+   */
+  pendingCashCents?: number;
+  /**
    * audit-fixes ENVIOS-06 — who performed each route action; null for
    * history written before the actor columns (or a deleted user).
    * Optional only for older in-memory read models (treated as all null).
@@ -243,6 +249,16 @@ export interface IDeliveryRouteRepository {
 
   /** List routes with optional driver / status filter. */
   list(input: ListDeliveryRoutesInput): Promise<DeliveryRouteReadModel[]>;
+
+  /**
+   * audit-decisions-r2 / T7 (S9, L4) — Σ driver cash still IN_HANDS per
+   * route (one grouped, tenant-qualified read). Routes without pending cash
+   * are absent from the map.
+   */
+  loadPendingCashByRoute(input: {
+    tenantId: string;
+    routeIds: readonly string[];
+  }): Promise<Map<string, number>>;
 
   /** Authorization helper: returns the route's `driverUserId` or null.
    *  Used by the CASL subject-instance resolver registry (design ADR-5)

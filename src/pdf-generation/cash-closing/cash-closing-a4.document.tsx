@@ -48,6 +48,7 @@ import type {
   CashClosingPdfDocumentProps,
   CashClosingReceiptHandover,
   CashClosingReceiptManualMovement,
+  CashClosingReceiptDriverHandover,
   CashClosingReceiptSale,
   CashClosingReceiptSnapshot,
   CashHandoverTotals,
@@ -167,6 +168,7 @@ export function CashClosingA4Document({
         <HandoverSection snapshot={snapshot} />
         <SalesSection snapshot={snapshot} />
         <ManualMovementsSection snapshot={snapshot} />
+        <DriverHandoversSection snapshot={snapshot} />
         <DiscrepancyNotes snapshot={snapshot} />
       </A4Page>
     </Document>
@@ -592,6 +594,59 @@ function ManualMovementsSection({
         columns={MANUAL_COLUMNS}
         rows={snapshot.manualMovements.map(manualRow)}
         emptyText="Sin entradas ni salidas de efectivo."
+      />
+    </A4Section>
+  );
+}
+
+const DRIVER_COLUMNS: readonly LedgerColumn[] = [
+  { key: 'driver', label: 'Repartidor', flex: 1.5 },
+  { key: 'at', label: 'Hora', flex: 1.3 },
+  { key: 'receiver', label: 'Recibió', flex: 1.4 },
+  { key: 'expected', label: 'En custodia', flex: 1.1, align: 'right' },
+  { key: 'declared', label: 'Declarado', flex: 1.1, align: 'right' },
+  { key: 'amount', label: 'Recibido', flex: 1.1, align: 'right' },
+];
+
+function driverRow(handover: CashClosingReceiptDriverHandover): LedgerRowData {
+  const money = (cents: number | null): string =>
+    cents === null ? '—' : formatA4Money(cents);
+  return {
+    key: handover.movementId,
+    cells: {
+      driver: actorLabel(handover.driverName, handover.driverUserId),
+      at: formatA4DateTime(handover.occurredAt),
+      receiver: actorLabel(handover.receivedByName, handover.receivedByUserId),
+      expected: money(handover.expectedCents),
+      declared: money(handover.declaredCents),
+      amount: { text: formatA4Money(handover.receivedCents), bold: true },
+    },
+  };
+}
+
+/** audit-decisions-r2 / T7 (S9) — driver cash received into the session. */
+function DriverHandoversSection({
+  snapshot,
+}: {
+  snapshot: CashClosingReceiptSnapshot;
+}) {
+  // Printed only when a driver handed cash to this session (no empty
+  // section on every cut of a sucursal without routes).
+  if (
+    snapshot.driverHandovers === null ||
+    snapshot.driverHandovers.length === 0
+  ) {
+    return null;
+  }
+  return (
+    <A4Section
+      title="Efectivo entregado por repartidores"
+      hint="Efectivo cobrado en ruta sin caja que un repartidor entregó a esta caja; «Recibido» entra al efectivo esperado."
+    >
+      <LedgerTable
+        columns={DRIVER_COLUMNS}
+        rows={snapshot.driverHandovers.map(driverRow)}
+        emptyText="Sin efectivo entregado por repartidores."
       />
     </A4Section>
   );

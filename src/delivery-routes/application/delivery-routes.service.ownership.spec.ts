@@ -106,6 +106,7 @@ const makeService = (route: DeliveryRoute) => {
     findById: jest.fn(() => Promise.resolve(route)),
     findOneWithStops: jest.fn(() => Promise.resolve(readModelFor(route))),
     list: jest.fn(() => Promise.resolve([])),
+    loadPendingCashByRoute: jest.fn(() => Promise.resolve(new Map())),
     lockRoutesForUpdate: jest.fn(() => Promise.resolve([] as string[])),
     runInTransaction: jest.fn(
       (work: (t: Prisma.TransactionClient) => Promise<unknown>) =>

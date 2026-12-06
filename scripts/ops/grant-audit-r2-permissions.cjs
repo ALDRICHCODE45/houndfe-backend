@@ -1,6 +1,6 @@
 // Ops › audit-decisions-r2 role grants, for databases whose factory roles
 // predate the second round of owner decisions (odd/tasks/audit-decisions-r2.md
-// T1, S1 + S3 + S4 + L12). prisma/seed.ts and TenantsService.create use the
+// T1, S1 + S3 + S4 + L12; T7, S9). prisma/seed.ts and TenantsService.create use the
 // same definitions (src/auth/authorization/domain/default-roles.ts
 // AUDIT_R2_GRANTS; default-roles.spec.ts pins this file to it).
 //
@@ -12,15 +12,21 @@
 //                  read/update:TenantCatalogSettings (removable from Roles)
 //     Vendedor   — S1: read:SaleComment (it now gates the sale comments; the
 //                  Vendedor saw them before. Manager and Cashier hold it.)
+//     S9 (driver cash, T7):
+//     Repartidor — create:DriverCashHandover (hand over route cash; own
+//                  balance «en manos»)
+//     Cashier    — update:DriverCashHandover (receive it into an open session)
+//     Manager    — create + update:DriverCashHandover (D-1 rank) and
+//                  read:DriverCashCustody (who holds pending cash)
 //
 //   Role matching: the system role with the exact name (isSystem = true);
 //   otherwise a case-insensitive name match only when it is unique. Several
 //   matches are reported as ambiguous and skipped (never guessed).
 //
 //   Rank preservation (account-rank.ts, strict rank): every other role of the
-//   tenant that already held ALL pre-r2 permissions of Repartidor or Vendedor
-//   (it outranked or equalled it) also gets the rows newly added to that
-//   role, so editing its users keeps working. R1-001: the pre-r2 baseline is
+//   tenant that already held ALL pre-r2 permissions of Repartidor, Cashier or
+//   Vendedor (it outranked or equalled it) also gets the rows newly added to
+//   that role, so editing its users keeps working. R1-001: the pre-r2 baseline is
 //   the FACTORY pre-r2 set of that role (grant-audit-wave1-permissions.cjs
 //   DEFAULT_ROLES = defaults − r2 delta) PLUS whatever the tenant's current
 //   role holds besides the r2 delta, so a tenant that trimmed its Repartidor
@@ -35,8 +41,8 @@
 // Never revokes, never creates roles, never touches Super Admin (tenantless).
 // One transaction with --apply; idempotent. Run from the app root AFTER the
 // API booted once with this release (the PermissionSeeder upserts the
-// start:DeliveryRoute row; this script fails closed if it is missing) and
-// AFTER grant-audit-wave1-permissions.cjs (which creates the factory roles of
+// start:DeliveryRoute and DriverCash* rows; this script fails closed if one
+// is missing) and AFTER grant-audit-wave1-permissions.cjs (which creates the factory roles of
 // a roleless sucursal). Without --apply it only reads and prints the plan.
 //
 //   node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>] [--apply]
@@ -57,8 +63,15 @@ const ROLE_GRANTS = {
   Manager: [
     ...g('DeliveryRoute', 'start'),
     ...g('TenantCatalogSettings', 'read', 'update'),
+    ...g('DriverCashHandover', 'create', 'update'),
+    ...g('DriverCashCustody', 'read'),
   ],
-  Repartidor: [...g('DeliveryRoute', 'start'), ...g('CustomerPhone', 'read')],
+  Repartidor: [
+    ...g('DeliveryRoute', 'start'),
+    ...g('CustomerPhone', 'read'),
+    ...g('DriverCashHandover', 'create'),
+  ],
+  Cashier: [...g('DriverCashHandover', 'update')],
   Vendedor: [...g('SaleComment', 'read')],
 };
 

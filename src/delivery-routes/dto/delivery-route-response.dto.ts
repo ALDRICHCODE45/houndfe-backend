@@ -133,6 +133,12 @@ export interface DeliveryRouteResponseDto {
   completedAt: string | null;
   cancelledAt: string | null;
   notes: string | null;
+  /**
+   * audit-decisions-r2 / T7 (S9, owner L4) — driver cash collected on this
+   * route that a cashier has not received yet (cents; 0 when none). Never
+   * blocks closing the route: the FE warns «queda por entregar» with it.
+   */
+  pendingCashCents: number;
   stops: DeliveryRouteStopDto[];
   /** WU3 — empty array in WU2. Field is reserved so the FE contract
    *  is stable across the chained-PR boundary. */

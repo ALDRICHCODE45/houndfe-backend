@@ -92,6 +92,11 @@ export type AppSubjects =
   | 'CashHandover'
   | 'CashClosing'
   | 'CashSessionAudit'
+  // audit-decisions-r2 / T7 (S9) — driver cash collected at the door without
+  // a register: the driver hands it over (and reads his balance), a cashier
+  // receives it into an open session, the manager sees who holds it.
+  | 'DriverCashHandover'
+  | 'DriverCashCustody'
   // human-intervention / T1 (contract v1 §2.5) — chatbot requests. Like the
   // cash subjects, several are capabilities rather than tables so the
   // frontend's mirrored action list never grows.
@@ -949,6 +954,24 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'CashSessionAudit',
     action: 'read',
     description: 'View wider cash-session audit visibility',
+  },
+  // audit-decisions-r2 / T7 (S9, owner L4) — «Efectivo del repartidor sin
+  // caja». Defaults: Repartidor create; Cashier update; Manager all three
+  // (D-1 rank). Existing databases: scripts/ops/grant-audit-r2-permissions.cjs.
+  {
+    subject: 'DriverCashHandover',
+    action: 'create',
+    description: 'Entregar mi efectivo de ruta y ver mi saldo en manos',
+  },
+  {
+    subject: 'DriverCashHandover',
+    action: 'update',
+    description: 'Recibir efectivo de repartidores en mi caja abierta',
+  },
+  {
+    subject: 'DriverCashCustody',
+    action: 'read',
+    description: 'Ver quién tiene efectivo de ruta pendiente de entregar',
   },
 
   // human-intervention / T1 (contract v1 §2.5) — chatbot requests. One row

@@ -17,6 +17,9 @@
  *     only — the cash totals keep coming from the ledger movements.
  *   - `manualMovements`: the CASH_IN / CASH_OUT entries with reason, author
  *     and time.
+ *   - `driverHandovers` (audit-decisions-r2 S9): the DRIVER_HANDOVER entries —
+ *     driver cash received into the session — with the driver, the cashier
+ *     who received it, expected (custody), declared and received cents.
  *
  * All values are plain JSON (ISO strings, integer cents) so the frozen
  * snapshot never points back to mutable rows.
@@ -58,10 +61,25 @@ export interface ClosingManualMovement {
   readonly occurredAt: string;
 }
 
+/** audit-decisions-r2 / T7 (S9) — driver cash received into the session. */
+export interface ClosingDriverHandover {
+  readonly movementId: string;
+  readonly handoverId: string;
+  readonly driverUserId: string | null;
+  readonly driverName: string | null;
+  readonly receivedByUserId: string;
+  readonly receivedByName: string | null;
+  readonly expectedCents: number | null;
+  readonly declaredCents: number | null;
+  readonly receivedCents: number;
+  readonly occurredAt: string;
+}
+
 export interface ClosingExtras {
   readonly declarationNoteHistory: DeclarationNoteEntry[];
   readonly sales: ClosingSaleLine[];
   readonly manualMovements: ClosingManualMovement[];
+  readonly driverHandovers: ClosingDriverHandover[];
 }
 
 function byTimeThenId<T extends { occurredAt: Date; id: string }>(
@@ -128,9 +146,32 @@ export async function buildClosingExtras(
   const manual = movements.filter(
     (movement) => movement.kind === 'CASH_IN' || movement.kind === 'CASH_OUT',
   );
+  const driverMovements = movements.filter(
+    (movement) => movement.kind === 'DRIVER_HANDOVER',
+  );
+  const driverHandovers =
+    driverMovements.length === 0
+      ? []
+      : await tx.driverCashHandover.findMany({
+          where: {
+            tenantId,
+            id: { in: driverMovements.map((movement) => movement.sourceId) },
+          },
+          select: {
+            id: true,
+            driverUserId: true,
+            expectedCents: true,
+            declaredCents: true,
+          },
+        });
+  const handoverById = new Map(
+    driverHandovers.map((handover) => [handover.id, handover]),
+  );
   const names = await userNames(tx, [
     ...noted.map((count) => count.actorUserId),
     ...manual.map((movement) => movement.actorUserId),
+    ...driverMovements.map((movement) => movement.actorUserId),
+    ...driverHandovers.map((handover) => handover.driverUserId),
   ]);
   const nameOf = (userId: string): string | null => names.get(userId) ?? null;
 
@@ -197,5 +238,20 @@ export async function buildClosingExtras(
       actorName: nameOf(movement.actorUserId),
       occurredAt: movement.occurredAt.toISOString(),
     })),
+    driverHandovers: driverMovements.map((movement) => {
+      const handover = handoverById.get(movement.sourceId);
+      return {
+        movementId: movement.id,
+        handoverId: movement.sourceId,
+        driverUserId: handover?.driverUserId ?? null,
+        driverName: handover ? nameOf(handover.driverUserId) : null,
+        receivedByUserId: movement.actorUserId,
+        receivedByName: nameOf(movement.actorUserId),
+        expectedCents: handover?.expectedCents ?? null,
+        declaredCents: handover?.declaredCents ?? null,
+        receivedCents: movement.deltaCents,
+        occurredAt: movement.occurredAt.toISOString(),
+      };
+    }),
   };
 }

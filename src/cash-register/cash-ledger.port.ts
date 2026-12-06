@@ -39,4 +39,18 @@ export interface ICashLedger {
     method: CashPaymentMethod;
     occurredAt: Date;
   }): Promise<void>;
+
+  /**
+   * audit-decisions-r2 / T7 (S9) — a received driver cash handover enters
+   * the actor's OWN OPEN session as one positive CASH `DRIVER_HANDOVER`
+   * movement (source = the handover id; a zero receipt writes nothing).
+   * Same session lock, owner and OPEN checks as the POS paths.
+   */
+  recordDriverHandover(input: {
+    sessionId: string;
+    actorId: string;
+    handoverId: string;
+    receivedCents: number;
+    occurredAt: Date;
+  }): Promise<void>;
 }

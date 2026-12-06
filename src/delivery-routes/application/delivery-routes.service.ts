@@ -673,7 +673,10 @@ export class DeliveryRoutesService {
       driverUserId,
       status,
     };
-    const rows = await this.repo.list(input);
+    const rows = await this.withPendingCash(
+      tenantId,
+      await this.repo.list(input),
+    );
     return rows.map((row) => this.toResponseDto(row, ctx.ability));
   }
 
@@ -692,7 +695,8 @@ export class DeliveryRoutesService {
     }
     // ENVIOS-01 — a driver-only caller reads only their own routes.
     this.assertReadPermission(ctx.ability, row.driverUserId);
-    return this.toResponseDto(row, ctx.ability);
+    const [withCash] = await this.withPendingCash(tenantId, [row]);
+    return this.toResponseDto(withCash, ctx.ability);
   }
 
   /**
@@ -942,7 +946,29 @@ export class DeliveryRoutesService {
     if (!row) {
       throw new DeliveryRouteNotFoundError(input.id);
     }
-    return row;
+    const [withCash] = await this.withPendingCash(input.tenantId, [row]);
+    return withCash;
+  }
+
+  /**
+   * audit-decisions-r2 / T7 (S9, owner L4) — attach the driver cash still
+   * IN_HANDS per route. Every route response (read, list, and the close /
+   * completion responses, which re-read through `requireReadModel`) carries
+   * it; custody never blocks a transition.
+   */
+  private async withPendingCash(
+    tenantId: string,
+    rows: DeliveryRouteReadModel[],
+  ): Promise<DeliveryRouteReadModel[]> {
+    if (rows.length === 0) return rows;
+    const pending = await this.repo.loadPendingCashByRoute({
+      tenantId,
+      routeIds: rows.map((row) => row.id),
+    });
+    return rows.map((row) => ({
+      ...row,
+      pendingCashCents: pending.get(row.id) ?? 0,
+    }));
   }
 
   /** Type-safe wrapper around the optimizer — keeps the seam visible. */
@@ -985,6 +1011,8 @@ export class DeliveryRoutesService {
       completedAt: row.completedAt ? row.completedAt.toISOString() : null,
       cancelledAt: row.cancelledAt ? row.cancelledAt.toISOString() : null,
       notes: row.notes,
+      // S9 / L4 — pending driver cash of the route (never blocks closing).
+      pendingCashCents: row.pendingCashCents ?? 0,
       stops: row.stops.map((stop) => ({
         id: stop.id,
         saleId: stop.saleId,

@@ -725,6 +725,24 @@ export class PrismaDeliveryRouteRepository implements IDeliveryRouteRepository {
     return new Map(users.map((user) => [user.id, user]));
   }
 
+  /**
+   * audit-decisions-r2 / T7 (S9, L4) — Σ IN_HANDS driver cash per route
+   * (one grouped, tenant-qualified read for the whole page).
+   */
+  async loadPendingCashByRoute(input: {
+    tenantId: string;
+    routeIds: readonly string[];
+  }): Promise<Map<string, number>> {
+    const { tenantId, routeIds } = input;
+    if (routeIds.length === 0) return new Map();
+    const rows = await this.getClient().driverCashCustody.groupBy({
+      by: ['routeId'],
+      where: { tenantId, routeId: { in: [...routeIds] }, status: 'IN_HANDS' },
+      _sum: { amountCents: true },
+    });
+    return new Map(rows.map((row) => [row.routeId, row._sum.amountCents ?? 0]));
+  }
+
   async findOneWithStops(input: {
     tenantId: string;
     id: string;

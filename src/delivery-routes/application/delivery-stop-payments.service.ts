@@ -18,6 +18,12 @@
  * already lets any staff member collect a CONFIRMED POS order
  * (`deliveryMethod` set); a legacy sale without a delivery method still
  * follows its owner rule (404 SALE_NOT_FOUND).
+ *
+ * audit-decisions-r2 / T7 (S9) — cash collected WITHOUT a cash session stays
+ * «en manos del repartidor»: in the SAME transaction, every CASH payment of
+ * the collection becomes an IN_HANDS custody row (`DriverCashService`). A
+ * session-bound collection goes to that register, as before, and never
+ * enters custody. A replayed Idempotency-Key never doubles the row.
  */
 import { Inject, Injectable } from '@nestjs/common';
 import { subject as caslSubject } from '@casl/ability';
@@ -38,6 +44,7 @@ import {
   DeliveryRouteNotFoundError,
 } from '../domain/delivery-route.errors';
 import type { DeliveryRouteRequestContext } from './delivery-routes.service';
+import { DriverCashService } from '../../driver-cash/application/driver-cash.service';
 
 export type DeliveryStopPaymentInput = Pick<
   AddSalePaymentDto,
@@ -76,6 +83,7 @@ export class DeliveryStopPaymentsService {
     // constructor metadata.
     private readonly sales: SalesService,
     private readonly tenantPrisma: TenantPrismaService,
+    private readonly driverCash: DriverCashService,
   ) {}
 
   async collect(
@@ -130,6 +138,16 @@ export class DeliveryStopPaymentsService {
         dto,
         idempotencyKey,
       )) as Omit<DeliveryStopPaymentResult, 'routeId' | 'stopId'>;
+      // S9 — no session: the cash stays in the collector's hands (custody).
+      if (dto.cashSessionId === undefined) {
+        await this.driverCash.recordStopCollection({
+          routeId: route.id,
+          stopId: stop.id,
+          saleId: stop.saleId,
+          collectorUserId: ctx.userId,
+          paymentIds: payload.paymentIds,
+        });
+      }
       return { routeId: route.id, stopId: stop.id, ...payload };
     });
   }

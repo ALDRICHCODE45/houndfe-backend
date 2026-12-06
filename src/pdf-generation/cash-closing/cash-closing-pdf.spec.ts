@@ -1515,6 +1515,60 @@ describe('closing receipt audit fixes (CAJA-08/11/19)', () => {
     expect(text).toContain('Sin entradas ni salidas de efectivo.');
   });
 
+  // audit-decisions-r2 / T7 (S9) — driver cash received into the session.
+  const DRIVER_HANDOVERS = [
+    {
+      movementId: 'm-driver',
+      handoverId: 'h-driver',
+      driverUserId: RECEIVER_ID,
+      driverName: 'Rafa Repartidor',
+      receivedByUserId: CASHIER_ID,
+      receivedByName: 'Ana Cajera',
+      expectedCents: 35000,
+      declaredCents: 34500,
+      receivedCents: 34500,
+      occurredAt: '2026-01-15T17:30:00.000Z',
+    },
+  ];
+
+  it('S9: parses and prints the driver cash received into the session', () => {
+    const receipt = parseCashClosingReceipt(
+      auditDocument({ driverHandovers: toCashJson(DRIVER_HANDOVERS) }),
+    );
+    expect(receipt.snapshot.driverHandovers).toEqual(DRIVER_HANDOVERS);
+
+    const text = renderText(receipt);
+    expect(text).toContain('Efectivo entregado por repartidores');
+    expect(text).toContain('Rafa Repartidor');
+    expect(text).toContain('$345.00');
+    expect(text).toContain('$350.00');
+  });
+
+  it('S9: snapshots frozen before driver handovers read null; no section without handovers', () => {
+    const receipt = makeReceipt();
+    expect(receipt.snapshot.driverHandovers).toBeNull();
+    expect(renderText(receipt)).not.toContain(
+      'Efectivo entregado por repartidores',
+    );
+    const empty = parseCashClosingReceipt(auditDocument({ driverHandovers: [] }));
+    expect(empty.snapshot.driverHandovers).toEqual([]);
+    expect(renderText(empty)).not.toContain(
+      'Efectivo entregado por repartidores',
+    );
+  });
+
+  it('S9: fails closed on a driver handover without a received amount', () => {
+    expect(() =>
+      parseCashClosingReceipt(
+        auditDocument({
+          driverHandovers: toCashJson([
+            { ...DRIVER_HANDOVERS[0], receivedCents: '1' },
+          ]),
+        }),
+      ),
+    ).toThrow(CashClosingSnapshotParseError);
+  });
+
   it('CAJA-19: labels the last channel row as cash only, never as cut totals', () => {
     const text = renderText();
 

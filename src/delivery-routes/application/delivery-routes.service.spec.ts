@@ -217,6 +217,8 @@ const makeService = (
     findById: jest.fn(async () => null),
     findOneWithStops: jest.fn(async () => null),
     list: jest.fn(async () => []),
+    // S9 — no driver cash pending by default.
+    loadPendingCashByRoute: jest.fn(() => Promise.resolve(new Map())),
     // Default: every requested route is lockable (no 404). S3 specs that
     // exercise the missing-destination path override this.
     lockRoutesForUpdate: jest.fn(() => Promise.resolve([] as string[])),
@@ -1684,6 +1686,45 @@ describe('DeliveryRoutesService (delivery-routes / WU2+WU3)', () => {
 
       expect(error).toBeInstanceOf(DeliveryRouteNotFoundError);
       expect(repo.save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('pendingCashCents — audit-decisions-r2 S9 / L4', () => {
+    it('Given driver cash IN_HANDS on the route, when it is read or listed, then the response carries the pending amount (tenant-qualified lookup)', async () => {
+      const route = await makeRoute(['sale-1'], 'ACTIVE');
+      const row = readModelFor(route);
+      const loadPendingCashByRoute = jest.fn(() =>
+        Promise.resolve(new Map([[route.id, 30_000]])),
+      );
+      const { service } = makeService({
+        repo: {
+          findOneWithStops: jest.fn(async () => row),
+          list: jest.fn(async () => [row]),
+          loadPendingCashByRoute,
+        },
+      });
+
+      const dto = await service.getById(makeCtx(), route.id);
+      const [listed] = await service.list(makeCtx(), {});
+
+      expect(dto.pendingCashCents).toBe(30_000);
+      expect(listed.pendingCashCents).toBe(30_000);
+      expect(loadPendingCashByRoute).toHaveBeenCalledWith({
+        tenantId: TENANT_ID,
+        routeIds: [route.id],
+      });
+    });
+
+    it('Given no pending cash, when the route is read, then pendingCashCents is 0', async () => {
+      const route = await makeRoute(['sale-1'], 'ACTIVE');
+      const row = readModelFor(route);
+      const { service } = makeService({
+        repo: { findOneWithStops: jest.fn(async () => row) },
+      });
+
+      const dto = await service.getById(makeCtx(), route.id);
+
+      expect(dto.pendingCashCents).toBe(0);
     });
   });
 

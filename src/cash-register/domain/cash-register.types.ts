@@ -24,7 +24,9 @@ export type CashMovementKind =
   | 'SALE_CHANGE'
   | 'REFUND_SETTLEMENT'
   | 'CASH_IN'
-  | 'CASH_OUT';
+  | 'CASH_OUT'
+  // audit-decisions-r2 / T7 (S9) — driver cash received into the session.
+  | 'DRIVER_HANDOVER';
 
 /** Base tender method. Catalog branding is a channel concern, not a method. */
 export type CashMethod =
@@ -65,8 +67,14 @@ export type CashHandoverKind = 'WITHDRAWAL' | 'FLOAT';
  *   - SALE     -> the sale id for change (exactly one change per sale)
  *   - REFUND   -> the actual refund settlement id
  *   - MANUAL   -> a caller-generated movement id (requires a reason)
+ *   - DRIVER_HANDOVER -> the received driver cash handover id (S9)
  */
-export type CashSourceType = 'PAYMENT' | 'SALE' | 'REFUND' | 'MANUAL';
+export type CashSourceType =
+  | 'PAYMENT'
+  | 'SALE'
+  | 'REFUND'
+  | 'MANUAL'
+  | 'DRIVER_HANDOVER';
 
 /** Physical cash is pooled under one channel; non-cash keeps catalog detail. */
 export interface CashChannel {

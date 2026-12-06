@@ -644,6 +644,9 @@ model Tenant {
   cashClosings  CashClosing[]
   cashClosingFolioCounter CashClosingFolioCounter?
   cashCommands  CashCommand[]
+  // audit-decisions-r2 / T7 (S9) — driver cash custody and handovers.
+  driverCashCustody   DriverCashCustody[]
+  driverCashHandovers DriverCashHandover[]
 
   // restock-backorder / T1 — tenant-scoped backorders and their folio counter.
   // Runtime gate: the two `Backorder*` entries in
@@ -1743,6 +1746,8 @@ model Sale {
       // onDelete: Restrict on the FK side (design ADR-2) so a Sale cannot be
       // hard-deleted while referenced by any route stop.
       deliveryRouteStops    DeliveryRouteStop[]
+      // audit-decisions-r2 / T7 (S9) — driver cash collected for this sale.
+      driverCashCustody     DriverCashCustody[]
 
       @@index([tenantId])
   @@index([tenantId, createdAt])
@@ -1858,6 +1863,8 @@ model SalePayment {
   sale    Sale         @relation(fields: [saleId], references: [id], onDelete: Cascade)
   user    User?        @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   refunds SaleRefund[]
+  // audit-decisions-r2 / T7 (S9) — the custody row of a driver cash payment.
+  driverCashCustody DriverCashCustody?
   // customer-collection / T2 — the «Cobrar todo» this row belongs to (null for
   // every other payment). NO ACTION: a collection can never be deleted while a
   // payment points to it (payments must never disappear or lose their group),
@@ -2197,6 +2204,10 @@ model User {
   cashHandoversReceived   CashHandover[] @relation("CashHandoverRecipient")
   cashHandoversCreated    CashHandover[] @relation("CashHandoverCreator")
   cashHandoversReceivedBy CashHandover[] @relation("CashHandoverReceiver")
+  // audit-decisions-r2 / T7 (S9) — driver cash custody actors (Restrict).
+  driverCashCustody          DriverCashCustody[]  @relation("DriverCashCustodyDriver")
+  driverCashHandovers        DriverCashHandover[] @relation("DriverCashHandoverDriver")
+  driverCashHandoversReceived DriverCashHandover[] @relation("DriverCashHandoverReceiver")
   cashClosings          CashClosing[]  @relation("CashClosingActor")
   backordersCancelled Backorder[] @relation("BackorderCancelledBy")
   // human-intervention / unit 6 — own in-app notices and delivery preferences.
@@ -3412,6 +3423,8 @@ model DeliveryRoute {
   cancelledBy       User?   @relation("DeliveryRouteCancelledBy", fields: [cancelledByUserId], references: [id], onDelete: SetNull)
 
   stops DeliveryRouteStop[]
+  // audit-decisions-r2 / T7 (S9) — driver cash collected on this route.
+  driverCashCustody DriverCashCustody[]
 
   @@index([tenantId])
   @@index([tenantId, driverUserId, status])
@@ -3448,6 +3461,8 @@ model DeliveryRouteStop {
   skippedBy         User?     @relation("DeliveryRouteStopSkippedBy", fields: [skippedByUserId], references: [id], onDelete: SetNull)
   createdAt     DateTime                @default(now())
   updatedAt     DateTime                @updatedAt
+  // audit-decisions-r2 / T7 (S9) — driver cash collected at this stop.
+  driverCashCustody DriverCashCustody[]
 
   @@unique([routeId, sortOrder])
   @@index([tenantId])
@@ -3715,6 +3730,10 @@ enum CashMovementKind {
   REFUND_SETTLEMENT
   CASH_IN
   CASH_OUT
+  // audit-decisions-r2 / T7 (S9) — cash a driver collected at the door (no
+  // register) and handed to a cashier, received into the cashier's OPEN
+  // session. Positive CASH, source DRIVER_HANDOVER (the handover id).
+  DRIVER_HANDOVER
 }
 
 enum CashCountKind {
@@ -3774,6 +3793,8 @@ model CashSession {
   closing   CashClosing?
   // customer-collection / T2 — «Cobrar todo» collections bound to the session.
   saleCollections SaleCollection[]
+  // audit-decisions-r2 / T7 (S9) — driver cash received into this session.
+  driverCashHandovers DriverCashHandover[]
 
   @@unique([tenantId, id])
   @@unique([tenantId, openingHandoverId])
@@ -3924,6 +3945,99 @@ model CashCommand {
   @@unique([tenantId, key])
   @@index([tenantId, createdAt])
   @@map("cash_commands")
+}
+
+// ============================================================================
+// DRIVER CASH CUSTODY — audit-decisions-r2 / T7 (S9, owner L4)
+// ============================================================================
+// «Efectivo del repartidor sin caja»: cash a driver collects at a route stop
+// WITHOUT a cash session stays «en manos del repartidor» until a cashier with
+// an OPEN session receives it (CashMovement DRIVER_HANDOVER into that session,
+// so it reaches expected cash, counts and the closing).
+//
+// `DriverCashCustody`: one row per CASH SalePayment collected at a stop with
+// no session (`salePaymentId` unique: a replayed payment never doubles it).
+// `amountCents` is the net cash kept (the stop path rejects overpayment, so
+// there is never change to give back). IN_HANDS → HANDED_OVER only through a
+// received handover. Refunds/cancellations never reduce it (the driver still
+// holds the bills); the reads flag the sale instead.
+//
+// `DriverCashHandover`: the driver hands over EVERY unclaimed IN_HANDS row at
+// once (`expectedCents` = their sum) and declares the amount counted; the
+// cashier records the amount received. PENDING → RECEIVED is a locked
+// compare-and-set. Route/stop/sale/payment FKs are NO ACTION (checked at
+// statement end) so the tenant cascade still removes everything together.
+// L4: custody NEVER blocks closing a route or a cash session.
+
+enum DriverCashCustodyStatus {
+  IN_HANDS
+  HANDED_OVER
+}
+
+enum DriverCashHandoverStatus {
+  PENDING
+  RECEIVED
+}
+
+model DriverCashCustody {
+  id            String                  @id @default(uuid())
+  tenantId      String
+  // The user who collected the cash (`SalePayment.userId`) and holds it.
+  driverUserId  String
+  routeId       String
+  stopId        String
+  saleId        String
+  salePaymentId String                  @unique
+  amountCents   Int
+  status        DriverCashCustodyStatus @default(IN_HANDS)
+  handoverId    String?
+  collectedAt   DateTime                @default(now())
+  handedOverAt  DateTime?
+  createdAt     DateTime                @default(now())
+  updatedAt     DateTime                @updatedAt
+
+  tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  driver      User                @relation("DriverCashCustodyDriver", fields: [driverUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  route       DeliveryRoute       @relation(fields: [routeId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  stop        DeliveryRouteStop   @relation(fields: [stopId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  sale        Sale                @relation(fields: [saleId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  salePayment SalePayment         @relation(fields: [salePaymentId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  handover    DriverCashHandover? @relation(fields: [tenantId, handoverId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+
+  @@index([tenantId, status, driverUserId])
+  @@index([tenantId, routeId, status])
+  @@index([tenantId, handoverId])
+  @@map("driver_cash_custody")
+}
+
+model DriverCashHandover {
+  id               String                   @id @default(uuid())
+  tenantId         String
+  driverUserId     String
+  status           DriverCashHandoverStatus @default(PENDING)
+  // Σ of the custody rows this handover took (what the ledger says he holds).
+  expectedCents    Int
+  // What the driver counted and declared.
+  declaredCents    Int
+  // What the cashier counted on receipt (null until RECEIVED).
+  receivedCents    Int?
+  cashSessionId    String?
+  receivedByUserId String?
+  notes            String?
+  receiptNotes     String?
+  createdAt        DateTime                 @default(now())
+  receivedAt       DateTime?
+
+  tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  driver      User                @relation("DriverCashHandoverDriver", fields: [driverUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  receivedBy  User?               @relation("DriverCashHandoverReceiver", fields: [receivedByUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  cashSession CashSession?        @relation(fields: [tenantId, cashSessionId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  entries     DriverCashCustody[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, driverUserId])
+  @@map("driver_cash_handovers")
 }
 
 // ============================================================================

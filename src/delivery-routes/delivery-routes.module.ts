@@ -34,6 +34,7 @@ import {
 import { AuthModule } from '../auth/auth.module';
 import { SalesModule } from '../sales/sales.module';
 import { OutboxModule } from '../shared/outbox/outbox.module';
+import { DriverCashModule } from '../driver-cash/driver-cash.module';
 import { DeliveryRoutesController } from './presentation/delivery-routes.controller';
 import { EligibleSalesController } from './presentation/eligible-sales.controller';
 import { EligibleSalesService } from './application/eligible-sales.service';
@@ -102,7 +103,9 @@ export class DeliveryRouteSubjectResolverRegistrar implements OnApplicationBoots
 }
 
 @Module({
-  imports: [AuthModule, SalesModule, OutboxModule],
+  // audit-decisions-r2 / T7 (S9) — DriverCashModule records the custody of
+  // cash collected at a stop without a cash session.
+  imports: [AuthModule, SalesModule, OutboxModule, DriverCashModule],
   // Register the literal selector route before DeliveryRoutesController's :id.
   controllers: [
     EligibleSalesController,

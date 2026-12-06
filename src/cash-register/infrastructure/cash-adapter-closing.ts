@@ -229,6 +229,8 @@ export async function close(
     declarationNoteHistory: extras.declarationNoteHistory,
     sales: extras.sales,
     manualMovements: extras.manualMovements,
+    // audit-decisions-r2 / T7 (S9) — driver cash received into the session.
+    driverHandovers: extras.driverHandovers,
     verificationNotes: verification.notes ?? null,
     comparison: comparison,
     closingNotes: command.notes ?? null,

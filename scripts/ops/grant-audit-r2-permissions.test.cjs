@@ -51,24 +51,67 @@ const role = (name, held = [], isSystem = false) => ({
 const tenant = (slug, roles) => ({ id: `t-${slug}`, slug, roles });
 const keysOf = (rows) => rows.map((r) => `${r.action}:${r.subject}`);
 
-test('S3/S4: Repartidor gets start:DeliveryRoute + read:CustomerPhone, Manager start (rank)', () => {
+test('S3/S4/S9: Repartidor gets start + phone + hand over, Cashier receive, Manager start + catalog + driver cash (rank)', () => {
   const plan = planGrants({
-    tenants: [tenant('centro', [role('Manager'), role('repartidor'), role('Cashier')])],
+    tenants: [
+      tenant('centro', [
+        role('Manager'),
+        role('repartidor'),
+        role('Cashier'),
+        role('Bodega'),
+      ]),
+    ],
     permissions,
   });
   const byRole = Object.fromEntries(plan.tenants[0].roles.map((r) => [r.role, r]));
   assert.deepEqual(keysOf(byRole.repartidor.add), [
     'start:DeliveryRoute',
     'read:CustomerPhone',
+    'create:DriverCashHandover',
   ]);
+  assert.deepEqual(keysOf(byRole.Cashier.add), ['update:DriverCashHandover']);
   assert.deepEqual(keysOf(byRole.Manager.add), [
     'start:DeliveryRoute',
     'read:TenantCatalogSettings',
     'update:TenantCatalogSettings',
+    'create:DriverCashHandover',
+    'update:DriverCashHandover',
+    'read:DriverCashCustody',
   ]);
   // Roles outside the delta are never touched.
-  assert.equal(byRole.Cashier, undefined);
-  assert.equal(plan.totals.add, 5);
+  assert.equal(byRole.Bodega, undefined);
+  assert.equal(plan.totals.add, 10);
+});
+
+test('S9: the driver cash grants (Repartidor hands over, Cashier receives, Manager all)', () => {
+  assert.deepEqual(keysOf(ROLE_GRANTS.Repartidor).slice(-1), [
+    'create:DriverCashHandover',
+  ]);
+  assert.deepEqual(keysOf(ROLE_GRANTS.Cashier), ['update:DriverCashHandover']);
+  assert.deepEqual(keysOf(ROLE_GRANTS.Manager).slice(-3), [
+    'create:DriverCashHandover',
+    'update:DriverCashHandover',
+    'read:DriverCashCustody',
+  ]);
+});
+
+test('S9: a custom role that held every pre-r2 Cashier permission also gets update:DriverCashHandover (rank)', () => {
+  const CASHIER_PRE = factory('Cashier').map(idOf);
+  const plan = planGrants({
+    tenants: [
+      tenant('centro', [
+        role('Cashier', CASHIER_PRE, true),
+        role('Caja turno noche', CASHIER_PRE),
+      ]),
+    ],
+    permissions,
+  });
+  assert.deepEqual(
+    plan.tenants[0].rankGrants
+      .filter((r) => r.role === 'Caja turno noche')
+      .map((r) => [r.via, keysOf(r.add)]),
+    [['Cashier', ['update:DriverCashHandover']]],
+  );
 });
 
 test('S1: Vendedor gets read:SaleComment (comments are now gated by it)', () => {
@@ -88,13 +131,13 @@ test('is idempotent: held grants are reported, not re-added', () => {
   });
   const [driver] = plan.tenants[0].roles;
   assert.equal(driver.add.length, 0);
-  assert.equal(driver.alreadyHeld.length, 2);
+  assert.equal(driver.alreadyHeld.length, 3);
   assert.equal(plan.totals.add, 0);
-  assert.deepEqual(plan.tenants[0].missingRoles, ['Manager', 'Vendedor']);
+  assert.deepEqual(plan.tenants[0].missingRoles, ['Manager', 'Cashier', 'Vendedor']);
 });
 
 test('L12: the factory Manager gets read/update:TenantCatalogSettings', () => {
-  assert.deepEqual(keysOf(ROLE_GRANTS.Manager), [
+  assert.deepEqual(keysOf(ROLE_GRANTS.Manager).slice(0, 3), [
     'start:DeliveryRoute',
     'read:TenantCatalogSettings',
     'update:TenantCatalogSettings',
@@ -110,6 +153,7 @@ test('is additive only: never revokes nor creates roles', () => {
   assert.deepEqual(plan.tenants[0].missingRoles, [
     'Manager',
     'Repartidor',
+    'Cashier',
     'Vendedor',
   ]);
   assert.equal(plan.totals.add, 0);
@@ -168,17 +212,21 @@ test('MEDIUM-1: a custom role that held all pre-r2 Repartidor/Vendedor permissio
   assert.deepEqual(
     gerente.map((r) => [r.via, keysOf(r.add)]),
     [
-      ['Repartidor', ['start:DeliveryRoute', 'read:CustomerPhone']],
+      [
+        'Repartidor',
+        ['start:DeliveryRoute', 'read:CustomerPhone', 'create:DriverCashHandover'],
+      ],
       ['Vendedor', ['read:SaleComment']],
     ],
   );
-  // The factory Manager already gets start directly; via Repartidor it only
-  // still needs read:CustomerPhone (no duplicated row).
+  // The factory Manager already gets start and create:DriverCashHandover
+  // directly; via Repartidor it only still needs read:CustomerPhone (no
+  // duplicated row).
   assert.deepEqual(
     rankOf(plan, 'Manager').map((r) => [r.via, keysOf(r.add)]),
     [['Repartidor', ['read:CustomerPhone']]],
   );
-  assert.equal(plan.totals.rank, 4);
+  assert.equal(plan.totals.rank, 5);
 });
 
 test('MEDIUM-1: never grants to a role that did not hold the full pre-r2 set', () => {
@@ -210,11 +258,14 @@ test('MEDIUM-1: an exact peer (equal set) keeps the tie; manage:X counts as hold
   });
   assert.deepEqual(
     rankOf(plan, 'Chofer').map((r) => keysOf(r.add)),
-    [['start:DeliveryRoute', 'read:CustomerPhone']],
+    [['start:DeliveryRoute', 'read:CustomerPhone', 'create:DriverCashHandover']],
   );
   // Outranks via manage:DeliveryRoute, which already covers start; it holds
-  // the phone row: nothing to add.
-  assert.deepEqual(rankOf(plan, 'Jefe de rutas'), []);
+  // the phone row: only the S9 hand-over row is added.
+  assert.deepEqual(
+    rankOf(plan, 'Jefe de rutas').map((r) => keysOf(r.add)),
+    [['create:DriverCashHandover']],
+  );
 });
 
 test('MEDIUM-1: idempotent — a second run after apply plans nothing', () => {

@@ -77,6 +77,24 @@ export interface CashClosingReceiptManualMovement {
 }
 
 /**
+ * audit-decisions-r2 / T7 (S9) — driver cash received into the session
+ * (CashMovement DRIVER_HANDOVER). `expectedCents`/`declaredCents` are what
+ * the custody ledger said and what the driver declared.
+ */
+export interface CashClosingReceiptDriverHandover {
+  readonly movementId: string;
+  readonly handoverId: string;
+  readonly driverUserId: string | null;
+  readonly driverName: string | null;
+  readonly receivedByUserId: string;
+  readonly receivedByName: string | null;
+  readonly expectedCents: number | null;
+  readonly declaredCents: number | null;
+  readonly receivedCents: number;
+  readonly occurredAt: string;
+}
+
+/**
  * Frozen snapshot plus the agreed optional presentation extras.
  *
  * Every extra is `string | null` after parsing; `null` means "the snapshot
@@ -109,6 +127,10 @@ export interface CashClosingReceiptSnapshot extends CashClosingSnapshot {
   readonly sales: readonly CashClosingReceiptSale[] | null;
   /** audit-fixes CAJA-11 — manual cash in/out; `null` on older snapshots. */
   readonly manualMovements: readonly CashClosingReceiptManualMovement[] | null;
+  /** audit-decisions-r2 S9 — driver cash received; `null` on older snapshots. */
+  readonly driverHandovers:
+    | readonly CashClosingReceiptDriverHandover[]
+    | null;
   /** Verifier's independent explanation for any difference. */
   readonly verificationNotes: string | null;
   /** Closer's closing notes. */

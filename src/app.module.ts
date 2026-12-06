@@ -68,6 +68,8 @@ import { QuotationsModule } from './quotations/quotations.module';
 // the dedicated poller/dispatcher + React Email template + DTO timeline
 // + read model land in WU3 (own module + registrar in app.module.ts).
 import { DeliveryRoutesModule } from './delivery-routes/delivery-routes.module';
+// audit-decisions-r2 / T7 (S9) — driver cash custody and handovers.
+import { DriverCashModule } from './driver-cash/driver-cash.module';
 // WU3 - dedicated delivery-routes outbox poller + dispatcher. Own
 // module so the Inngest dep graph doesn't pollute transitive chains.
 import { DeliveryRoutesOutboxModule } from './delivery-routes/outbox/delivery-routes-outbox.module';
@@ -206,6 +208,7 @@ import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-ord
     // model consumers (WU3). WU3 adds the outbox/Inngest/email
     // module + the top-level Inngest registrar alongside this line.
     DeliveryRoutesModule,
+    DriverCashModule,
     // delivery-routes / WU3 — dedicated poller/dispatcher for the
     // delivery.next_stop.notify outbox rows. Mirrors
     // LowStockOutboxModule / HrTimeOffOutboxModule placement.

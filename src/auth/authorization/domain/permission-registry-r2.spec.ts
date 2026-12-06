@@ -79,10 +79,35 @@ describe('PERMISSION_REGISTRY — audit-decisions-r2', () => {
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(String(p.subject) === 'Customer' && String(p.action) === 'export') &&
         // audit-decisions-r2 / T1 (S3): additive start:DeliveryRoute row only.
-        !(String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start'),
+        !(String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start') &&
+        // audit-decisions-r2 / T7 (S9): additive driver cash permissions.
+        String(p.subject) !== 'DriverCashHandover' &&
+        String(p.subject) !== 'DriverCashCustody',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),
     ).toBe('9928ce0318212909e672e29f43452e504be8425e157fcd6cd11add1584174387');
+  });
+
+  it('S9 — registers the driver cash permissions with the agreed copy', () => {
+    const rows = PERMISSION_REGISTRY.filter(
+      (p) =>
+        String(p.subject) === 'DriverCashHandover' ||
+        String(p.subject) === 'DriverCashCustody',
+    ).map((p) => [`${p.action}:${p.subject}`, p.description]);
+    expect(rows).toEqual([
+      [
+        'create:DriverCashHandover',
+        'Entregar mi efectivo de ruta y ver mi saldo en manos',
+      ],
+      [
+        'update:DriverCashHandover',
+        'Recibir efectivo de repartidores en mi caja abierta',
+      ],
+      [
+        'read:DriverCashCustody',
+        'Ver quién tiene efectivo de ruta pendiente de entregar',
+      ],
+    ]);
   });
 });
