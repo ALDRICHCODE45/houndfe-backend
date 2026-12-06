@@ -79,3 +79,19 @@ node scripts/ops/normalize-payment-methods-d11.cjs [--tenant <slug>] --apply
 - Deactivates (`isActive = false`, never deletes) «Efectivo en mostrador», «Tarjeta de débito y crédito» and «Transferencia SPEI», but only when the method that replaces them is active.
 - Idempotent. Everything runs in one transaction with `--apply`.
 - Offline planning test: `node --test scripts/ops/normalize-payment-methods-d11.test.cjs`.
+
+## dedupe-brands-categories.cjs
+
+Owner S10 (odd/tasks/audit-decisions-r2.md): merge duplicate brands and categories such as Kong/KONG, Nupec/NUPEC and Acuario/Acuarios without losing data. Brands and categories are global (they have no tenant), so duplicates are grouped across the whole database.
+
+```sh
+node scripts/ops/dedupe-brands-categories.cjs           # dry run
+node scripts/ops/dedupe-brands-categories.cjs --apply
+```
+
+- Duplicates are names that match after trimming, collapsing spaces, folding case and folding accents. «ñ» is kept, so «Piña» and «Pina» stay apart. Singular/plural pairs merge only when they are in the explicit `ALIASES` list (today only Acuario/Acuarios). Other near-duplicates are listed as candidates and never merged.
+- The survivor is the record with the most products, then the oldest, then the lowest id. It keeps its own name.
+- Moves `products.brandId`/`categoryId` and `promotion_target_items` (BRANDS/CATEGORIES) to the survivor. Promotion targets that would collide with the survivor are dropped, and the promotion still covers the same products. Duplicates are then hard-deleted.
+- With `--apply`, everything runs in one Serializable transaction. It refuses to run (`FK_UNKNOWN`) if an unexpected foreign key points at brands or categories, and it rolls back (`STILL_REFERENCED`) if a duplicate is still referenced right before it is deleted. Idempotent.
+- Production: take a backup first. Applied on dev on 2026-12-06: 3 empty duplicates deleted.
+- Offline tests: `node --test scripts/ops/dedupe-brands-categories.test.cjs`.
