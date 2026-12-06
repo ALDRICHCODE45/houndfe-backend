@@ -57,7 +57,7 @@ export const STARTER_V1: VocabularySeed = {
     id: 'starter-v1-general',
     code: 'starter.general',
     // S7 / PRODUCTOS-06: Spanish labels; id and codes unchanged (stable identities).
-    // Existing DBs: prisma/migrations/20261206200000_general_family_spanish.
+    // Existing DBs: prisma/migrations/20261216000000_general_family_spanish.
     label: 'General',
   },
   definitions: [
@@ -68,8 +68,8 @@ export const STARTER_V1: VocabularySeed = {
     definition('features', 'Características', 'multi', 'product', 50),
   ],
   options: [
-    option('starter.finish', 'single', 'matte', 'Matte'),
-    option('starter.features', 'multi', 'washable', 'Washable'),
+    option('starter.finish', 'single', 'matte', 'Mate'),
+    option('starter.features', 'multi', 'washable', 'Lavable'),
   ],
-  units: [unit(null, null, 0), unit('kg', 'Kilograms', 10)],
+  units: [unit(null, null, 0), unit('kg', 'Kilogramos', 10)],
 };

@@ -30,7 +30,34 @@ const RENAMES: Record<string, [string, string]> = {
   'starter.weight': ['Weight', 'Peso'],
 };
 
+// FE 87a261b5 (owner: everything user-facing in Spanish): option and unit labels.
+// [table, code, parent definition code, shipped English, Spanish]
+const VALUE_RENAMES: Array<[string, string, string, string, string]> = [
+  ['editorial_options', 'matte', 'starter.finish', 'Matte', 'Mate'],
+  ['editorial_options', 'washable', 'starter.features', 'Washable', 'Lavable'],
+  ['editorial_units', 'kg', 'starter.weight', 'Kilograms', 'Kilogramos'],
+];
+
 describe('STARTER_V1 seed — General family in Spanish (S7)', () => {
+  it('options and the kg unit keep their codes, with Spanish labels', () => {
+    expect(
+      STARTER_V1.options.map(({ definitionCode, code, label }) => [
+        definitionCode,
+        code,
+        label,
+      ]),
+    ).toEqual([
+      ['starter.finish', 'matte', 'Mate'],
+      ['starter.features', 'washable', 'Lavable'],
+    ]);
+    expect(
+      STARTER_V1.units.map(({ id, code, label }) => [id, code, label]),
+    ).toEqual([
+      ['starter-v1-weight-none', null, null],
+      ['starter-v1-weight-kg', 'kg', 'Kilogramos'],
+    ]);
+  });
+
   it('family keeps its stable id and code, label «General»', () => {
     expect(STARTER_V1.family).toEqual({
       id: 'starter-v1-general',
@@ -73,7 +100,7 @@ describe('migration 20261216000000_general_family_spanish (S7)', () => {
     for (const s of statements) {
       if (/^SET LOCAL /i.test(s)) continue;
       expect(s).toMatch(
-        /^UPDATE "?editorial_(families|definitions)"? SET "?label"? = '[^']+' WHERE /i,
+        /^UPDATE "?editorial_(families|definitions|options|units)"? SET "?label"? = '[^']+' WHERE /i,
       );
       expect(s).not.toMatch(/\b(DELETE|TRUNCATE|DROP|ALTER|INSERT|CREATE)\b/i);
       const setClause = /SET (.*) WHERE /i.exec(s)?.[1] ?? '';
@@ -82,7 +109,9 @@ describe('migration 20261216000000_general_family_spanish (S7)', () => {
   });
 
   it('renames each row by stable code, only from the shipped English label', () => {
-    const updates = statements.filter((s) => /^UPDATE/i.test(s));
+    const updates = statements.filter((s) =>
+      /^UPDATE "?editorial_(families|definitions)"? /i.test(s),
+    );
     expect(updates).toHaveLength(Object.keys(RENAMES).length);
     for (const [code, [english, spanish]] of Object.entries(RENAMES)) {
       const table =
@@ -97,6 +126,24 @@ describe('migration 20261216000000_general_family_spanish (S7)', () => {
         new RegExp(
           `WHERE code = '${code.replace('.', '\\.')}' AND label = '${english}'$`,
         ),
+      );
+    }
+  });
+
+  it('renames options and the kg unit by parent definition code + code, only from the English label', () => {
+    const updates = statements.filter((s) =>
+      /^UPDATE "?editorial_(options|units)"? /i.test(s),
+    );
+    expect(updates).toHaveLength(VALUE_RENAMES.length);
+    for (const [table, code, parent, english, spanish] of VALUE_RENAMES) {
+      const hit = updates.filter(
+        (s) => s.includes(table) && s.includes(`'${code}'`),
+      );
+      expect(hit).toHaveLength(1);
+      expect(hit[0]).toContain(`SET label = '${spanish}'`);
+      expect(hit[0]).toContain(`label = '${english}'`);
+      expect(hit[0]).toContain(
+        `"definitionId" = (SELECT id FROM editorial_definitions WHERE code = '${parent}')`,
       );
     }
   });
