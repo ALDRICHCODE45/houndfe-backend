@@ -21,7 +21,13 @@ import {
 import { OutboxWriterService } from '../../shared/outbox/outbox-writer.service';
 import type { OutboxPayload } from '../../shared/outbox/outbox.types';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
-import { countVacationBusinessDays } from '../domain/vacation-business-days';
+import {
+  DEFAULT_WORK_CALENDAR,
+  countCalendarWorkingDays,
+  type WorkCalendar,
+} from '../domain/work-calendar';
+import { WorkCalendarService } from './work-calendar.service';
+import type { WorkCalendarReader } from './work-calendar.service';
 
 interface TimeOffRequestedPayload {
   tenantId: string;
@@ -46,7 +52,19 @@ export class EmployeeTimeOffService {
     @Inject(NOTIFICATION_CONFIG_REPOSITORY)
     private readonly notificationConfigRepo?: INotificationConfigRepository,
     @Optional() private readonly outboxWriter?: OutboxWriterService,
+    // audit-decisions-r2 / T6 (S8) — the sucursal work calendar. Absent only
+    // in unit tests that build the service by hand (Monday–Friday default).
+    @Optional()
+    @Inject(WorkCalendarService)
+    private readonly workCalendar?: WorkCalendarReader,
   ) {}
+
+  /** S8 — working days + company rest days of the current sucursal. */
+  private async calendar(): Promise<WorkCalendar> {
+    return this.workCalendar
+      ? this.workCalendar.getCalendar()
+      : DEFAULT_WORK_CALENDAR;
+  }
 
   /**
    * Build the CASL ability for the current request from CLS context.
@@ -99,7 +117,12 @@ export class EmployeeTimeOffService {
       // cannot exceed what is still available (entitlement − approved −
       // pending) for the year the vacation starts in.
       if (dto.type === 'VACATION') {
-        const requested = countVacationBusinessDays(startDate, endDate);
+        const calendar = await this.calendar();
+        const requested = countCalendarWorkingDays(
+          startDate,
+          endDate,
+          calendar,
+        );
         if (requested === 0) {
           throw new BusinessRuleViolationError(
             'Las fechas elegidas no incluyen días hábiles; no hay vacaciones que descontar.',
@@ -111,6 +134,7 @@ export class EmployeeTimeOffService {
           employeeId,
           employee.annualVacationDays ?? 0,
           startDate.getUTCFullYear(),
+          { calendar },
         );
         if (requested > balance.available) {
           throw this.balanceExceeded(
@@ -206,12 +230,17 @@ export class EmployeeTimeOffService {
     if (dto.decision === 'APPROVED' && row.type === 'VACATION') {
       const employee = await this.employeeRepo.findById(employeeId);
       if (!employee) throw new EmployeeNotFoundError(employeeId);
-      const requested = countVacationBusinessDays(row.startDate, row.endDate);
+      const calendar = await this.calendar();
+      const requested = countCalendarWorkingDays(
+        row.startDate,
+        row.endDate,
+        calendar,
+      );
       const balance = await this.computeVacationBalance(
         employeeId,
         employee.annualVacationDays ?? 0,
         new Date(row.startDate).getUTCFullYear(),
-        { includePending: false },
+        { includePending: false, calendar },
       );
       if (requested > balance.remaining) {
         throw this.balanceExceeded(balance.year, requested, balance.remaining);
@@ -287,10 +316,14 @@ export class EmployeeTimeOffService {
     ]);
 
     const effectiveAbility = ability ?? (await this.getCurrentAbility());
+    const calendar = await this.calendar();
 
     return {
       data: data.map((row: any) =>
-        this.withBusinessDays(this.stripMedicalReason(row, effectiveAbility)),
+        this.withBusinessDays(
+          this.stripMedicalReason(row, effectiveAbility),
+          calendar,
+        ),
       ),
       total,
       page,
@@ -300,7 +333,7 @@ export class EmployeeTimeOffService {
 
   /**
    * Vacation balance for `year` (default: current UTC year), in BUSINESS days
-   * (D21): `used` = approved, `pending` = awaiting review, `remaining` =
+   * of the sucursal work calendar (D21, S8): `used` = approved, `pending` = awaiting review, `remaining` =
    * entitlement − used (unchanged meaning), `available` = entitlement − used −
    * pending, floored at 0 — the most a new request may ask for.
    */
@@ -320,9 +353,10 @@ export class EmployeeTimeOffService {
     employeeId: string,
     entitlement: number,
     targetYear: number,
-    opts: { includePending?: boolean } = {},
+    opts: { includePending?: boolean; calendar?: WorkCalendar } = {},
   ) {
     const prisma = this.tenantPrisma.getClient();
+    const calendar = opts.calendar ?? (await this.calendar());
     const yearStart = new Date(Date.UTC(targetYear, 0, 1));
     const yearEnd = new Date(Date.UTC(targetYear + 1, 0, 1));
 
@@ -350,7 +384,7 @@ export class EmployeeTimeOffService {
     const sumDays = (rows: any[]) =>
       (rows ?? []).reduce(
         (sum: number, r: any) =>
-          sum + countVacationBusinessDays(r.startDate, r.endDate),
+          sum + countCalendarWorkingDays(r.startDate, r.endDate, calendar),
         0,
       );
     const used = sumDays(approvedRows);
@@ -385,6 +419,7 @@ export class EmployeeTimeOffService {
     });
 
     const effectiveAbility = ability ?? (await this.getCurrentAbility());
+    const calendar = await this.calendar();
 
     // Denormalize requester identity inline so the frontend needs no
     // capped second lookup. ONE batch read on the Employee model, which
@@ -412,6 +447,7 @@ export class EmployeeTimeOffService {
       return {
         ...this.withBusinessDays(
           this.stripMedicalReason(row, effectiveAbility),
+          calendar,
         ),
         fullName: buildDisplayName(employee?.firstName, employee?.lastName),
         employeeNumber: employee?.employeeNumber ?? null,
@@ -432,12 +468,19 @@ export class EmployeeTimeOffService {
     return copy;
   }
 
-  /** D21 — additive `businessDays` (Mon–Fri minus LFT holidays) per row. */
-  private withBusinessDays(row: any): any {
+  /**
+   * D21 — additive `businessDays` per row: working days of the sucursal
+   * calendar minus LFT holidays and company rest days (S8).
+   */
+  private withBusinessDays(row: any, calendar: WorkCalendar): any {
     if (!row?.startDate || !row?.endDate) return { ...row, businessDays: null };
     return {
       ...row,
-      businessDays: countVacationBusinessDays(row.startDate, row.endDate),
+      businessDays: countCalendarWorkingDays(
+        row.startDate,
+        row.endDate,
+        calendar,
+      ),
     };
   }
 }

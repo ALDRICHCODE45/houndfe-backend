@@ -753,6 +753,140 @@ describe('EmployeeTimeOffService', () => {
     });
   });
 
+  // ============================================================
+  // audit-decisions-r2 / T6 (S8) — day counting uses the sucursal
+  // work calendar (working days + statutory + company rest days).
+  // ============================================================
+  describe('work calendar (S8)', () => {
+    const monSatWithChristmasEve = {
+      workingDays: [1, 2, 3, 4, 5, 6],
+      companyRestDays: [
+        { date: '2026-12-24', name: 'Nochebuena', recurring: false },
+      ],
+    };
+
+    function withCalendar(calendar: any) {
+      const base = makeService();
+      const workCalendar = {
+        getCalendar: jest.fn().mockResolvedValue(calendar),
+      };
+      const service = new EmployeeTimeOffService(
+        base.employeeRepo as any,
+        base.tenantPrisma,
+        undefined,
+        undefined,
+        base.notificationConfigRepo as any,
+        base.outboxWriter as any,
+        workCalendar as any,
+      );
+      base.notificationConfigRepo.find.mockResolvedValue({
+        enabled: false,
+        enabledActions: [],
+      });
+      return { ...base, service, workCalendar };
+    }
+
+    it('the default calendar keeps the previous count (14–25 Dec 2026 = 9 of 9 available)', async () => {
+      const { service, employeeRepo, timeOffFindMany, timeOffCreate } =
+        withCalendar({ workingDays: [1, 2, 3, 4, 5], companyRestDays: [] });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        annualVacationDays: 9,
+      });
+      timeOffFindMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      timeOffCreate.mockResolvedValue({ id: 'to-default' });
+      await expect(
+        service.request('emp-1', {
+          type: 'VACATION' as any,
+          startDate: '2026-12-14',
+          endDate: '2026-12-25',
+        }),
+      ).resolves.toEqual({ id: 'to-default' });
+    });
+
+    it('request() counts Saturdays and skips company rest days of the sucursal', async () => {
+      const { service, employeeRepo, timeOffFindMany, timeOffCreate } =
+        withCalendar(monSatWithChristmasEve);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        annualVacationDays: 9,
+      });
+      timeOffFindMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      // 14–26 Dec 2026, Mon–Sat: 12 days − 24 (company) − 25 (holiday) = 10 > 9
+      const err = await service
+        .request('emp-1', {
+          type: 'VACATION' as any,
+          startDate: '2026-12-14',
+          endDate: '2026-12-26',
+        })
+        .catch((e) => e);
+      expect(err.code).toBe('VACATION_BALANCE_EXCEEDED');
+      expect(err.details).toEqual({ year: 2026, requested: 10, available: 9 });
+      expect(timeOffCreate).not.toHaveBeenCalled();
+    });
+
+    it('request() with only rest days in range has no business days', async () => {
+      const { service, employeeRepo, timeOffCreate } = withCalendar(
+        monSatWithChristmasEve,
+      );
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      // 24 (company rest) + 25 (statutory) Dec 2026
+      const err = await service
+        .request('emp-1', {
+          type: 'VACATION' as any,
+          startDate: '2026-12-24',
+          endDate: '2026-12-25',
+        })
+        .catch((e) => e);
+      expect(err.code).toBe('VACATION_NO_BUSINESS_DAYS');
+      expect(timeOffCreate).not.toHaveBeenCalled();
+    });
+
+    it('balance, review and listed businessDays use the same calendar', async () => {
+      const {
+        service,
+        employeeRepo,
+        timeOffFindMany,
+        timeOffFindFirst,
+        timeOffCount,
+        timeOffUpdate,
+      } = withCalendar(monSatWithChristmasEve);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        annualVacationDays: 11,
+      });
+      const row = {
+        id: 'to-1',
+        employeeId: 'emp-1',
+        type: 'VACATION',
+        status: 'PENDING',
+        startDate: new Date('2026-12-14'),
+        endDate: new Date('2026-12-19'),
+      }; // Mon–Sat: 6 days (the Mon–Fri default would say 5)
+
+      timeOffFindMany.mockResolvedValueOnce([row]).mockResolvedValueOnce([]);
+      expect((await service.getVacationBalance('emp-1', 2026)).used).toBe(6);
+
+      timeOffFindMany.mockResolvedValueOnce([row]);
+      timeOffCount.mockResolvedValueOnce(1);
+      const list = await service.listForEmployee('emp-1', {}, {
+        can: () => true,
+      } as any);
+      expect(list.data[0].businessDays).toBe(6);
+
+      // review: 11 − 6 approved = 5 remaining < 6 requested → refused
+      // (with the Mon–Fri default it would be 6 remaining ≥ 5 and approve).
+      timeOffFindFirst.mockResolvedValueOnce(row);
+      timeOffFindMany.mockResolvedValueOnce([row]);
+      const err = await service
+        .review('emp-1', 'to-1', { decision: 'APPROVED' as any }, 'r')
+        .catch((e) => e);
+      expect(err.code).toBe('VACATION_BALANCE_EXCEEDED');
+      expect(err.details).toEqual({ year: 2026, requested: 6, available: 5 });
+      expect(timeOffUpdate).not.toHaveBeenCalled();
+    });
+  });
+
   describe('listForEmployee() — businessDays (D21)', () => {
     it('adds businessDays to each row', async () => {
       const { service, employeeRepo, timeOffFindMany, timeOffCount } =

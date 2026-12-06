@@ -9,12 +9,14 @@ import { EmployeePositionService } from './application/employee-position.service
 import { EmployeeDocumentsService } from './application/employee-documents.service';
 import { EmployeeTimeOffService } from './application/employee-time-off.service';
 import { EmployeeEmergencyContactsService } from './application/employee-emergency-contacts.service';
+import { WorkCalendarService } from './application/work-calendar.service';
 import { EmployeesController } from './employees.controller';
 import { EmployeeSalaryController } from './employee-salary.controller';
 import { EmployeePositionController } from './employee-position.controller';
 import { EmployeeDocumentsController } from './employee-documents.controller';
 import { EmployeeTimeOffController } from './employee-time-off.controller';
 import { EmployeeEmergencyContactsController } from './employee-emergency-contacts.controller';
+import { EmployeeWorkCalendarController } from './employee-work-calendar.controller';
 import { OutboxModule } from '../shared/outbox/outbox.module';
 import { NotificationConfigModule } from '../notification-config/notification-config.module';
 import {
@@ -45,6 +47,8 @@ import type { BatchDeletableService } from '../shared/batch-delete/batch-delete.
     EmployeeDocumentsController,
     EmployeeTimeOffController,
     EmployeeEmergencyContactsController,
+    // audit-decisions-r2 / T6 (S8) — per-sucursal vacation work calendar.
+    EmployeeWorkCalendarController,
   ],
   providers: [
     EmployeesService,
@@ -53,6 +57,7 @@ import type { BatchDeletableService } from '../shared/batch-delete/batch-delete.
     EmployeeDocumentsService,
     EmployeeTimeOffService,
     EmployeeEmergencyContactsService,
+    WorkCalendarService,
     {
       provide: EMPLOYEE_REPOSITORY,
       useClass: PrismaEmployeeRepository,

@@ -9,7 +9,11 @@
  *
  * `workingWeekdays` uses JS weekday numbers (0 = Sunday … 6 = Saturday). The
  * Employee model has no structured work schedule (`currentSchedule` is free
- * text), so callers use the Monday–Friday default today.
+ * text); the sucursal work calendar (`work-calendar.ts`, S8) supplies the
+ * working weekdays and company rest days, Monday–Friday by default.
+ *
+ * `mexicanStatutoryHolidayEntries` is the single source of the LFT art. 74
+ * holidays (counting and the work-calendar endpoint both read it).
  */
 
 export const DEFAULT_WORKING_WEEKDAYS: readonly number[] = [1, 2, 3, 4, 5];
@@ -18,6 +22,8 @@ export interface BusinessDayOptions {
   workingWeekdays?: readonly number[];
   /** Extra non-working dates (`YYYY-MM-DD`), added to the statutory ones. */
   extraHolidays?: readonly string[];
+  /** Extra non-working dates computed per year (e.g. recurring rest days). */
+  extraHolidaysForYear?: (year: number) => readonly string[];
 }
 
 const DAY_MS = 86_400_000;
@@ -32,22 +38,53 @@ function nthMonday(year: number, month: number, n: number): number {
   return firstMonday + (n - 1) * 7;
 }
 
+export interface StatutoryHoliday {
+  /** `YYYY-MM-DD`. */
+  date: string;
+  name: string;
+}
+
 /**
- * LFT art. 74 mandatory rest days for `year` (election days excluded — they
- * are not fixed in advance). 1 October applies every six years (presidential
+ * LFT art. 74 mandatory rest days for `year`, in date order. Election days
+ * (fr. IX) are excluded — they are not fixed in advance; a sucursal can add
+ * them as company rest days. 1 October applies every six years (presidential
  * transmission: 2024, 2030, …).
  */
-export function mexicanStatutoryHolidays(year: number): string[] {
-  const days = [
-    iso(year, 1, 1),
-    iso(year, 2, nthMonday(year, 2, 1)),
-    iso(year, 3, nthMonday(year, 3, 3)),
-    iso(year, 5, 1),
-    iso(year, 9, 16),
+export function mexicanStatutoryHolidayEntries(
+  year: number,
+): StatutoryHoliday[] {
+  const days: StatutoryHoliday[] = [
+    { date: iso(year, 1, 1), name: 'Año Nuevo' },
+    {
+      date: iso(year, 2, nthMonday(year, 2, 1)),
+      name: 'Día de la Constitución',
+    },
+    {
+      date: iso(year, 3, nthMonday(year, 3, 3)),
+      name: 'Natalicio de Benito Juárez',
+    },
+    { date: iso(year, 5, 1), name: 'Día del Trabajo' },
+    { date: iso(year, 9, 16), name: 'Día de la Independencia' },
   ];
-  if (year >= 2024 && (year - 2024) % 6 === 0) days.push(iso(year, 10, 1));
-  days.push(iso(year, 11, nthMonday(year, 11, 3)), iso(year, 12, 25));
+  if (year >= 2024 && (year - 2024) % 6 === 0) {
+    days.push({
+      date: iso(year, 10, 1),
+      name: 'Transmisión del Poder Ejecutivo Federal',
+    });
+  }
+  days.push(
+    {
+      date: iso(year, 11, nthMonday(year, 11, 3)),
+      name: 'Día de la Revolución',
+    },
+    { date: iso(year, 12, 25), name: 'Navidad' },
+  );
   return days;
+}
+
+/** Dates only (`YYYY-MM-DD`) of {@link mexicanStatutoryHolidayEntries}. */
+export function mexicanStatutoryHolidays(year: number): string[] {
+  return mexicanStatutoryHolidayEntries(year).map((h) => h.date);
 }
 
 function toUtcMidnight(value: Date | string): number {
@@ -78,7 +115,10 @@ export function countVacationBusinessDays(
     const year = date.getUTCFullYear();
     let set = holidaysByYear.get(year);
     if (!set) {
-      set = new Set(mexicanStatutoryHolidays(year));
+      set = new Set([
+        ...mexicanStatutoryHolidays(year),
+        ...(options.extraHolidaysForYear?.(year) ?? []),
+      ]);
       holidaysByYear.set(year, set);
     }
     const key = iso(year, date.getUTCMonth() + 1, date.getUTCDate());

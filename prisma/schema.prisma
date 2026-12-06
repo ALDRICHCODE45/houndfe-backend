@@ -604,6 +604,8 @@ model Tenant {
   quotationManualPriceAudits QuotationManualPriceAudit[]
   // pos-manager-approval / T2 — audit of removed / re-applied promotions.
   salePromotionExclusionAudits SalePromotionExclusionAudit[]
+  // audit-decisions-r2 / T6 (S8) — vacation work calendar.
+  workCalendar              TenantWorkCalendar?
       // delivery-routes / WU1 — tenant-scoped delivery routes + per-route stops.
       // Cascade delete from Tenant propagates to both tables (allowlist entry
       // in src/shared/tenant/tenant-scoped-models.constant.ts is the runtime
@@ -3020,6 +3022,30 @@ enum IdentityDocumentType {
   DRIVER_LICENSE
   MILITARY_ID
   OTHER
+}
+
+// ============================================================================
+// TENANT WORK CALENDAR (audit-decisions-r2 / T6, S8)
+// ============================================================================
+
+// Per-sucursal calendar used to count vacation / time-off days. No row =
+// defaults (Monday–Friday, no company rest days). LFT art. 74 holidays are
+// computed in code (`vacation-business-days.ts`) and always apply on top.
+// `workingDays` = ISO weekdays 1 (Monday) … 7 (Sunday), at least one (CHECK
+// constraints in the migration). `companyRestDays` = JSON array of
+// `{ date: "YYYY-MM-DD", name, recurring }`, validated in
+// `work-calendar.ts`. Queried with an explicit `tenantId` (primary key).
+model TenantWorkCalendar {
+  tenantId        String   @id
+  workingDays     Int[]
+  companyRestDays Json     @default("[]")
+  updatedById     String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("tenant_work_calendars")
 }
 
 // ============================================================================
