@@ -227,4 +227,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   // TenantPrismaService would not inject `tenantId`, so a person's recents of
   // one sucursal could leak into (or be cleared from) another.
   'SearchRecent',
+  // audit-decisions-r2 / T6 (S8) — per-sucursal work calendar (vacation day
+  // counts). `tenantId` is the primary key; same fail-open allowlist
+  // semantics as `TenantPosSettings`, and the service also passes `tenantId`
+  // explicitly (`findUnique` / `upsert` where `{ tenantId }`).
+  'TenantWorkCalendar',
 ]);

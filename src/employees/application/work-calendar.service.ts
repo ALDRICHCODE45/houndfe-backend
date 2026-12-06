@@ -2,11 +2,13 @@
  * audit-decisions-r2 / T6 (S8) — per-sucursal work calendar settings.
  *
  * The tenant is always the caller's own (CLS, via `TenantPrismaService`);
- * there is no tenant path parameter. `TenantWorkCalendar` is NOT in the
- * TENANT_SCOPED_MODELS allowlist (src/shared is out of this unit's scope),
- * so every query carries an explicit `tenantId` — it is the primary key.
+ * there is no tenant path parameter. `TenantWorkCalendar` is listed in
+ * TENANT_SCOPED_MODELS (the scoped client injects the CLS `tenantId`), and
+ * every query also passes `tenantId` explicitly — it is the primary key, the
+ * same pattern as `TenantPosSettings`.
  */
 import { Inject, Injectable, Optional } from '@nestjs/common';
+import type { Prisma, TenantWorkCalendar } from '@prisma/client';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { hrTodayUtcDate } from '../domain/hr-calendar';
 import {
@@ -34,40 +36,6 @@ function assertYear(year: number | undefined): void {
       'WORK_CALENDAR_INVALID_YEAR',
     );
   }
-}
-
-interface TenantWorkCalendarRow {
-  tenantId: string;
-  workingDays: number[];
-  companyRestDays: unknown;
-  updatedById: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-/**
- * Minimal view of the generated `tenantWorkCalendar` delegate, so this unit
- * type-checks without regenerating the Prisma client in a shared checkout.
- * Shapes match `model TenantWorkCalendar` in prisma/schema.prisma.
- */
-interface TenantWorkCalendarDelegate {
-  findUnique(args: {
-    where: { tenantId: string };
-  }): Promise<TenantWorkCalendarRow | null>;
-  upsert(args: {
-    where: { tenantId: string };
-    create: {
-      tenantId: string;
-      workingDays: number[];
-      companyRestDays: CompanyRestDay[];
-      updatedById: string;
-    };
-    update: {
-      workingDays: number[];
-      companyRestDays: CompanyRestDay[];
-      updatedById: string;
-    };
-  }): Promise<TenantWorkCalendarRow>;
 }
 
 /** Optional clock override (tests); production uses `new Date()`. */
@@ -123,10 +91,12 @@ export class WorkCalendarService implements WorkCalendarReader {
     const tenantId = this.tenantPrisma.getTenantId();
     const data = {
       workingDays: calendar.workingDays,
-      companyRestDays: calendar.companyRestDays,
+      // Plain `{ date, name, recurring }` objects: valid JSON by construction.
+      companyRestDays:
+        calendar.companyRestDays as unknown as Prisma.InputJsonArray,
       updatedById: actorUserId,
     };
-    const row = await this.delegate().upsert({
+    const row = await this.tenantPrisma.getClient().tenantWorkCalendar.upsert({
       where: { tenantId },
       create: { tenantId, ...data },
       update: data,
@@ -134,20 +104,14 @@ export class WorkCalendarService implements WorkCalendarReader {
     return this.toResponse(row, year);
   }
 
-  private find(): Promise<TenantWorkCalendarRow | null> {
+  private find(): Promise<TenantWorkCalendar | null> {
     const tenantId = this.tenantPrisma.getTenantId();
-    return this.delegate().findUnique({ where: { tenantId } });
+    return this.tenantPrisma
+      .getClient()
+      .tenantWorkCalendar.findUnique({ where: { tenantId } });
   }
 
-  private delegate(): TenantWorkCalendarDelegate {
-    return (
-      this.tenantPrisma.getClient() as unknown as {
-        tenantWorkCalendar: TenantWorkCalendarDelegate;
-      }
-    ).tenantWorkCalendar;
-  }
-
-  private fromRow(row: TenantWorkCalendarRow): WorkCalendar {
+  private fromRow(row: TenantWorkCalendar): WorkCalendar {
     return workCalendarFromStored(row.workingDays, row.companyRestDays);
   }
 
@@ -159,7 +123,7 @@ export class WorkCalendarService implements WorkCalendarReader {
   }
 
   private toResponse(
-    row: TenantWorkCalendarRow | null,
+    row: TenantWorkCalendar | null,
     year?: number,
   ): WorkCalendarResponse {
     const calendar = row ? this.fromRow(row) : this.defaults();

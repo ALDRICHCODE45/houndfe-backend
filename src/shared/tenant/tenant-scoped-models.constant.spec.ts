@@ -132,3 +132,9 @@ describe('TENANT_SCOPED_MODELS — quotation manual price audit (audit-fixes D17
     expect(TENANT_SCOPED_MODELS.has('QuotationManualPriceAudit')).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — work calendar (audit-decisions-r2 T6, S8)', () => {
+  it('scopes TenantWorkCalendar by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('TenantWorkCalendar')).toBe(true);
+  });
+});
