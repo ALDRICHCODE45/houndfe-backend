@@ -56,14 +56,16 @@ export const STARTER_V1: VocabularySeed = {
   family: {
     id: 'starter-v1-general',
     code: 'starter.general',
-    label: 'Starter: General',
+    // S7 / PRODUCTOS-06: Spanish labels; id and codes unchanged (stable identities).
+    // Existing DBs: prisma/migrations/20261206200000_general_family_spanish.
+    label: 'General',
   },
   definitions: [
-    definition('notes', 'Notes', 'text', 'product', 10),
-    definition('reusable', 'Reusable', 'boolean', 'product', 20),
-    definition('weight', 'Weight', 'number', 'sellable', 30),
-    definition('finish', 'Finish', 'single', 'sellable', 40),
-    definition('features', 'Features', 'multi', 'product', 50),
+    definition('notes', 'Notas', 'text', 'product', 10),
+    definition('reusable', 'Reutilizable', 'boolean', 'product', 20),
+    definition('weight', 'Peso', 'number', 'sellable', 30),
+    definition('finish', 'Acabado', 'single', 'sellable', 40),
+    definition('features', 'Características', 'multi', 'product', 50),
   ],
   options: [
     option('starter.finish', 'single', 'matte', 'Matte'),

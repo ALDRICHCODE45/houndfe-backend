@@ -54,7 +54,7 @@ import type { IepsRateValue } from './domain/value-objects/ieps-rate.value-objec
 import type { PurchaseCostModeValue } from './domain/value-objects/purchase-cost.value-object';
 import {
   computeNetPriceMargin,
-  priceIvaMultiplier,
+  priceTaxMultiplier,
 } from './domain/price-margin';
 import {
   ProductInUseError,
@@ -2527,8 +2527,8 @@ export class ProductsService {
   ) {
     const netCostCents =
       variantPurchaseNetCostCents ?? product.purchaseCost.netCents;
-    // D7 — margins are computed on the price WITHOUT IVA.
-    const ivaMultiplier = priceIvaMultiplier(product);
+    // D7 + S6 — margins are computed on the price WITHOUT IVA nor IEPS.
+    const taxMultiplier = priceTaxMultiplier(product);
 
     return {
       id: variantPrice.id,
@@ -2540,7 +2540,7 @@ export class ProductsService {
       margin: computeNetPriceMargin(
         variantPrice.priceCents,
         netCostCents,
-        ivaMultiplier,
+        taxMultiplier,
       ),
       tierPrices: variantPrice.tierPrices.map((tier) => ({
         ...tier,
@@ -2548,7 +2548,7 @@ export class ProductsService {
         margin: computeNetPriceMargin(
           tier.priceCents,
           netCostCents,
-          ivaMultiplier,
+          taxMultiplier,
         ),
       })),
     };
@@ -2710,8 +2710,8 @@ export class ProductsService {
     product: Product,
   ) {
     const netCostCents = product.purchaseCost.netCents;
-    // D7 — margins are computed on the price WITHOUT IVA.
-    const ivaMultiplier = priceIvaMultiplier(product);
+    // D7 + S6 — margins are computed on the price WITHOUT IVA nor IEPS.
+    const taxMultiplier = priceTaxMultiplier(product);
 
     return {
       ...priceList,
@@ -2720,7 +2720,7 @@ export class ProductsService {
       margin: computeNetPriceMargin(
         priceList.priceCents,
         netCostCents,
-        ivaMultiplier,
+        taxMultiplier,
       ),
       tierPrices: priceList.tierPrices.map((t) => ({
         ...t,
@@ -2728,7 +2728,7 @@ export class ProductsService {
         margin: computeNetPriceMargin(
           t.priceCents,
           netCostCents,
-          ivaMultiplier,
+          taxMultiplier,
         ),
       })),
     };

@@ -4,9 +4,11 @@
  * Captured prices include taxes; the purchase cost used for the margin is
  * the NET cost. The server margin compares like with like: it takes the
  * IVA out of the sale price (`price / (1 + IVA rate)`) before subtracting
- * the net cost, and the percent is over that net price. IEPS stays inside
- * the price (pending owner decision). A product that does not charge taxes
- * (`chargeProductTaxes = false`) has no IVA inside its price.
+ * the net cost, and the percent is over that net price. IEPS is taken out
+ * of the price too since S6 («IEPS fuera del margen del servidor, igual que el
+ * IVA»): divisor `1 + IVA + IEPS`, the same additive stacking as
+ * PurchaseCost. A product that does not charge taxes
+ * (`chargeProductTaxes = false`) has no taxes inside its price.
  */
 import { ProductsService } from './products.service';
 import { Product } from './domain/product.entity';
@@ -151,12 +153,81 @@ describe('ProductsService margins exclude IVA (D7 / PRODUCTOS-02)', () => {
     expect(notTaxed.margin.amountCents).toBe(9990);
   });
 
-  it('IEPS stays inside the price (only IVA is removed)', () => {
+  it('S6: IEPS is taken out of the price too (additive 1 + IVA + IEPS)', () => {
+    // $199.90 with IVA 16 % + IEPS 8 % → 19990 / 1.24 = $161.21 net;
+    // cost $100.00 net → $61.21 (38 %). Mayoreo $180.00 → $145.16 → $45.16 (31 %).
     const enriched = service.enrichPriceListResponse(
-      priceList(19990),
+      priceList(19990, [18000]),
       product('IVA_16', { iepsRate: 'IEPS_8' }),
     );
-    expect(enriched.margin.amountCents).toBe(7233);
+    expect(enriched.margin).toEqual({
+      amountCents: 6121,
+      amountDecimal: 61.21,
+      percent: 38,
+    });
+    expect(enriched.tierPrices[0].margin).toEqual({
+      amountCents: 4516,
+      amountDecimal: 45.16,
+      percent: 31,
+    });
+    expect(enriched.priceCents).toBe(19990);
+  });
+
+  it('S6: IEPS with IVA 0 % removes only the IEPS', () => {
+    // 19990 / 1.08 = $185.09 net → $85.09 (46 %).
+    const enriched = service.enrichPriceListResponse(
+      priceList(19990),
+      product('IVA_0', { iepsRate: 'IEPS_8' }),
+    );
+    expect(enriched.margin).toEqual({
+      amountCents: 8509,
+      amountDecimal: 85.09,
+      percent: 46,
+    });
+  });
+
+  it('S6: variant price with IEPS 8 % + IVA 16 % (variant cost override)', () => {
+    const enriched = service.enrichVariantPriceResponse(
+      {
+        id: 'vp-1',
+        variantId: 'v-1',
+        priceListId: 'pl-1',
+        priceCents: 12400,
+        priceList: { id: 'pl-1', globalPriceList: { name: 'PUBLICO' } },
+        tierPrices: [],
+      },
+      product('IVA_16', { iepsRate: 'IEPS_8' }),
+      4500,
+    );
+    // $124.00 / 1.24 = $100.00 net − $45.00 = $55.00 (55 %).
+    expect(enriched.margin).toEqual({
+      amountCents: 5500,
+      amountDecimal: 55,
+      percent: 55,
+    });
+  });
+
+  it('S6: products without IEPS (NO_APLICA / IEPS_0) keep the IVA-only figures', () => {
+    for (const iepsRate of ['NO_APLICA', 'IEPS_0'] as const) {
+      const enriched = service.enrichPriceListResponse(
+        priceList(19990, [18000]),
+        product('IVA_16', { iepsRate }),
+      );
+      expect(enriched.margin).toEqual({
+        amountCents: 7233,
+        amountDecimal: 72.33,
+        percent: 42,
+      });
+      expect(enriched.tierPrices[0].margin.amountCents).toBe(5517);
+    }
+  });
+
+  it('S6: chargeProductTaxes=false has neither IVA nor IEPS inside the price', () => {
+    const enriched = service.enrichPriceListResponse(
+      priceList(19990),
+      product('IVA_16', { iepsRate: 'IEPS_8', chargeProductTaxes: false }),
+    );
+    expect(enriched.margin.amountCents).toBe(9990);
   });
 
   it('variant price + tiers with IVA 16 % (variant cost override)', () => {
