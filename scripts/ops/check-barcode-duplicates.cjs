@@ -52,13 +52,18 @@ function parseArgs(argv) {
     if (key === '--help' && inline === undefined) {
       args.help = true;
     } else if (key === '--tenant') {
-      const value = inline ?? argv[(i += 1)];
+      // Trimmed first: a blank slug must never fall back to scanning every
+      // tenant.
+      const value = (inline ?? argv[(i += 1)] ?? '').trim();
       if (!value || value.startsWith('--')) {
-        throw new OpsError('BAD_ARGS', '--tenant needs a value');
+        throw new OpsError('BAD_ARGS', `--tenant needs a value. Usage: ${USAGE}`);
       }
-      args.tenant = value.trim();
+      args.tenant = value;
     } else {
-      throw new OpsError('BAD_ARGS', `unknown argument ${argv[i]}`);
+      throw new OpsError(
+        'BAD_ARGS',
+        `unknown argument ${argv[i]}. Usage: ${USAGE}`,
+      );
     }
   }
   return args;

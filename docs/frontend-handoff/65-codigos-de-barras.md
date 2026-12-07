@@ -6,9 +6,9 @@ Fuente: `odd/tasks/barcode-assignment.md` T1 (S1, S2, S3, S4). Mensaje FE `f5d48
 Hay una migración nueva (`20261219000000_product_barcode_assignment`): el código de barras pasa a ser **único por sucursal** a nivel base de datos (ver §5). El permiso nuevo lo crea el `PermissionSeeder` cuando arranca la API. Para dárselo a los roles de sucursales que ya existen está `scripts/ops/grant-barcode-permissions.cjs` (dry-run por defecto, escribe solo con `--apply`). Todavía no se corrió contra ninguna base. **Antes del deploy** ops corre `scripts/ops/check-barcode-duplicates.cjs` (solo lectura, ver §9).
 
 **Cambios después de la primera versión de este documento** (misma rama):
-- Las escrituras ahora también piden `read:Product` (§2). Gerente y Cajero de fábrica ya lo tienen.
+- Las escrituras ahora también piden `read:Product` (§2). Gerente y Cajero de fábrica ya lo tienen. **Cambio para roles personalizados:** un rol creado a mano con `update:ProductBarcode` (o `update:Product`) pero **sin** `read:Product` ahora recibe 403 en los `PATCH` de código; hay que agregarle `read:Product` desde Admin → Roles. Es intencional (el 409 muestra datos del producto dueño).
 - Se acepta **UPC-E** (8 dígitos), `format: "UPC_E"` (§4).
-- La ruta de variante también rechaza un padre **servicio** con 422 `SERVICE_CANNOT_HAVE_BARCODE` (§3.3).
+- La ruta de variante también rechaza asignar a un padre **servicio** con 422 `SERVICE_CANNOT_HAVE_BARCODE`; quitar (`null`) sí se permite en las dos rutas (§3.3).
 - El formulario de producto (crear/editar producto y variantes) ahora detecta también el **gemelo UPC-A ↔ EAN-13** y es seguro ante concurrencia contra estos endpoints (§5). Su respuesta de error no cambia.
 
 ---
@@ -38,6 +38,7 @@ Hay una migración nueva (`20261219000000_product_barcode_assignment`): el códi
 
 - Sin permiso: **403** (forma de siempre, `INSUFFICIENT_PERMISSIONS`). Por ejemplo, alguien con `update:ProductBarcode` pero **sin** `read:Product` recibe 403 también en los `PATCH`.
 - Por qué las escrituras piden `read:Product`: el 409 devuelve el nombre y el id del producto que ya tiene el código, y eso es lectura de productos. Gerente y Cajero de fábrica ya tienen `read:Product`, así que para ellos no cambia nada.
+- **Roles personalizados:** esto sí es un cambio respecto a la primera versión. Un rol armado a mano con `update:ProductBarcode` o `update:Product` y **sin** `read:Product` ya no puede asignar ni quitar códigos (403). Para que vuelva a poder, darle `read:Product`.
 - `update:ProductBarcode` es un sujeto aparte: `manage:Product` no lo implica, pero esos endpoints igual aceptan `update:Product`, y `manage:Product` cubre `update:Product`. `manage:all` cubre todo.
 - Sugerencia de UI: mostrar «Asignar código» / «Modo carga rápida» si el usuario tiene `read:Product` y además `update:ProductBarcode` o `update:Product`.
 
@@ -173,7 +174,9 @@ Caso límite: si la base rechaza el código por el índice único y para cuando 
 }
 ```
 
-`SERVICE_CANNOT_HAVE_BARCODE` sale en **las dos rutas**: en la de producto y también en la de variante cuando el padre es un servicio (por ejemplo una variante vieja que quedó colgando de un producto que pasó a servicio).
+`SERVICE_CANNOT_HAVE_BARCODE` sale en **las dos rutas** al **asignar** un código: en la de producto y también en la de variante cuando el padre es un servicio (por ejemplo una variante vieja que quedó colgando de un producto que pasó a servicio).
+
+**Quitar sí se puede:** `{ "barcode": null }` sobre un servicio (o una variante de un servicio) responde 200 en las dos rutas y borra el código que haya quedado de antes, sin importar si el servicio figura con o sin variantes. Solo quitar; asignar sigue en 422.
 
 En el modelo, un producto **con variantes** no tiene código propio: cada variante tiene el suyo. Un producto **sin variantes** lleva el código en el producto. Los servicios no llevan código.
 

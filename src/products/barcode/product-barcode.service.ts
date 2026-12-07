@@ -10,7 +10,11 @@
  *                                          UPC-A ↔ EAN-13 twin)
  *   422 PRODUCT_HAS_VARIANTS / PRODUCT_HAS_NO_VARIANTS /
  *       SERVICE_CANNOT_HAVE_BARCODE      — wrong target (SERVICE: on both
- *                                          routes)
+ *                                          routes, when assigning a code)
+ *
+ * `{barcode: null}` on a SERVICE (or a variant under one) is allowed on both
+ * routes, whatever its hasVariants flag: it only removes a leftover code
+ * written before the SERVICE rules (removal only; assigning stays 422).
  *
  * Race safety: the owner check runs under the code's advisory lock (product
  * vs variant included), the same shared claimBarcode the product form takes;
@@ -85,8 +89,9 @@ export class ProductBarcodeService {
     return this.write(parsed, exclude, async () => {
       const product = await this.repo.lockProduct(productId);
       if (!product) throw productNotFound();
-      if (product.type === 'SERVICE') throw serviceCannotHaveBarcode();
-      if (product.hasVariants) {
+      if (product.type === 'SERVICE') {
+        if (parsed) throw serviceCannotHaveBarcode();
+      } else if (product.hasVariants) {
         throw unprocessable(
           'PRODUCT_HAS_VARIANTS',
           'This product has variants: assign the barcode to each variant (PATCH /products/:id/variants/:variantId/barcode)',
@@ -124,8 +129,9 @@ export class ProductBarcodeService {
           message: 'Variant not found',
         });
       }
-      if (product.type === 'SERVICE') throw serviceCannotHaveBarcode();
-      if (!product.hasVariants) {
+      if (product.type === 'SERVICE') {
+        if (parsed) throw serviceCannotHaveBarcode();
+      } else if (!product.hasVariants) {
         throw unprocessable(
           'PRODUCT_HAS_NO_VARIANTS',
           'This product has no variants: assign the barcode to the product (PATCH /products/:id/barcode)',

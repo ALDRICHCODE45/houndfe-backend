@@ -113,9 +113,11 @@ export function barcodeTwins(code: string): string[] {
  * Advisory-lock key of a code in a tenant: twins share it (canonical form =
  * the 13-digit one), so two concurrent assignments of the same code — even
  * one to a product and one to a variant (no single unique index spans both
- * tables) — serialize.
+ * tables) — serialize. Computed from the trimmed value, like barcodeTwins,
+ * so a padded code locks with its stored (trimmed) twin.
  */
-export function barcodeLockKey(tenantId: string, code: string): string {
+export function barcodeLockKey(tenantId: string, raw: string): string {
+  const code = raw.trim();
   const canonical = /^\d{12}$/.test(code) ? `0${code}` : code;
   const digest = createHash('sha256')
     .update(`${tenantId}\u0000${canonical}`)

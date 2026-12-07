@@ -333,6 +333,42 @@ describeIfDb('product barcode assignment (PostgreSQL)', () => {
     expect(await variantBarcode(variantIds[0])).toBeNull();
   });
 
+  it('R3-003: {barcode: null} removes a leftover code under a SERVICE (both routes); assigning stays 422', async () => {
+    const tenantId = await world.tenant('Barcode service removal');
+    const cashier = await world.member(tenantId, 'Cajero', cashierGrants);
+    // Leftovers written below the app rules (old data).
+    const serviceId = await simple(tenantId, 'Corte', {
+      type: 'SERVICE',
+      useStock: false,
+      barcode: EAN13_A,
+    });
+    const { id, variantIds } = await withVariants(
+      tenantId,
+      'Baño',
+      [{ name: 'Chico', barcode: UPCA }],
+      { type: 'SERVICE', useStock: false, hasVariants: false },
+    );
+
+    const product = await assign(cashier, serviceId, null);
+    expect(product.status).toBe(200);
+    expect(product.body).toMatchObject({ barcode: null, format: null });
+    expect(await productBarcode(serviceId)).toBeNull();
+
+    const variant = await assignVariant(cashier, id, variantIds[0], null);
+    expect(variant.status).toBe(200);
+    expect(variant.body).toMatchObject({
+      variantId: variantIds[0],
+      barcode: null,
+      format: null,
+    });
+    expect(await variantBarcode(variantIds[0])).toBeNull();
+
+    const again = await assignVariant(cashier, id, variantIds[0], EAN13_A);
+    expect(again.status).toBe(422);
+    expect(again.body.code).toBe('SERVICE_CANNOT_HAVE_BARCODE');
+    expect(await variantBarcode(variantIds[0])).toBeNull();
+  });
+
   // ── S2: format ────────────────────────────────────────────────────────
   it.each([
     ['7501000000013', 'CHECKSUM', 'Invalid barcode: wrong GS1 check digit'],

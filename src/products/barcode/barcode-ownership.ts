@@ -18,6 +18,26 @@
  * same code — product vs variant included, which no single unique index can
  * cover — serialize and the second one sees the first one's row.
  *
+ * Create is the one exception to that order, and it is deadlock-free:
+ * POST /products takes NO catalog lifecycle lock and has no existing product
+ * row to lock, so it claims its codes FIRST thing in its transaction (all of
+ * them, in lock-key order, before any insert). After the advisory locks it
+ * only takes (a) row locks on its own new rows (the stock journal's FOR
+ * UPDATE on the new product / lots / variants), invisible to every other
+ * transaction until commit, and (b) the implicit FK key-share locks of its
+ * inserts (tenant, category, brand, global price lists: ROW SHARE /
+ * FOR KEY SHARE), which do not conflict with what the other barcode writers
+ * hold while they wait for an advisory lock (lifecycle SHARE MODE on
+ * global_price_lists, tenant FOR SHARE, their own product FOR UPDATE). So no
+ * barcode writer can hold anything create waits for. Claiming first also
+ * keeps two creates of the same code from waiting on each other's uncommitted
+ * unique-index entries. Pinned by barcode-claim-callers.spec.ts. Every
+ * caller (both product-form and endpoint paths) runs claimBarcode inside its
+ * transaction (same spec); the guard below throws otherwise.
+ *
+ * Twins and the lock key are computed from the trimmed code (barcodeTwins,
+ * barcodeLockKey), so a padded value locks and matches like its stored form.
+ *
  * Every statement carries an explicit `tenantId`.
  */
 import { Prisma } from '@prisma/client';

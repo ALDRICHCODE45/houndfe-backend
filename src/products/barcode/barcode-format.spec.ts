@@ -172,4 +172,18 @@ describe('barcodeTwins / barcodeLockKey (UPC-A ↔ EAN-13, as GET /search exact)
     expect(barcodeLockKey('t1', 'ABC')).not.toBe(barcodeLockKey('t1', 'ABD'));
     expect(barcodeLockKey('t1', 'ABC')).not.toBe(barcodeLockKey('t2', 'ABC'));
   });
+
+  it('R3-001: twins are computed from the TRIMMED value — barcodeTwins and barcodeLockKey agree on padded input', () => {
+    // barcodeTwins (= search barcodeCandidates) already trims.
+    expect(barcodeTwins(' 036000291452\t')).toEqual([
+      '036000291452',
+      '0036000291452',
+    ]);
+    expect(barcodeTwins('   ')).toEqual([]);
+    // The lock key must too, or a padded code and its twin lock apart.
+    expect(barcodeLockKey('t1', ' 036000291452 ')).toBe(
+      barcodeLockKey('t1', '0036000291452'),
+    );
+    expect(barcodeLockKey('t1', ' ABC ')).toBe(barcodeLockKey('t1', 'ABC'));
+  });
 });

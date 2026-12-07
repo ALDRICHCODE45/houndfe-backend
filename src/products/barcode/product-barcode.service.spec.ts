@@ -191,19 +191,115 @@ describe('ProductBarcodeService', () => {
     });
     const service = new ProductBarcodeService(repo);
 
-    for (const code of [EAN13, null]) {
-      const { status, body } = await httpError(
-        service.assignVariantBarcode('p1', 'v1', code),
-      );
-      expect(status).toBe(422);
-      expect(body).toEqual({
-        statusCode: 422,
-        code: 'SERVICE_CANNOT_HAVE_BARCODE',
-        message: 'SERVICE products cannot have a barcode',
-      });
-    }
+    const { status, body } = await httpError(
+      service.assignVariantBarcode('p1', 'v1', EAN13),
+    );
+    expect(status).toBe(422);
+    expect(body).toEqual({
+      statusCode: 422,
+      code: 'SERVICE_CANNOT_HAVE_BARCODE',
+      message: 'SERVICE products cannot have a barcode',
+    });
     expect(repo.claimCode).not.toHaveBeenCalled();
     expect(repo.setVariantBarcode).not.toHaveBeenCalled();
+  });
+
+  describe('R3-003: {barcode: null} on a SERVICE parent removes a leftover code (removal only)', () => {
+    it.each([true, false])(
+      'variant route (parent hasVariants=%p) → 200, the code is removed, nothing claimed',
+      async (hasVariants) => {
+        const repo = makeRepo({
+          lockProduct: jest.fn().mockResolvedValue({
+            id: 'p1',
+            name: 'Baño',
+            sku: null,
+            type: 'SERVICE',
+            hasVariants,
+          }),
+          findVariant: jest
+            .fn()
+            .mockResolvedValue({ id: 'v1', name: 'Chico', sku: 'CH-1' }),
+        });
+        const service = new ProductBarcodeService(repo);
+
+        await expect(
+          service.assignVariantBarcode('p1', 'v1', null),
+        ).resolves.toEqual({
+          productId: 'p1',
+          variantId: 'v1',
+          name: 'Baño',
+          variantName: 'Chico',
+          sku: 'CH-1',
+          barcode: null,
+          format: null,
+        });
+        expect(repo.claimCode).not.toHaveBeenCalled();
+        expect(repo.setVariantBarcode).toHaveBeenCalledWith('v1', null);
+      },
+    );
+
+    it.each([false, true])(
+      'product route (hasVariants=%p) → 200, the code is removed; assigning stays 422',
+      async (hasVariants) => {
+        const repo = makeRepo({
+          lockProduct: jest.fn().mockResolvedValue({
+            id: 'p1',
+            name: 'Baño',
+            sku: null,
+            type: 'SERVICE',
+            hasVariants,
+          }),
+        });
+        const service = new ProductBarcodeService(repo);
+
+        await expect(
+          service.assignProductBarcode('p1', null),
+        ).resolves.toEqual({
+          productId: 'p1',
+          variantId: null,
+          name: 'Baño',
+          variantName: null,
+          sku: null,
+          barcode: null,
+          format: null,
+        });
+        expect(repo.setProductBarcode).toHaveBeenCalledWith('p1', null);
+
+        const { status, body } = await httpError(
+          service.assignProductBarcode('p1', EAN13),
+        );
+        expect(status).toBe(422);
+        expect(body).toMatchObject({ code: 'SERVICE_CANNOT_HAVE_BARCODE' });
+        expect(repo.claimCode).not.toHaveBeenCalled();
+        expect(repo.setProductBarcode).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('a PRODUCT parent keeps its target checks on null (PRODUCT_HAS_VARIANTS / PRODUCT_HAS_NO_VARIANTS)', async () => {
+      const withVariants = makeRepo({
+        lockProduct: jest.fn().mockResolvedValue({
+          id: 'p1',
+          name: 'Plato',
+          sku: null,
+          type: 'PRODUCT',
+          hasVariants: true,
+        }),
+      });
+      const a = await httpError(
+        new ProductBarcodeService(withVariants).assignProductBarcode('p1', null),
+      );
+      expect(a.body).toMatchObject({ code: 'PRODUCT_HAS_VARIANTS' });
+
+      const simple = makeRepo({
+        findVariant: jest
+          .fn()
+          .mockResolvedValue({ id: 'v1', name: 'Chico', sku: null }),
+      });
+      const b = await httpError(
+        new ProductBarcodeService(simple).assignVariantBarcode('p1', 'v1', null),
+      );
+      expect(b.body).toMatchObject({ code: 'PRODUCT_HAS_NO_VARIANTS' });
+    });
   });
 
   it('other database errors are not masked as 409', async () => {

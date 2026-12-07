@@ -127,3 +127,29 @@ test('parseArgs: --tenant (both forms), --help; anything else (e.g. --apply) is 
   assert.throws(() => parseArgs(['--apply']), { code: 'BAD_ARGS' });
   assert.throws(() => parseArgs(['--tenant']), { code: 'BAD_ARGS' });
 });
+
+test('R3-005: a whitespace-only --tenant is rejected with the usage (never a silent all-tenant scan)', () => {
+  for (const argv of [['--tenant', '   '], ['--tenant=  '], ['--tenant', '\t'], ['--tenant=']]) {
+    assert.throws(() => parseArgs(argv), (err) => {
+      assert.equal(err.code, 'BAD_ARGS');
+      assert.match(err.message, /--tenant needs a value/);
+      assert.match(err.message, /Usage: node scripts\/ops\/check-barcode-duplicates\.cjs \[--tenant <slug>\]/);
+      return true;
+    });
+  }
+});
+
+test('R3-005: the CLI exits non-zero with the usage on a whitespace-only --tenant, before touching any database', () => {
+  const { spawnSync } = require('node:child_process');
+  const path = require('node:path');
+  const result = spawnSync(
+    process.execPath,
+    [path.join(__dirname, 'check-barcode-duplicates.cjs'), '--tenant', '  '],
+    // No DATABASE_URL and a cwd without .env: argument parsing must fail first.
+    { cwd: __dirname, env: { PATH: process.env.PATH }, encoding: 'utf8' },
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /FAILED BAD_ARGS: --tenant needs a value/);
+  assert.match(result.stderr, /Usage: node scripts\/ops\/check-barcode-duplicates\.cjs/);
+});

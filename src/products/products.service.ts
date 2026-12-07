@@ -192,8 +192,12 @@ export class ProductsService {
     const skuSet = new Set<string>();
     const barcodeSet = new Set<string>();
 
-    // A code and its UPC-A ↔ EAN-13 twin count as the same code.
-    const barcodeKeys = (raw: string) => [raw.trim(), ...barcodeTwins(raw)];
+    // A code and its UPC-A ↔ EAN-13 twin count as the same code; both are
+    // computed from the trimmed value (what is stored).
+    const barcodeKeys = (raw: string) => {
+      const code = raw.trim();
+      return [code, ...barcodeTwins(code)];
+    };
 
     if (dto.sku) skuSet.add(dto.sku.trim().toUpperCase());
     if (dto.barcode)
@@ -670,7 +674,10 @@ export class ProductsService {
   /**
    * Create: the product and inline variant barcodes are claimed first thing
    * in the transaction (the shared advisory lock + twin-aware owner check of
-   * isBarcodeTaken; a new product has no row to lock before it). Locks are
+   * isBarcodeTaken; a new product has no row to lock before it, and create
+   * takes no catalog lifecycle lock — see barcode-ownership.ts for why this
+   * create-specific order is deadlock-free). SKU conflicts are checked
+   * before the transaction, so they win over barcode conflicts. Locks are
    * taken in lock-key order so two creates never deadlock; the error is the
    * first conflict in request order, with the historical contract: 409
    * `Barcode "…" already exists` (product), 400 `variants[i].barcode: …`.

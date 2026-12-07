@@ -3494,3 +3494,49 @@ describe('ProductsService.create — barcode claims (shared lock, request-order 
     expect(repo.isBarcodeTaken).not.toHaveBeenCalled();
   });
 });
+
+// ── R3-001 — in-request twins are computed from the trimmed value ──
+
+describe('ProductsService.create — whitespace-padded UPC-A/EAN-13 twins in one request (R3-001)', () => {
+  it.each([
+    [' 036000291452 ', '0036000291452'],
+    ['036000291452', '\t0036000291452 '],
+    [' 0036000291452', '036000291452 '],
+  ])(
+    'variants %j and %j → 400 duplicate within the same request, before any DB call',
+    async (first, second) => {
+      const repo = makeMockRepo();
+      const service = createService(repo, makeMockPrisma());
+      const err = await service
+        .create({
+          name: 'P',
+          hasVariants: true,
+          variants: [
+            { name: 'A', barcode: first },
+            { name: 'B', barcode: second },
+          ],
+        } as never)
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(InvalidArgumentError);
+      expect((err as Error).message).toBe(
+        `variants[1].barcode: Duplicate barcode "${second}" within the same request`,
+      );
+      expect(repo.isBarcodeTaken).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a padded product code and its variant twin → 400 duplicate within the same request', async () => {
+    const repo = makeMockRepo();
+    const service = createService(repo, makeMockPrisma());
+    await expect(
+      service.create({
+        name: 'P',
+        barcode: '  036000291452  ',
+        hasVariants: true,
+        variants: [{ name: 'A', barcode: '0036000291452' }],
+      } as never),
+    ).rejects.toThrow(
+      'variants[0].barcode: Duplicate barcode "0036000291452" within the same request',
+    );
+  });
+});
