@@ -6533,9 +6533,13 @@ export class SalesService {
       // (a null-deliveryMethod POS delivery on a route is collectable there).
       const collectableOrder =
         sale?.deliveryMethod != null && sale.status === 'CONFIRMED';
+      // Explicit allow-list (review R3-001): a future mode must opt out of the
+      // owner rule deliberately; anything not listed here enforces it.
+      const skipsOwnerRule =
+        authMode === 'reviewer' || authMode === 'route-stop';
       if (
         !sale ||
-        (authMode === 'owner' &&
+        (!skipsOwnerRule &&
           sale.userId !== actorId &&
           sale.channel !== 'ONLINE' &&
           !collectableOrder)
