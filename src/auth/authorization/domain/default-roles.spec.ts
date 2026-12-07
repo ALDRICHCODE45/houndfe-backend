@@ -9,6 +9,7 @@ import { PERMISSION_REGISTRY } from './permission';
 import {
   AUDIT_R2_GRANTS,
   AUDIT_WAVE1_GRANTS,
+  BARCODE_ASSIGNMENT_GRANTS,
   CASHIER_DEFAULT_GRANTS,
   DEFAULT_TENANT_ROLES,
   DRIVER_DEFAULT_GRANTS,
@@ -183,12 +184,16 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
 
   // audit-decisions-r2 — the wave-1 script creates the WAVE-1 defaults for a
   // roleless sucursal; grant-audit-r2-permissions.cjs then adds the r2 delta
-  // (run order: wave 1, then r2). New sucursales get the current defaults
+  // and grant-barcode-permissions.cjs the barcode-assignment delta (run
+  // order: wave 1, r2, barcode). New sucursales get the current defaults
   // from TenantsService.create.
-  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2 delta (roleless sucursales)', () => {
+  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2 and barcode deltas (roleless sucursales)', () => {
     expect(script.DEFAULT_ROLES).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
-        const r2 = new Set(keys(AUDIT_R2_GRANTS[r.name] ?? []));
+        const r2 = new Set([
+          ...keys(AUDIT_R2_GRANTS[r.name] ?? []),
+          ...keys(BARCODE_ASSIGNMENT_GRANTS[r.name] ?? []),
+        ]);
         return {
           name: r.name,
           description: r.description,
@@ -318,7 +323,7 @@ describe('D-1 rank — Manager ⊋ every other factory role in DEFAULT_TENANT_RO
   });
 });
 
-describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta = new defaults', () => {
+describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta = new defaults', () => {
   const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
   it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(
     '%s',
@@ -327,6 +332,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta = new defaul
         ...OLD_SEED[name].filter((k) => !obsolete.has(k)),
         ...keys(AUDIT_WAVE1_GRANTS[name] ?? []),
         ...keys(AUDIT_R2_GRANTS[name] ?? []),
+        ...keys(BARCODE_ASSIGNMENT_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -446,6 +452,56 @@ describe('audit-decisions-r2 — Repartidor grants', () => {
     expect(r2Script.ROLE_GRANTS).toEqual(
       Object.fromEntries(
         Object.entries(AUDIT_R2_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+});
+
+/**
+ * barcode-assignment / T1 (S1) — «update:ProductBarcode «Asignar códigos de
+ * barras». Gerente de fábrica: lo trae. Cajero de fábrica: proponé vos (el
+ * dueño quiere flexibilidad).» Decision: Manager AND Cashier. The Manager
+ * keeps the D-1 rank. Existing databases:
+ * scripts/ops/grant-barcode-permissions.cjs.
+ */
+describe('barcode-assignment — update:ProductBarcode grants', () => {
+  const barcodeScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-barcode-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+    };
+
+  it('S1 — the factory Manager and the factory Cashier hold it; Vendedor and Repartidor do not', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      expect(keys(role.grants).includes('ProductBarcode:update')).toBe(
+        role.name === 'Manager' || role.name === 'Cashier',
+      );
+    }
+  });
+
+  it('S1 — the Cashier still cannot edit the product (no update:Product)', () => {
+    expect(keys(CASHIER_DEFAULT_GRANTS)).not.toContain('Product:update');
+    expect(keys(CASHIER_DEFAULT_GRANTS)).not.toContain('Product:manage');
+  });
+
+  it('the barcode delta is exactly Manager + Cashier update:ProductBarcode', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(BARCODE_ASSIGNMENT_GRANTS).map(([k, v]) => [k, keys(v)]),
+      ),
+    ).toEqual({
+      Manager: ['ProductBarcode:update'],
+      Cashier: ['ProductBarcode:update'],
+    });
+  });
+
+  it('the barcode ops script mirrors BARCODE_ASSIGNMENT_GRANTS', () => {
+    expect(barcodeScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(BARCODE_ASSIGNMENT_GRANTS).map(([k, v]) => [
           k,
           v.map(({ subject, action }) => ({ subject, action })),
         ]),

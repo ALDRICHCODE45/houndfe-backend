@@ -735,7 +735,7 @@ model Product {
   type        ProductType   @default(PRODUCT)
   // Unique per tenant — enforced via application layer or raw SQL partial index
   sku         String?
-  // Unique per tenant — enforced via application layer or raw SQL partial index
+  // Unique per tenant — @@unique([tenantId, barcode]) below (barcode-assignment)
   barcode     String?
   tenantId    String
   unit        UnitOfMeasure @default(UNIDAD)
@@ -817,7 +817,10 @@ model Product {
   @@index([tenantId, includeInOnlineCatalog, categoryId])
   @@index([tenantId, includeInOnlineCatalog, createdAt(sort: Desc)])
   // global-search T2 (S3) — exact barcode lookup of `GET /search`.
-  @@index([tenantId, barcode])
+  // barcode-assignment T1 (S2) — and unique per tenant (race-safe backstop
+  // of 409 BARCODE_IN_USE; product vs variant is serialized by an advisory
+  // lock in src/products/barcode/product-barcode.service.ts).
+  @@unique([tenantId, barcode])
   // Migration-only expression index (20261209000000_search_sku_expression_index):
   // `products_tenantId_sku_lower_idx` ("tenantId", lower(btrim("sku"))) — the
   // exact SKU lookup of `GET /search` (src/search/infrastructure/
@@ -1297,7 +1300,7 @@ model Variant {
   value                String?
   // Unique per tenant — enforced via application layer or raw SQL partial index
   sku                  String?
-  // Unique per tenant — enforced via application layer or raw SQL partial index
+  // Unique per tenant — @@unique([tenantId, barcode]) below (barcode-assignment)
   barcode              String?
   tenantId             String
   quantity             Int      @default(0)
@@ -1328,7 +1331,10 @@ model Variant {
   @@index([tenantId])
   @@index([productId, catalogPublishMode])
   // global-search T2 (S3) — exact barcode lookup of `GET /search`.
-  @@index([tenantId, barcode])
+  // barcode-assignment T1 (S2) — and unique per tenant (race-safe backstop
+  // of 409 BARCODE_IN_USE; product vs variant is serialized by an advisory
+  // lock in src/products/barcode/product-barcode.service.ts).
+  @@unique([tenantId, barcode])
   // Migration-only expression index (20261209000000_search_sku_expression_index):
   // `variants_tenantId_sku_lower_idx` ("tenantId", lower(btrim("sku"))) — the
   // exact SKU lookup of `GET /search` (src/search/infrastructure/

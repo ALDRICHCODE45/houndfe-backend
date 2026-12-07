@@ -54,7 +54,9 @@ describe('purchase-order permission registry', () => {
         !(p.subject === 'DeliveryRoute' && p.action === 'start') &&
         // audit-decisions-r2 / T7 (S9): additive driver cash permissions.
         String(p.subject) !== 'DriverCashHandover' &&
-        String(p.subject) !== 'DriverCashCustody',
+        String(p.subject) !== 'DriverCashCustody' &&
+        // barcode-assignment / T1 (S1): additive update:ProductBarcode.
+        String(p.subject) !== 'ProductBarcode',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

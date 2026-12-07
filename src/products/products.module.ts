@@ -5,6 +5,8 @@
  * - PrismaProductRepository as IProductRepository adapter
  * - ProductsService for product + subresource CRUD
  * - ProductsController for HTTP endpoints
+ * - ProductBarcodeController / Service / Repository (barcode-assignment):
+ *   barcode assignment + the quick-load queue
  *
  * Imports:
  * - FilesModule for file storage integration
@@ -27,6 +29,9 @@ import { StockAlertsModule } from '../stock-alerts/stock-alerts.module';
 import { OutboxModule } from '../shared/outbox/outbox.module';
 import { InventoryModule } from '../inventory/inventory.module';
 import { ProductStockJournal } from './infrastructure/product-stock-journal';
+import { ProductBarcodeController } from './barcode/product-barcode.controller';
+import { ProductBarcodeService } from './barcode/product-barcode.service';
+import { ProductBarcodeRepository } from './barcode/product-barcode.repository';
 
 @Module({
   imports: [
@@ -37,9 +42,13 @@ import { ProductStockJournal } from './infrastructure/product-stock-journal';
     OutboxModule,
     InventoryModule,
   ],
-  controllers: [ProductsController],
+  // barcode-assignment — ProductBarcodeController FIRST: its static
+  // `GET /products/barcode-queue` must win over `GET /products/:id`.
+  controllers: [ProductBarcodeController, ProductsController],
   providers: [
     ProductsService,
+    ProductBarcodeService,
+    ProductBarcodeRepository,
     ProductStockJournal,
     {
       provide: PRODUCT_REPOSITORY,

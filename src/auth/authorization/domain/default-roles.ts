@@ -8,8 +8,9 @@
  *     these lists by default-roles.spec.ts — the seed cannot import app code
  *     that is not side-effect free, and older pin specs parse its text);
  *   - TenantsService.create, which seeds them into every new sucursal;
- *   - scripts/ops/grant-audit-wave1-permissions.cjs and
- *     scripts/ops/grant-audit-r2-permissions.cjs, for existing databases
+ *   - scripts/ops/grant-audit-wave1-permissions.cjs,
+ *     scripts/ops/grant-audit-r2-permissions.cjs and
+ *     scripts/ops/grant-barcode-permissions.cjs, for existing databases
  *     (their delta lists are pinned by the same spec).
  *
  * Authorization is always by permission, never by role name (owner rule S4).
@@ -112,6 +113,9 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('ReceiptEvidence', 'read', 'update'),
   // D5 / VENTAS-12 — comment sales.
   ...g('SaleComment', 'create', 'read', 'update', 'delete'),
+  // barcode-assignment (S1) — «Gerente de fábrica: lo trae» (also D-1 rank
+  // with the Cashier).
+  ...g('ProductBarcode', 'update'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -132,6 +136,9 @@ export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('SaleComment', 'create', 'read'),
   // audit-decisions-r2 (S9) — receive driver cash into the open session.
   ...g('DriverCashHandover', 'update'),
+  // barcode-assignment (S1) — assign / remove barcodes only; editing the
+  // rest of the product stays under update:Product (owner: flexibility).
+  ...g('ProductBarcode', 'update'),
 ];
 
 /** D2 «Vendedor: que pueda vender» — sells, no inventory, no cash. */
@@ -254,6 +261,20 @@ export const AUDIT_R2_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
     // (Manager and Cashier already hold it).
     Vendedor: [...g('SaleComment', 'read')],
   };
+
+/**
+ * barcode-assignment delta for EXISTING databases (S1) = new defaults − r2
+ * defaults (pinned by default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-barcode-permissions.cjs AFTER the r2 script; same role
+ * matching and rank preservation as the r2 script (every role that held all
+ * pre-barcode permissions of the Cashier also gets the row).
+ */
+export const BARCODE_ASSIGNMENT_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [...g('ProductBarcode', 'update')],
+  Cashier: [...g('ProductBarcode', 'update')],
+};
 
 /**
  * ROLES-19 — `Order` is a dead subject (no route checks it; the role editor

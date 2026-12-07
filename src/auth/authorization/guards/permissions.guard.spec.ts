@@ -28,6 +28,11 @@ import {
   SubjectInstanceResolverRegistry,
 } from '../subject-instance-resolver';
 import { InsufficientPermissionsError } from '../../../shared/domain/domain-error';
+import { RequireAnyPermission } from '../decorators/require-any-permission.decorator';
+import {
+  PERMISSIONS_KEY,
+  RequirePermissions,
+} from '../decorators/require-permissions.decorator';
 
 interface MockRequest {
   user?: { userId: string; tenantId: string; isSuperAdmin: boolean };
@@ -49,7 +54,11 @@ function makeReflectorWith(
   permissions: Array<[string, string]> | null,
 ): jest.Mocked<Reflector> {
   return {
-    getAllAndOverride: jest.fn().mockReturnValue(permissions),
+    // Answers only the `@RequirePermissions` key, like the real Reflector
+    // for a handler without `@RequireAnyPermission`.
+    getAllAndOverride: jest.fn((key: string) =>
+      key === PERMISSIONS_KEY ? permissions : undefined,
+    ),
   } as unknown as jest.Mocked<Reflector>;
 }
 
@@ -267,5 +276,74 @@ describe('PermissionsGuard (delivery-routes / WU3 — subject-instance condition
     await guard.canActivate(makeContext(req));
 
     expect(req.ability).toBe(builtAbility);
+  });
+});
+
+/**
+ * barcode-assignment / T1 (S1) — `@RequireAnyPermission(...)`: the route
+ * passes when the caller holds AT LEAST ONE of the listed permissions
+ * (`update:ProductBarcode` OR `update:Product`). It combines with
+ * `@RequirePermissions` (AND) on the same handler.
+ */
+describe('PermissionsGuard — @RequireAnyPermission (barcode-assignment S1)', () => {
+  // Real metadata via the real decorators + Reflector (no key-agnostic mock).
+  class Routes {
+    @RequireAnyPermission(['update', 'ProductBarcode'], ['update', 'Product'])
+    assign() {}
+
+    @RequirePermissions(['read', 'Product'])
+    @RequireAnyPermission(['update', 'ProductBarcode'], ['update', 'Product'])
+    queue() {}
+  }
+
+  const contextFor = (handler: keyof Routes, req: MockRequest) =>
+    ({
+      getHandler: () => Routes.prototype[handler],
+      getClass: () => Routes,
+      switchToHttp: () => ({ getRequest: () => req }),
+    }) as unknown as ExecutionContext;
+
+  const abilityHolding = (...held: string[]) => ({
+    can: jest.fn((action: string, subject: string) =>
+      held.includes(`${action}:${subject}`),
+    ),
+  });
+
+  const run = async (handler: keyof Routes, ...held: string[]) => {
+    const guard = new PermissionsGuard(
+      new Reflector(),
+      makeFactoryWith(abilityHolding(...held)),
+    );
+    const req: MockRequest = {
+      user: { userId: 'u1', tenantId: 't1', isSuperAdmin: false },
+      params: {},
+    };
+    return guard.canActivate(contextFor(handler, req));
+  };
+
+  it('passes with only update:ProductBarcode', async () => {
+    await expect(run('assign', 'update:ProductBarcode')).resolves.toBe(true);
+  });
+
+  it('passes with only update:Product', async () => {
+    await expect(run('assign', 'update:Product')).resolves.toBe(true);
+  });
+
+  it('403 with neither (read:Product alone is not enough)', async () => {
+    await expect(run('assign', 'read:Product')).rejects.toBeInstanceOf(
+      InsufficientPermissionsError,
+    );
+  });
+
+  it('combines with @RequirePermissions: both the AND row and one of the OR rows are required', async () => {
+    await expect(
+      run('queue', 'read:Product', 'update:ProductBarcode'),
+    ).resolves.toBe(true);
+    await expect(run('queue', 'update:ProductBarcode')).rejects.toBeInstanceOf(
+      InsufficientPermissionsError,
+    );
+    await expect(run('queue', 'read:Product')).rejects.toBeInstanceOf(
+      InsufficientPermissionsError,
+    );
   });
 });

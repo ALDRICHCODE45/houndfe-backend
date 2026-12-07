@@ -49,6 +49,7 @@ import { Reflector } from '@nestjs/core';
 import { subject as caslSubject } from '@casl/ability';
 import { CaslAbilityFactory } from '../casl-ability.factory';
 import { PERMISSIONS_KEY } from '../decorators/require-permissions.decorator';
+import { ANY_PERMISSIONS_KEY } from '../decorators/require-any-permission.decorator';
 import { SubjectInstanceResolverRegistry } from '../subject-instance-resolver';
 import { InsufficientPermissionsError } from '../../../shared/domain/domain-error';
 import type { AuthenticatedUser } from '../../interfaces/jwt-payload.interface';
@@ -67,8 +68,19 @@ export class PermissionsGuard implements CanActivate {
       Array<[AppActions, AppSubjects]>
     >(PERMISSIONS_KEY, [context.getHandler(), context.getClass()]);
 
+    // barcode-assignment / T1 (S1) — optional OR-group
+    // (`@RequireAnyPermission`): at least one of them must hold.
+    const anyOfPermissions =
+      this.reflector.getAllAndOverride<Array<[AppActions, AppSubjects]>>(
+        ANY_PERMISSIONS_KEY,
+        [context.getHandler(), context.getClass()],
+      ) ?? [];
+
     // 2. If no permissions required on this route → allow
-    if (!requiredPermissions || requiredPermissions.length === 0) {
+    if (
+      (!requiredPermissions || requiredPermissions.length === 0) &&
+      anyOfPermissions.length === 0
+    ) {
       return true;
     }
 
@@ -94,7 +106,7 @@ export class PermissionsGuard implements CanActivate {
     (request as unknown as { ability: typeof ability }).ability = ability;
 
     // 6. Check each required permission
-    for (const [action, subject] of requiredPermissions) {
+    for (const [action, subject] of requiredPermissions ?? []) {
       // 6a. Coarse check — same as before WU2. A string subject is
       //     sufficient to gate "does the user hold the permission at
       //     all" (CASL ignores conditions for string subjects, which
@@ -136,6 +148,16 @@ export class PermissionsGuard implements CanActivate {
       if (!ability.can(action, typedSubject as unknown as AppSubjects)) {
         throw new InsufficientPermissionsError();
       }
+    }
+
+    // 6c. OR-group: coarse check, one match is enough.
+    if (
+      anyOfPermissions.length > 0 &&
+      !anyOfPermissions.some(([action, subject]) =>
+        ability.can(action, subject),
+      )
+    ) {
+      throw new InsufficientPermissionsError();
     }
 
     // 7. All permissions present → allow

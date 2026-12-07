@@ -1448,6 +1448,8 @@ async function main() {
       permissionKey('SaleComment', 'read'),
       permissionKey('SaleComment', 'update'),
       permissionKey('SaleComment', 'delete'),
+      // barcode-assignment (S1) — «Asignar códigos de barras».
+      permissionKey('ProductBarcode', 'update'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special
@@ -1490,6 +1492,8 @@ async function main() {
       permissionKey('SaleComment', 'read'),
       // audit-decisions-r2 (S9) — receive driver cash into the open session.
       permissionKey('DriverCashHandover', 'update'),
+      // barcode-assignment (S1) — assign barcodes without editing the product.
+      permissionKey('ProductBarcode', 'update'),
     ];
 
     // D2 «Vendedor: que pueda vender» — sells, no inventory, no cash.

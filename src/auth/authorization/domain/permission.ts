@@ -39,6 +39,10 @@ export type AppSubjects =
   // audit-fixes D3 — purchase cost and margins of a product (read-only
   // visibility; writing the cost stays under create/update:Product).
   | 'ProductCost'
+  // barcode-assignment / T1 (S1) — assign / remove the barcode of a product
+  // or variant only (`update:ProductBarcode`); every other product field stays
+  // under update:Product.
+  | 'ProductBarcode'
   | 'ProcurementSupplier'
   | 'ProcurementPurchaseOrder'
   | 'ProcurementOrderConfirmation'
@@ -256,6 +260,16 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'ProductCost',
     action: 'read',
     description: 'View product purchase cost and margins',
+  },
+  // barcode-assignment / T1 (S1) — «Un permiso nuevo y angosto … Que un
+  // cajero pueda asignar un código sin poder editar todo el producto.» Only
+  // PATCH /products/:id[/variants/:variantId]/barcode and the quick-load queue
+  // accept it (they also accept update:Product). Separate subject, so
+  // `manage:Product` does not imply it. Factory Manager and Cashier hold it.
+  {
+    subject: 'ProductBarcode',
+    action: 'update',
+    description: 'Asignar códigos de barras',
   },
 
   // Provisioning identities only; explicit editorial authority is feature-local.

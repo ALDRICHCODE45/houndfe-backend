@@ -80,6 +80,21 @@ node scripts/ops/grant-audit-r2-permissions.cjs [--tenant <slug>] --apply
 - Never revokes, never creates roles, never touches Super Admin. Fails closed if a Permission row is missing. Idempotent; `--apply` writes in one transaction.
 - Offline planning test: `node --test scripts/ops/grant-audit-r2-permissions.test.cjs`.
 
+## grant-barcode-permissions.cjs
+
+Barcode assignment (odd/tasks/barcode-assignment.md T1, S1) for databases whose factory roles predate it: the new `update:ProductBarcode` «Asignar códigos de barras». Same definitions as `prisma/seed.ts` and new sucursales (`BARCODE_ASSIGNMENT_GRANTS` in `src/auth/authorization/domain/default-roles.ts`, pinned by `default-roles.spec.ts`). Contract: `docs/frontend-handoff/65-codigos-de-barras.md`. Run it after the API booted once with this release (the PermissionSeeder creates the row) and after `grant-audit-wave1-permissions.cjs` and `grant-audit-r2-permissions.cjs`.
+
+```sh
+node scripts/ops/grant-barcode-permissions.cjs [--tenant <slug>]          # dry run
+node scripts/ops/grant-barcode-permissions.cjs [--tenant <slug>] --apply
+```
+
+- It only adds grants: Manager and Cashier get `update:ProductBarcode`.
+- Role matching: the system role (`isSystem`) with the exact name. Without one, a case-insensitive name match is used only when it is unique; several matches are printed as `AMBIGUOUS` and skipped.
+- Rank preservation: any other role of the sucursal that already held **every** pre-barcode permission of the Cashier (the factory pre-barcode Cashier set = wave-1 defaults + the r2 delta, plus what the tenant's Cashier holds) also gets `update:ProductBarcode`, printed under a `WARNING rank preservation` line. `manage:<Subject>` and `manage:all` count as holding a row. Manager rows never propagate: custom roles that held every pre-barcode Manager permission are only reported with a `WARNING`.
+- Never revokes, never creates roles, never touches Super Admin. Fails closed if the Permission row is missing. Idempotent; `--apply` writes in one transaction.
+- Offline planning test: `node --test scripts/ops/grant-barcode-permissions.test.cjs`.
+
 ## normalize-payment-methods-d11.cjs
 
 Owner D11 «Efectivo, Tarjeta, Transferencia y Vales» (VENTAS-16), on the tenant catalog `payment_methods`. Contract: `docs/frontend-handoff/58-audit-schema.md` §D31/§D11. Run it after `prisma migrate deploy`, because it needs the `VOUCHER` category.
