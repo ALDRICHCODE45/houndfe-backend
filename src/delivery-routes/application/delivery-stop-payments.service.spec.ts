@@ -130,11 +130,14 @@ describe('DeliveryStopPaymentsService.collect (D24)', () => {
       'idem-1',
     );
 
+    // S13 — the route-ownership checks above are the control, so the call
+    // uses the `route-stop` mode (skips ONLY the cashier-ownership rule).
     expect(sales.addPayment).toHaveBeenCalledWith(
       'sale-24',
       DRIVER,
       DTO,
       'idem-1',
+      'route-stop',
     );
     expect(result).toEqual({
       ...PAYLOAD,
@@ -245,6 +248,30 @@ describe('DeliveryStopPaymentsService.collect (D24)', () => {
     expect(sales.addPayment).not.toHaveBeenCalled();
   });
 
+  it('S13 — the collected sale is always the stop row sale, never a client-supplied id', async () => {
+    const route = await buildRoute();
+    const { service, sales, driverCash } = makeService(route);
+    await service.collect(
+      { userId: DRIVER, ability: driverAbility(DRIVER) },
+      route.id,
+      route.stops[0].id,
+      // SAFETY: simulates a hostile extra body field; the input type has no
+      // saleId and the service must ignore it.
+      { ...DTO, saleId: 'sale-elsewhere' } as unknown as typeof DTO,
+      'idem-1',
+    );
+    expect(sales.addPayment).toHaveBeenCalledWith(
+      'sale-24',
+      DRIVER,
+      expect.anything(),
+      'idem-1',
+      'route-stop',
+    );
+    expect(driverCash.recordStopCollection).toHaveBeenCalledWith(
+      expect.objectContaining({ saleId: 'sale-24' }),
+    );
+  });
+
   it('Given a route manager, when they collect on any route, then it is allowed', async () => {
     const route = await buildRoute();
     const { service, sales } = makeService(route);
@@ -260,6 +287,7 @@ describe('DeliveryStopPaymentsService.collect (D24)', () => {
       'manager-1',
       DTO,
       'idem-2',
+      'route-stop',
     );
   });
 

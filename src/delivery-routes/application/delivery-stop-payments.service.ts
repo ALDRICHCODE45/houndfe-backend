@@ -14,10 +14,15 @@
  * The money effect goes through the ONE sale collection core
  * (`SalesService.addPayment`): same tenders, Idempotency-Key replay, optional
  * cash-session binding and `SalePayment.userId = <logged-in user>` — which is
- * how the collection «queda registrado» with who collected it. `addPayment`
- * already lets any staff member collect a CONFIRMED POS order
- * (`deliveryMethod` set); a legacy sale without a delivery method still
- * follows its owner rule (404 SALE_NOT_FOUND).
+ * how the collection «queda registrado» with who collected it.
+ *
+ * audit-decisions-r2 / T8 (S13, owner: «El repartidor cobra todo lo de su
+ * ruta») — the call uses the `route-stop` mode, which skips ONLY the sale's
+ * cashier-ownership rule: the route checks below (FOR SHARE lock, assigned
+ * driver or route manager, ACTIVE/COMPLETED, stop of THIS route, not
+ * SKIPPED) are the control, so a POS delivery without `deliveryMethod` is
+ * collectable here. The sale id always comes from the stop row, never from
+ * the request. `POST /sales/:id/payments` keeps the owner rule.
  *
  * audit-decisions-r2 / T7 (S9) — cash collected WITHOUT a cash session stays
  * «en manos del repartidor»: in the SAME transaction, every CASH payment of
@@ -132,11 +137,14 @@ export class DeliveryStopPaymentsService {
       // SAFETY: `addPayment` returns either the fresh payload or, on an
       // Idempotency-Key replay, the SAME payload object it stored for that key
       // (`markPaymentIdempotencySucceeded`), typed loosely by the repository.
+      // S13 — `route-stop`: reached only after the ownership/stop checks
+      // above; `stop.saleId` is the stop row's sale, not client input.
       const payload = (await this.sales.addPayment(
         stop.saleId,
         ctx.userId,
         dto,
         idempotencyKey,
+        'route-stop',
       )) as Omit<DeliveryStopPaymentResult, 'routeId' | 'stopId'>;
       // S9 — no session: the cash stays in the collector's hands (custody).
       // Nullish on purpose (R1-001): a null must never skip custody. The DTO

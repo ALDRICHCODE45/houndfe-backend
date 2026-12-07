@@ -235,7 +235,20 @@ type CollectionPaymentEntry = {
   paymentMethodId?: string;
 };
 
-type AddPaymentAuthMode = 'owner' | 'reviewer';
+/**
+ * Who authorizes an `addPayment` collection:
+ *   - `owner` (default, the only mode of `POST /sales/:id/payments`): the
+ *     POS cashier-ownership rule applies;
+ *   - `reviewer`: the receipt-review bot path;
+ *   - `route-stop` (audit-decisions-r2 / T8, S13 «El repartidor cobra todo lo
+ *     de su ruta»): ONLY `DeliveryStopPaymentsService`, after it proved route
+ *     ownership (assigned driver or route manager), an ACTIVE/COMPLETED route
+ *     and a non-skipped stop of THAT route, passing the stop row's sale id.
+ *     It skips ONLY the cashier-ownership check; tenant, sale status, tender,
+ *     debt, idempotency and cash-session rules all still apply.
+ * The mode is a server-side positional argument, never read from a DTO.
+ */
+export type AddPaymentAuthMode = 'owner' | 'reviewer' | 'route-stop';
 
 export type ChargePaymentEntry = {
   method: SupportedChargeMethod;
@@ -6514,6 +6527,10 @@ export class SalesService {
       // a CONFIRMED order is relaxed (T3 verify D2): another cashier's order
       // draft or a canceled order stays 404, as before, so existence never
       // leaks.
+      //
+      // audit-decisions-r2 / T8 (S13) — `route-stop` skips this owner rule:
+      // route ownership, checked by the stop-payment service, is the control
+      // (a null-deliveryMethod POS delivery on a route is collectable there).
       const collectableOrder =
         sale?.deliveryMethod != null && sale.status === 'CONFIRMED';
       if (

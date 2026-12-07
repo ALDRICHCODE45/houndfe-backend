@@ -45,12 +45,35 @@ import { DeliveryStopPaymentsService } from '../delivery-routes/application/deli
 import { DeliveryRoutesService } from '../delivery-routes/application/delivery-routes.service';
 import { ManualRouteOptimizer } from '../delivery-routes/infrastructure/manual-route-optimizer';
 import { DriverCashService } from './application/driver-cash.service';
+import { InsufficientPermissionsError } from '../shared/domain/domain-error';
 
 const describeDb =
   process.env.SKIP_DB_INTEGRATION === '1' ? describe.skip : describe;
 
 const ALL: AppAbility = createMongoAbility<AppAbility>([
   { action: 'manage', subject: 'all' },
+]);
+
+/** The factory driver grant: own routes only (`driverUserId` condition). */
+const driverAbility = (userId: string): AppAbility =>
+  createMongoAbility<AppAbility>([
+    {
+      action: 'read',
+      subject: 'DeliveryRoute',
+      conditions: { driverUserId: userId },
+    },
+    {
+      action: 'update',
+      subject: 'DeliveryRoute',
+      conditions: { driverUserId: userId },
+    },
+  ]);
+
+/** A route manager: unconditional DeliveryRoute rules. */
+const managerAbility: AppAbility = createMongoAbility<AppAbility>([
+  { action: 'create', subject: 'DeliveryRoute' },
+  { action: 'read', subject: 'DeliveryRoute' },
+  { action: 'update', subject: 'DeliveryRoute' },
 ]);
 
 function httpStatusOf(error: unknown): number | undefined {
@@ -72,6 +95,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
   let routes: DeliveryRoutesService;
   let cash: PrismaCashRegisterApplication;
   let driverCash: DriverCashService;
+  let sales: SalesService;
   const ownedTenants: string[] = [];
   const ownedUsers: string[] = [];
 
@@ -84,7 +108,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     const saleRepo = new PrismaSaleRepository(tenantPrisma);
     cash = new PrismaCashRegisterApplication(tenantPrisma);
     const outbox = { publish: () => Promise.resolve() } as never;
-    const sales = new SalesService(
+    sales = new SalesService(
       saleRepo,
       undefined as never,
       { emit: () => true } as never,
@@ -1335,5 +1359,258 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
       pendingCents: 20_000,
       flaggedEntries: 1,
     });
+  });
+
+  // ── S13: «El repartidor cobra todo lo de su ruta» (T8) ────────────────
+
+  /** One route of `driverId` with ONE stop whose sale another cashier rang
+   *  up; `deliveryMethod: null` is the legacy POS delivery routes accept. */
+  async function routeWithCashierSale(
+    tenantId: string,
+    driverId: string,
+    cashierId: string,
+    opts: {
+      routeStatus?: 'DRAFT' | 'ACTIVE';
+      stopStatus?: 'PENDING' | 'SKIPPED';
+      deliveryMethod?: 'OWN_ROUTE' | null;
+    } = {},
+  ): Promise<{ routeId: string; stopId: string; saleId: string }> {
+    const routeStatus = opts.routeStatus ?? 'ACTIVE';
+    const routeId = randomUUID();
+    await db.deliveryRoute.create({
+      data: {
+        id: routeId,
+        tenantId,
+        driverUserId: driverId,
+        status: routeStatus,
+        startedAt: routeStatus === 'ACTIVE' ? new Date() : null,
+      },
+    });
+    const saleId = randomUUID();
+    await db.sale.create({
+      data: {
+        id: saleId,
+        tenantId,
+        userId: cashierId,
+        status: 'CONFIRMED',
+        channel: 'POS',
+        deliveryMethod: opts.deliveryMethod ?? null,
+        fulfillmentMode: 'DELIVERY',
+        deliveryStatus: 'PENDING',
+        totalCents: 30_000,
+        subtotalCents: 30_000,
+        paidCents: 0,
+        debtCents: 30_000,
+        paymentStatus: 'CREDIT',
+        folio: `L-${saleId.slice(0, 8)}`,
+      },
+    });
+    const stopId = randomUUID();
+    const skipped = opts.stopStatus === 'SKIPPED';
+    await db.deliveryRouteStop.create({
+      data: {
+        id: stopId,
+        tenantId,
+        routeId,
+        saleId,
+        sortOrder: 0,
+        status: opts.stopStatus ?? 'PENDING',
+        activeRouteId: routeId,
+        ...(skipped
+          ? { skippedReason: 'Cliente ausente', skippedAt: new Date() }
+          : {}),
+      },
+    });
+    return { routeId, stopId, saleId };
+  }
+
+  const collectAs = (
+    tenantId: string,
+    userId: string,
+    ability: AppAbility,
+    routeId: string,
+    stopId: string,
+    amountCents = 30_000,
+  ) =>
+    run(tenantId, userId, () =>
+      stopPayments.collect(
+        { userId, ability },
+        routeId,
+        stopId,
+        { method: 'cash', amountCents },
+        randomUUID(),
+      ),
+    );
+
+  it('S13: the assigned driver collects cash on their stop for a null-deliveryMethod POS sale another cashier rang up; payment and custody are recorded', async () => {
+    const tenantId = await newTenant();
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const driverId = await member(tenantId, 'Rafa Repartidor');
+    const stop = await routeWithCashierSale(tenantId, driverId, cashierId);
+
+    const result = await collectAs(
+      tenantId,
+      driverId,
+      driverAbility(driverId),
+      stop.routeId,
+      stop.stopId,
+    );
+
+    expect(result).toMatchObject({
+      routeId: stop.routeId,
+      stopId: stop.stopId,
+      saleId: stop.saleId,
+      paidCents: 30_000,
+      debtCents: 0,
+      paymentStatus: 'PAID',
+    });
+    const payments = await db.salePayment.findMany({ where: { tenantId } });
+    expect(payments).toEqual([
+      expect.objectContaining({
+        id: result.paymentIds[0],
+        saleId: stop.saleId,
+        userId: driverId,
+        method: 'CASH',
+        amountCents: 30_000,
+      }),
+    ]);
+    const custody = await db.driverCashCustody.findMany({
+      where: { tenantId },
+    });
+    expect(custody).toEqual([
+      expect.objectContaining({
+        driverUserId: driverId,
+        routeId: stop.routeId,
+        stopId: stop.stopId,
+        saleId: stop.saleId,
+        salePaymentId: result.paymentIds[0],
+        amountCents: 30_000,
+        status: 'IN_HANDS',
+      }),
+    ]);
+  });
+
+  it('S13: a driver of ANOTHER route still gets 403 on that stop (and 422 UNKNOWN_STOP_ID through their own route); nothing is written', async () => {
+    const tenantId = await newTenant();
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const driverId = await member(tenantId, 'Rafa Repartidor');
+    const otherDriverId = await member(tenantId, 'Otto Repartidor');
+    const stop = await routeWithCashierSale(tenantId, driverId, cashierId);
+    const otherRoute = await routeWithCashierSale(
+      tenantId,
+      otherDriverId,
+      cashierId,
+    );
+
+    await expect(
+      collectAs(
+        tenantId,
+        otherDriverId,
+        driverAbility(otherDriverId),
+        stop.routeId,
+        stop.stopId,
+      ),
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+    await expect(
+      collectAs(
+        tenantId,
+        otherDriverId,
+        driverAbility(otherDriverId),
+        otherRoute.routeId,
+        stop.stopId,
+      ),
+    ).rejects.toMatchObject({ details: { reason: 'UNKNOWN_STOP_ID' } });
+
+    expect(await db.salePayment.count({ where: { tenantId } })).toBe(0);
+    expect(await db.driverCashCustody.count({ where: { tenantId } })).toBe(0);
+  });
+
+  it('S13: POST /sales/:id/payments (default owner mode) by a non-cashier on the same null-method sale is still 404 SALE_NOT_FOUND', async () => {
+    const tenantId = await newTenant();
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const driverId = await member(tenantId, 'Rafa Repartidor');
+    const stop = await routeWithCashierSale(tenantId, driverId, cashierId);
+
+    // Exactly the controller call: four arguments, no mode.
+    await expect(
+      run(tenantId, driverId, () =>
+        sales.addPayment(
+          stop.saleId,
+          driverId,
+          { method: 'cash', amountCents: 30_000 },
+          randomUUID(),
+        ),
+      ),
+    ).rejects.toMatchObject({ code: 'SALE_NOT_FOUND' });
+    expect(await db.salePayment.count({ where: { tenantId } })).toBe(0);
+  });
+
+  it('S13 pins: an OWN_ROUTE sale and a route manager collect as before; a SKIPPED stop and a DRAFT route stay rejected', async () => {
+    const tenantId = await newTenant();
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const driverId = await member(tenantId, 'Rafa Repartidor');
+    const managerId = await member(tenantId, 'Gina Gerente');
+
+    const ownRoute = await routeWithCashierSale(tenantId, driverId, cashierId, {
+      deliveryMethod: 'OWN_ROUTE',
+    });
+    await expect(
+      collectAs(
+        tenantId,
+        driverId,
+        driverAbility(driverId),
+        ownRoute.routeId,
+        ownRoute.stopId,
+      ),
+    ).resolves.toMatchObject({ paymentStatus: 'PAID' });
+
+    const managed = await routeWithCashierSale(tenantId, driverId, cashierId);
+    await expect(
+      collectAs(
+        tenantId,
+        managerId,
+        managerAbility,
+        managed.routeId,
+        managed.stopId,
+        10_000,
+      ),
+    ).resolves.toMatchObject({ paidCents: 10_000, debtCents: 20_000 });
+
+    const skipped = await routeWithCashierSale(tenantId, driverId, cashierId, {
+      stopStatus: 'SKIPPED',
+    });
+    await expect(
+      collectAs(
+        tenantId,
+        driverId,
+        driverAbility(driverId),
+        skipped.routeId,
+        skipped.stopId,
+      ),
+    ).rejects.toMatchObject({ details: { reason: 'STOP_SKIPPED' } });
+
+    const draft = await routeWithCashierSale(tenantId, driverId, cashierId, {
+      routeStatus: 'DRAFT',
+    });
+    await expect(
+      collectAs(
+        tenantId,
+        driverId,
+        driverAbility(driverId),
+        draft.routeId,
+        draft.stopId,
+      ),
+    ).rejects.toMatchObject({
+      details: { reason: 'PAYMENT_ROUTE_NOT_ACTIVE' },
+    });
+
+    const paidSales = await db.salePayment.findMany({
+      where: { tenantId },
+      select: { saleId: true, userId: true },
+    });
+    expect(paidSales).toHaveLength(2);
+    expect(new Set(paidSales.map((p) => p.saleId))).toEqual(
+      new Set([ownRoute.saleId, managed.saleId]),
+    );
   });
 });

@@ -541,6 +541,94 @@ describe('SalesService', () => {
       ).rejects.toThrow('SALE_NOT_FOUND');
     });
 
+    // audit-decisions-r2 / T8 (S13) — «El repartidor cobra todo lo de su
+    // ruta»: the stop-payment path already proved route ownership, so the
+    // `route-stop` mode skips ONLY the cashier-ownership check.
+    describe('route-stop mode (S13)', () => {
+      it('lets a non-cashier collect a CONFIRMED POS sale without deliveryMethod, recorded with them as the collector', async () => {
+        const sale = buildConfirmedSale('sale-route-stop', 'cashier-1', 5000);
+        expect(sale.deliveryMethod ?? null).toBeNull();
+        expect(sale.channel).not.toBe('ONLINE');
+        saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+
+        await service.addPayment(
+          sale.id,
+          'driver-1',
+          { method: 'cash', amountCents: 500 },
+          'idem-route-stop',
+          'route-stop',
+        );
+
+        expect(saleRepo.persistCollectedPayments).toHaveBeenCalledWith(
+          expect.objectContaining({ saleId: sale.id, userId: 'driver-1' }),
+        );
+        expect(outboxWriter.publish).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.any(String),
+          'Sale',
+          sale.id,
+          'sale.payment.received',
+          expect.objectContaining({ actorId: 'driver-1' }),
+        );
+      });
+
+      it('the default (owner) mode still answers 404 to the same non-cashier on the same sale', async () => {
+        const sale = buildConfirmedSale('sale-route-stop-owner', 'cashier-1');
+        saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+
+        await expect(
+          service.addPayment(
+            sale.id,
+            'driver-1',
+            { method: 'cash', amountCents: 500 },
+            'idem-route-stop-owner',
+          ),
+        ).rejects.toMatchObject({ code: 'SALE_NOT_FOUND' });
+        expect(saleRepo.persistCollectedPayments).not.toHaveBeenCalled();
+      });
+
+      it('keeps every other validation: a missing (cross-tenant) sale is 404 and a non-CONFIRMED sale is rejected', async () => {
+        saleRepo.findByIdForUpdate.mockResolvedValue(null);
+        await expect(
+          service.addPayment(
+            'sale-missing',
+            'driver-1',
+            { method: 'cash', amountCents: 500 },
+            'idem-route-stop-missing',
+            'route-stop',
+          ),
+        ).rejects.toMatchObject({ code: 'SALE_NOT_FOUND' });
+
+        saleRepo.findByIdForUpdate.mockResolvedValue(
+          Sale.create({ id: 'sale-draft', userId: 'cashier-1' }),
+        );
+        await expect(
+          service.addPayment(
+            'sale-draft',
+            'driver-1',
+            { method: 'cash', amountCents: 500 },
+            'idem-route-stop-draft',
+            'route-stop',
+          ),
+        ).rejects.toMatchObject({ code: 'SALE_NOT_CONFIRMABLE_FOR_PAYMENT' });
+        expect(saleRepo.persistCollectedPayments).not.toHaveBeenCalled();
+      });
+
+      it('keeps the tender rules (credit is not a collection tender)', async () => {
+        const sale = buildConfirmedSale('sale-route-stop-credit', 'cashier-1');
+        saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+        await expect(
+          service.addPayment(
+            sale.id,
+            'driver-1',
+            { method: 'credit', amountCents: 500 },
+            'idem-route-stop-credit',
+            'route-stop',
+          ),
+        ).rejects.toThrow('PAYMENT_METHOD_NOT_SUPPORTED');
+      });
+    });
+
     it('keeps owner authorization as the default addPayment mode', async () => {
       const sale = buildConfirmedSale(
         'sale-payment-default-owner-mode',
