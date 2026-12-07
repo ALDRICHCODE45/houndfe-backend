@@ -11,15 +11,23 @@
  *   3. `pg_advisory_xact_lock` on the code (twins share the key) — serializes
  *      two assignments of the same code, also product vs variant, which no
  *      single unique index can cover (two tables).
- * The per-table UNIQUE (tenantId, barcode) indexes stay the backstop against
- * writers that do not take (3) (the product edit path).
+ * The product form (ProductsService) takes the same (3) through the shared
+ * claimBarcode (barcode-ownership.ts). The per-table UNIQUE (tenantId,
+ * barcode) indexes stay the backstop against any other writer.
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { lockCatalogLifecycle } from '../../catalog-editorial/infrastructure/prisma-catalog-lifecycle-gate';
 import { productSearchTerms } from '../domain/product-search-terms';
-import { barcodeLockKey } from './barcode-format';
+import {
+  claimBarcode,
+  findBarcodeOwner,
+  type BarcodeExclude,
+  type BarcodeOwner,
+} from './barcode-ownership';
+
+export type { BarcodeOwner } from './barcode-ownership';
 
 export interface LockedProduct {
   id: string;
@@ -33,13 +41,6 @@ export interface BarcodeVariant {
   id: string;
   name: string;
   sku: string | null;
-}
-
-export interface BarcodeOwner {
-  productId: string;
-  variantId: string | null;
-  name: string;
-  variantName: string | null;
 }
 
 export interface BarcodeQueueQuery {
@@ -96,65 +97,23 @@ export class ProductBarcodeRepository {
     });
   }
 
-  /** Step 3 of the lock order (released at COMMIT / ROLLBACK). */
-  async lockCode(code: string): Promise<void> {
-    const key = barcodeLockKey(this.tenantPrisma.getTenantId(), code);
-    // pg_advisory_xact_lock returns void; cast only its result to a scalar.
-    await this.tenantPrisma
-      .getClient()
-      .$queryRaw(
-        Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`,
-      );
+  /**
+   * Step 3 of the lock order + the twin-aware owner lookup (the shared
+   * claimBarcode, the same one the product form uses).
+   */
+  claimCode(
+    code: string,
+    exclude: BarcodeExclude,
+  ): Promise<BarcodeOwner | null> {
+    return claimBarcode(this.tenantPrisma, code, exclude);
   }
 
-  /**
-   * Who holds any of `codes` in this tenant (product first), excluding the
-   * product / variant being written. Archived products still hold their code.
-   */
-  async findOwner(
-    codes: string[],
-    exclude: { productId?: string; variantId?: string },
+  /** The owner lookup without the lock (after a P2002 rollback). */
+  findOwner(
+    code: string,
+    exclude: BarcodeExclude,
   ): Promise<BarcodeOwner | null> {
-    const db = this.tenantPrisma.getClient();
-    const tenantId = this.tenantPrisma.getTenantId();
-    const product = await db.product.findFirst({
-      where: {
-        tenantId,
-        barcode: { in: codes },
-        ...(exclude.productId ? { id: { not: exclude.productId } } : {}),
-      },
-      select: { id: true, name: true },
-      orderBy: { createdAt: 'asc' },
-    });
-    if (product) {
-      return {
-        productId: product.id,
-        variantId: null,
-        name: product.name,
-        variantName: null,
-      };
-    }
-    const variant = await db.variant.findFirst({
-      where: {
-        tenantId,
-        barcode: { in: codes },
-        ...(exclude.variantId ? { id: { not: exclude.variantId } } : {}),
-      },
-      select: {
-        id: true,
-        name: true,
-        product: { select: { id: true, name: true } },
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-    return variant
-      ? {
-          productId: variant.product.id,
-          variantId: variant.id,
-          name: variant.product.name,
-          variantName: variant.name,
-        }
-      : null;
+    return findBarcodeOwner(this.tenantPrisma, code, exclude);
   }
 
   async setProductBarcode(
@@ -184,7 +143,9 @@ export class ProductBarcodeRepository {
    * the variants of products with variants. Archived products and services
    * are excluded. Every search word must match the product name, the variant
    * name or the line SKU (case-insensitive `contains`). Thumbnail: the line's
-   * own image (variant), else the product's main / first image.
+   * own image (variant), else the product's main / first image — computed
+   * only for the paged rows (the inner query pages first); the count query
+   * never computes it.
    */
   async listQueue(
     query: BarcodeQueueQuery,
@@ -192,11 +153,12 @@ export class ProductBarcodeRepository {
     const db = this.tenantPrisma.getClient();
     const tenantId = this.tenantPrisma.getTenantId();
     const terms = productSearchTerms(query.search).map(likeContains);
+    // Thumbnails of the paged rows only (R4-002): correlated to `q`.
     const productImage = Prisma.sql`(SELECT i."url" FROM "product_images" i
-        WHERE i."tenantId" = ${tenantId} AND i."productId" = p."id" AND i."variantId" IS NULL
+        WHERE i."tenantId" = ${tenantId} AND i."productId" = q."productId" AND i."variantId" IS NULL
         ORDER BY i."isMain" DESC, i."sortOrder" ASC, i."createdAt" ASC LIMIT 1)`;
     const variantImage = Prisma.sql`(SELECT i."url" FROM "product_images" i
-        WHERE i."tenantId" = ${tenantId} AND i."variantId" = v."id"
+        WHERE i."tenantId" = ${tenantId} AND i."variantId" = q."variantId"
         ORDER BY i."isMain" DESC, i."sortOrder" ASC, i."createdAt" ASC LIMIT 1)`;
     const productFilters = (variantName: Prisma.Sql, sku: Prisma.Sql) => {
       const parts: Prisma.Sql[] = [
@@ -216,29 +178,31 @@ export class ProductBarcodeRepository {
     };
     const lines = Prisma.sql`
       SELECT p."id" AS "productId", NULL::text AS "variantId", p."name",
-             NULL::text AS "variantName", p."sku", p."categoryId",
-             ${productImage} AS "imageUrl"
+             NULL::text AS "variantName", p."sku", p."categoryId"
         FROM "products" p
        WHERE ${productFilters(Prisma.sql`NULL::text`, Prisma.sql`p."sku"`)}
          AND p."hasVariants" = false AND p."barcode" IS NULL
       UNION ALL
-      SELECT p."id", v."id", p."name", v."name", v."sku", p."categoryId",
-             COALESCE(${variantImage}, ${productImage})
+      SELECT p."id", v."id", p."name", v."name", v."sku", p."categoryId"
         FROM "variants" v
         JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = ${tenantId}
        WHERE v."tenantId" = ${tenantId}
          AND ${productFilters(Prisma.sql`v."name"`, Prisma.sql`v."sku"`)}
          AND p."hasVariants" = true AND v."barcode" IS NULL`;
+    const order = (alias: string) =>
+      Prisma.raw(`${alias}."name" ASC, ${alias}."productId" ASC,
+                  ${alias}."variantName" ASC NULLS FIRST, ${alias}."variantId" ASC`);
     const offset = (query.page - 1) * query.limit;
     const [items, counted] = await Promise.all([
       db.$queryRaw<BarcodeQueueRow[]>(Prisma.sql`
         SELECT q."productId", q."variantId", q."name", q."variantName", q."sku",
-               q."imageUrl", q."categoryId", c."name" AS "categoryName"
-          FROM (${lines}) q
+               COALESCE(${variantImage}, ${productImage}) AS "imageUrl",
+               q."categoryId", c."name" AS "categoryName"
+          FROM (SELECT l.* FROM (${lines}) l
+                 ORDER BY ${order('l')}
+                 LIMIT ${query.limit} OFFSET ${offset}) q
           LEFT JOIN "categories" c ON c."id" = q."categoryId"
-         ORDER BY q."name" ASC, q."productId" ASC,
-                  q."variantName" ASC NULLS FIRST, q."variantId" ASC
-         LIMIT ${query.limit} OFFSET ${offset}`),
+         ORDER BY ${order('q')}`),
       db.$queryRaw<Array<{ total: number }>>(Prisma.sql`
         SELECT count(*)::int AS "total" FROM (${lines}) q`),
     ]);

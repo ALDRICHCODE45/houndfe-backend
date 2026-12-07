@@ -17,6 +17,7 @@ import {
   PurchaseCostMode,
   type Product as PrismaProduct,
 } from '@prisma/client';
+import { claimBarcode } from '../barcode/barcode-ownership';
 import {
   IStockAlertStateRepository,
   STOCK_ALERT_STATE_REPOSITORY,
@@ -224,28 +225,22 @@ export class PrismaProductRepository implements IProductRepository {
     return !!variantMatch;
   }
 
+  /**
+   * Trim-only (the form's historical normalization; no format rule): a
+   * whitespace-only code is stored as null and conflicts with nothing.
+   * Otherwise the shared claimBarcode: the code's advisory lock, then any
+   * other holder of the code or of its UPC-A ↔ EAN-13 twin in products OR
+   * variants. Must run inside the write's transaction (it throws otherwise).
+   */
   async isBarcodeTaken(
     barcode: string,
     exclude?: { productId?: string; variantId?: string },
   ): Promise<boolean> {
-    // Check products table — exclude the product being updated (if any)
-    const prisma = this.tenantPrisma.getClient();
-    const productMatch = await prisma.product.findFirst({
-      where: {
-        barcode,
-        ...(exclude?.productId ? { id: { not: exclude.productId } } : {}),
-      },
-    });
-    if (productMatch) return true;
-
-    // Check variants table — exclude only the specific variant being updated (if any)
-    const variantMatch = await prisma.variant.findFirst({
-      where: {
-        barcode,
-        ...(exclude?.variantId ? { id: { not: exclude.variantId } } : {}),
-      },
-    });
-    return !!variantMatch;
+    const code = barcode.trim();
+    if (code.length === 0) return false;
+    return (
+      (await claimBarcode(this.tenantPrisma, code, exclude ?? {})) !== null
+    );
   }
 
   /**

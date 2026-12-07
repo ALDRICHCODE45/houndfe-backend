@@ -95,6 +95,24 @@ node scripts/ops/grant-barcode-permissions.cjs [--tenant <slug>] --apply
 - Never revokes, never creates roles, never touches Super Admin. Fails closed if the Permission row is missing. Idempotent; `--apply` writes in one transaction.
 - Offline planning test: `node --test scripts/ops/grant-barcode-permissions.test.cjs`.
 
+## check-barcode-duplicates.cjs
+
+Barcode assignment (odd/tasks/barcode-assignment.md T1, S2). **Run it in production BEFORE deploying this release**: migration `20261219000000_product_barcode_assignment` makes a barcode unique per tenant and its pre-flight aborts the deploy (`BARCODE_DUPLICATES`) when a barcode is repeated inside `products` or inside `variants`. READ ONLY: it never writes and has no `--apply`. Contract: `docs/frontend-handoff/65-codigos-de-barras.md`.
+
+```sh
+node scripts/ops/check-barcode-duplicates.cjs [--tenant <slug>]
+```
+
+- Per tenant, with product / variant ids and names:
+  - in-table duplicates: the same stored barcode on two products or on two variants. **These abort the migration**; fix them (another code, or none) before deploying;
+  - cross-table duplicates: the same barcode on a product and on a variant;
+  - UPC-A ↔ EAN-13 twins: `036000291452` and `0036000291452` (any table), the same code for `GET /search` exact.
+  Cross-table and twin duplicates do not abort the migration, but the app now treats them as one code: neither holder can be saved with it again until one is changed, and `GET /search` exact returns only one of them. Fix them when convenient.
+- Values are compared exactly as stored (like the unique index). Archived products count. UPC-E codes are not expanded (search does not expand them either).
+- Exit code `2` when there is any in-table duplicate (the migration would abort), `0` otherwise, `1` on error.
+- Dev on 2026-12-07: 0 / 0 / 0 across 4 tenants (exit 0).
+- Offline test: `node --test scripts/ops/check-barcode-duplicates.test.cjs`.
+
 ## normalize-payment-methods-d11.cjs
 
 Owner D11 «Efectivo, Tarjeta, Transferencia y Vales» (VENTAS-16), on the tenant catalog `payment_methods`. Contract: `docs/frontend-handoff/58-audit-schema.md` §D31/§D11. Run it after `prisma migrate deploy`, because it needs the `VOUCHER` category.

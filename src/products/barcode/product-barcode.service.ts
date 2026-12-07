@@ -9,12 +9,13 @@
  *                                          tenant holds the code (or its
  *                                          UPC-A ↔ EAN-13 twin)
  *   422 PRODUCT_HAS_VARIANTS / PRODUCT_HAS_NO_VARIANTS /
- *       SERVICE_CANNOT_HAVE_BARCODE      — wrong target
+ *       SERVICE_CANNOT_HAVE_BARCODE      — wrong target (SERVICE: on both
+ *                                          routes)
  *
  * Race safety: the owner check runs under the code's advisory lock (product
- * vs variant included); a unique-index violation raised by the write (a
- * writer without the lock, e.g. the product edit path, won) maps to the same
- * 409. No cache sits between this write and `GET /search` (it reads
+ * vs variant included), the same shared claimBarcode the product form takes;
+ * a unique-index violation raised by the write (any other writer won) maps
+ * to the same 409. No cache sits between this write and `GET /search` (it reads
  * PostgreSQL), so the exact search finds the code once this returns.
  *
  * Idempotent by value (PATCH sets the code; repeating it changes nothing),
@@ -30,7 +31,6 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
-  barcodeTwins,
   parseBarcode,
   type BarcodeFormat,
   type BarcodeRejection,
@@ -85,12 +85,7 @@ export class ProductBarcodeService {
     return this.write(parsed, exclude, async () => {
       const product = await this.repo.lockProduct(productId);
       if (!product) throw productNotFound();
-      if (product.type === 'SERVICE') {
-        throw unprocessable(
-          'SERVICE_CANNOT_HAVE_BARCODE',
-          'SERVICE products cannot have a barcode',
-        );
-      }
+      if (product.type === 'SERVICE') throw serviceCannotHaveBarcode();
       if (product.hasVariants) {
         throw unprocessable(
           'PRODUCT_HAS_VARIANTS',
@@ -129,6 +124,7 @@ export class ProductBarcodeService {
           message: 'Variant not found',
         });
       }
+      if (product.type === 'SERVICE') throw serviceCannotHaveBarcode();
       if (!product.hasVariants) {
         throw unprocessable(
           'PRODUCT_HAS_NO_VARIANTS',
@@ -188,11 +184,7 @@ export class ProductBarcodeService {
     exclude: Exclude,
   ): Promise<void> {
     if (!parsed) return;
-    await this.repo.lockCode(parsed.value);
-    const owner = await this.repo.findOwner(
-      barcodeTwins(parsed.value),
-      exclude,
-    );
+    const owner = await this.repo.claimCode(parsed.value, exclude);
     if (owner) throw inUse(owner);
   }
 
@@ -210,9 +202,7 @@ export class ProductBarcodeService {
         err instanceof Prisma.PrismaClientKnownRequestError &&
         err.code === 'P2002'
       ) {
-        throw inUse(
-          await this.repo.findOwner(barcodeTwins(parsed.value), exclude),
-        );
+        throw inUse(await this.repo.findOwner(parsed.value, exclude));
       }
       throw err;
     }
@@ -225,6 +215,13 @@ function productNotFound(): NotFoundException {
     code: 'PRODUCT_NOT_FOUND',
     message: 'Product not found',
   });
+}
+
+function serviceCannotHaveBarcode(): UnprocessableEntityException {
+  return unprocessable(
+    'SERVICE_CANNOT_HAVE_BARCODE',
+    'SERVICE products cannot have a barcode',
+  );
 }
 
 function unprocessable(

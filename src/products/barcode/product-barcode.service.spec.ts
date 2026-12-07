@@ -4,8 +4,8 @@
  * search, tenant isolation) is proven by product-barcode.integration.spec.ts;
  * this spec pins what a real database cannot provoke deterministically: a
  * unique-index violation (P2002) raised by the write — a writer that does not
- * take the advisory lock (the product edit path) won the race — maps to the
- * same 409 BARCODE_IN_USE with the owner.
+ * take the advisory lock won the race — maps to the same 409 BARCODE_IN_USE
+ * with the owner (or `owner: null` when it was already released).
  */
 import { HttpException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -26,7 +26,7 @@ function makeRepo(overrides: Partial<jest.Mocked<ProductBarcodeRepository>> = {}
       hasVariants: false,
     }),
     findVariant: jest.fn().mockResolvedValue(null),
-    lockCode: jest.fn().mockResolvedValue(undefined),
+    claimCode: jest.fn().mockResolvedValue(null),
     findOwner: jest.fn().mockResolvedValue(null),
     setProductBarcode: jest.fn().mockResolvedValue(undefined),
     setVariantBarcode: jest.fn().mockResolvedValue(undefined),
@@ -69,10 +69,10 @@ describe('ProductBarcodeService', () => {
       barcode: UPCA,
       format: 'UPC_A',
     });
-    expect(repo.lockCode).toHaveBeenCalledWith(UPCA);
-    expect(repo.findOwner).toHaveBeenCalledWith([UPCA, `0${UPCA}`], {
-      productId: 'p1',
-    });
+    // claimCode = the shared claimBarcode: lock (twins share the key) +
+    // twin-aware owner lookup, excluding the target.
+    expect(repo.claimCode).toHaveBeenCalledWith(UPCA, { productId: 'p1' });
+    expect(repo.findOwner).not.toHaveBeenCalled();
     expect(repo.setProductBarcode).toHaveBeenCalledWith('p1', UPCA);
   });
 
@@ -84,14 +84,14 @@ describe('ProductBarcodeService', () => {
 
     expect(res.barcode).toBeNull();
     expect(res.format).toBeNull();
-    expect(repo.lockCode).not.toHaveBeenCalled();
+    expect(repo.claimCode).not.toHaveBeenCalled();
     expect(repo.findOwner).not.toHaveBeenCalled();
     expect(repo.setProductBarcode).toHaveBeenCalledWith('p1', null);
   });
 
   it('an owner found under the lock → 409 BARCODE_IN_USE, nothing written', async () => {
     const owner = { productId: 'p2', variantId: null, name: 'Otro', variantName: null };
-    const repo = makeRepo({ findOwner: jest.fn().mockResolvedValue(owner) });
+    const repo = makeRepo({ claimCode: jest.fn().mockResolvedValue(owner) });
     const service = new ProductBarcodeService(repo);
 
     const { status, body } = await httpError(
@@ -111,10 +111,8 @@ describe('ProductBarcodeService', () => {
   it('a unique-index violation (P2002) on the write → the same 409 with the owner read afterwards', async () => {
     const owner = { productId: 'p9', variantId: null, name: 'Rápido', variantName: null };
     const repo = makeRepo({
-      findOwner: jest
-        .fn()
-        .mockResolvedValueOnce(null) // under the lock: nobody yet
-        .mockResolvedValueOnce(owner), // after the violation
+      claimCode: jest.fn().mockResolvedValue(null), // under the lock: nobody yet
+      findOwner: jest.fn().mockResolvedValue(owner), // after the violation
       setProductBarcode: jest.fn().mockRejectedValue(p2002()),
     });
     const service = new ProductBarcodeService(repo);
@@ -130,7 +128,7 @@ describe('ProductBarcodeService', () => {
       message: 'This barcode is already assigned to another product or variant',
       owner,
     });
-    expect(repo.findOwner).toHaveBeenLastCalledWith([EAN13], { productId: 'p1' });
+    expect(repo.findOwner).toHaveBeenCalledWith(EAN13, { productId: 'p1' });
   });
 
   it('a variant write P2002 → 409 too (variant excluded from the owner lookup)', async () => {
@@ -144,7 +142,7 @@ describe('ProductBarcodeService', () => {
         hasVariants: true,
       }),
       findVariant: jest.fn().mockResolvedValue({ id: 'v1', name: 'Grande', sku: 'AR-G' }),
-      findOwner: jest.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(owner),
+      findOwner: jest.fn().mockResolvedValue(owner),
       setVariantBarcode: jest.fn().mockRejectedValue(p2002()),
     });
     const service = new ProductBarcodeService(repo);
@@ -155,7 +153,57 @@ describe('ProductBarcodeService', () => {
 
     expect(status).toBe(409);
     expect((body as { owner: unknown }).owner).toEqual(owner);
-    expect(repo.findOwner).toHaveBeenLastCalledWith([EAN13], { variantId: 'v1' });
+    expect(repo.findOwner).toHaveBeenCalledWith(EAN13, { variantId: 'v1' });
+  });
+
+  it('R3-003: a P2002 whose owner was already released (deleted / code removed) → 409 with owner null', async () => {
+    const repo = makeRepo({
+      claimCode: jest.fn().mockResolvedValue(null),
+      findOwner: jest.fn().mockResolvedValue(null),
+      setProductBarcode: jest.fn().mockRejectedValue(p2002()),
+    });
+    const service = new ProductBarcodeService(repo);
+
+    const { status, body } = await httpError(
+      service.assignProductBarcode('p1', EAN13),
+    );
+
+    expect(status).toBe(409);
+    expect(body).toEqual({
+      statusCode: 409,
+      code: 'BARCODE_IN_USE',
+      message: 'This barcode is already assigned to another product or variant',
+      owner: null,
+    });
+    expect(repo.findOwner).toHaveBeenCalledWith(EAN13, { productId: 'p1' });
+  });
+
+  it('R3-002: the variant route on a SERVICE parent → 422 SERVICE_CANNOT_HAVE_BARCODE, as the product route; nothing claimed nor written', async () => {
+    const repo = makeRepo({
+      lockProduct: jest.fn().mockResolvedValue({
+        id: 'p1',
+        name: 'Baño',
+        sku: null,
+        type: 'SERVICE',
+        hasVariants: true,
+      }),
+      findVariant: jest.fn().mockResolvedValue({ id: 'v1', name: 'Chico', sku: null }),
+    });
+    const service = new ProductBarcodeService(repo);
+
+    for (const code of [EAN13, null]) {
+      const { status, body } = await httpError(
+        service.assignVariantBarcode('p1', 'v1', code),
+      );
+      expect(status).toBe(422);
+      expect(body).toEqual({
+        statusCode: 422,
+        code: 'SERVICE_CANNOT_HAVE_BARCODE',
+        message: 'SERVICE products cannot have a barcode',
+      });
+    }
+    expect(repo.claimCode).not.toHaveBeenCalled();
+    expect(repo.setVariantBarcode).not.toHaveBeenCalled();
   });
 
   it('other database errors are not masked as 409', async () => {

@@ -3435,3 +3435,62 @@ describe('ProductsService — remaining variant tenant-scope hardening (F1.WU4d2
     expect(rawPrisma.variant.findUnique).not.toHaveBeenCalled();
   });
 });
+
+// ── barcode-assignment — the create path claims its barcodes in the tx ──
+
+describe('ProductsService.create — barcode claims (shared lock, request-order errors)', () => {
+  const claim = (repo: jest.Mocked<IProductRepository>) => {
+    const service = createService(repo, makeMockPrisma()) as unknown as {
+      assertCreateBarcodesFree: (dto: object) => Promise<void>;
+    };
+    return (dto: object) => service.assertCreateBarcodesFree(dto);
+  };
+
+  const dto = {
+    name: 'P',
+    barcode: ' PROD-1 ',
+    hasVariants: true,
+    variants: [
+      { name: 'A', barcode: 'VAR-A' },
+      { name: 'B' },
+      { name: 'C', barcode: 'VAR-C' },
+    ],
+  };
+
+  it('claims every code once, in lock-key order (two creates never deadlock), with the raw value', async () => {
+    const repo = makeMockRepo();
+    await claim(repo)(dto);
+    const { barcodeLockKey } = await import('./barcode/barcode-format');
+    const expected = [' PROD-1 ', 'VAR-A', 'VAR-C']
+      .map((raw) => ({ raw, lockKey: barcodeLockKey('tenant-1', raw.trim()) }))
+      .sort((left, right) => (left.lockKey < right.lockKey ? -1 : 1))
+      .map(({ raw }) => raw);
+    expect(repo.isBarcodeTaken.mock.calls.map(([raw]) => raw)).toEqual(expected);
+  });
+
+  it('a taken product code → 409 Barcode "…" already exists, even when a variant code is taken too', async () => {
+    const repo = makeMockRepo({
+      isBarcodeTaken: jest.fn(async () => true),
+    });
+    await expect(claim(repo)(dto)).rejects.toThrow(
+      new EntityAlreadyExistsError('Barcode', ' PROD-1 '),
+    );
+  });
+
+  it('a taken variant code → 400 variants[i].barcode (the first in request order)', async () => {
+    const repo = makeMockRepo({
+      isBarcodeTaken: jest.fn(async (raw: string) => raw.startsWith('VAR')),
+    });
+    const err = await claim(repo)(dto).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(InvalidArgumentError);
+    expect((err as Error).message).toBe(
+      'variants[0].barcode: Barcode "VAR-A" already exists',
+    );
+  });
+
+  it('no barcode → no claim', async () => {
+    const repo = makeMockRepo();
+    await claim(repo)({ name: 'P' });
+    expect(repo.isBarcodeTaken).not.toHaveBeenCalled();
+  });
+});

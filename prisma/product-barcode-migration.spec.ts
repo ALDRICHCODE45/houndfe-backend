@@ -11,7 +11,8 @@
  *     columns, so `GET /search` exact keeps an index probe);
  *   - the migration fails fast on locks and refuses to run over duplicates
  *     with an actionable message instead of a raw unique-violation;
- *   - the header carries the rollback / failed-deploy runbook.
+ *   - the header carries the rollback / failed-deploy runbook (including the
+ *     `_prisma_migrations` row) and states the real lock (ACCESS EXCLUSIVE).
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -74,5 +75,22 @@ describe('product barcode uniqueness — schema + migration drift guard', () => 
       `prisma migrate resolve --rolled-back ${MIGRATION}`,
     );
     expect(sql).toMatch(/Rollback \(manual\)/);
+  });
+
+  it('the header states the real lock: DROP INDEX takes ACCESS EXCLUSIVE until COMMIT (reads wait too)', () => {
+    const header = sql.slice(0, sql.indexOf('SET LOCAL'));
+    expect(header).toMatch(/DROP INDEX[\s\S]*ACCESS EXCLUSIVE/);
+    expect(header).toMatch(/reads/i);
+    expect(header).not.toMatch(/holds a SHARE lock on each table until COMMIT, so product\s+--\s+writes wait/);
+  });
+
+  it('the manual rollback also deletes the _prisma_migrations row (else the next deploy skips the migration)', () => {
+    const rollback = sql.slice(sql.indexOf('Rollback (manual)'), sql.indexOf('SET LOCAL'));
+    expect(rollback).toMatch(
+      new RegExp(`DELETE FROM "_prisma_migrations" WHERE "migration_name" = '${MIGRATION}'`),
+    );
+    expect(rollback.indexOf('_prisma_migrations')).toBeGreaterThan(
+      rollback.indexOf('CREATE INDEX IF NOT EXISTS "variants_tenantId_barcode_idx"'),
+    );
   });
 });

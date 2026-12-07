@@ -21,10 +21,10 @@ describe('ProductBarcodeController permissions', () => {
   ];
 
   it.each(['assignProduct', 'assignVariant'] as const)(
-    '%s accepts update:ProductBarcode OR update:Product, nothing else required',
+    '%s requires read:Product AND (update:ProductBarcode OR update:Product), as the queue (R1-001: the 409 discloses the owner)',
     (handler) => {
       expect(meta(ANY_PERMISSIONS_KEY, handler)).toEqual(EITHER);
-      expect(meta(PERMISSIONS_KEY, handler)).toBeUndefined();
+      expect(meta(PERMISSIONS_KEY, handler)).toEqual([['read', 'Product']]);
     },
   );
 

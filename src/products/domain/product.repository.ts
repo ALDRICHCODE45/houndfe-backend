@@ -22,7 +22,12 @@ export interface IProductRepository {
     exclude?: { productId?: string; variantId?: string },
   ): Promise<boolean>;
 
-  /** Check barcode uniqueness across products and variants */
+  /**
+   * Check barcode uniqueness across products and variants, UPC-A ↔ EAN-13
+   * twins included (what GET /search exact treats as the same code). Takes
+   * the code's advisory lock (shared with the barcode endpoints): call it
+   * inside the write's transaction, after the product row lock.
+   */
   isBarcodeTaken(
     barcode: string,
     exclude?: { productId?: string; variantId?: string },

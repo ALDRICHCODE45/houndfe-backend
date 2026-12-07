@@ -12,7 +12,9 @@
  *    code right away, tenant isolation (404);
  *  - S3: GET /products/barcode-queue;
  *  - S4: {barcode: null} removes the code;
- *  - the existing PATCH /products/:id barcode behavior is unchanged.
+ *  - the product form (POST/PATCH products and variants) keeps its trim-only
+ *    format and its error contract, but shares the advisory lock and the
+ *    twin-aware owner check (race-safe against these endpoints).
  */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -209,19 +211,29 @@ describeIfDb('product barcode assignment (PostgreSQL)', () => {
     });
   });
 
-  it('S1: update:Product alone is enough; read:Product alone is 403 and writes nothing', async () => {
+  it('S1: the writes need read:Product AND (update:ProductBarcode OR update:Product), as the queue; a denied write writes nothing', async () => {
     const tenantId = await world.tenant('Barcode perms');
-    const editor = await world.member(tenantId, 'Editor', ['Product:update']);
-    const reader = await world.member(tenantId, 'Lector', ['Product:read']);
     const productId = await simple(tenantId, 'Collar');
-
-    const denied = await assign(reader, productId, EAN13_A);
-    expect(denied.status).toBe(403);
-    expect(await productBarcode(productId)).toBeNull();
-
-    const ok = await assign(editor, productId, EAN13_A);
-    expect(ok.status).toBe(200);
-    expect(await productBarcode(productId)).toBe(EAN13_A);
+    const { id, variantIds } = await withVariants(tenantId, 'Arena', [{ name: 'Chico' }]);
+    const cases: Array<[string[], number]> = [
+      [['Product:read'], 403],
+      // R1-001: the 409 discloses the owner → read:Product is required too.
+      [['ProductBarcode:update'], 403],
+      [['Product:update'], 403],
+      [['Product:read', 'Product:update'], 200],
+      [['Product:read', 'ProductBarcode:update'], 200],
+    ];
+    for (const [grants, status] of cases) {
+      const m = await world.member(tenantId, `M ${grants.join(' ')}`, grants);
+      const code = status === 200 ? `PERM-${grants.join('-')}` : EAN13_A;
+      const res = await assign(m, productId, code);
+      const resV = await assignVariant(m, id, variantIds[0], `${code}-V`);
+      expect([grants, res.status, resV.status]).toEqual([grants, status, status]);
+      if (status === 403) {
+        expect(await productBarcode(productId)).not.toBe(EAN13_A);
+        expect(await variantBarcode(variantIds[0])).not.toBe(`${EAN13_A}-V`);
+      }
+    }
   });
 
   it('S1: update:ProductBarcode never opens PATCH /products/:id nor any other field of the barcode route', async () => {
@@ -300,6 +312,25 @@ describeIfDb('product barcode assignment (PostgreSQL)', () => {
       message: 'SERVICE products cannot have a barcode',
     });
     expect(await productBarcode(productId)).toBeNull();
+  });
+
+  it('R3-002: the variant route on a SERVICE parent → 422 SERVICE_CANNOT_HAVE_BARCODE, as the product route', async () => {
+    const tenantId = await world.tenant('Barcode service variant');
+    const cashier = await world.member(tenantId, 'Cajero', cashierGrants);
+    // A leftover variant row under a SERVICE (whatever its hasVariants flag).
+    const { id, variantIds } = await withVariants(tenantId, 'Baño', [{ name: 'Chico' }], {
+      type: 'SERVICE',
+      useStock: false,
+    });
+
+    const res = await assignVariant(cashier, id, variantIds[0], EAN13_A);
+    expect(res.status).toBe(422);
+    expect(res.body).toEqual({
+      statusCode: 422,
+      code: 'SERVICE_CANNOT_HAVE_BARCODE',
+      message: 'SERVICE products cannot have a barcode',
+    });
+    expect(await variantBarcode(variantIds[0])).toBeNull();
   });
 
   // ── S2: format ────────────────────────────────────────────────────────
@@ -697,5 +728,168 @@ describeIfDb('product barcode assignment (PostgreSQL)', () => {
     expect(dup.status).toBe(409);
     expect(dup.body).toMatchObject({ statusCode: 409 });
     expect(await productBarcode(productId)).toBe('7501234567890');
+  });
+
+  // ── legacy writers share the lock and the twin-aware owner check ──────
+  const editorGrants = ['Product:read', 'Product:create', 'Product:update'];
+  const legacyEdit = (m: SeededMember, productId: string, body: object) =>
+    request(server()).patch(`/products/${productId}`).set(auth(m)).send(body);
+  const legacyEditVariant = (
+    m: SeededMember,
+    productId: string,
+    variantId: string,
+    body: object,
+  ) =>
+    request(server())
+      .patch(`/products/${productId}/variants/${variantId}`)
+      .set(auth(m))
+      .send(body);
+  const legacyAddVariant = (m: SeededMember, productId: string, body: object) =>
+    request(server()).post(`/products/${productId}/variants`).set(auth(m)).send(body);
+  const legacyCreate = (m: SeededMember, body: object) =>
+    request(server()).post('/products').set(auth(m)).send(body);
+  const holders = async (tenantId: string, codes: string[]) =>
+    (await prisma.product.count({ where: { tenantId, barcode: { in: codes } } })) +
+    (await prisma.variant.count({ where: { tenantId, barcode: { in: codes } } }));
+
+  it('legacy vs new endpoint race across tables (product vs variant, both directions): exactly one wins every round', async () => {
+    const tenantId = await world.tenant('Barcode legacy race');
+    const manager = await world.member(tenantId, 'Gerente', editorGrants);
+    const cashier = await world.member(tenantId, 'Cajero', cashierGrants);
+    for (let round = 0; round < 6; round += 1) {
+      const p1 = await simple(tenantId, `Simple ${round}`);
+      const { id, variantIds } = await withVariants(tenantId, `Var ${round}`, [
+        { name: 'Azul' },
+      ]);
+      // Even rounds: legacy product edit vs new variant route; odd rounds:
+      // legacy variant edit vs new product route. Round 0 races twins.
+      const code = round === 0 ? UPCA : `RACE-${round}`;
+      const twin = round === 0 ? UPCA_AS_EAN13 : code;
+      const results =
+        round % 2 === 0
+          ? await Promise.all([
+              legacyEdit(manager, p1, { barcode: code }),
+              assignVariant(cashier, id, variantIds[0], twin),
+            ])
+          : await Promise.all([
+              legacyEditVariant(manager, id, variantIds[0], { barcode: code }),
+              assign(cashier, p1, twin),
+            ]);
+      expect([round, results.map((r) => r.status).sort()]).toEqual([
+        round,
+        [200, 409],
+      ]);
+      expect([round, await holders(tenantId, [code, twin])]).toEqual([round, 1]);
+    }
+  });
+
+  it('legacy writers reject a UPC-A ↔ EAN-13 twin held in the other table (409 Barcode already exists, as before)', async () => {
+    const tenantId = await world.tenant('Barcode legacy twin');
+    const manager = await world.member(tenantId, 'Gerente', editorGrants);
+    await simple(tenantId, 'Juguete', { barcode: UPCA });
+    const target = await simple(tenantId, 'Juguete 2', { barcode: 'KEEP-1' });
+    const { id, variantIds } = await withVariants(tenantId, 'Arena', [
+      { name: 'Chico', barcode: EAN13_A },
+      { name: 'Grande', barcode: 'KEEP-2' },
+    ]);
+
+    // Product edit: EAN-13 twin of a product's UPC-A.
+    const edit = await legacyEdit(manager, target, { barcode: UPCA_AS_EAN13 });
+    expect(edit.status).toBe(409);
+    expect(edit.body).toMatchObject({
+      statusCode: 409,
+      error: 'ENTITY_ALREADY_EXISTS',
+      message: `Barcode "${UPCA_AS_EAN13}" already exists`,
+    });
+    // Variant edit: twin held by a product (cross-table).
+    const editV = await legacyEditVariant(manager, id, variantIds[1], {
+      barcode: UPCA_AS_EAN13,
+    });
+    expect(editV.status).toBe(409);
+    expect(editV.body.message).toBe(`Barcode "${UPCA_AS_EAN13}" already exists`);
+    // Add variant: twin held by a product.
+    const add = await legacyAddVariant(manager, id, {
+      name: 'Mediano',
+      barcode: UPCA_AS_EAN13,
+    });
+    expect(add.status).toBe(409);
+    // Create: product-level twin → 409; inline variant twin → 400 (as before).
+    const created = await legacyCreate(manager, { name: 'Nuevo', barcode: UPCA_AS_EAN13 });
+    expect(created.status).toBe(409);
+    expect(created.body.message).toBe(`Barcode "${UPCA_AS_EAN13}" already exists`);
+    const createdV = await legacyCreate(manager, {
+      name: 'Nuevo V',
+      hasVariants: true,
+      variants: [{ name: 'Uno', barcode: UPCA_AS_EAN13 }],
+    });
+    expect(createdV.status).toBe(400);
+    expect(createdV.body.error).toBe('INVALID_ARGUMENT');
+    expect(createdV.body.message).toBe(
+      `variants[0].barcode: Barcode "${UPCA_AS_EAN13}" already exists`,
+    );
+    // Product edit: code held by a variant (cross-table, exact).
+    const cross = await legacyEdit(manager, target, { barcode: EAN13_A });
+    expect(cross.status).toBe(409);
+
+    expect(await productBarcode(target)).toBe('KEEP-1');
+    expect(await variantBarcode(variantIds[1])).toBe('KEEP-2');
+    expect(await holders(tenantId, [UPCA, UPCA_AS_EAN13])).toBe(1);
+    expect(await prisma.product.count({ where: { tenantId, name: { startsWith: 'Nuevo' } } })).toBe(0);
+  });
+
+  it('legacy writers keep their behavior for non-conflicting codes (trim only, no format rule, own twin allowed, twins within one create rejected)', async () => {
+    const tenantId = await world.tenant('Barcode legacy ok');
+    const manager = await world.member(tenantId, 'Gerente', editorGrants);
+
+    const created = await legacyCreate(manager, { name: 'Nuevo', barcode: ' 7501234567890 ' });
+    expect(created.status).toBe(201);
+    expect(await productBarcode(created.body.id)).toBe('7501234567890');
+    // Whitespace only → stored null, no conflict check.
+    const blank = await legacyEdit(manager, created.body.id, { barcode: '   ' });
+    expect(blank.status).toBe(200);
+    expect(await productBarcode(created.body.id)).toBeNull();
+    // Its own UPC-A → EAN-13 twin: not a conflict with itself.
+    expect((await legacyEdit(manager, created.body.id, { barcode: UPCA })).status).toBe(200);
+    expect((await legacyEdit(manager, created.body.id, { barcode: UPCA_AS_EAN13 })).status).toBe(200);
+    expect(await productBarcode(created.body.id)).toBe(UPCA_AS_EAN13);
+
+    const withV = await legacyCreate(manager, {
+      name: 'Con variantes',
+      hasVariants: true,
+      variants: [
+        { name: 'Uno', barcode: ' LIBRE 1 ' },
+        { name: 'Dos', barcode: '04252615' },
+      ],
+    });
+    expect(withV.status).toBe(201);
+    const variants = await prisma.variant.findMany({
+      where: { productId: withV.body.id },
+      orderBy: { name: 'asc' },
+    });
+    expect(variants.map((v) => v.barcode)).toEqual(['04252615', 'LIBRE 1']);
+    const added = await legacyAddVariant(manager, withV.body.id, {
+      name: 'Tres',
+      barcode: ' 123 ',
+    });
+    expect(added.status).toBe(201);
+    expect(added.body.barcode).toBe('123');
+    const editV = await legacyEditVariant(manager, withV.body.id, added.body.id, {
+      barcode: '123',
+    });
+    expect(editV.status).toBe(200);
+
+    // Twins within ONE create request → the same 400 as an exact duplicate.
+    const twins = await legacyCreate(manager, {
+      name: 'Gemelos',
+      hasVariants: true,
+      variants: [
+        { name: 'A', barcode: '042100005264' },
+        { name: 'B', barcode: '0042100005264' },
+      ],
+    });
+    expect(twins.status).toBe(400);
+    expect(twins.body.message).toBe(
+      'variants[1].barcode: Duplicate barcode "0042100005264" within the same request',
+    );
   });
 });

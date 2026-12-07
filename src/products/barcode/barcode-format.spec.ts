@@ -14,6 +14,7 @@ import {
   BARCODE_MAX_LENGTH,
   barcodeLockKey,
   barcodeTwins,
+  expandUpcE,
   parseBarcode,
 } from './barcode-format';
 
@@ -36,6 +37,51 @@ describe('parseBarcode', () => {
     ['7501234567890'],
   ])('rejects %s: wrong GS1 check digit', (code) => {
     expect(parseBarcode(code)).toEqual({ ok: false, reason: 'CHECKSUM' });
+  });
+
+  describe('8 digits: EAN-8 first, else UPC-E (number system 0 or 1)', () => {
+    it('04252614 is not a valid EAN-8 but a valid UPC-E (= UPC-A 042100005264) → UPC_E', () => {
+      expect(parseBarcode('04252614')).toEqual({
+        ok: true,
+        value: '04252614',
+        format: 'UPC_E',
+      });
+      expect(expandUpcE('04252614')).toBe('042100005264');
+      expect(expandUpcE('01234531')).toBe('012300000451');
+      expect(expandUpcE('01234543')).toBe('012340000053');
+      expect(expandUpcE('02345680')).toBe('023456000080');
+      expect(expandUpcE('24252618')).toBeNull();
+    });
+
+    it.each([
+      // last digit 0-2: manufacturer d1 d2 d6 00, product 00 d3 d4 d5
+      ['04252614'],
+      // last digit 3: manufacturer d1 d2 d3 00, product 000 d4 d5
+      ['01234531'],
+      // last digit 4: manufacturer d1..d4 0, product 0000 d5
+      ['01234543'],
+      // number system 1
+      ['17654322'],
+    ])('accepts %s as UPC_E (expanded UPC-A check digit)', (code) => {
+      expect(parseBarcode(code)).toEqual({ ok: true, value: code, format: 'UPC_E' });
+    });
+
+    it.each([
+      ['01234565'],
+      // last digit 5-9 (manufacturer d1..d5, product 0000 d6): the expanded
+      // UPC-A weights equal the EAN-8 ones, so such a UPC-E is ALWAYS a
+      // valid EAN-8 too — accepted, classified EAN_8.
+      ['02345680'],
+    ])('%s is a valid EAN-8 AND a valid UPC-E: a valid EAN-8 stays EAN_8', (code) => {
+      expect(parseBarcode(code)).toEqual({ ok: true, value: code, format: 'EAN_8' });
+    });
+
+    it.each([
+      ['04252615'], // bad UPC-E check digit (and bad EAN-8)
+      ['24252618'], // the UPC-E check would match, but number system 2 is not UPC-E
+    ])('rejects %s: neither a valid EAN-8 nor a valid UPC-E → CHECKSUM', (code) => {
+      expect(parseBarcode(code)).toEqual({ ok: false, reason: 'CHECKSUM' });
+    });
   });
 
   it('trims surrounding whitespace (spaces, tabs, new lines)', () => {
@@ -109,6 +155,14 @@ describe('barcodeTwins / barcodeLockKey (UPC-A ↔ EAN-13, as GET /search exact)
     ]);
     expect(barcodeTwins('4006381333931')).toEqual(['4006381333931']);
     expect(barcodeTwins('ABC')).toEqual(['ABC']);
+  });
+
+  it('a UPC-E is NOT a twin of its expanded UPC-A (GET /search exact does not expand UPC-E)', () => {
+    expect(barcodeTwins('04252614')).toEqual(['04252614']);
+    expect(barcodeTwins('042100005264')).toEqual([
+      '042100005264',
+      '0042100005264',
+    ]);
   });
 
   it('twins share one lock key; different codes do not', () => {

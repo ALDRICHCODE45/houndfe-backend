@@ -5,8 +5,9 @@
  *   PATCH /products/:id/variants/:variantId/barcode  {barcode: string|null}
  *   GET   /products/barcode-queue?search&categoryId&page&limit
  *
- * S1: the writes accept `update:ProductBarcode` OR `update:Product`; the
- * queue also needs `read:Product`. The narrow permission opens ONLY these
+ * S1: every route needs `read:Product` AND (`update:ProductBarcode` OR
+ * `update:Product`) — the writes too, because a 409 discloses the current
+ * owner's name and id (R1-001). The narrow permission opens ONLY these
  * routes and their single `barcode` field.
  *
  * Registered in ProductsModule BEFORE ProductsController so
@@ -46,6 +47,7 @@ export class ProductBarcodeController {
   }
 
   @Patch(':id/barcode')
+  @RequirePermissions(['read', 'Product'])
   @RequireAnyPermission(['update', 'ProductBarcode'], ['update', 'Product'])
   assignProduct(
     @Param('id', ParseUUIDPipe) id: string,
@@ -55,6 +57,7 @@ export class ProductBarcodeController {
   }
 
   @Patch(':id/variants/:variantId/barcode')
+  @RequirePermissions(['read', 'Product'])
   @RequireAnyPermission(['update', 'ProductBarcode'], ['update', 'Product'])
   assignVariant(
     @Param('id', ParseUUIDPipe) id: string,

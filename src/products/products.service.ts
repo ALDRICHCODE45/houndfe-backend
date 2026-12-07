@@ -35,6 +35,7 @@ import {
 import { PrismaService } from '../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import { lockCatalogLifecycle } from '../catalog-editorial/infrastructure/prisma-catalog-lifecycle-gate';
+import { barcodeLockKey, barcodeTwins } from './barcode/barcode-format';
 import type { StockChange } from '../inventory/domain/stock-journal.types';
 import { ProductStockJournal } from './infrastructure/product-stock-journal';
 import {
@@ -191,8 +192,12 @@ export class ProductsService {
     const skuSet = new Set<string>();
     const barcodeSet = new Set<string>();
 
+    // A code and its UPC-A ↔ EAN-13 twin count as the same code.
+    const barcodeKeys = (raw: string) => [raw.trim(), ...barcodeTwins(raw)];
+
     if (dto.sku) skuSet.add(dto.sku.trim().toUpperCase());
-    if (dto.barcode) barcodeSet.add(dto.barcode.trim());
+    if (dto.barcode)
+      barcodeKeys(dto.barcode).forEach((key) => barcodeSet.add(key));
 
     if (dto.variants?.length) {
       for (let i = 0; i < dto.variants.length; i++) {
@@ -207,13 +212,13 @@ export class ProductsService {
           skuSet.add(upper);
         }
         if (v.barcode) {
-          const trimmed = v.barcode.trim();
-          if (barcodeSet.has(trimmed)) {
+          const keys = barcodeKeys(v.barcode);
+          if (keys.some((key) => barcodeSet.has(key))) {
             throw new InvalidArgumentError(
               `variants[${i}].barcode: Duplicate barcode "${v.barcode}" within the same request`,
             );
           }
-          barcodeSet.add(trimmed);
+          keys.forEach((key) => barcodeSet.add(key));
         }
       }
     }
@@ -244,18 +249,16 @@ export class ProductsService {
       }
     }
 
-    // ── Pre-validation: DB uniqueness for product-level SKU/barcode ──
+    // ── Pre-validation: DB uniqueness for product-level SKU ──
+    //    (barcodes: inside the transaction, under their advisory locks — see
+    //    assertCreateBarcodesFree)
 
     if (dto.sku) {
       const taken = await this.productRepo.isSkuTaken(dto.sku);
       if (taken) throw new EntityAlreadyExistsError('SKU', dto.sku);
     }
-    if (dto.barcode) {
-      const taken = await this.productRepo.isBarcodeTaken(dto.barcode);
-      if (taken) throw new EntityAlreadyExistsError('Barcode', dto.barcode);
-    }
 
-    // ── Pre-validation: DB uniqueness for variant SKUs/barcodes ──
+    // ── Pre-validation: DB uniqueness for variant SKUs ──
 
     if (dto.variants?.length) {
       for (let i = 0; i < dto.variants.length; i++) {
@@ -265,14 +268,6 @@ export class ProductsService {
           if (taken) {
             throw new InvalidArgumentError(
               `variants[${i}].sku: SKU "${v.sku}" already exists`,
-            );
-          }
-        }
-        if (v.barcode) {
-          const taken = await this.productRepo.isBarcodeTaken(v.barcode);
-          if (taken) {
-            throw new InvalidArgumentError(
-              `variants[${i}].barcode: Barcode "${v.barcode}" already exists`,
             );
           }
         }
@@ -407,6 +402,7 @@ export class ProductsService {
 
     await this.tenantPrisma.runInTransaction(async () => {
       const tx = this.tenantPrisma.getClient();
+      await this.assertCreateBarcodesFree(dto);
       // Initial stock is journaled (INITIAL) once every bucket row exists.
       const initialStock: StockChange[] = [];
       if (supportedCatalogPriceListIds.length) {
@@ -669,6 +665,45 @@ export class ProductsService {
     });
 
     return this.buildFullResponse(productId);
+  }
+
+  /**
+   * Create: the product and inline variant barcodes are claimed first thing
+   * in the transaction (the shared advisory lock + twin-aware owner check of
+   * isBarcodeTaken; a new product has no row to lock before it). Locks are
+   * taken in lock-key order so two creates never deadlock; the error is the
+   * first conflict in request order, with the historical contract: 409
+   * `Barcode "…" already exists` (product), 400 `variants[i].barcode: …`.
+   */
+  private async assertCreateBarcodesFree(dto: CreateProductDto) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const claims = [
+      ...(dto.barcode ? [{ raw: dto.barcode, index: -1 }] : []),
+      ...(dto.variants ?? []).flatMap((v, index) =>
+        v.barcode ? [{ raw: v.barcode, index }] : [],
+      ),
+    ].map((claim) => ({
+      ...claim,
+      lockKey: barcodeLockKey(tenantId, claim.raw.trim()),
+    }));
+    const byLockKey = (
+      left: { lockKey: string },
+      right: { lockKey: string },
+    ) =>
+      left.lockKey < right.lockKey ? -1 : left.lockKey > right.lockKey ? 1 : 0;
+    const taken = new Set<number>();
+    for (const claim of [...claims].sort(byLockKey)) {
+      if (await this.productRepo.isBarcodeTaken(claim.raw)) {
+        taken.add(claim.index);
+      }
+    }
+    const first = claims.find((claim) => taken.has(claim.index));
+    if (!first) return;
+    if (first.index < 0)
+      throw new EntityAlreadyExistsError('Barcode', first.raw);
+    throw new InvalidArgumentError(
+      `variants[${first.index}].barcode: Barcode "${first.raw}" already exists`,
+    );
   }
 
   async findAll(query: ListProductsQueryDto = {} as ListProductsQueryDto) {
