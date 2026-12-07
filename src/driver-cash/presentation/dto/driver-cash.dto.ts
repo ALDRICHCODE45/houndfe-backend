@@ -1,9 +1,11 @@
 /**
  * DTOs: driver cash custody and handovers — audit-decisions-r2 / T7 (S9).
  *
- * Integer cents only. A driver may declare `0` (he counted nothing left) and a
- * cashier may receive `0` (empty envelope); a received amount different from
- * the declaration requires `notes` (checked by the service).
+ * Integer cents only. A driver may declare `0` and a cashier may receive `0`
+ * (the driver came without the cash): the service then requires `notes` and
+ * the whole amount stays in custody. A received amount different from the
+ * declaration OR from the expected custody total requires `notes`; whatever
+ * was not received stays with the driver (owner L21).
  */
 import {
   IsIn,
@@ -44,7 +46,7 @@ export class ReceiveDriverCashHandoverDto {
   @Max(CASH_CENTS_MAX)
   receivedCents!: number;
 
-  /** Required by the service when received ≠ declared. */
+  /** Required by the service when received ≠ declared or ≠ expected. */
   @IsOptional()
   @IsString()
   @MaxLength(CASH_NOTES_MAX_LENGTH)

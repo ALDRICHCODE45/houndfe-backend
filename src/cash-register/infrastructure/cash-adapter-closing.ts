@@ -47,6 +47,7 @@ import {
 } from './cash-adapter-storage';
 import { allocateClosingFolio } from './cash-adapter-folio';
 import { buildClosingExtras } from './cash-adapter-closing-extras';
+import { pendingDriverCashCents } from './cash-adapter-driver-cash';
 import { json, prismaJson } from './cash-adapter-values';
 
 export async function close(
@@ -248,5 +249,11 @@ export async function close(
     where: { id: session.id },
     data: { status: 'CLOSED', closedAt: now },
   });
-  return closingDocument(closingRow, json(snapshot));
+  // S9 / L4 (verify LOW-4) — «al cerrar se avisa»: the tenant-wide driver
+  // cash still in hands rides on the CLOSE response only (live warning, not
+  // frozen into the cut; an idempotent replay returns the stored value).
+  return {
+    ...closingDocument(closingRow, json(snapshot)),
+    pendingDriverCashCents: await pendingDriverCashCents(tx, tenantId),
+  };
 }

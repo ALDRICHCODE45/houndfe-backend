@@ -5,7 +5,11 @@
  * payment is recorded through the one sale collection core (`addPayment`)
  * with the logged-in user as the collector.
  */
+import 'reflect-metadata';
 import { AbilityBuilder, createMongoAbility } from '@casl/ability';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { AddSalePaymentDto } from '../../sales/dto/add-sale-payment.dto';
 import { DeliveryStopPaymentsService } from './delivery-stop-payments.service';
 import { DeliveryRoute } from '../domain/delivery-route.entity';
 import {
@@ -199,6 +203,31 @@ describe('DeliveryStopPaymentsService.collect (D24)', () => {
       'pay:true',
       'tx:end',
     ]);
+  });
+
+  it('R1-001 — Given cashSessionId null reaches the service, when the driver collects, then it is treated as NO session and the cash enters custody (nullish check)', async () => {
+    const route = await buildRoute();
+    const { service, driverCash } = makeService(route);
+    await service.collect(
+      { userId: DRIVER, ability: driverAbility(DRIVER) },
+      route.id,
+      route.stops[0].id,
+      // SAFETY: the HTTP DTO rejects null (pinned below); this proves the
+      // service never silently skips custody if a null ever got through.
+      { ...DTO, cashSessionId: null as unknown as string },
+      'idem-1',
+    );
+    expect(driverCash.recordStopCollection).toHaveBeenCalledTimes(1);
+  });
+
+  it('R1-001 — the stop-payment HTTP DTO rejects cashSessionId: null (only omission means «no session»)', async () => {
+    const errors = await validate(
+      plainToInstance(AddSalePaymentDto, { ...DTO, cashSessionId: null }),
+    );
+    expect(errors.map((error) => error.property)).toContain('cashSessionId');
+    expect(
+      await validate(plainToInstance(AddSalePaymentDto, { ...DTO })),
+    ).toEqual([]);
   });
 
   it('Given a driver who is not assigned, when they collect, then 403 and no payment is recorded', async () => {

@@ -10,11 +10,17 @@ export interface DriverCashPersonDto {
 
 export interface DriverCashEntryDto {
   id: string;
+  /** COLLECTION = a CASH stop payment; SHORTFALL = what a cashier did not
+   *  receive from an earlier handover (owner L21), still owed. */
+  kind: 'COLLECTION' | 'SHORTFALL';
   routeId: string;
   stopId: string;
   saleId: string;
   saleFolio: string | null;
-  salePaymentId: string;
+  /** The CASH payment (COLLECTION); null for a SHORTFALL. */
+  salePaymentId: string | null;
+  /** SHORTFALL: the received handover that left it; null otherwise. */
+  originHandoverId: string | null;
   amountCents: number;
   collectedAt: string;
   /** Set once the driver included it in a (still PENDING) handover. */
@@ -42,6 +48,9 @@ export interface DriverCashHandoverDto {
   differenceCents: number | null;
   /** received − expected (null while PENDING). */
   expectedDifferenceCents: number | null;
+  /** max(expected − received, 0): what stayed in the driver's hands as
+   *  SHORTFALL entries (owner L21); null while PENDING. */
+  shortfallCents: number | null;
   entryCount: number;
   cashSessionId: string | null;
   receivedBy: DriverCashPersonDto | null;

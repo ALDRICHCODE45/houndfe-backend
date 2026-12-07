@@ -3960,7 +3960,9 @@ model CashCommand {
 // `amountCents` is the net cash kept (the stop path rejects overpayment, so
 // there is never change to give back). IN_HANDS → HANDED_OVER only through a
 // received handover. Refunds/cancellations never reduce it (the driver still
-// holds the bills); the reads flag the sale instead.
+// holds the bills); the reads flag the sale instead. Owner L21: a short
+// receipt re-opens the uncovered part as SHORTFALL rows (kind), so the driver
+// still owes it until a later handover.
 //
 // `DriverCashHandover`: the driver hands over EVERY unclaimed IN_HANDS row at
 // once (`expectedCents` = their sum) and declares the amount counted; the
@@ -3972,6 +3974,15 @@ model CashCommand {
 enum DriverCashCustodyStatus {
   IN_HANDS
   HANDED_OVER
+}
+
+// Owner L21 — «El faltante sigue en manos del repartidor». COLLECTION = one
+// CASH sale payment collected at a stop. SHORTFALL = the part of a received
+// handover the cashier did not get (expected − received), re-opened IN_HANDS
+// with the same driver/route/stop/sale until a later handover takes it.
+enum DriverCashCustodyKind {
+  COLLECTION
+  SHORTFALL
 }
 
 enum DriverCashHandoverStatus {
@@ -3987,10 +3998,17 @@ model DriverCashCustody {
   routeId       String
   stopId        String
   saleId        String
-  salePaymentId String                  @unique
+  kind          DriverCashCustodyKind   @default(COLLECTION)
+  // COLLECTION only (CHECK driver_cash_custody_kind_shape); null for SHORTFALL.
+  salePaymentId String?                 @unique
+  // SHORTFALL only: the received handover that left this remainder and the
+  // entry it remains from (one remainder per entry).
+  originHandoverId String?
+  sourceEntryId    String?              @unique
   amountCents   Int
   status        DriverCashCustodyStatus @default(IN_HANDS)
   handoverId    String?
+  // SHORTFALL keeps its source entry's instant (the driver held it since).
   collectedAt   DateTime                @default(now())
   handedOverAt  DateTime?
   createdAt     DateTime                @default(now())
@@ -4001,9 +4019,13 @@ model DriverCashCustody {
   route       DeliveryRoute       @relation(fields: [routeId], references: [id], onDelete: NoAction, onUpdate: Cascade)
   stop        DeliveryRouteStop   @relation(fields: [stopId], references: [id], onDelete: NoAction, onUpdate: Cascade)
   sale        Sale                @relation(fields: [saleId], references: [id], onDelete: NoAction, onUpdate: Cascade)
-  salePayment SalePayment         @relation(fields: [salePaymentId], references: [id], onDelete: NoAction, onUpdate: Cascade)
-  handover    DriverCashHandover? @relation(fields: [tenantId, handoverId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  salePayment SalePayment?        @relation(fields: [salePaymentId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  handover    DriverCashHandover? @relation("DriverCashHandoverEntries", fields: [tenantId, handoverId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  originHandover DriverCashHandover? @relation("DriverCashHandoverShortfalls", fields: [tenantId, originHandoverId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  sourceEntry    DriverCashCustody?  @relation("DriverCashCustodyShortfall", fields: [sourceEntryId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  shortfall      DriverCashCustody?  @relation("DriverCashCustodyShortfall")
 
+  @@index([tenantId, originHandoverId])
   @@index([tenantId, status, driverUserId])
   @@index([tenantId, routeId, status])
   @@index([tenantId, handoverId])
@@ -4032,10 +4054,13 @@ model DriverCashHandover {
   driver      User                @relation("DriverCashHandoverDriver", fields: [driverUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   receivedBy  User?               @relation("DriverCashHandoverReceiver", fields: [receivedByUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   cashSession CashSession?        @relation(fields: [tenantId, cashSessionId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
-  entries     DriverCashCustody[]
+  entries     DriverCashCustody[] @relation("DriverCashHandoverEntries")
+  // Owner L21 — the SHORTFALL rows this receipt left in the driver's hands.
+  shortfalls  DriverCashCustody[] @relation("DriverCashHandoverShortfalls")
 
   @@unique([tenantId, id])
   @@index([tenantId, status, createdAt])
+  @@index([tenantId, status, receivedAt])
   @@index([tenantId, driverUserId])
   @@map("driver_cash_handovers")
 }

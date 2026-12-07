@@ -183,6 +183,32 @@ describe('cash-adapter-queries — direct module contract', () => {
     expect(asItems(doc.counts)).toHaveLength(1);
   });
 
+  it('S9 / L4 — the session read carries the tenant-wide driver cash still IN_HANDS (informative, own tenant only)', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    const sessionId = seedSession(host);
+    host.db.driverCustody.push(
+      { id: 'd-1', tenantId: host.tenantId, status: 'IN_HANDS', amountCents: 20_000 },
+      { id: 'd-2', tenantId: host.tenantId, status: 'IN_HANDS', amountCents: 500 },
+      { id: 'd-3', tenantId: host.tenantId, status: 'HANDED_OVER', amountCents: 9_000 },
+      { id: 'd-4', tenantId: 'tenant-b', status: 'IN_HANDS', amountCents: 7_000 },
+    );
+
+    const doc = await querySession(tx, host.tenantId, actor('u1'), sessionId);
+
+    expect(doc.pendingDriverCashCents).toBe(20_500);
+  });
+
+  it('S9 / L4 — no driver cash pending reads as 0', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    const sessionId = seedSession(host);
+
+    const doc = await querySession(tx, host.tenantId, actor('u1'), sessionId);
+
+    expect(doc.pendingDriverCashCents).toBe(0);
+  });
+
   it('denies a non-owner session read without audit visibility', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
     const tx = tenantPrisma.getClient();

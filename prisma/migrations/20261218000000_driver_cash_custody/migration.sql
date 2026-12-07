@@ -13,14 +13,40 @@
 -- ("kind"::text), which needs no committed enum value. The five existing
 -- branches are recreated verbatim.
 --
+-- Locking (verify LOW-1): `lock_timeout` makes every DDL fail fast instead of
+-- queueing behind a long transaction on cash_movements (the 20261111100000
+-- pattern). The recreated CHECK is added NOT VALID (no scan under the ACCESS
+-- EXCLUSIVE lock) and then validated (SHARE UPDATE EXCLUSIVE: POS writes keep
+-- flowing). Prisma runs this file in ONE transaction, so the split shortens
+-- the strong lock but does not release it before COMMIT.
+--
+-- Shortfall (owner L21, «El faltante sigue en manos del repartidor»): a
+-- custody row is either a COLLECTION (one CASH sale payment collected at a
+-- stop) or a SHORTFALL. When a cashier receives less than the handover's
+-- expected total, every claimed entry is still HANDED_OVER (the handover took
+-- them), and the uncovered part (expected − received) is re-opened as new
+-- IN_HANDS SHORTFALL rows with the same driver/route/stop/sale, linked to the
+-- handover that produced them (`originHandoverId`) and to the entry they
+-- remain from (`sourceEntryId`, unique: one remainder per entry). So for every
+-- received handover: receivedCents + Σ its SHORTFALL rows = expectedCents
+-- (when received ≤ expected), and the existing IN_HANDS reads (driver
+-- balance, manager list, route pendingCashCents) keep showing the debt.
+--
+-- User FKs are RESTRICT on purpose (review R3-002): money custody must keep
+-- who held it and who received it; a user with custody or handover history
+-- cannot be hard-deleted (deactivate instead).
+--
 -- Rollback (manual; loses every custody row and driver handover):
 --   DROP TABLE "driver_cash_custody";
 --   DROP TABLE "driver_cash_handovers";
 --   DROP TYPE "DriverCashCustodyStatus";
+--   DROP TYPE "DriverCashCustodyKind";
 --   DROP TYPE "DriverCashHandoverStatus";
 --   -- after checking that no cash_movements row has kind DRIVER_HANDOVER,
 --   -- restore the five-branch cash_movements_delta_direction CHECK. The enum
 --   -- label itself cannot be dropped (unused labels are harmless).
+
+SET LOCAL lock_timeout = '5s';
 
 -- AlterEnum
 ALTER TYPE "CashMovementKind" ADD VALUE IF NOT EXISTS 'DRIVER_HANDOVER';
@@ -34,10 +60,14 @@ ALTER TABLE "cash_movements" ADD CONSTRAINT "cash_movements_delta_direction" CHE
     OR ("kind" = 'CASH_IN' AND "deltaCents" > 0)
     OR ("kind" = 'CASH_OUT' AND "deltaCents" < 0)
     OR ("kind"::text = 'DRIVER_HANDOVER' AND "deltaCents" > 0)
-);
+) NOT VALID;
+ALTER TABLE "cash_movements" VALIDATE CONSTRAINT "cash_movements_delta_direction";
 
 -- CreateEnum
 CREATE TYPE "DriverCashCustodyStatus" AS ENUM ('IN_HANDS', 'HANDED_OVER');
+
+-- CreateEnum
+CREATE TYPE "DriverCashCustodyKind" AS ENUM ('COLLECTION', 'SHORTFALL');
 
 -- CreateEnum
 CREATE TYPE "DriverCashHandoverStatus" AS ENUM ('PENDING', 'RECEIVED');
@@ -83,7 +113,10 @@ CREATE TABLE "driver_cash_custody" (
     "routeId" TEXT NOT NULL,
     "stopId" TEXT NOT NULL,
     "saleId" TEXT NOT NULL,
-    "salePaymentId" TEXT NOT NULL,
+    "kind" "DriverCashCustodyKind" NOT NULL DEFAULT 'COLLECTION',
+    "salePaymentId" TEXT,
+    "originHandoverId" TEXT,
+    "sourceEntryId" TEXT,
     "amountCents" INTEGER NOT NULL,
     "status" "DriverCashCustodyStatus" NOT NULL DEFAULT 'IN_HANDS',
     "handoverId" TEXT,
@@ -94,6 +127,14 @@ CREATE TABLE "driver_cash_custody" (
 
     CONSTRAINT "driver_cash_custody_pkey" PRIMARY KEY ("id"),
     CONSTRAINT "driver_cash_custody_amount_positive" CHECK ("amountCents" > 0),
+    -- COLLECTION = one CASH sale payment; SHORTFALL = the uncovered part of a
+    -- received handover (owner L21), linked to it and to its source entry.
+    CONSTRAINT "driver_cash_custody_kind_shape" CHECK (
+        ("kind" = 'COLLECTION' AND "salePaymentId" IS NOT NULL
+            AND "originHandoverId" IS NULL AND "sourceEntryId" IS NULL)
+        OR ("kind" = 'SHORTFALL' AND "salePaymentId" IS NULL
+            AND "originHandoverId" IS NOT NULL AND "sourceEntryId" IS NOT NULL)
+    ),
     -- HANDED_OVER ⇔ a handover took it and stamped the instant.
     CONSTRAINT "driver_cash_custody_handed_over_complete" CHECK (
         ("status" = 'IN_HANDS' AND "handedOverAt" IS NULL)
@@ -104,6 +145,12 @@ CREATE TABLE "driver_cash_custody" (
 
 -- CreateIndex
 CREATE UNIQUE INDEX "driver_cash_custody_salePaymentId_key" ON "driver_cash_custody"("salePaymentId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "driver_cash_custody_sourceEntryId_key" ON "driver_cash_custody"("sourceEntryId");
+
+-- CreateIndex
+CREATE INDEX "driver_cash_custody_tenantId_originHandoverId_idx" ON "driver_cash_custody"("tenantId", "originHandoverId");
 
 -- CreateIndex
 CREATE INDEX "driver_cash_custody_tenantId_status_driverUserId_idx" ON "driver_cash_custody"("tenantId", "status", "driverUserId");
@@ -119,6 +166,9 @@ CREATE UNIQUE INDEX "driver_cash_handovers_tenantId_id_key" ON "driver_cash_hand
 
 -- CreateIndex
 CREATE INDEX "driver_cash_handovers_tenantId_status_createdAt_idx" ON "driver_cash_handovers"("tenantId", "status", "createdAt");
+
+-- CreateIndex
+CREATE INDEX "driver_cash_handovers_tenantId_status_receivedAt_idx" ON "driver_cash_handovers"("tenantId", "status", "receivedAt");
 
 -- CreateIndex
 CREATE INDEX "driver_cash_handovers_tenantId_driverUserId_idx" ON "driver_cash_handovers"("tenantId", "driverUserId");
@@ -143,6 +193,12 @@ ALTER TABLE "driver_cash_custody" ADD CONSTRAINT "driver_cash_custody_salePaymen
 
 -- AddForeignKey
 ALTER TABLE "driver_cash_custody" ADD CONSTRAINT "driver_cash_custody_tenantId_handoverId_fkey" FOREIGN KEY ("tenantId", "handoverId") REFERENCES "driver_cash_handovers"("tenantId", "id") ON DELETE NO ACTION ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "driver_cash_custody" ADD CONSTRAINT "driver_cash_custody_tenantId_originHandoverId_fkey" FOREIGN KEY ("tenantId", "originHandoverId") REFERENCES "driver_cash_handovers"("tenantId", "id") ON DELETE NO ACTION ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "driver_cash_custody" ADD CONSTRAINT "driver_cash_custody_sourceEntryId_fkey" FOREIGN KEY ("sourceEntryId") REFERENCES "driver_cash_custody"("id") ON DELETE NO ACTION ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "driver_cash_handovers" ADD CONSTRAINT "driver_cash_handovers_tenantId_fkey" FOREIGN KEY ("tenantId") REFERENCES "tenants"("id") ON DELETE CASCADE ON UPDATE CASCADE;

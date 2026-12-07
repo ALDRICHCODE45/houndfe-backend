@@ -516,11 +516,11 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     const cashierId = await member(tenantId, 'Carla Cajera');
     const sessionId = await openSession(tenantId, cashierId, 50_000);
 
-    const created = await handover(tenantId, driver.driverId, 34_500);
+    const created = await handover(tenantId, driver.driverId, 35_000);
     expect(created).toMatchObject({
       status: 'PENDING',
       expectedCents: 35_000,
-      declaredCents: 34_500,
+      declaredCents: 35_000,
       receivedCents: null,
       entryCount: 2,
     });
@@ -533,18 +533,21 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
       inPendingHandoverCents: 35_000,
     });
 
+    // Exact receipt (received = declared = expected): no notes needed and
+    // the whole custody is cleared (previous behavior).
     const received = await receive(tenantId, cashierId, created.id, {
       cashSessionId: sessionId,
-      receivedCents: 34_500,
+      receivedCents: 35_000,
     });
     expect(received).toMatchObject({
       id: created.id,
       status: 'RECEIVED',
       expectedCents: 35_000,
-      declaredCents: 34_500,
-      receivedCents: 34_500,
+      declaredCents: 35_000,
+      receivedCents: 35_000,
       differenceCents: 0,
-      expectedDifferenceCents: -500,
+      expectedDifferenceCents: 0,
+      shortfallCents: 0,
       cashSessionId: sessionId,
       receivedBy: { id: cashierId, name: 'Carla Cajera' },
     });
@@ -554,8 +557,9 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     });
     expect(
       movements.map((m) => [m.kind, m.deltaCents, m.method, m.sourceType, m.sourceId]),
-    ).toEqual([['DRIVER_HANDOVER', 34_500, 'CASH', 'DRIVER_HANDOVER', created.id]]);
+    ).toEqual([['DRIVER_HANDOVER', 35_000, 'CASH', 'DRIVER_HANDOVER', created.id]]);
     const custody = await db.driverCashCustody.findMany({ where: { tenantId } });
+    expect(custody).toHaveLength(2);
     expect(custody.every((row) => row.status === 'HANDED_OVER')).toBe(true);
     expect(custody.every((row) => row.handoverId === created.id)).toBe(true);
     const after = await run(tenantId, driver.driverId, () =>
@@ -639,9 +643,18 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
       },
     });
 
+    // LOW-4 — the session read used before closing warns the tenant-wide
+    // driver cash still in hands (the other driver's 7 000).
+    const before = await run(tenantId, supervisorId, () =>
+      cash.query(supervisor, { kind: 'SESSION', id: sessionId }),
+    );
+    expect(before.pendingDriverCashCents).toBe(7_000);
+
     const closed = await run(tenantId, supervisorId, () =>
       cash.execute(supervisor, { kind: 'CLOSE', sessionId }, randomUUID()),
     );
+    // …and so does the CLOSE response, which is never blocked by it.
+    expect(closed.pendingDriverCashCents).toBe(7_000);
     const snapshot = closed.snapshot as Record<string, unknown>;
     expect(snapshot.expectedCents).toBe(30_000);
     expect(snapshot.driverHandovers).toEqual([
@@ -814,6 +827,393 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
       }),
     ).rejects.toMatchObject({ code: 'CASH_SESSION_NOT_OWNED' });
     expect(await db.cashMovement.count({ where: { tenantId } })).toBe(0);
+  });
+
+  // ── Shortfall rule (owner L21) and notes rule (verify MEDIUM-1) ───────
+
+  /** The three reads the owner named: driver balance, manager list, route. */
+  async function pendingEverywhere(
+    tenantId: string,
+    driverId: string,
+    routeId: string,
+  ) {
+    const managerId = await member(tenantId, 'Gina Gerente');
+    const mine = await run(tenantId, driverId, () =>
+      driverCash.getMyBalance(driverId),
+    );
+    const list = await run(tenantId, managerId, () => driverCash.listCustody());
+    const route = await run(tenantId, driverId, () =>
+      routes.getById({ userId: driverId, ability: ALL }, routeId),
+    );
+    return {
+      mine,
+      list,
+      listed:
+        list.items.find((item) => item.driver.id === driverId)?.pendingCents ??
+        0,
+      route: route.pendingCashCents,
+    };
+  }
+
+  it('L21: a short receipt keeps the shortfall IN_HANDS with the driver in /me, the manager list and the route', async () => {
+    const tenantId = await newTenant();
+    const driver = await driverHolding(tenantId, [20_000, 15_000]);
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const sessionId = await openSession(tenantId, cashierId);
+    const created = await handover(tenantId, driver.driverId, 34_500);
+
+    const received = await receive(tenantId, cashierId, created.id, {
+      cashSessionId: sessionId,
+      receivedCents: 34_500,
+      notes: 'Faltaron 5 pesos',
+    });
+
+    expect(received).toMatchObject({
+      status: 'RECEIVED',
+      expectedCents: 35_000,
+      declaredCents: 34_500,
+      receivedCents: 34_500,
+      differenceCents: 0,
+      expectedDifferenceCents: -500,
+      shortfallCents: 500,
+      receiptNotes: 'Faltaron 5 pesos',
+    });
+    // Only what was counted enters the session.
+    const movements = await db.cashMovement.findMany({
+      where: { tenantId, sessionId },
+    });
+    expect(movements.map((m) => [m.kind, m.deltaCents])).toEqual([
+      ['DRIVER_HANDOVER', 34_500],
+    ]);
+    // Audit trail: the handed entries stay HANDED_OVER under the handover,
+    // and ONE new SHORTFALL entry (expected − received) is IN_HANDS, linked
+    // to the handover that produced it and to the entry it remains from.
+    const rows = await db.driverCashCustody.findMany({ where: { tenantId } });
+    const handed = rows.filter((row) => row.kind === 'COLLECTION');
+    expect(handed).toHaveLength(2);
+    expect(handed.every((row) => row.status === 'HANDED_OVER')).toBe(true);
+    const shortfall = rows.filter((row) => row.kind === 'SHORTFALL');
+    expect(shortfall).toEqual([
+      expect.objectContaining({
+        status: 'IN_HANDS',
+        driverUserId: driver.driverId,
+        routeId: driver.routeId,
+        amountCents: 500,
+        originHandoverId: created.id,
+        handoverId: null,
+        salePaymentId: null,
+      }),
+    ]);
+    expect(handed.map((row) => row.id)).toContain(shortfall[0].sourceEntryId);
+    expect(received.receivedCents! + 500).toBe(received.expectedCents);
+
+    const reads = await pendingEverywhere(
+      tenantId,
+      driver.driverId,
+      driver.routeId,
+    );
+    expect(reads.mine).toMatchObject({
+      pendingCents: 500,
+      availableCents: 500,
+      inPendingHandoverCents: 0,
+    });
+    expect(reads.mine.entries).toEqual([
+      expect.objectContaining({
+        kind: 'SHORTFALL',
+        amountCents: 500,
+        originHandoverId: created.id,
+        salePaymentId: null,
+      }),
+    ]);
+    expect(reads.listed).toBe(500);
+    expect(reads.list.totalPendingCents).toBe(500);
+    expect(reads.route).toBe(500);
+
+    // A later handover takes the shortfall; an exact receipt clears it.
+    const second = await handover(tenantId, driver.driverId, 500);
+    expect(second).toMatchObject({ expectedCents: 500, entryCount: 1 });
+    await receive(tenantId, cashierId, second.id, {
+      cashSessionId: sessionId,
+      receivedCents: 500,
+    });
+    const cleared = await pendingEverywhere(
+      tenantId,
+      driver.driverId,
+      driver.routeId,
+    );
+    expect(cleared.mine.pendingCents).toBe(0);
+    expect(cleared.listed).toBe(0);
+    expect(cleared.route).toBe(0);
+  });
+
+  it('notes are required on ANY difference: received = declared but ≠ expected, and received > expected (the surplus enters the session)', async () => {
+    const tenantId = await newTenant();
+    const driver = await driverHolding(tenantId, [20_000]);
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const sessionId = await openSession(tenantId, cashierId);
+
+    const short = await handover(tenantId, driver.driverId, 19_000);
+    const noNotes = await receive(tenantId, cashierId, short.id, {
+      cashSessionId: sessionId,
+      receivedCents: 19_000,
+    }).catch((e: unknown) => e);
+    expect(httpStatusOf(noNotes)).toBe(422);
+    expect(httpCodeOf(noNotes)).toBe('DRIVER_CASH_RECEIPT_NOTES_REQUIRED');
+    expect(
+      (noNotes as { getResponse: () => { details: unknown } }).getResponse()
+        .details,
+    ).toEqual({
+      expectedCents: 20_000,
+      declaredCents: 19_000,
+      receivedCents: 19_000,
+    });
+    expect(await db.cashMovement.count({ where: { tenantId } })).toBe(0);
+    expect(
+      (await db.driverCashHandover.findUniqueOrThrow({ where: { id: short.id } }))
+        .status,
+    ).toBe('PENDING');
+    // Received (19 000) still short: the cashier explains it, 1 000 stays.
+    await receive(tenantId, cashierId, short.id, {
+      cashSessionId: sessionId,
+      receivedCents: 19_000,
+      notes: 'Se le cayó un billete',
+    });
+
+    // Over: the driver brings 1 500 against 1 000 expected.
+    const over = await handover(tenantId, driver.driverId, 1_500);
+    expect(over.expectedCents).toBe(1_000);
+    const overNoNotes = await receive(tenantId, cashierId, over.id, {
+      cashSessionId: sessionId,
+      receivedCents: 1_500,
+    }).catch((e: unknown) => e);
+    expect(httpCodeOf(overNoNotes)).toBe('DRIVER_CASH_RECEIPT_NOTES_REQUIRED');
+    const overReceived = await receive(tenantId, cashierId, over.id, {
+      cashSessionId: sessionId,
+      receivedCents: 1_500,
+      notes: 'Sobraron 5 pesos, no se dio cambio',
+    });
+    expect(overReceived).toMatchObject({
+      expectedDifferenceCents: 500,
+      shortfallCents: 0,
+    });
+    const movements = await db.cashMovement.findMany({
+      where: { tenantId, sessionId },
+      orderBy: { occurredAt: 'asc' },
+    });
+    expect(movements.map((m) => m.deltaCents)).toEqual([19_000, 1_500]);
+    expect(
+      await db.driverCashCustody.count({
+        where: { tenantId, status: 'IN_HANDS' },
+      }),
+    ).toBe(0);
+  });
+
+  it('declare 0 / receive 0: allowed with notes, leaves a RECEIVED record with no movement and the WHOLE amount stays in custody', async () => {
+    const tenantId = await newTenant();
+    const driver = await driverHolding(tenantId, [20_000, 5_000]);
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const sessionId = await openSession(tenantId, cashierId);
+    const created = await handover(tenantId, driver.driverId, 0);
+    expect(created).toMatchObject({ expectedCents: 25_000, declaredCents: 0 });
+
+    const noNotes = await receive(tenantId, cashierId, created.id, {
+      cashSessionId: sessionId,
+      receivedCents: 0,
+    }).catch((e: unknown) => e);
+    expect(httpCodeOf(noNotes)).toBe('DRIVER_CASH_RECEIPT_NOTES_REQUIRED');
+
+    const received = await receive(tenantId, cashierId, created.id, {
+      cashSessionId: sessionId,
+      receivedCents: 0,
+      notes: 'Llegó sin el efectivo',
+    });
+    expect(received).toMatchObject({
+      status: 'RECEIVED',
+      receivedCents: 0,
+      shortfallCents: 25_000,
+      receiptNotes: 'Llegó sin el efectivo',
+    });
+    expect(await db.cashMovement.count({ where: { tenantId } })).toBe(0);
+    const reads = await pendingEverywhere(
+      tenantId,
+      driver.driverId,
+      driver.routeId,
+    );
+    expect(reads.mine.pendingCents).toBe(25_000);
+    expect(reads.listed).toBe(25_000);
+    expect(reads.route).toBe(25_000);
+    const received0 = await run(tenantId, cashierId, () =>
+      driverCash.listHandovers('RECEIVED'),
+    );
+    expect(received0.items.map((item) => item.id)).toEqual([created.id]);
+  });
+
+  // ── Concurrency on PostgreSQL (verify MEDIUM-2) ───────────────────────
+
+  /**
+   * Holds FOR UPDATE on every IN_HANDS row of the driver from a SEPARATE
+   * connection, waits until `waiters` other backends are blocked behind it,
+   * then releases. This forces the two contenders to genuinely overlap.
+   */
+  async function withCustodyBlocked<T>(
+    tenantId: string,
+    driverId: string,
+    waiters: number,
+    contenders: () => Promise<T>,
+  ): Promise<T> {
+    const blocker = new PrismaClient();
+    try {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let locked!: (pid: number) => void;
+      const lockedPid = new Promise<number>((resolve) => {
+        locked = resolve;
+      });
+      const holding = blocker.$transaction(
+        async (tx) => {
+          const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`
+            SELECT pg_backend_pid() AS pid`;
+          await tx.$queryRaw`
+            SELECT "id" FROM "driver_cash_custody"
+            WHERE "tenantId" = ${tenantId} AND "driverUserId" = ${driverId}
+              AND "status" = 'IN_HANDS'
+            FOR UPDATE`;
+          locked(pid);
+          await released;
+        },
+        { timeout: 25_000, maxWait: 10_000 },
+      );
+      const pid = await lockedPid;
+      const work = contenders();
+      let blocked = 0;
+      for (let i = 0; i < 200 && blocked < waiters; i++) {
+        // A second waiter queues behind the first one's tuple lock, so count
+        // every backend blocked on a custody row lock, not only the blocker's
+        // direct waiters.
+        const [row] = await db.$queryRaw<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE pid <> ${pid}::int
+            AND cardinality(pg_blocking_pids(pid)) > 0
+            AND query ILIKE '%driver_cash_custody%FOR UPDATE%'`;
+        blocked = row.n;
+        if (blocked < waiters) await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(blocked).toBeGreaterThanOrEqual(waiters);
+      release();
+      await holding;
+      return await work;
+    } finally {
+      await blocker.$disconnect();
+    }
+  }
+
+  it('two concurrent handovers of the same driver never claim the same entries (PostgreSQL)', async () => {
+    const tenantId = await newTenant();
+    const driver = await driverHolding(tenantId, [20_000, 15_000, 5_000]);
+
+    const results = await withCustodyBlocked(
+      tenantId,
+      driver.driverId,
+      2,
+      () =>
+        Promise.allSettled([
+          handover(tenantId, driver.driverId, 40_000),
+          handover(tenantId, driver.driverId, 40_000),
+        ]),
+    );
+
+    const fulfilled = results.filter(
+      (r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof handover>>> =>
+        r.status === 'fulfilled',
+    );
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === 'rejected',
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(fulfilled[0].value).toMatchObject({
+      expectedCents: 40_000,
+      entryCount: 3,
+    });
+    expect(rejected).toHaveLength(1);
+    expect(httpStatusOf(rejected[0].reason)).toBe(422);
+    expect(httpCodeOf(rejected[0].reason)).toBe(
+      'DRIVER_CASH_NOTHING_TO_HAND_OVER',
+    );
+    expect(await db.driverCashHandover.count({ where: { tenantId } })).toBe(1);
+    const rows = await db.driverCashCustody.findMany({ where: { tenantId } });
+    expect(rows.every((row) => row.handoverId === fulfilled[0].value.id)).toBe(
+      true,
+    );
+  });
+
+  it('a stop payment racing a handover: no entry is lost or double-claimed (PostgreSQL)', async () => {
+    const tenantId = await newTenant();
+    const driverId = await member(tenantId, 'Rafa Repartidor');
+    const route = await activeRoute(tenantId, driverId, [20_000, 7_000]);
+    await collect(tenantId, driverId, route.routeId, route.stops[0].stopId, {
+      method: 'cash',
+      amountCents: 20_000,
+    });
+
+    // The handover blocks on the row lock; the payment of the second stop
+    // commits a NEW custody row meanwhile (inserts take no row lock).
+    const [created] = await withCustodyBlocked(tenantId, driverId, 1, () =>
+      Promise.all([
+        handover(tenantId, driverId, 20_000),
+        collect(tenantId, driverId, route.routeId, route.stops[1].stopId, {
+          method: 'cash',
+          amountCents: 7_000,
+        }),
+      ]),
+    );
+
+    const rows = await db.driverCashCustody.findMany({ where: { tenantId } });
+    expect(rows).toHaveLength(2);
+    const claimed = rows.filter((row) => row.handoverId === created.id);
+    const free = rows.filter((row) => row.handoverId === null);
+    // Each row is either in THIS handover or still available — never both,
+    // never lost; the handover expects exactly what it claimed.
+    expect(claimed.length + free.length).toBe(2);
+    expect(created.expectedCents).toBe(
+      claimed.reduce((total, row) => total + row.amountCents, 0),
+    );
+    expect(created.entryCount).toBe(claimed.length);
+    const mine = await run(tenantId, driverId, () =>
+      driverCash.getMyBalance(driverId),
+    );
+    expect(mine.pendingCents).toBe(27_000);
+    expect(mine.availableCents).toBe(
+      free.reduce((total, row) => total + row.amountCents, 0),
+    );
+
+    // Everything is eventually handed over exactly once.
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const sessionId = await openSession(tenantId, cashierId);
+    await receive(tenantId, cashierId, created.id, {
+      cashSessionId: sessionId,
+      receivedCents: created.expectedCents,
+      notes: created.expectedCents === 20_000 ? undefined : 'ajuste',
+    });
+    if (free.length > 0) {
+      const rest = await handover(tenantId, driverId, mine.availableCents);
+      await receive(tenantId, cashierId, rest.id, {
+        cashSessionId: sessionId,
+        receivedCents: rest.expectedCents,
+      });
+    }
+    const movements = await db.cashMovement.findMany({
+      where: { tenantId, sessionId, kind: 'DRIVER_HANDOVER' },
+    });
+    expect(movements.reduce((total, m) => total + m.deltaCents, 0)).toBe(
+      27_000,
+    );
+    expect(
+      await db.driverCashCustody.count({
+        where: { tenantId, status: 'IN_HANDS' },
+      }),
+    ).toBe(0);
   });
 
   it('refund rule: cancelling a driver-collected sale never reduces custody; the entry is flagged', async () => {

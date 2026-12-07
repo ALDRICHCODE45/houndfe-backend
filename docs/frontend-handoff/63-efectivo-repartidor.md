@@ -6,7 +6,9 @@ Branch `feat/audit-decisions-r2` (solo local: sin push, sin deploy). Spec S9 de 
 
 Regla del dueño (L4, msg FE 3bb9dc69): **«Dejar cerrar con aviso + el gerente lo ve»**. No se bloquea el cierre de ruta ni de caja con efectivo en manos. Al cerrar, el servidor devuelve cuánto queda por entregar. El gerente ve en todo momento quién tiene efectivo pendiente y cuánto.
 
-**Migración nueva:** `prisma/migrations/20261218000000_driver_cash_custody`. Agrega el tipo de movimiento `DRIVER_HANDOVER` y las tablas `driver_cash_custody` y `driver_cash_handovers`. Todavía no está aplicada en dev. Mientras no se aplique, los endpoints de este documento, el cobro en parada y la lectura de rutas responden 500.
+**Migración nueva:** `prisma/migrations/20261218000000_driver_cash_custody`. Agrega el tipo de movimiento `DRIVER_HANDOVER` y las tablas `driver_cash_custody` y `driver_cash_handovers`. Todavía no está aplicada en dev. Mientras no se aplique, los endpoints de este documento, el cobro en parada, la lectura de rutas y la lectura/cierre de caja responden 500 (ver §9, despliegue).
+
+**Actualización (2026-12-06, verify MEDIUM-1 y decisión del dueño L21):** «El faltante sigue en manos del repartidor». Si el cajero recibe menos de lo esperado, lo que falta **sigue en custodia del repartidor** (§1.4). Las `notes` son obligatorias ante **cualquier** diferencia (§3.5). Campos nuevos: `kind` y `originHandoverId` en cada cobro (§3.1), `shortfallCents` en la entrega (§3.3) y `pendingDriverCashCents` en la caja (§6).
 
 **Permisos nuevos:** hay que arrancar la API una vez con esta versión, para que se creen las filas de permisos. Después se corre `scripts/ops/grant-audit-r2-permissions.cjs` en las bases existentes (ver §7).
 
@@ -22,8 +24,16 @@ Regla del dueño (L4, msg FE 3bb9dc69): **«Dejar cerrar con aviso + el gerente 
 2. **Entrega.** El repartidor entrega **todo** su efectivo pendiente de una vez y declara cuánto contó (`declaredCents`). La entrega queda `PENDING`.
 3. **Recepción.** Un cajero con **su propia caja abierta** la recibe y anota cuánto contó (`receivedCents`). En ese momento:
    - la entrega pasa a `RECEIVED`;
-   - el efectivo pasa a `HANDED_OVER`;
-   - se registra un movimiento `DRIVER_HANDOVER` (efectivo que entra) en la caja del cajero. Cuenta en el efectivo esperado, en el arqueo y en el corte.
+   - los cobros de la entrega pasan a `HANDED_OVER`;
+   - se registra un movimiento `DRIVER_HANDOVER` (efectivo que entra) por **exactamente lo que contó el cajero** en su caja. Cuenta en el efectivo esperado, en el arqueo y en el corte.
+4. **Faltante (dueño, L21: «El faltante sigue en manos del repartidor»).** Si `receivedCents` < `expectedCents`, la diferencia (`shortfallCents` = esperado − recibido) **vuelve a la custodia del repartidor** como cobros nuevos de tipo `SHORTFALL`, en estado `IN_HANDS`:
+   - lo recibido cubre los cobros más antiguos primero; cada cobro que queda total o parcialmente sin cubrir deja **un** cobro `SHORTFALL` por lo que falta, con la misma ruta, parada y venta, y la fecha `collectedAt` original;
+   - cada `SHORTFALL` apunta a la entrega que lo dejó (`originHandoverId`);
+   - se ve en `GET /driver-cash/me`, en la lista del gerente (`GET /driver-cash/custody`) y en `pendingCashCents` de la ruta, igual que cualquier efectivo en manos;
+   - sale de la custodia solo cuando el repartidor lo entrega en una entrega posterior y un cajero lo recibe (todavía no hay ajuste manual del gerente, §8);
+   - siempre se cumple: recibido + Σ faltantes de esa entrega = esperado.
+5. **Sobrante.** Si `receivedCents` > `expectedCents`, entra **todo lo recibido** a la caja (el movimiento es por `receivedCents`) y la custodia queda en 0. Requiere `notes`. `expectedDifferenceCents` muestra el sobrante.
+6. **Declarar 0 / recibir 0.** Está permitido: sirve para dejar constancia de que el repartidor llegó sin el efectivo, o para «devolver» una entrega mal declarada. Requiere `notes`. Queda la entrega `RECEIVED` con `receivedCents: 0`, **no** se registra movimiento de caja y **todo** el monto vuelve a custodia como `SHORTFALL`. Nunca limpia la custodia en silencio.
 
 Por qué «todo de una vez»: cada entrega queda ligada a los cobros exactos que la forman (parada, venta y pago). Así el gerente puede comparar lo que había en custodia, lo que declaró el repartidor y lo que contó el cajero.
 
@@ -75,7 +85,9 @@ Permiso `create:DriverCashHandover`.
       "stopId": "s1…",
       "saleId": "v1…",
       "saleFolio": "A-202612-000031",
+      "kind": "COLLECTION",
       "salePaymentId": "p1…",
+      "originHandoverId": null,
       "amountCents": 20000,
       "collectedAt": "2026-12-06T15:02:11.000Z",
       "handoverId": "h1…",
@@ -92,6 +104,7 @@ Permiso `create:DriverCashHandover`.
 - `availableCents`: lo que todavía no está en ninguna entrega. Es lo que tomaría una entrega nueva.
 - `inPendingHandoverCents`: lo que ya está en una entrega `PENDING`, esperando a un cajero.
 - `since`: el cobro pendiente más antiguo; `null` si no hay nada pendiente.
+- `entries[].kind`: `COLLECTION` (un pago en efectivo cobrado en parada) o `SHORTFALL` (lo que un cajero no recibió de una entrega anterior, §1.4). Un `SHORTFALL` trae `salePaymentId: null` y `originHandoverId` con el id de esa entrega; un `COLLECTION` trae `originHandoverId: null`.
 
 ### 3.2 · `POST /driver-cash/handovers` — entregar mi efectivo
 
@@ -118,6 +131,7 @@ Toma **todos** los cobros en manos que todavía no están en otra entrega. Respo
   "receivedCents": null,
   "differenceCents": null,
   "expectedDifferenceCents": null,
+  "shortfallCents": null,
   "entryCount": 2,
   "cashSessionId": null,
   "receivedBy": null,
@@ -132,6 +146,8 @@ Toma **todos** los cobros en manos que todavía no están en otra entrega. Respo
 - `declaredCents`: lo que declaró el repartidor.
 - `receivedCents`: lo que contó el cajero (`null` mientras está `PENDING`).
 - `differenceCents` = recibido − declarado. `expectedDifferenceCents` = recibido − esperado. Negativo = faltante, positivo = sobrante. Ambos son `null` mientras está `PENDING`.
+- `shortfallCents` = máx(esperado − recibido, 0): lo que quedó en manos del repartidor como `SHORTFALL` (§1.4). `0` si se recibió completo o de más; `null` mientras está `PENDING`.
+- `entryCount`: los cobros que tomó la entrega (incluye `SHORTFALL` de entregas anteriores).
 
 ### 3.4 · `GET /driver-cash/handovers?status=PENDING` — entregas por recibir
 
@@ -154,8 +170,9 @@ Permiso `update:DriverCashHandover`. Header **`Idempotency-Key`** obligatorio.
 ```
 
 - `cashSessionId`: la caja **abierta del propio cajero**.
-- `receivedCents`: entero ≥ 0. Con `0` no se registra movimiento (el sobre llegó vacío).
-- `notes`: **obligatorio cuando `receivedCents` ≠ `declaredCents`**.
+- `receivedCents`: entero ≥ 0. Con `0` no se registra movimiento y todo vuelve a custodia (§1.6).
+- `notes`: **obligatorio ante cualquier diferencia**: cuando `receivedCents` ≠ `declaredCents` **o** `receivedCents` ≠ `expectedCents`. Ejemplo: el repartidor declara 345 y el cajero cuenta 345, pero se esperaban 350 → hacen falta `notes`, y los 5 pesos siguen en manos del repartidor.
+- Lo que falta contra `expectedCents` se queda en custodia (§1.4); lo que sobra entra a la caja (§1.5).
 
 Responde **200** con la entrega en `RECEIVED`, con `cashSessionId` y `receivedBy` (`{ id, name }`). En esa caja aparece un movimiento con `kind: "DRIVER_HANDOVER"`, `method: "CASH"`, `sourceType: "DRIVER_HANDOVER"` y `sourceId` igual al id de la entrega.
 
@@ -191,7 +208,7 @@ Sin efectivo pendiente: `{ "totalPendingCents": 0, "items": [] }`.
 
 | HTTP | `error` / `code` | Cuándo |
 | --- | --- | --- |
-| 400 | `INVALID_IDEMPOTENCY_KEY` | Falta el header `Idempotency-Key`, viene vacío o tiene más de 200 caracteres |
+| 400 | `INVALID_IDEMPOTENCY_KEY` | Falta el header `Idempotency-Key`, viene vacío o tiene más de 200 caracteres (mismo código que los comandos de caja; el servicio usa el mismo código si la key llega vacía por otra vía) |
 | 400 | (validación) | `declaredCents` o `receivedCents` no son enteros ≥ 0; `cashSessionId` o `:id` no es UUID |
 | 403 | — | Falta el permiso del endpoint |
 | 404 | `DRIVER_CASH_HANDOVER_NOT_FOUND` | La entrega no existe en esta sucursal |
@@ -199,7 +216,7 @@ Sin efectivo pendiente: `{ "totalPendingCents": 0, "items": [] }`.
 | 409 | `IDEMPOTENCY_KEY_CONFLICT` | Se usó la misma `Idempotency-Key` con otro cuerpo |
 | 422 | `DRIVER_CASH_NOTHING_TO_HAND_OVER` | El repartidor no tiene efectivo en manos fuera de otra entrega |
 | 422 | `DRIVER_CASH_SELF_RECEIPT` | El cajero intenta recibir su propia entrega |
-| 422 | `DRIVER_CASH_RECEIPT_NOTES_REQUIRED` | Recibido ≠ declarado y no hay `notes` (trae `declaredCents` y `receivedCents` en `details`) |
+| 422 | `DRIVER_CASH_RECEIPT_NOTES_REQUIRED` | Recibido ≠ declarado **o** recibido ≠ esperado, y no hay `notes` (trae `expectedCents`, `declaredCents` y `receivedCents` en `details`). No se escribe nada |
 | 422 | `CASH_SESSION_NOT_FOUND` | La caja no existe en esta sucursal |
 | 422 | `CASH_SESSION_NOT_OWNED` | La caja no es del cajero que recibe |
 | 422 | `CASH_SESSION_NOT_WRITABLE` | La caja ya no está abierta (en arqueo, enviada o cerrada) |
@@ -220,6 +237,10 @@ El cobro en parada (`POST /delivery-routes/:id/stops/:stopId/payments`) responde
 
 - `DRIVER_HANDOVER` es un movimiento de efectivo que entra. Suma al efectivo esperado de la caja que recibe, al arqueo y al corte. En `GET /cash-sessions/:id` aparece en `movements` con `saleId: null`.
 - **Cerrar la caja nunca se bloquea** porque un repartidor tenga efectivo pendiente.
+- **Aviso al cerrar el día (verify LOW-4).** Campo nuevo **`pendingDriverCashCents`**: el total de efectivo en manos de **todos** los repartidores de la sucursal (`IN_HANDS`, incluye faltantes), en centavos, 0 si no hay. Es solo informativo:
+  - `GET /cash-sessions/:id` lo trae en la raíz de la respuesta (junto a `session`, `movements`, …). Úsenlo en la pantalla de cierre para avisar «quedan $X en manos de repartidores; el gerente lo ve en la lista de custodia».
+  - La respuesta del cierre (`CLOSE`) lo trae en la raíz (junto a `id`, `folio`, `snapshot`), con el valor al momento de cerrar. Un reintento con la misma `Idempotency-Key` devuelve el valor guardado.
+  - **No** forma parte del `snapshot` del corte (no es dinero de esa caja) ni del PDF.
 - El corte (`snapshot` de `CashClosing`) trae una lista nueva, `driverHandovers`:
 
 ```json
@@ -254,6 +275,14 @@ Si un rol personalizado tenía todos los permisos anteriores del Repartidor o de
 
 ## 8 · Lo que no hace (todavía)
 
-- El repartidor no puede **cancelar** una entrega `PENDING`. Si se equivocó al declarar, el cajero anota lo que contó y explica la diferencia en `notes`.
+- El repartidor no puede **cancelar** una entrega `PENDING`. Si se equivocó al declarar, el cajero anota lo que contó y explica la diferencia en `notes`; si no recibió nada, registra `0` con `notes` y todo vuelve a custodia (§1.6).
+- El gerente todavía no puede **ajustar** (perdonar o descontar) un faltante. Un `SHORTFALL` sale de la custodia solo con una entrega posterior.
 - La entrega no se dirige a un cajero en particular. Cualquier cajero con `update:DriverCashHandover` y caja abierta puede recibirla.
 - Un reembolso de una venta cobrada por el repartidor no baja su custodia; solo la marca (§1).
+
+## 9 · Despliegue
+
+- La migración `20261218000000_driver_cash_custody` **sale con este release** y se aplica antes de arrancar la API nueva (`prisma migrate deploy`). No hay respaldo en código: sin la migración, el cobro en parada, todas las respuestas de ruta (`pendingCashCents`), los endpoints `/driver-cash/*` y la lectura/cierre de caja (`pendingDriverCashCents`) responden 500 (review R4-001).
+- La migración se editó antes de aplicarse en dev o prod (faltantes `SHORTFALL`, índice de entregas recibidas, `lock_timeout`, CHECK `NOT VALID` + `VALIDATE`). Quien la haya aplicado localmente con la versión anterior debe revertirla y aplicarla de nuevo; `migrate deploy` no vuelve a correr una migración ya registrada.
+- Usa `SET LOCAL lock_timeout = '5s'`: si una transacción larga tiene tomada `cash_movements`, la migración falla rápido en vez de quedarse esperando. Se vuelve a correr cuando la base esté tranquila.
+- Las llaves a `users` (repartidor y cajero que recibió) son `RESTRICT` a propósito (review R3-002): la custodia de dinero debe conservar quién lo tuvo y quién lo recibió. Un usuario con custodia o entregas no se puede borrar físicamente; se desactiva. Ningún flujo de la API borra usuarios; solo el script de ops `scripts/ops/purge-audit-test-data.cjs` (solo dev, ya corrido) lo hace.

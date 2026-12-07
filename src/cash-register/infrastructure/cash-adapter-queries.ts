@@ -35,6 +35,7 @@ import type {
 } from '../cash-application.port';
 import { decodeClosingSnapshot, decodeExpectedSnapshot } from './cash-json';
 import type { TenantClient } from './cash-adapter-client';
+import { pendingDriverCashCents } from './cash-adapter-driver-cash';
 import { cashCents, latestDeclaration } from './cash-adapter-count-rules';
 import {
   closingInstance,
@@ -224,6 +225,9 @@ export async function querySession(
         ? expectedSnapshot.channels
         : null,
     ...(requiredChannels === null ? {} : { requiredChannels }),
+    // S9 / L4 (verify LOW-4) — tenant-wide driver cash still in hands, so
+    // the close screen can warn. Informative, never blocking.
+    pendingDriverCashCents: await pendingDriverCashCents(tx, tenantId),
   });
 }
 

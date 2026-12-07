@@ -139,7 +139,9 @@ export class DeliveryStopPaymentsService {
         idempotencyKey,
       )) as Omit<DeliveryStopPaymentResult, 'routeId' | 'stopId'>;
       // S9 — no session: the cash stays in the collector's hands (custody).
-      if (dto.cashSessionId === undefined) {
+      // Nullish on purpose (R1-001): a null must never skip custody. The DTO
+      // already rejects null; this is defense in depth.
+      if (dto.cashSessionId == null) {
         await this.driverCash.recordStopCollection({
           routeId: route.id,
           stopId: stop.id,

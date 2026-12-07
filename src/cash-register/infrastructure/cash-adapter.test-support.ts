@@ -40,6 +40,8 @@ interface FakeDb {
   salePayments: Row[];
   saleRefunds: Row[];
   saleRefundSettlements: Row[];
+  /** audit-decisions-r2 S9 / L4 — driver cash custody (tenant-wide total). */
+  driverCustody: Row[];
 }
 
 export interface Host {
@@ -64,6 +66,7 @@ function emptyDb(): FakeDb {
     salePayments: [],
     saleRefunds: [],
     saleRefundSettlements: [],
+    driverCustody: [],
   };
 }
 
@@ -249,6 +252,21 @@ function delegate<K extends keyof FakeDb>(
     },
     count: async (args: { where?: Where }): Promise<number> =>
       rows().filter((row) => matches(row, args.where, host.db)).length,
+    // Mirrors Prisma's `aggregate({ _sum })` (null when nothing matches).
+    aggregate: async (args: {
+      where?: Where;
+      _sum: Record<string, true>;
+    }): Promise<{ _sum: Record<string, number | null> }> => {
+      const found = rows().filter((row) => matches(row, args.where, host.db));
+      const sums: Record<string, number | null> = {};
+      for (const field of Object.keys(args._sum)) {
+        sums[field] =
+          found.length === 0
+            ? null
+            : found.reduce((total, row) => total + Number(row[field]), 0);
+      }
+      return { _sum: sums };
+    },
     update: async (args: { where: Where; data: Row }): Promise<Row> => {
       const row = rows().find((candidate) => candidate.id === args.where.id);
       if (!row) {
@@ -326,6 +344,9 @@ function makeClient(host: Host) {
     salePayment: delegate(host, 'salePayments', () => ({})),
     saleRefund: delegate(host, 'saleRefunds', () => ({})),
     saleRefundSettlement: delegate(host, 'saleRefundSettlements', () => ({})),
+    driverCashCustody: delegate(host, 'driverCustody', () => ({
+      status: 'IN_HANDS',
+    })),
     $queryRaw: async (arg: unknown): Promise<Row[]> => {
       const { text, values } = sqlParts(arg);
       if (text.includes('pg_advisory_xact_lock')) {

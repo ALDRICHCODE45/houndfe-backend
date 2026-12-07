@@ -157,6 +157,27 @@ describe('cash-adapter-closing — direct module contract', () => {
     expect(host.db.sessions[0].closedAt).toBeInstanceOf(Date);
   });
 
+  it('S9 / L4 — the close response warns the tenant-wide driver cash still IN_HANDS and is never blocked by it', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    seedReady(host);
+    host.db.driverCustody.push(
+      { id: 'd-1', tenantId: host.tenantId, status: 'IN_HANDS', amountCents: 12_000 },
+      { id: 'd-2', tenantId: host.tenantId, status: 'HANDED_OVER', amountCents: 3_000 },
+      { id: 'd-3', tenantId: 'tenant-b', status: 'IN_HANDS', amountCents: 7_000 },
+    );
+
+    const doc = await close(tx, host.tenantId, actor('u2'), {
+      kind: 'CLOSE',
+      sessionId: 's-1',
+    });
+
+    expect(host.db.sessions[0].status).toBe('CLOSED');
+    expect(doc.pendingDriverCashCents).toBe(12_000);
+    // Live warning, not part of the frozen cut.
+    expect(asJson(doc.snapshot).pendingDriverCashCents).toBeUndefined();
+  });
+
   it('keeps a legacy UUID-shaped folio untouched and numbers the new closing AFTER it (pdf-a4-redesign T6/S4, audit CAJA-13)', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
     const tx = tenantPrisma.getClient();

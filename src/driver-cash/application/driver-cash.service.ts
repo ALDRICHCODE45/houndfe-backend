@@ -25,11 +25,29 @@
  *     (`expectedCents` = their sum, rows locked FOR UPDATE) and declares the
  *     amount he counted (`declaredCents`);
  *   - a cashier with an OPEN own session records what he counted
- *     (`receivedCents`; notes required when it differs from the declaration).
+ *     (`receivedCents`; notes required whenever it differs from the
+ *     declaration OR from the expected custody total — verify MEDIUM-1).
  *     Lock order follows the cash register: session (ledger lock) → handover
  *     row FOR UPDATE → PENDING→RECEIVED compare-and-set → entries
- *     HANDED_OVER → one CASH `DRIVER_HANDOVER` movement into the session
- *     (source = handover id, unique per tenant).
+ *     HANDED_OVER → one CASH `DRIVER_HANDOVER` movement of exactly
+ *     `receivedCents` into the session (source = handover id, unique per
+ *     tenant; a surplus over the expected total enters the session as
+ *     received, a zero receipt writes no movement).
+ *   - Shortfall (owner L21, «El faltante sigue en manos del repartidor»):
+ *     when received < expected, the uncovered part is re-opened as IN_HANDS
+ *     `SHORTFALL` custody rows. The received cents cover the claimed entries
+ *     oldest first; each entry left (partly) uncovered gets ONE remainder row
+ *     with its driver/route/stop/sale and original `collectedAt`, linked to
+ *     the handover (`originHandoverId`) and to the entry (`sourceEntryId`).
+ *     Why this model: the claimed entries keep one immutable story (taken by
+ *     exactly one handover), the debt stays visible through the SAME IN_HANDS
+ *     reads (driver balance, manager list, route `pendingCashCents`) with no
+ *     read-side arithmetic, a later handover takes it like any other entry,
+ *     and every receipt balances: received + Σ its shortfall = expected.
+ *     Declare 0 / receive 0 is allowed (the cashier documents that the driver
+ *     came without the cash): it needs notes, writes the RECEIVED record, no
+ *     movement, and the WHOLE amount goes back to custody as SHORTFALL rows —
+ *     it can never silently clear custody.
  *   - Both writes take an `Idempotency-Key`, stored in the cash command log
  *     (`cash_commands`, namespaced `driver-cash:`) under a transaction-scoped
  *     advisory lock — the repo pattern for cash operations: exact replay
@@ -71,11 +89,13 @@ type Client = ReturnType<TenantPrismaService['getClient']>;
 
 interface CustodyRow {
   id: string;
+  kind: 'COLLECTION' | 'SHORTFALL';
   driverUserId: string;
   routeId: string;
   stopId: string;
   saleId: string;
-  salePaymentId: string;
+  salePaymentId: string | null;
+  originHandoverId: string | null;
   amountCents: number;
   handoverId: string | null;
   collectedAt: Date;
@@ -145,11 +165,13 @@ export class DriverCashService {
       const refundedCents = sale?.refundedCents ?? 0;
       return {
         id: row.id,
+        kind: row.kind,
         routeId: row.routeId,
         stopId: row.stopId,
         saleId: row.saleId,
         saleFolio: sale?.folio ?? null,
         salePaymentId: row.salePaymentId,
+        originHandoverId: row.originHandoverId,
         amountCents: row.amountCents,
         collectedAt: row.collectedAt.toISOString(),
         handoverId: row.handoverId,
@@ -383,11 +405,12 @@ export class DriverCashService {
             id: string;
             driverUserId: string;
             status: 'PENDING' | 'RECEIVED';
+            expectedCents: number;
             declaredCents: number;
           }>
         >(
           Prisma.sql`SELECT "id", "driverUserId", "status"::text AS "status",
-              "declaredCents"
+              "expectedCents", "declaredCents"
             FROM "driver_cash_handovers"
             WHERE "id" = ${handoverId} AND "tenantId" = ${tenantId}
             FOR UPDATE`,
@@ -413,11 +436,18 @@ export class DriverCashService {
             { handoverId },
           );
         }
-        if (input.receivedCents !== handover.declaredCents && notes === null) {
+        // Verify MEDIUM-1: ANY difference needs an explanation — against the
+        // driver's declaration AND against the custody total (expected).
+        if (
+          notes === null &&
+          (input.receivedCents !== handover.declaredCents ||
+            input.receivedCents !== handover.expectedCents)
+        ) {
           throw driverCashError(
             DRIVER_CASH_CODES.RECEIPT_NOTES_REQUIRED,
-            'Explain the difference between the declared and received cash',
+            'Explain the difference between the expected, declared and received cash',
             {
+              expectedCents: handover.expectedCents,
               declaredCents: handover.declaredCents,
               receivedCents: input.receivedCents,
             },
@@ -442,10 +472,34 @@ export class DriverCashService {
             { handoverId },
           );
         }
+        const entries = await client.driverCashCustody.findMany({
+          where: { tenantId, handoverId, status: 'IN_HANDS' },
+          orderBy: [{ collectedAt: 'asc' }, { id: 'asc' }],
+          select: CUSTODY_SELECT,
+        });
         await client.driverCashCustody.updateMany({
           where: { tenantId, handoverId, status: 'IN_HANDS' },
           data: { status: 'HANDED_OVER', handedOverAt: now },
         });
+        // Owner L21 — the shortfall stays in the driver's hands.
+        const remainders = planShortfall(entries, input.receivedCents);
+        if (remainders.length > 0) {
+          await client.driverCashCustody.createMany({
+            data: remainders.map(({ entry, amountCents }) => ({
+              tenantId,
+              driverUserId: entry.driverUserId,
+              routeId: entry.routeId,
+              stopId: entry.stopId,
+              saleId: entry.saleId,
+              kind: 'SHORTFALL' as const,
+              salePaymentId: null,
+              originHandoverId: handoverId,
+              sourceEntryId: entry.id,
+              amountCents,
+              collectedAt: entry.collectedAt,
+            })),
+          });
+        }
         await this.cashLedger.recordDriverHandover({
           sessionId: input.cashSessionId,
           actorId: cashierUserId,
@@ -555,6 +609,10 @@ export class DriverCashService {
             received === null ? null : received - row.declaredCents,
           expectedDifferenceCents:
             received === null ? null : received - row.expectedCents,
+          shortfallCents:
+            received === null
+              ? null
+              : Math.max(row.expectedCents - received, 0),
           entryCount: row._count.entries,
           cashSessionId: row.cashSessionId,
           receivedBy:
@@ -626,15 +684,38 @@ export class DriverCashService {
 
 const CUSTODY_SELECT = {
   id: true,
+  kind: true,
   driverUserId: true,
   routeId: true,
   stopId: true,
   saleId: true,
   salePaymentId: true,
+  originHandoverId: true,
   amountCents: true,
   handoverId: true,
   collectedAt: true,
 } as const;
+
+/**
+ * Owner L21 — what stays in the driver's hands after a receipt. The received
+ * cents cover the entries oldest first (they arrive ordered by collectedAt,
+ * id); every entry left fully or partly uncovered yields one remainder.
+ * Σ remainders = max(expected − received, 0). A surplus yields nothing.
+ */
+export function planShortfall<T extends { amountCents: number }>(
+  entries: readonly T[],
+  receivedCents: number,
+): Array<{ entry: T; amountCents: number }> {
+  let cover = receivedCents;
+  const remainders: Array<{ entry: T; amountCents: number }> = [];
+  for (const entry of entries) {
+    const covered = Math.min(cover, entry.amountCents);
+    cover -= covered;
+    const left = entry.amountCents - covered;
+    if (left > 0) remainders.push({ entry, amountCents: left });
+  }
+  return remainders;
+}
 
 function sum(values: readonly number[]): number {
   return values.reduce((total, value) => total + value, 0);
