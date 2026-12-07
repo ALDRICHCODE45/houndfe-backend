@@ -572,35 +572,23 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     expect(route.pendingCashCents).toBe(0);
   });
 
-  it('the handover reaches the frozen expected cash and the closing snapshot; another driver pending cash never blocks the close', async () => {
-    const tenantId = await newTenant();
-    const driver = await driverHolding(tenantId, [20_000]);
-    // Still IN_HANDS while the session closes (L4: never blocks).
-    await driverHolding(tenantId, [7_000]);
-    const cashierId = await member(tenantId, 'Carla Cajera');
-    const supervisorId = await member(tenantId, 'Sergio Supervisor');
-    const sessionId = await openSession(tenantId, cashierId, 10_000);
-    const created = await handover(tenantId, driver.driverId, 20_000);
-    await receive(tenantId, cashierId, created.id, {
-      cashSessionId: sessionId,
-      receivedCents: 20_000,
-    });
-
+  /**
+   * START_COUNT through the real command, then declaration, verification,
+   * withdrawal and drawer release as in the other closing specs, leaving the
+   * session SUBMITTED and ready for the real CLOSE command.
+   */
+  async function submitForClose(
+    tenantId: string,
+    sessionId: string,
+    cashierId: string,
+    supervisorId: string,
+    cashCents: number,
+  ): Promise<void> {
     const cashier: CashActor = { userId: cashierId, ability: ALL };
-    const supervisor: CashActor = { userId: supervisorId, ability: ALL };
     await run(tenantId, cashierId, () =>
       cash.execute(cashier, { kind: 'START_COUNT', sessionId }, randomUUID()),
     );
-    const frozen = await db.cashSession.findUniqueOrThrow({
-      where: { id: sessionId },
-    });
-    expect(
-      (frozen.expectedJson as { cashExpectedCents: number }).cashExpectedCents,
-    ).toBe(30_000);
-
-    // Declaration, verification, withdrawal and drawer release as in the
-    // other closing specs; CLOSE runs through the real command.
-    const lines = [{ channelKey: 'CASH', amountCents: 30_000 }];
+    const lines = [{ channelKey: 'CASH', amountCents: cashCents }];
     await db.cashCount.createMany({
       data: [
         {
@@ -628,8 +616,8 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
         kind: 'WITHDRAWAL',
         recipientUserId: supervisorId,
         createdByUserId: cashierId,
-        declaredCents: 30_000,
-        receivedCents: 30_000,
+        declaredCents: cashCents,
+        receivedCents: cashCents,
         receivedAt: new Date(),
         receivedByUserId: supervisorId,
       },
@@ -642,6 +630,30 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
         drawerReleasedAt: new Date(),
       },
     });
+  }
+
+  it('the handover reaches the frozen expected cash and the closing snapshot; another driver pending cash never blocks the close', async () => {
+    const tenantId = await newTenant();
+    const driver = await driverHolding(tenantId, [20_000]);
+    // Still IN_HANDS while the session closes (L4: never blocks).
+    await driverHolding(tenantId, [7_000]);
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const supervisorId = await member(tenantId, 'Sergio Supervisor');
+    const sessionId = await openSession(tenantId, cashierId, 10_000);
+    const created = await handover(tenantId, driver.driverId, 20_000);
+    await receive(tenantId, cashierId, created.id, {
+      cashSessionId: sessionId,
+      receivedCents: 20_000,
+    });
+
+    const supervisor: CashActor = { userId: supervisorId, ability: ALL };
+    await submitForClose(tenantId, sessionId, cashierId, supervisorId, 30_000);
+    const frozen = await db.cashSession.findUniqueOrThrow({
+      where: { id: sessionId },
+    });
+    expect(
+      (frozen.expectedJson as { cashExpectedCents: number }).cashExpectedCents,
+    ).toBe(30_000);
 
     // LOW-4 — the session read used before closing warns the tenant-wide
     // driver cash still in hands (the other driver's 7 000).
@@ -672,6 +684,85 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
         where: { tenantId, status: 'IN_HANDS' },
       }),
     ).toBe(1);
+  });
+
+  it('R3-001: an idempotent CLOSE replay with the same key returns the STORED pendingDriverCashCents, not the live total', async () => {
+    const tenantId = await newTenant();
+    await driverHolding(tenantId, [7_000]);
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const supervisorId = await member(tenantId, 'Sergio Supervisor');
+    const sessionId = await openSession(tenantId, cashierId, 10_000);
+    await submitForClose(tenantId, sessionId, cashierId, supervisorId, 10_000);
+    const supervisor: CashActor = { userId: supervisorId, ability: ALL };
+    const key = randomUUID();
+
+    const closed = await run(tenantId, supervisorId, () =>
+      cash.execute(supervisor, { kind: 'CLOSE', sessionId }, key),
+    );
+    expect(closed.pendingDriverCashCents).toBe(7_000);
+
+    // The live total moves after the close (another driver collects)…
+    await driverHolding(tenantId, [5_000]);
+
+    // …and the replay still answers the stored CLOSE response.
+    const replay = await run(tenantId, supervisorId, () =>
+      cash.execute(supervisor, { kind: 'CLOSE', sessionId }, key),
+    );
+    expect(replay.pendingDriverCashCents).toBe(7_000);
+    expect(replay.id).toBe(closed.id);
+    expect(await db.cashClosing.count({ where: { tenantId } })).toBe(1);
+    const live = await run(tenantId, supervisorId, () =>
+      cash.query(supervisor, { kind: 'SESSION', id: sessionId }),
+    );
+    expect(live.pendingDriverCashCents).toBe(12_000);
+  });
+
+  it('R4-001: a broken driver-cash aggregate never fails the session read nor aborts the CLOSE transaction (PostgreSQL savepoint)', async () => {
+    const tenantId = await newTenant();
+    const cashierId = await member(tenantId, 'Carla Cajera');
+    const supervisorId = await member(tenantId, 'Sergio Supervisor');
+    const sessionId = await openSession(tenantId, cashierId, 10_000);
+    await submitForClose(tenantId, sessionId, cashierId, supervisorId, 10_000);
+    const supervisor: CashActor = { userId: supervisorId, ability: ALL };
+    const key = randomUUID();
+
+    // The custody table is unreachable (e.g. the migration is missing): the
+    // aggregate raises 42P01 inside the CLOSE transaction. Integration runs
+    // in band, so no other spec sees the rename; `finally` restores it.
+    await db.$executeRawUnsafe(
+      'ALTER TABLE "driver_cash_custody" RENAME TO "driver_cash_custody_r4_off"',
+    );
+    let before: Awaited<ReturnType<typeof cash.query>>;
+    let closed: Awaited<ReturnType<typeof cash.execute>>;
+    try {
+      before = await run(tenantId, supervisorId, () =>
+        cash.query(supervisor, { kind: 'SESSION', id: sessionId }),
+      );
+      closed = await run(tenantId, supervisorId, () =>
+        cash.execute(supervisor, { kind: 'CLOSE', sessionId }, key),
+      );
+    } finally {
+      await db.$executeRawUnsafe(
+        'ALTER TABLE "driver_cash_custody_r4_off" RENAME TO "driver_cash_custody"',
+      );
+    }
+
+    // null = unknown; the read still answers the session.
+    expect((before.session as { id: string }).id).toBe(sessionId);
+    expect(before.pendingDriverCashCents).toBeNull();
+    // The close committed: session CLOSED, closing row and command log row.
+    expect(closed.pendingDriverCashCents).toBeNull();
+    expect(
+      (await db.cashSession.findUniqueOrThrow({ where: { id: sessionId } }))
+        .status,
+    ).toBe('CLOSED');
+    expect(await db.cashClosing.count({ where: { tenantId } })).toBe(1);
+    expect(await db.cashCommand.count({ where: { tenantId, key } })).toBe(1);
+    // The replay returns the stored (null) value.
+    const replay = await run(tenantId, supervisorId, () =>
+      cash.execute(supervisor, { kind: 'CLOSE', sessionId }, key),
+    );
+    expect(replay.pendingDriverCashCents).toBeNull();
   });
 
   it('Idempotency-Key: a replay returns the same receipt with one movement; another body under the key is a conflict', async () => {
@@ -834,10 +925,10 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
   /** The three reads the owner named: driver balance, manager list, route. */
   async function pendingEverywhere(
     tenantId: string,
+    managerId: string,
     driverId: string,
     routeId: string,
   ) {
-    const managerId = await member(tenantId, 'Gina Gerente');
     const mine = await run(tenantId, driverId, () =>
       driverCash.getMyBalance(driverId),
     );
@@ -859,6 +950,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     const tenantId = await newTenant();
     const driver = await driverHolding(tenantId, [20_000, 15_000]);
     const cashierId = await member(tenantId, 'Carla Cajera');
+    const managerId = await member(tenantId, 'Gina Gerente');
     const sessionId = await openSession(tenantId, cashierId);
     const created = await handover(tenantId, driver.driverId, 34_500);
 
@@ -909,6 +1001,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
 
     const reads = await pendingEverywhere(
       tenantId,
+      managerId,
       driver.driverId,
       driver.routeId,
     );
@@ -938,6 +1031,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     });
     const cleared = await pendingEverywhere(
       tenantId,
+      managerId,
       driver.driverId,
       driver.routeId,
     );
@@ -1012,6 +1106,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     const tenantId = await newTenant();
     const driver = await driverHolding(tenantId, [20_000, 5_000]);
     const cashierId = await member(tenantId, 'Carla Cajera');
+    const managerId = await member(tenantId, 'Gina Gerente');
     const sessionId = await openSession(tenantId, cashierId);
     const created = await handover(tenantId, driver.driverId, 0);
     expect(created).toMatchObject({ expectedCents: 25_000, declaredCents: 0 });
@@ -1036,6 +1131,7 @@ describeDb('Driver cash custody (PostgreSQL, S9 / L4)', () => {
     expect(await db.cashMovement.count({ where: { tenantId } })).toBe(0);
     const reads = await pendingEverywhere(
       tenantId,
+      managerId,
       driver.driverId,
       driver.routeId,
     );

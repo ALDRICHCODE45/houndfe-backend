@@ -107,6 +107,7 @@ export async function querySession(
   tenantId: string,
   actor: CashActor,
   sessionId: string,
+  options: { inTransaction: boolean } = { inTransaction: false },
 ): Promise<CashDocument> {
   assertAbility(actor, CASH_SESSION_READ_REQUIREMENT);
   const row = await tx.cashSession.findFirst({
@@ -226,8 +227,9 @@ export async function querySession(
         : null,
     ...(requiredChannels === null ? {} : { requiredChannels }),
     // S9 / L4 (verify LOW-4) — tenant-wide driver cash still in hands, so
-    // the close screen can warn. Informative, never blocking.
-    pendingDriverCashCents: await pendingDriverCashCents(tx, tenantId),
+    // the close screen can warn. Informative, never blocking; R4-001 — any
+    // failure reads as null ("unknown") instead of failing the read.
+    pendingDriverCashCents: await pendingDriverCashCents(tx, tenantId, options),
   });
 }
 

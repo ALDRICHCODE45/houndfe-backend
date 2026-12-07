@@ -188,7 +188,9 @@ export class PrismaCashRegisterApplication
       case 'REGISTERS':
         return queryRegisters(tx, tenantId, actor);
       case 'SESSION':
-        return querySession(tx, tenantId, actor, query.id);
+        return querySession(tx, tenantId, actor, query.id, {
+          inTransaction: this.tenantPrisma.isInTransaction(),
+        });
       case 'SESSIONS':
         return querySessions(tx, tenantId, actor, query);
       case 'CLOSINGS':

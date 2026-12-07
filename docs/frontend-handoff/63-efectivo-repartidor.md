@@ -6,9 +6,9 @@ Branch `feat/audit-decisions-r2` (solo local: sin push, sin deploy). Spec S9 de 
 
 Regla del dueño (L4, msg FE 3bb9dc69): **«Dejar cerrar con aviso + el gerente lo ve»**. No se bloquea el cierre de ruta ni de caja con efectivo en manos. Al cerrar, el servidor devuelve cuánto queda por entregar. El gerente ve en todo momento quién tiene efectivo pendiente y cuánto.
 
-**Migración nueva:** `prisma/migrations/20261218000000_driver_cash_custody`. Agrega el tipo de movimiento `DRIVER_HANDOVER` y las tablas `driver_cash_custody` y `driver_cash_handovers`. Todavía no está aplicada en dev. Mientras no se aplique, los endpoints de este documento, el cobro en parada, la lectura de rutas y la lectura/cierre de caja responden 500 (ver §9, despliegue).
+**Migración nueva:** `prisma/migrations/20261218000000_driver_cash_custody`. Agrega el tipo de movimiento `DRIVER_HANDOVER` y las tablas `driver_cash_custody` y `driver_cash_handovers`. Todavía no está aplicada en dev. Mientras no se aplique, los endpoints de este documento, el cobro en parada y la lectura de rutas responden 500; la lectura y el cierre de caja siguen funcionando con `pendingDriverCashCents: null` (ver §6 y §9, despliegue).
 
-**Actualización (2026-12-06, verify MEDIUM-1 y decisión del dueño L21):** «El faltante sigue en manos del repartidor». Si el cajero recibe menos de lo esperado, lo que falta **sigue en custodia del repartidor** (§1.4). Las `notes` son obligatorias ante **cualquier** diferencia (§3.5). Campos nuevos: `kind` y `originHandoverId` en cada cobro (§3.1), `shortfallCents` en la entrega (§3.3) y `pendingDriverCashCents` en la caja (§6).
+**Actualización (2026-12-06, verify MEDIUM-1 y decisión del dueño L21):** «El faltante sigue en manos del repartidor». Si el cajero recibe menos de lo esperado, lo que falta **sigue en custodia del repartidor** (§1.4). Las `notes` son obligatorias ante **cualquier** diferencia (§3.5). Campos nuevos: `kind` y `originHandoverId` en cada cobro (§3.1), `shortfallCents` en la entrega (§3.3) y `pendingDriverCashCents` en la caja (§6; `null` = no se sabe).
 
 **Permisos nuevos:** hay que arrancar la API una vez con esta versión, para que se creen las filas de permisos. Después se corre `scripts/ops/grant-audit-r2-permissions.cjs` en las bases existentes (ver §7).
 
@@ -239,7 +239,9 @@ El cobro en parada (`POST /delivery-routes/:id/stops/:stopId/payments`) responde
 - **Cerrar la caja nunca se bloquea** porque un repartidor tenga efectivo pendiente.
 - **Aviso al cerrar el día (verify LOW-4).** Campo nuevo **`pendingDriverCashCents`**: el total de efectivo en manos de **todos** los repartidores de la sucursal (`IN_HANDS`, incluye faltantes), en centavos, 0 si no hay. Es solo informativo:
   - `GET /cash-sessions/:id` lo trae en la raíz de la respuesta (junto a `session`, `movements`, …). Úsenlo en la pantalla de cierre para avisar «quedan $X en manos de repartidores; el gerente lo ve en la lista de custodia».
-  - La respuesta del cierre (`CLOSE`) lo trae en la raíz (junto a `id`, `folio`, `snapshot`), con el valor al momento de cerrar. Un reintento con la misma `Idempotency-Key` devuelve el valor guardado.
+  - La respuesta del cierre (`CLOSE`) lo trae en la raíz (junto a `id`, `folio`, `snapshot`), con el valor al momento de cerrar. Un reintento con la misma `Idempotency-Key` devuelve la respuesta guardada del cierre, con **el valor de ese momento** (no el total actual). Para el total actual, vuelvan a leer `GET /cash-sessions/:id`.
+  - **`null` = «no se sabe»** (review R4-001). Si el servidor no puede calcular el total (por ejemplo, falla la consulta de custodia), el campo llega `null` y la lectura o el cierre **siguen funcionando igual**: nunca responden 500 ni se bloquean por este dato. Con `null`, no muestren «$0»; muestren algo como «no se pudo consultar el efectivo de repartidores; revisen la lista de custodia». El cierre guarda ese `null` y un reintento lo devuelve igual.
+  - **Lo ve también un cajero sin permisos de gerente** en su propia caja (review R1-001, a propósito: el dueño quiere el aviso al cerrar). Es **un solo número agregado** de la sucursal: no dice qué repartidor tiene el dinero ni cuánto cada uno. El detalle por repartidor sigue solo en `GET /driver-cash/custody` (`read:DriverCashCustody`).
   - **No** forma parte del `snapshot` del corte (no es dinero de esa caja) ni del PDF.
 - El corte (`snapshot` de `CashClosing`) trae una lista nueva, `driverHandovers`:
 
@@ -282,7 +284,13 @@ Si un rol personalizado tenía todos los permisos anteriores del Repartidor o de
 
 ## 9 · Despliegue
 
-- La migración `20261218000000_driver_cash_custody` **sale con este release** y se aplica antes de arrancar la API nueva (`prisma migrate deploy`). No hay respaldo en código: sin la migración, el cobro en parada, todas las respuestas de ruta (`pendingCashCents`), los endpoints `/driver-cash/*` y la lectura/cierre de caja (`pendingDriverCashCents`) responden 500 (review R4-001).
-- La migración se editó antes de aplicarse en dev o prod (faltantes `SHORTFALL`, índice de entregas recibidas, `lock_timeout`, CHECK `NOT VALID` + `VALIDATE`). Quien la haya aplicado localmente con la versión anterior debe revertirla y aplicarla de nuevo; `migrate deploy` no vuelve a correr una migración ya registrada.
-- Usa `SET LOCAL lock_timeout = '5s'`: si una transacción larga tiene tomada `cash_movements`, la migración falla rápido en vez de quedarse esperando. Se vuelve a correr cuando la base esté tranquila.
+- La migración `20261218000000_driver_cash_custody` **sale con este release** y se aplica antes de arrancar la API nueva (`prisma migrate deploy`). Sin la migración, el cobro en parada, todas las respuestas de ruta (`pendingCashCents`) y los endpoints `/driver-cash/*` responden 500 (review R4-001). La lectura y el cierre de caja **no** dependen de ella: `pendingDriverCashCents` llega `null` y la caja cierra igual (§6).
+- La migración se editó antes de aplicarse en dev o prod (faltantes `SHORTFALL`, índice de entregas recibidas, `lock_timeout`; el CHECK de `cash_movements` volvió a un `ADD CONSTRAINT` simple, con el mismo resultado final). Quien la haya aplicado localmente con una versión anterior debe revertirla y aplicarla de nuevo; `migrate deploy` no vuelve a correr una migración ya registrada.
+- **Bloqueo (review R3-002):** recrear el CHECK toma un bloqueo exclusivo sobre `cash_movements` que dura hasta que termina la migración (Prisma la corre en una sola transacción). Mientras tanto, los cobros de caja esperan. Es corto, pero conviene desplegar en un momento tranquilo. La única protección es `SET LOCAL lock_timeout = '5s'`: si una transacción larga tiene tomada `cash_movements`, la migración falla rápido en vez de quedarse esperando (y de dejar en cola los cobros nuevos).
+- **Si la migración falla (review R4-002)**, por ejemplo por el `lock_timeout`, la transacción se revierte y no se aplica nada, pero Prisma la deja registrada como **fallida** y los siguientes `prisma migrate deploy` se niegan a correr (error P3009). Antes de reintentar, un operador la marca como revertida y vuelve a desplegar:
+
+  ```bash
+  npx prisma migrate resolve --rolled-back 20261218000000_driver_cash_custody
+  npx prisma migrate deploy
+  ```
 - Las llaves a `users` (repartidor y cajero que recibió) son `RESTRICT` a propósito (review R3-002): la custodia de dinero debe conservar quién lo tuvo y quién lo recibió. Un usuario con custodia o entregas no se puede borrar físicamente; se desactiva. Ningún flujo de la API borra usuarios; solo el script de ops `scripts/ops/purge-audit-test-data.cjs` (solo dev, ya corrido) lo hace.

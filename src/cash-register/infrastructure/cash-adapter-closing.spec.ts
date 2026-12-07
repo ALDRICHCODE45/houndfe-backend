@@ -178,6 +178,32 @@ describe('cash-adapter-closing — direct module contract', () => {
     expect(asJson(doc.snapshot).pendingDriverCashCents).toBeUndefined();
   });
 
+  it('S9 / L4 (R4-001) — a failing driver-cash aggregate never fails the close: pendingDriverCashCents reads null and the savepoint is rolled back', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    seedReady(host);
+    tx.driverCashCustody.aggregate = jest
+      .fn()
+      .mockRejectedValue(
+        new Error('relation "driver_cash_custody" does not exist'),
+      ) as unknown as typeof tx.driverCashCustody.aggregate;
+
+    const doc = await close(tx, host.tenantId, actor('u2'), {
+      kind: 'CLOSE',
+      sessionId: 's-1',
+    });
+
+    expect(host.db.sessions[0].status).toBe('CLOSED');
+    expect(host.db.closings).toHaveLength(1);
+    expect(doc.pendingDriverCashCents).toBeNull();
+    // PostgreSQL aborts a transaction on any failed statement, so the
+    // aggregate runs under a savepoint that is rolled back on error.
+    expect(host.executed).toEqual([
+      'SAVEPOINT pending_driver_cash',
+      'ROLLBACK TO SAVEPOINT pending_driver_cash',
+    ]);
+  });
+
   it('keeps a legacy UUID-shaped folio untouched and numbers the new closing AFTER it (pdf-a4-redesign T6/S4, audit CAJA-13)', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
     const tx = tenantPrisma.getClient();

@@ -251,9 +251,14 @@ export async function close(
   });
   // S9 / L4 (verify LOW-4) — «al cerrar se avisa»: the tenant-wide driver
   // cash still in hands rides on the CLOSE response only (live warning, not
-  // frozen into the cut; an idempotent replay returns the stored value).
+  // frozen into the cut). It is part of the response the facade stores in
+  // the command log, so an idempotent replay returns the stored value.
+  // R4-001 — computed under a savepoint: a failure reads as null and never
+  // aborts this closing transaction.
   return {
     ...closingDocument(closingRow, json(snapshot)),
-    pendingDriverCashCents: await pendingDriverCashCents(tx, tenantId),
+    pendingDriverCashCents: await pendingDriverCashCents(tx, tenantId, {
+      inTransaction: true,
+    }),
   };
 }

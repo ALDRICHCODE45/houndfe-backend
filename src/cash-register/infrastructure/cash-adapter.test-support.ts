@@ -48,6 +48,8 @@ export interface Host {
   db: FakeDb;
   depth: number;
   tenantId: string;
+  /** audit-decisions-r2 S9 — raw statements run through `$executeRaw`. */
+  executed?: string[];
 }
 
 function emptyDb(): FakeDb {
@@ -347,6 +349,10 @@ function makeClient(host: Host) {
     driverCashCustody: delegate(host, 'driverCustody', () => ({
       status: 'IN_HANDS',
     })),
+    $executeRaw: async (arg: unknown): Promise<number> => {
+      (host.executed ??= []).push(sqlParts(arg).text);
+      return 0;
+    },
     $queryRaw: async (arg: unknown): Promise<Row[]> => {
       const { text, values } = sqlParts(arg);
       if (text.includes('pg_advisory_xact_lock')) {

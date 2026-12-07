@@ -3,10 +3,14 @@
  * for `20261218000000_driver_cash_custody`.
  *
  * DB-free (fs only). Pins what no unit mock can prove:
- *   - LOW-1: the migration fails fast on locks (`SET LOCAL lock_timeout`, the
- *     20261111100000 pattern) and recreates `cash_movements_delta_direction`
- *     as NOT VALID followed by VALIDATE CONSTRAINT (no long ACCESS EXCLUSIVE
- *     scan while the CHECK is added);
+ *   - LOW-1 / R3-002: the migration fails fast on locks (`SET LOCAL
+ *     lock_timeout`, the 20261111100000 pattern) — the ONLY lock protection.
+ *     The CHECK is a plain ADD CONSTRAINT: Prisma runs the file in one
+ *     transaction, so a NOT VALID + VALIDATE split would keep the ACCESS
+ *     EXCLUSIVE lock until COMMIT anyway; the header must not promise that
+ *     POS writes keep flowing;
+ *   - R4-002: the header runbook names `prisma migrate resolve --rolled-back`
+ *     for a failed deploy;
  *   - L21 shortfall model: a custody row is either a COLLECTION (one CASH sale
  *     payment) or a SHORTFALL (expected − received of a received handover,
  *     linked to that handover and to the entry it remains from), enforced by
@@ -53,18 +57,21 @@ describe('driver cash custody schema + migration drift guard (S9)', () => {
     expect(firstStatement).toBe("SET LOCAL lock_timeout = '5s'");
   });
 
-  it('LOW-1: recreates the delta-direction CHECK as NOT VALID, then validates it', () => {
+  it('R3-002: recreates the delta-direction CHECK with a plain ADD CONSTRAINT and an honest lock note', () => {
     expect(ddlFlat).toMatch(
-      /ADD CONSTRAINT "cash_movements_delta_direction" CHECK \([\s\S]*?"kind"::text = 'DRIVER_HANDOVER' AND "deltaCents" > 0\) \) NOT VALID;/,
+      /ADD CONSTRAINT "cash_movements_delta_direction" CHECK \([\s\S]*?"kind"::text = 'DRIVER_HANDOVER' AND "deltaCents" > 0\) \);/,
     );
-    const added = ddlFlat.indexOf(
-      'ADD CONSTRAINT "cash_movements_delta_direction"',
+    expect(ddlFlat).not.toContain('NOT VALID');
+    expect(ddlFlat).not.toContain('VALIDATE CONSTRAINT');
+    expect(sql).not.toMatch(/keep flowing/i);
+    expect(sql).toMatch(/ACCESS EXCLUSIVE[\s\S]*until COMMIT/);
+    expect(sql).toMatch(/lock_timeout[\s\S]*only protection/i);
+  });
+
+  it('R4-002: the header runbook names the migrate resolve step for a failed deploy', () => {
+    expect(sql).toContain(
+      'prisma migrate resolve --rolled-back 20261218000000_driver_cash_custody',
     );
-    const validated = ddlFlat.indexOf(
-      'ALTER TABLE "cash_movements" VALIDATE CONSTRAINT "cash_movements_delta_direction";',
-    );
-    expect(added).toBeGreaterThan(-1);
-    expect(validated).toBeGreaterThan(added);
   });
 
   it('L21: custody rows are COLLECTION or SHORTFALL, each with its own required links', () => {

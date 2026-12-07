@@ -209,6 +209,22 @@ describe('cash-adapter-queries — direct module contract', () => {
     expect(doc.pendingDriverCashCents).toBe(0);
   });
 
+  it('S9 / L4 (R4-001) — a failing driver-cash aggregate never fails the session read: pendingDriverCashCents reads null', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    const sessionId = seedSession(host);
+    tx.driverCashCustody.aggregate = jest
+      .fn()
+      .mockRejectedValue(
+        new Error('relation "driver_cash_custody" does not exist'),
+      ) as unknown as typeof tx.driverCashCustody.aggregate;
+
+    const doc = await querySession(tx, host.tenantId, actor('u1'), sessionId);
+
+    expect(asJson(doc.session).id).toBe(sessionId);
+    expect(doc.pendingDriverCashCents).toBeNull();
+  });
+
   it('denies a non-owner session read without audit visibility', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
     const tx = tenantPrisma.getClient();

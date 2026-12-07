@@ -13,12 +13,24 @@
 -- ("kind"::text), which needs no committed enum value. The five existing
 -- branches are recreated verbatim.
 --
--- Locking (verify LOW-1): `lock_timeout` makes every DDL fail fast instead of
--- queueing behind a long transaction on cash_movements (the 20261111100000
--- pattern). The recreated CHECK is added NOT VALID (no scan under the ACCESS
--- EXCLUSIVE lock) and then validated (SHARE UPDATE EXCLUSIVE: POS writes keep
--- flowing). Prisma runs this file in ONE transaction, so the split shortens
--- the strong lock but does not release it before COMMIT.
+-- Locking (verify LOW-1, review R3-002): dropping and re-adding the CHECK
+-- takes an ACCESS EXCLUSIVE lock on cash_movements, and the ADD scans every
+-- existing row. Prisma runs this file in ONE transaction, so that lock is
+-- held until COMMIT: POS writes and reads on cash_movements wait for the
+-- whole migration (a NOT VALID + VALIDATE split would not release it earlier
+-- either, so the CHECK is a plain ADD CONSTRAINT).
+-- `lock_timeout` is the only protection: every DDL fails fast instead of
+-- queueing behind a long transaction on cash_movements (and making new POS
+-- writes queue behind it). The 20261111100000 pattern. Deploy in a
+-- low-traffic window.
+--
+-- Failed deploy (review R4-002): if any statement fails (for example the
+-- lock_timeout above), the transaction rolls back and nothing is applied, but
+-- Prisma records the migration as FAILED and every later `prisma migrate
+-- deploy` refuses to run (P3009) until an operator marks it rolled back:
+--   npx prisma migrate resolve --rolled-back 20261218000000_driver_cash_custody
+-- then re-runs `npx prisma migrate deploy` (in a quieter moment if the lock
+-- timed out).
 --
 -- Shortfall (owner L21, «El faltante sigue en manos del repartidor»): a
 -- custody row is either a COLLECTION (one CASH sale payment collected at a
@@ -60,8 +72,7 @@ ALTER TABLE "cash_movements" ADD CONSTRAINT "cash_movements_delta_direction" CHE
     OR ("kind" = 'CASH_IN' AND "deltaCents" > 0)
     OR ("kind" = 'CASH_OUT' AND "deltaCents" < 0)
     OR ("kind"::text = 'DRIVER_HANDOVER' AND "deltaCents" > 0)
-) NOT VALID;
-ALTER TABLE "cash_movements" VALIDATE CONSTRAINT "cash_movements_delta_direction";
+);
 
 -- CreateEnum
 CREATE TYPE "DriverCashCustodyStatus" AS ENUM ('IN_HANDS', 'HANDED_OVER');
