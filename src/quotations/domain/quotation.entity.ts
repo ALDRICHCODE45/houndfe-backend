@@ -94,9 +94,16 @@ export interface QuotationFromPersistenceProps {
   expiresAt: Date | null;
   cancelReason: QuotationCancelReason | null;
   canceledAt?: Date | null;
-  subtotalCents: number;
-  discountCents: number;
-  totalCents: number;
+  /**
+   * audit-decisions-r2 T9 / S14 — the stored root totals are a projection of
+   * the lines (written by every save for the list filter / sort / search).
+   * They are accepted for row-shape compatibility but IGNORED: the aggregate
+   * always derives its totals from the lines (`recomputeTotals()`), so a
+   * stale stored value (the legacy always-0 rows) can never leak back.
+   */
+  subtotalCents?: number;
+  discountCents?: number;
+  totalCents?: number;
   manuallyEnded: boolean;
   items: QuotationItemProps[];
   vetoedPromotionIds: ReadonlyArray<string>;
@@ -159,9 +166,6 @@ export class Quotation {
     public readonly id: string,
     sellerUserId: string,
     public readonly status: QuotationStatus,
-    public readonly subtotalCents: number = 0,
-    public readonly discountCents: number = 0,
-    public readonly totalCents: number = 0,
     public readonly manuallyEnded: boolean = false,
     public readonly cancelReason: QuotationCancelReason | null = null,
     public readonly canceledAt: Date | null = null,
@@ -215,9 +219,6 @@ export class Quotation {
       props.id,
       props.sellerUserId,
       'DRAFT',
-      0,
-      0,
-      0,
       false,
       null,
       null,
@@ -239,9 +240,6 @@ export class Quotation {
       props.id,
       props.sellerUserId,
       props.status,
-      props.subtotalCents,
-      props.discountCents,
-      props.totalCents,
       props.manuallyEnded,
       props.cancelReason,
       props.canceledAt ?? null,
@@ -262,6 +260,27 @@ export class Quotation {
       props.sentAt ?? null,
       props.appliedOrderPromotion ?? null,
     );
+  }
+
+  // ── Root totals (audit-decisions-r2 T9 / S14) ─────────────────────────
+
+  /**
+   * The root totals are DERIVED from the lines by `recomputeTotals()` — the
+   * single function the API response (`toResponse()`) uses too — so the
+   * values `save` persists always equal what GET returns, including on the
+   * `send` / `cancel` / `markConvertedToSale` copies (a SENT quotation's
+   * totals are those of its frozen lines).
+   */
+  get subtotalCents(): number {
+    return this.recomputeTotals().subtotalCents;
+  }
+
+  get discountCents(): number {
+    return this.recomputeTotals().discountCents;
+  }
+
+  get totalCents(): number {
+    return this.recomputeTotals().totalCents;
   }
 
   // ── Item accessors + lifecycle ───────────────────────────────────────
@@ -653,9 +672,6 @@ export class Quotation {
       this.id,
       this.sellerUserId,
       'SENT',
-      this.subtotalCents,
-      this.discountCents,
-      this.totalCents,
       this.manuallyEnded,
       this.cancelReason,
       this.canceledAt,
@@ -708,9 +724,6 @@ export class Quotation {
       this.id,
       this.sellerUserId,
       'CANCELLED',
-      this.subtotalCents,
-      this.discountCents,
-      this.totalCents,
       this.manuallyEnded,
       reason,
       canceledAt,
@@ -780,9 +793,6 @@ export class Quotation {
       this.id,
       this.sellerUserId,
       'CONVERTED_TO_SALE',
-      this.subtotalCents,
-      this.discountCents,
-      this.totalCents,
       this.manuallyEnded,
       this.cancelReason,
       this.canceledAt,

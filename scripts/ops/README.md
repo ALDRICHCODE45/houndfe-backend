@@ -110,3 +110,19 @@ node scripts/ops/dedupe-brands-categories.cjs --apply
 - With `--apply`, everything runs in one Serializable transaction. It refuses to run (`FK_UNKNOWN`) if an unexpected foreign key points at brands or categories, and it rolls back (`STILL_REFERENCED`) if a duplicate is still referenced right before it is deleted. Idempotent.
 - Production: take a backup first. Applied on dev on 2026-12-06: 3 empty duplicates deleted.
 - Offline tests: `node --test scripts/ops/dedupe-brands-categories.test.cjs`.
+
+## backfill-quotation-totals.cjs
+
+Owner S14 (odd/tasks/audit-decisions-r2.md T9): `quotations.subtotalCents` / `discountCents` / `totalCents` were never written after aad6e4dd, so they were always 0. That broke the list min/max total filter, the sort by total and the totals in global search. The app now writes them on every save from `Quotation.recomputeTotals()`, the same function the API response uses. This script fills in the rows saved before the fix.
+
+```sh
+node scripts/ops/backfill-quotation-totals.cjs           # dry run
+node scripts/ops/backfill-quotation-totals.cjs --apply
+```
+
+- It computes the totals from the stored line values: unit price, quantity, per-line `discountAmountCents`, `rewardKind`, and the applied ORDER promotion's `discountAmountCents`. It never re-prices. SENT and converted quotations keep their frozen lines, and a DRAFT keeps the lines from its last save.
+- Parity: the script re-implements `recomputeTotals()` in plain Node. `src/quotations/infrastructure/quotation-totals-backfill.parity.spec.ts` (Jest, part of `pnpm test`) loads the script and checks that `computeTotals` returns exactly what the entity returns, on edge cases and on 2 000 generated rows. If someone changes the entity arithmetic, that spec fails until the script is updated too.
+- It only updates rows whose stored totals differ. Each update is a compare-and-set on the old values, run as raw SQL so `updatedAt` (and the list sort by it) does not change. With `--apply` it re-reads and re-plans inside one Serializable transaction and rolls back (`CONCURRENT_CHANGE`) if a row changed in the meantime. It prints a report per tenant. Idempotent.
+- Order: deploy the fix first, then run `--apply`. A pre-fix app does not update the columns when lines are edited. Running the script again after the deploy repairs any row that went stale.
+- Production: take a backup first. Dev dry run on 2026-12-06: 19 of 22 quotations to update (tenant centro). Not applied yet.
+- Offline tests: `node --test scripts/ops/backfill-quotation-totals.test.cjs`.

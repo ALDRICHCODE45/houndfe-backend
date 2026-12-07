@@ -509,24 +509,33 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
       );
     });
 
-    it('applies the total range with minTotalCents=0 (falsy-zero safe)', async () => {
-      const seed = async (totalCents: number) => {
-        await prisma.quotation.create({
-          data: {
-            id: newQuotationId(),
-            sellerUserId: userId,
-            tenantId,
-            status: 'DRAFT',
-            folio: nextFolio(),
-            subtotalCents: totalCents,
-            discountCents: 0,
-            totalCents,
-          },
+    // audit-decisions-r2 T9 / S14 — the total filters run on rows written by
+    // `repo.save` (the column is the aggregate's recomputed total), never on
+    // a hand-inserted `totalCents` that hid the always-0 bug.
+    /** Save a quotation whose lines total `totalCents` (0 = no lines). */
+    const savedWithTotal = async (totalCents: number) => {
+      const id = newQuotationId();
+      const q = Quotation.create({ id, sellerUserId: userId });
+      if (totalCents > 0) {
+        q.addItem({
+          id: newItemId(),
+          quotationId: id,
+          productId: 'prod-test-001',
+          variantId: null,
+          productName: 'Totaled Product',
+          variantName: null,
+          quantity: 1,
+          unitPriceCents: totalCents,
         });
-      };
-      await seed(0);
-      await seed(1500);
-      await seed(50000);
+      }
+      await repo.save(q);
+      return q;
+    };
+
+    it('applies the total range with minTotalCents=0 (falsy-zero safe)', async () => {
+      await savedWithTotal(0);
+      await savedWithTotal(1500);
+      await savedWithTotal(50000);
 
       const result = await repo.findAll({
         page: 1,
@@ -540,18 +549,9 @@ describeIfDb('PrismaQuotationRepository (Integration - Real DB)', () => {
     });
 
     it('combines filters with pagination', async () => {
-      const seed = async (status: string, totalCents: number) => {
-        await prisma.quotation.create({
-          data: {
-            id: newQuotationId(),
-            sellerUserId: userId,
-            tenantId,
-            status: status as 'DRAFT' | 'SENT',
-            subtotalCents: totalCents,
-            discountCents: 0,
-            totalCents,
-          },
-        });
+      const seed = async (status: 'DRAFT' | 'SENT', totalCents: number) => {
+        const draft = await savedWithTotal(totalCents);
+        if (status === 'SENT') await repo.save(draft.send());
       };
       await seed('SENT', 5000);
       await seed('SENT', 1500);

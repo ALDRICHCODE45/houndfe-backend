@@ -103,6 +103,10 @@ export class PrismaQuotationRepository implements IQuotationRepository {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.requireTenantId();
 
+    // audit-decisions-r2 T9 / S14 — the root totals are the aggregate's
+    // `recomputeTotals()` (the API's numbers), so the list min/max total
+    // filter, the sort by total and global search read real totals.
+    const totals = quotation.recomputeTotals();
     const rootData = {
       sellerUserId: quotation.sellerUserId,
       customerId: quotation.customerId,
@@ -112,9 +116,9 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       expiresAt: quotation.expiresAt,
       cancelReason: quotation.cancelReason,
       canceledAt: quotation.canceledAt,
-      subtotalCents: quotation.subtotalCents,
-      discountCents: quotation.discountCents,
-      totalCents: quotation.totalCents,
+      subtotalCents: totals.subtotalCents,
+      discountCents: totals.discountCents,
+      totalCents: totals.totalCents,
       manuallyEnded: quotation.manuallyEnded,
       customerNotes: quotation.customerNotes,
       taxRate: quotation.taxRate,
@@ -503,9 +507,8 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       expiresAt: data.expiresAt,
       cancelReason: data.cancelReason as QuotationCancelReason | null,
       canceledAt: data.canceledAt,
-      subtotalCents: data.subtotalCents,
-      discountCents: data.discountCents,
-      totalCents: data.totalCents,
+      // T9 / S14 — the stored root totals are not mapped: the aggregate
+      // derives them from the lines (`Quotation.recomputeTotals`).
       manuallyEnded: data.manuallyEnded,
       customerNotes: data.customerNotes,
       taxRate: data.taxRate,

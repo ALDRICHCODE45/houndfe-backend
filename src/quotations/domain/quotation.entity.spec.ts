@@ -118,9 +118,11 @@ describe('Quotation Entity', () => {
       expect(q.priceListExplicitlySet).toBe(true);
       expect(q.status).toBe('SENT');
       expect(q.expiresAt).toEqual(new Date('2026-12-31T23:59:59Z'));
+      // T9 / S14 — the root totals derive from the lines (4 × 5000, no
+      // discount), never from the stored projection passed in.
       expect(q.subtotalCents).toBe(20000);
-      expect(q.discountCents).toBe(2000);
-      expect(q.totalCents).toBe(18000);
+      expect(q.discountCents).toBe(0);
+      expect(q.totalCents).toBe(20000);
       expect(q.items).toHaveLength(1);
       expect(q.items[0]?.productId).toBe('prod-001');
       expect(q.vetoedPromotionIds).toEqual(['promo-A']);
@@ -1302,5 +1304,160 @@ describe('audit COT-06 — applied promotion savings are line totals', () => {
     expect(item.discountAmountCents).toBe(435);
     expect(item.lineDiscountCents).toBe(870);
     expect(item.grossUnitPriceCents).toBe(2900);
+  });
+});
+
+/**
+ * audit-decisions-r2 T9 / S14 — the persisted root totals are the SAME
+ * numbers the API returns: `subtotalCents` / `discountCents` / `totalCents`
+ * on the aggregate are derived from the lines by `recomputeTotals()` (the
+ * function `toResponse()` uses), never carried as stale stored values.
+ */
+describe('T9 / S14 — root totals always equal recomputeTotals()', () => {
+  const totalsOf = (q: Quotation) => ({
+    subtotalCents: q.subtotalCents,
+    discountCents: q.discountCents,
+    totalCents: q.totalCents,
+  });
+
+  /** A draft with a per-unit discount, a whole-line reward and an ORDER promo. */
+  const pricedDraft = () => {
+    const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+    const discounted = newItemId();
+    const rewarded = newItemId();
+    q.addItem(validItemProps(discounted, { quantity: 2, unitPriceCents: 5000 }));
+    q.addItem(
+      validItemProps(rewarded, {
+        productId: 'prod-002',
+        quantity: 3,
+        unitPriceCents: 1000,
+      }),
+    );
+    q.applyItemDiscount(discounted, {
+      type: 'percentage',
+      percent: 10,
+      promotionId: 'promo-10',
+    });
+    q.items
+      .find((item) => item.id === rewarded)!
+      .applyReward({
+        kind: 'BUY_X_GET_Y',
+        lineDiscountCents: 1000,
+        perUnitRewardCents: 1000,
+        discountedUnitCount: 1,
+        discountPercent: 100,
+        cappedUnits: null,
+        discountTitle: '3x2',
+        promotionId: 'promo-3x2',
+      });
+    q.setAppliedOrderPromotion({
+      promotionId: 'promo-order',
+      discountType: 'amount',
+      discountValue: 500,
+      discountAmountCents: 500,
+      discountTitle: '$5 off',
+    });
+    return q;
+  };
+
+  it('a fresh draft reflects every line change (add, quantity, remove)', () => {
+    const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+    const id = newItemId();
+    q.addItem(validItemProps(id, { quantity: 2, unitPriceCents: 5000 }));
+    expect(totalsOf(q)).toEqual({
+      subtotalCents: 10000,
+      discountCents: 0,
+      totalCents: 10000,
+    });
+
+    q.updateItemQuantity(id, 3);
+    expect(q.totalCents).toBe(15000);
+
+    q.removeItem(id);
+    expect(totalsOf(q)).toEqual({
+      subtotalCents: 0,
+      discountCents: 0,
+      totalCents: 0,
+    });
+  });
+
+  it('matches recomputeTotals() and toResponse() with line discounts, rewards and an ORDER promotion', () => {
+    const q = pricedDraft();
+    // gross 10000 + 3000; net 9000 + 2000; order -500 → 10500.
+    expect(totalsOf(q)).toEqual({
+      subtotalCents: 13000,
+      discountCents: 2500,
+      totalCents: 10500,
+    });
+    expect(totalsOf(q)).toEqual(q.recomputeTotals());
+    const wire = q.toResponse();
+    expect(totalsOf(q)).toEqual({
+      subtotalCents: wire.subtotalCents,
+      discountCents: wire.discountCents,
+      totalCents: wire.totalCents,
+    });
+  });
+
+  it('fromPersistence ignores stale stored totals (the legacy 0 rows) and derives them from the lines', () => {
+    const q = Quotation.fromPersistence({
+      id: 'q-stale',
+      sellerUserId: SELLER,
+      customerId: null,
+      globalPriceListId: null,
+      priceListExplicitlySet: false,
+      status: 'SENT',
+      expiresAt: null,
+      cancelReason: null,
+      subtotalCents: 0,
+      discountCents: 0,
+      totalCents: 0,
+      manuallyEnded: false,
+      items: [
+        {
+          id: 'item-1',
+          quotationId: 'q-stale',
+          productId: 'prod-001',
+          variantId: null,
+          productName: 'Product 1',
+          variantName: null,
+          quantity: 4,
+          unitPriceCents: 4500,
+          unitPriceCurrency: 'MXN',
+          discountType: 'percentage',
+          discountValue: 10,
+          discountAmountCents: 500,
+          promotionId: 'promo-10',
+        },
+      ],
+      vetoedPromotionIds: [],
+      optedInManualPromotionIds: [],
+      appliedOrderPromotion: {
+        promotionId: 'promo-order',
+        discountType: 'amount',
+        discountValue: 1000,
+        discountAmountCents: 1000,
+        discountTitle: null,
+      },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    expect(totalsOf(q)).toEqual({
+      subtotalCents: 20000,
+      discountCents: 3000,
+      totalCents: 17000,
+    });
+  });
+
+  it('send(), cancel() and markConvertedToSale() copies carry the totals of their frozen lines', () => {
+    const draft = pricedDraft();
+    const expected = draft.recomputeTotals();
+
+    const sent = draft.send(new Date('2026-12-06T10:00:00Z'));
+    expect(totalsOf(sent)).toEqual(expected);
+    expect(totalsOf(sent.cancel('OTHER'))).toEqual(expected);
+    expect(
+      totalsOf(sent.markConvertedToSale('sale-1', new Date('2026-12-06T11:00:00Z'))),
+    ).toEqual(expected);
   });
 });
