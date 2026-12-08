@@ -39,6 +39,8 @@ function fixture() {
       count: jest.fn(() => Promise.resolve(0)),
       groupBy: jest.fn(() => Promise.resolve([])),
     },
+    // multi-axis-variants — a product without axes (name-only variants).
+    productAxis: { findMany: jest.fn(() => Promise.resolve([])) },
     variant: {
       findFirstOrThrow: jest.fn(({ where }: { where: { id: string } }) => {
         events.push('reload');
@@ -213,6 +215,8 @@ describe('addVariant lifecycle-first membership coordination', () => {
       catalogPublishMode: 'INHERIT',
       onlineStockPresentation: null,
       onlineStockPresentationCustomQty: null,
+      // multi-axis-variants (S6) — additive.
+      options: [],
     });
     expect(f.effects()).toEqual({
       variants: [expect.objectContaining({ id: 'variant-1' })],
@@ -447,10 +451,12 @@ describe('addVariant lifecycle and response ownership', () => {
         expect(first).toEqual({
           ...f.enrichment.mock.calls[0][0],
           purchaseNetCostDecimal: null,
+          options: [],
         });
         expect(second).toEqual({
           ...f.enrichment.mock.calls[1][0],
           purchaseNetCostDecimal: null,
+          options: [],
         });
         expect(f.effects()).toEqual(f.initial);
         expect(f.events).not.toContain('commit');
@@ -514,6 +520,7 @@ describe('addVariant lifecycle and response ownership', () => {
           catalogPublishMode: 'INHERIT',
           onlineStockPresentation: null,
           onlineStockPresentationCustomQty: null,
+          options: [],
         });
         expect(f.effects().prices).toEqual(
           lists.map(({ id }) => ({

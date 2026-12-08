@@ -108,6 +108,8 @@ function harness(
       }),
     },
     backorder: { count: jest.fn(() => Promise.resolve(0)) },
+    // multi-axis-variants — a product without axes.
+    productAxis: { findMany: jest.fn(() => Promise.resolve([])) },
     globalPriceList: { findMany: jest.fn(() => Promise.resolve([])) },
     priceList: { findMany: jest.fn(() => Promise.resolve([])) },
   };

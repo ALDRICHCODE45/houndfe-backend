@@ -37,6 +37,8 @@ export class UpdateProductDto extends PartialType(
   OmitType(CreateProductDto, [
     'supportedCatalogPriceListIds',
     'quantity',
+    // multi-axis-variants — axes are set on create; editing them is S5.
+    'axes',
   ] as const),
 ) {
   @ValidateIf(

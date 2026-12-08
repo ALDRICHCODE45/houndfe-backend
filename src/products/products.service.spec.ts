@@ -155,6 +155,8 @@ function createVariantService(
           .fn()
           .mockResolvedValue(0);
         tx.$queryRaw = jest.fn().mockResolvedValue([{ id: PRODUCT_ID }]);
+        // multi-axis-variants — legacy fixtures model products without axes.
+        tx.productAxis ??= { findMany: jest.fn().mockResolvedValue([]) };
         tx.backorder ??= {
           count: jest.fn().mockResolvedValue(0),
           groupBy: jest.fn().mockResolvedValue([]),
@@ -3465,7 +3467,9 @@ describe('ProductsService.create — barcode claims (shared lock, request-order 
       .map((raw) => ({ raw, lockKey: barcodeLockKey('tenant-1', raw.trim()) }))
       .sort((left, right) => (left.lockKey < right.lockKey ? -1 : 1))
       .map(({ raw }) => raw);
-    expect(repo.isBarcodeTaken.mock.calls.map(([raw]) => raw)).toEqual(expected);
+    expect(repo.isBarcodeTaken.mock.calls.map(([raw]) => raw)).toEqual(
+      expected,
+    );
   });
 
   it('a taken product code → 409 Barcode "…" already exists, even when a variant code is taken too', async () => {

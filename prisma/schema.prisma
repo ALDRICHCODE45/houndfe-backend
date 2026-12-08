@@ -525,6 +525,8 @@ model Tenant {
   roles                     Role[]
   products                  Product[]
   variants                  Variant[]
+  productAxes               ProductAxis[]
+  variantOptionValues       VariantOptionValue[]
   lots                      Lot[]
   productImages             ProductImage[]
   fileObjects               FileObject[]
@@ -800,6 +802,8 @@ model Product {
   quotationItems QuotationItem[]
   images         ProductImage[]
   variants       Variant[]
+  // multi-axis-variants / T1 (S1).
+  axes           ProductAxis[]
   lots           Lot[]
   priceLists     PriceList[]
   serviceDetail  ServiceDetail?
@@ -1289,7 +1293,54 @@ model ProductImage {
 }
 
 // ============================================================================
-// VARIANT (simple by value — no cartesian combinations)
+// PRODUCT AXES (multi-axis-variants / T1, S1) — ordered, free-named axes of a
+// product (e.g. Tamaño, Color). Names are unique per product case- and
+// accent-insensitively (enforced in ProductsService). A product with no axes
+// keeps name-only variants.
+// ============================================================================
+
+model ProductAxis {
+  id        String   @id @default(uuid())
+  productId String
+  tenantId  String
+  name      String
+  position  Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant  Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  product Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  values  VariantOptionValue[]
+
+  @@index([tenantId])
+  @@index([productId, position])
+  @@map("product_axes")
+}
+
+// multi-axis-variants / T1 (S2) — exactly one value per variant per axis.
+model VariantOptionValue {
+  id        String   @id @default(uuid())
+  variantId String
+  axisId    String
+  tenantId  String
+  value     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant  Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  variant Variant     @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  axis    ProductAxis @relation(fields: [axisId], references: [id], onDelete: Cascade)
+
+  @@unique([variantId, axisId])
+  @@index([tenantId])
+  @@index([axisId])
+  @@map("variant_option_values")
+}
+
+// ============================================================================
+// VARIANT — name-only (product without axes) or one value per product axis
+// (multi-axis-variants). With axes, `name` is composed from the values in
+// axis order joined by " / ", and `option`/`value` mirror the first axis.
 // ============================================================================
 
 model Variant {
@@ -1298,6 +1349,10 @@ model Variant {
   name                 String
   option               String?
   value                String?
+  // multi-axis-variants / T1 (S3) — folded (case/accent-insensitive) values
+  // in axis order; null for a variant of a product without axes. Unique per
+  // product: the race-safe backstop of 409 VARIANT_COMBINATION_DUPLICATE.
+  combinationKey       String?
   // Unique per tenant — enforced via application layer or raw SQL partial index
   sku                  String?
   // Unique per tenant — @@unique([tenantId, barcode]) below (barcode-assignment)
@@ -1327,9 +1382,11 @@ model Variant {
   // shipping-zones / T2 — whole-record packaging override of the product's.
   packaging      VariantPackaging?
   backorders     Backorder[]
+  optionValues   VariantOptionValue[]
 
   @@index([tenantId])
   @@index([productId, catalogPublishMode])
+  @@unique([productId, combinationKey])
   // global-search T2 (S3) — exact barcode lookup of `GET /search`.
   // barcode-assignment T1 (S2) — and unique per tenant (race-safe backstop
   // of 409 BARCODE_IN_USE; product vs variant is serialized by an advisory

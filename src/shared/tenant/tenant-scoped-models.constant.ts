@@ -10,6 +10,11 @@ export const TENANT_SCOPED_MODELS = new Set([
   'ProcurementSupplierReceipt',
   'Product',
   'Variant',
+  // multi-axis-variants / T1 — product axes and the per-axis variant values.
+  // Same fail-open allowlist semantics: without these entries a read through
+  // TenantPrismaService would not inject `tenantId`.
+  'ProductAxis',
+  'VariantOptionValue',
   'Lot',
   'ProductImage',
   'FileObject',

@@ -169,11 +169,30 @@ it('takes the qualified parent gate before any read, uniqueness check, update or
   expect(query.values).toEqual([tenantId, productId]);
   expect(s.tx.variant.findFirst).toHaveBeenCalledWith({
     where: { id: variantId, productId, tenantId },
-    include: { product: { select: { useStock: true } } },
+    include: {
+      product: {
+        select: {
+          useStock: true,
+          axes: {
+            orderBy: { position: 'asc' },
+            select: { id: true, name: true },
+          },
+        },
+      },
+      optionValues: { select: { axisId: true, value: true } },
+    },
   });
   expect(s.tx.variant.update).toHaveBeenCalledWith({
     where: { id: variantId, productId, tenantId },
     data: { sku: 'SKU', barcode: 'bar', minQuantity: 9 },
+    include: {
+      optionValues: {
+        select: {
+          value: true,
+          axis: { select: { name: true, position: true } },
+        },
+      },
+    },
   });
   expect(s.repo.isSkuTaken).toHaveBeenCalledWith(' sku ', { variantId });
   expect(s.repo.isBarcodeTaken).toHaveBeenCalledWith(' bar ', { variantId });
@@ -189,6 +208,8 @@ it('takes the qualified parent gate before any read, uniqueness check, update or
     barcode: 'bar',
     minQuantity: 9,
     purchaseNetCostDecimal: null,
+    // multi-axis-variants (S6) — additive.
+    options: [],
   });
 });
 
@@ -447,6 +468,7 @@ it('awaits lifecycle before observations and merges fresh released state', async
     name: 'Large',
     purchaseNetCostCents: 1234,
     purchaseNetCostDecimal: 12.34,
+    options: [],
   });
   expect(s.events.slice(-2)).toEqual(['tx:enrich', 'commit']);
 });
@@ -467,6 +489,7 @@ it.each([false, true])(
         minQuantity: 7,
         purchaseNetCostCents: 0,
         purchaseNetCostDecimal: 0,
+        options: [],
       });
       await expect(
         s.service.updateVariant(productId, variantId, { name: 'Next' }),
@@ -476,6 +499,7 @@ it.each([false, true])(
         minQuantity: 7,
         purchaseNetCostCents: 0,
         purchaseNetCostDecimal: 0,
+        options: [],
       });
       expect(s.tx.$executeRaw.mock.calls.map(([sql]) => sql.join(''))).toEqual([
         'LOCK TABLE "global_price_lists" IN SHARE MODE',

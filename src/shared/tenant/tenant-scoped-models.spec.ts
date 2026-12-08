@@ -174,3 +174,12 @@ describe('TENANT_SCOPED_MODELS — shipping packaging registration (shipping T2)
     },
   );
 });
+
+describe('TENANT_SCOPED_MODELS — multi-axis-variants registration (T1)', () => {
+  it.each(['ProductAxis', 'VariantOptionValue'] as const)(
+    'registers %s so tenant-scoped reads inject where.tenantId',
+    (model) => {
+      expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
+    },
+  );
+});

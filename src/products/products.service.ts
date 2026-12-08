@@ -63,6 +63,17 @@ import {
 } from './domain/product-in-use.error';
 import type { ProductType, UnitOfMeasure } from './domain/product.entity';
 import {
+  composeVariantName,
+  legacyOptionInput,
+  normalizeAxisNames,
+  resolveVariantAxisValues,
+  variantCombinationKey,
+  VariantCombinationDuplicateError,
+  type ResolvedAxisValue,
+  type VariantAxis,
+  type VariantOptionInput,
+} from './domain/variant-axes';
+import {
   Prisma,
   ProductType as PrismaProductType,
   UnitOfMeasure as PrismaUnitOfMeasure,
@@ -110,6 +121,65 @@ const POS_CATALOG_INCLUDE = Prisma.validator<Prisma.ProductInclude>()({
     },
   },
 });
+
+/**
+ * multi-axis-variants (S6) — a variant's values with their axis, so the
+ * response can list `options: [{axis, value}]` in axis order.
+ */
+const VARIANT_OPTION_VALUES_SELECT = {
+  select: {
+    value: true,
+    axis: { select: { name: true, position: true } },
+  },
+} as const;
+
+type VariantOptionValueRow = {
+  value: string;
+  axis: { name: string; position: number };
+};
+
+/** S6 — `[{axis, value}]` in axis order (`[]` for a product without axes). */
+function variantOptions(
+  rows: readonly VariantOptionValueRow[] | null | undefined,
+): Array<{ axis: string; value: string }> {
+  return [...(rows ?? [])]
+    .sort((left, right) => left.axis.position - right.axis.position)
+    .map((row) => ({ axis: row.axis.name, value: row.value }));
+}
+
+/**
+ * S6 — response shape of a variant row: internal multi-axis columns out,
+ * `options` in (additive).
+ */
+function presentVariant<T extends object>(
+  variant: T,
+): Omit<T, 'combinationKey' | 'optionValues'> & {
+  options: Array<{ axis: string; value: string }>;
+} {
+  const copy = { ...variant } as T & {
+    combinationKey?: unknown;
+    optionValues?: VariantOptionValueRow[] | null;
+  };
+  const rows = copy.optionValues;
+  delete copy.combinationKey;
+  delete copy.optionValues;
+  return { ...copy, options: variantOptions(rows) };
+}
+
+/**
+ * S3 — the unique (productId, combinationKey) index is the race-safe
+ * backstop of the in-transaction check: map its violation to the 409.
+ */
+function rethrowCombinationConflict(error: unknown): never {
+  if (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === 'P2002' &&
+    JSON.stringify(error.meta?.target ?? '').includes('combinationKey')
+  ) {
+    throw new VariantCombinationDuplicateError();
+  }
+  throw error;
+}
 
 type PosCatalogProduct = Prisma.ProductGetPayload<{
   include: typeof POS_CATALOG_INCLUDE;
@@ -278,11 +348,44 @@ export class ProductsService {
       }
     }
 
-    // ── Pre-validation: variant names ──
+    // ── Pre-validation: axes (S1) ──
 
+    const axisNames = normalizeAxisNames(
+      (dto.axes ?? []).map((axis) => axis.name),
+    );
+    if (axisNames.length && !hasVariants) {
+      throw new InvalidArgumentError(
+        'axes: Cannot provide axes when hasVariants is false',
+      );
+    }
+    const draftAxes: VariantAxis[] = axisNames.map((name) => ({
+      id: crypto.randomUUID(),
+      name,
+    }));
+
+    // ── Pre-validation: variant values (S2, S3) or names (no axes) ──
+
+    const inlineAxisValues: ResolvedAxisValue[][] = [];
     if (dto.variants?.length) {
+      const combinations = new Set<string>();
       for (let i = 0; i < dto.variants.length; i++) {
         const v = dto.variants[i];
+        const values = this.resolveNewVariantAxisValues(
+          draftAxes,
+          v,
+          `variants[${i}]`,
+        );
+        inlineAxisValues.push(values);
+        if (values.length) {
+          const key = variantCombinationKey(values.map((x) => x.value));
+          if (combinations.has(key)) {
+            throw new VariantCombinationDuplicateError(
+              composeVariantName(values.map((x) => x.value)),
+            );
+          }
+          combinations.add(key);
+          continue;
+        }
         try {
           this.resolveVariantName(v.name, v.option, v.value);
         } catch {
@@ -404,7 +507,7 @@ export class ProductsService {
     const productId = product.id;
     const p = product.toPersistence();
 
-    await this.tenantPrisma.runInTransaction(async () => {
+    const created = this.tenantPrisma.runInTransaction(async () => {
       const tx = this.tenantPrisma.getClient();
       await this.assertCreateBarcodesFree(dto);
       // Initial stock is journaled (INITIAL) once every bucket row exists.
@@ -470,6 +573,19 @@ export class ProductsService {
         });
       }
 
+      // 1b. multi-axis-variants (S1) — ordered axes; position = index.
+      if (draftAxes.length) {
+        await tx.productAxis.createMany({
+          data: draftAxes.map((axis, position) => ({
+            id: axis.id,
+            productId,
+            tenantId,
+            name: axis.name,
+            position,
+          })),
+        });
+      }
+
       // 2. Create default price lists for all global price lists
       const globalLists = await tx.globalPriceList.findMany({
         select: { id: true, isDefault: true },
@@ -493,19 +609,15 @@ export class ProductsService {
           select: { id: true },
         });
 
-        for (const variantDto of dto.variants) {
-          const resolvedName = this.resolveVariantName(
-            variantDto.name,
-            variantDto.option,
-            variantDto.value,
-          );
-
+        for (const [index, variantDto] of dto.variants.entries()) {
           const createdVariant = await tx.variant.create({
             data: {
               productId,
-              name: resolvedName,
-              option: variantDto.option?.trim() || null,
-              value: variantDto.value?.trim() || null,
+              ...this.variantIdentityData(
+                inlineAxisValues[index] ?? [],
+                variantDto,
+                tenantId,
+              ),
               sku: variantDto.sku?.trim().toUpperCase() || null,
               barcode: variantDto.barcode?.trim() || null,
               quantity: 0,
@@ -667,8 +779,114 @@ export class ProductsService {
         });
       }
     });
+    // S3 — a lost race on the unique combination index is the same 409.
+    await created.catch(rethrowCombinationConflict);
 
     return this.buildFullResponse(productId);
+  }
+
+  /**
+   * multi-axis-variants (S2) — the values of a NEW variant on every axis of
+   * its product, in axis order; `[]` for a product without axes (name-only,
+   * as before). `options` win; without them the legacy `option`/`value`
+   * map to one axis (S6). A product without axes rejects any option as an
+   * unknown axis.
+   */
+  private resolveNewVariantAxisValues(
+    axes: readonly VariantAxis[],
+    dto: {
+      options?: VariantOptionInput[];
+      option?: string | null;
+      value?: string | null;
+    },
+    label?: string,
+  ): ResolvedAxisValue[] {
+    if (!axes.length) {
+      if (dto.options?.length) {
+        resolveVariantAxisValues([], dto.options, { label });
+      }
+      return [];
+    }
+    return resolveVariantAxisValues(
+      axes,
+      dto.options ?? legacyOptionInput(axes, dto.option, dto.value),
+      { label },
+    );
+  }
+
+  /**
+   * Name/option/value columns of a new variant: composed from its axis
+   * values (S4, S6 — option/value mirror the first axis) plus the nested
+   * option values and combination key, or the legacy name-only shape when
+   * the product has no axes.
+   */
+  private variantIdentityData(
+    values: readonly ResolvedAxisValue[],
+    dto: {
+      name?: string | null;
+      option?: string | null;
+      value?: string | null;
+    },
+    tenantId: string,
+  ) {
+    if (!values.length) {
+      return {
+        name: this.resolveVariantName(dto.name, dto.option, dto.value),
+        option: dto.option?.trim() || null,
+        value: dto.value?.trim() || null,
+      };
+    }
+    return {
+      ...this.variantAxisColumns(values),
+      optionValues: {
+        create: values.map((entry) => ({
+          axisId: entry.axisId,
+          value: entry.value,
+          tenantId,
+        })),
+      },
+    };
+  }
+
+  /** S3/S4/S6 — the scalar columns derived from a variant's axis values. */
+  private variantAxisColumns(values: readonly ResolvedAxisValue[]) {
+    const plain = values.map((entry) => entry.value);
+    return {
+      name: composeVariantName(plain),
+      option: values[0].axis,
+      value: values[0].value,
+      combinationKey: variantCombinationKey(plain),
+    };
+  }
+
+  /** S3 — 409 when a sibling variant already has this combination. */
+  private async assertCombinationFree(
+    productId: string,
+    values: readonly ResolvedAxisValue[],
+    exceptVariantId?: string,
+  ): Promise<void> {
+    const plain = values.map((entry) => entry.value);
+    const clash = await this.tenantPrisma.getClient().variant.findFirst({
+      where: {
+        productId,
+        tenantId: this.tenantPrisma.getTenantId(),
+        combinationKey: variantCombinationKey(plain),
+        ...(exceptVariantId ? { id: { not: exceptVariantId } } : {}),
+      },
+      select: { id: true },
+    });
+    if (clash) {
+      throw new VariantCombinationDuplicateError(composeVariantName(plain));
+    }
+  }
+
+  /** Product axes in position order (S1). */
+  private async loadProductAxes(productId: string): Promise<VariantAxis[]> {
+    return this.tenantPrisma.getClient().productAxis.findMany({
+      where: { productId, tenantId: this.tenantPrisma.getTenantId() },
+      orderBy: { position: 'asc' },
+      select: { id: true, name: true },
+    });
   }
 
   /**
@@ -1371,7 +1589,7 @@ export class ProductsService {
 
   async addVariant(productId: string, dto: CreateVariantDto) {
     const tenantId = this.tenantPrisma.getTenantId();
-    return this.tenantPrisma.runInTransaction(async () => {
+    const added = this.tenantPrisma.runInTransaction(async () => {
       const tx = this.tenantPrisma.getClient();
       await lockCatalogLifecycle(tx, 'shared');
       // Serialize membership changes with qualified editorial Product readers.
@@ -1387,6 +1605,14 @@ export class ProductsService {
 
       await this.assertNoActiveProductBackorders(productId);
 
+      // multi-axis-variants (S2/S3) — validated under the product lock,
+      // before any write.
+      const axes = await this.loadProductAxes(productId);
+      const axisValues = this.resolveNewVariantAxisValues(axes, dto);
+      if (axisValues.length) {
+        await this.assertCombinationFree(productId, axisValues);
+      }
+
       if (dto.sku) {
         const taken = await this.productRepo.isSkuTaken(dto.sku);
         if (taken) throw new EntityAlreadyExistsError('SKU', dto.sku);
@@ -1395,17 +1621,10 @@ export class ProductsService {
         const taken = await this.productRepo.isBarcodeTaken(dto.barcode);
         if (taken) throw new EntityAlreadyExistsError('Barcode', dto.barcode);
       }
-      const resolvedName = this.resolveVariantName(
-        dto.name,
-        dto.option,
-        dto.value,
-      );
       const createdVariant = await tx.variant.create({
         data: {
           productId,
-          name: resolvedName,
-          option: dto.option?.trim() || null,
-          value: dto.value?.trim() || null,
+          ...this.variantIdentityData(axisValues, dto, tenantId),
           sku: dto.sku?.trim().toUpperCase() || null,
           barcode: dto.barcode?.trim() || null,
           quantity: 0,
@@ -1420,6 +1639,7 @@ export class ProductsService {
           onlineStockPresentationCustomQty: null,
           tenantId,
         } as Prisma.VariantUncheckedCreateInput,
+        include: { optionValues: VARIANT_OPTION_VALUES_SELECT },
       });
 
       const priceLists = await tx.priceList.findMany({
@@ -1469,11 +1689,14 @@ export class ProductsService {
         ]);
         storedVariant = await tx.variant.findFirstOrThrow({
           where: { id: createdVariant.id, tenantId },
+          include: { optionValues: VARIANT_OPTION_VALUES_SELECT },
         });
       }
 
-      return this.enrichVariantCostResponse(storedVariant);
+      return presentVariant(this.enrichVariantCostResponse(storedVariant));
     });
+    // S3 — a lost race on the unique combination index is the same 409.
+    return added.catch(rethrowCombinationConflict);
   }
 
   async getVariants(productId: string) {
@@ -1486,6 +1709,7 @@ export class ProductsService {
         where: { productId, tenantId: this.tenantPrisma.getTenantId() },
         include: {
           images: true,
+          optionValues: VARIANT_OPTION_VALUES_SELECT,
           variantPrices: {
             orderBy: { priceList: { globalPriceList: { name: 'asc' } } },
             include: {
@@ -1521,7 +1745,7 @@ export class ProductsService {
   ) {
     assertNoDirectQuantityEdit(dto, 'variant');
     const tenantId = this.tenantPrisma.getTenantId();
-    return this.tenantPrisma.runInTransaction(async () => {
+    const updated = this.tenantPrisma.runInTransaction(async () => {
       const tx = this.tenantPrisma.getClient();
       await lockCatalogLifecycle(tx, 'shared');
       // Cooperate with editorial and membership writers; join an ambient tx.
@@ -1540,7 +1764,16 @@ export class ProductsService {
           tenantId,
         },
         include: {
-          product: { select: { useStock: true } },
+          product: {
+            select: {
+              useStock: true,
+              axes: {
+                orderBy: { position: 'asc' },
+                select: { id: true, name: true },
+              },
+            },
+          },
+          optionValues: { select: { axisId: true, value: true } },
         },
       });
       if (!variant) throw new EntityNotFoundError('Variant', variantId);
@@ -1564,6 +1797,29 @@ export class ProductsService {
         effectiveQty = variant.onlineStockPresentationCustomQty ?? null;
       }
       this.assertMergedOnlineStockState(effectiveMode, effectiveQty);
+
+      // multi-axis-variants (S2-S4) — `options` entries replace the values
+      // of their axes (legacy `value` maps to one axis, S6); the merged set
+      // must stay complete and unique. `null` = values untouched.
+      const axes: VariantAxis[] = variant.product?.axes ?? [];
+      let axisValues: ResolvedAxisValue[] | null = null;
+      if (axes.length) {
+        const input =
+          dto.options ?? legacyOptionInput(axes, dto.option, dto.value);
+        if (dto.options !== undefined || input.length) {
+          axisValues = resolveVariantAxisValues(axes, input, {
+            current: new Map(
+              (variant.optionValues ?? []).map((row) => [
+                row.axisId,
+                row.value,
+              ]),
+            ),
+          });
+          await this.assertCombinationFree(productId, axisValues, variantId);
+        }
+      } else if (dto.options?.length) {
+        resolveVariantAxisValues([], dto.options);
+      }
 
       // Exclude only THIS variant — must still reject sibling variants and parent product
       if (dto.sku !== undefined && dto.sku !== null) {
@@ -1594,9 +1850,30 @@ export class ProductsService {
           tenantId,
         },
         data: {
-          ...(dto.name !== undefined ||
-          dto.option !== undefined ||
-          dto.value !== undefined
+          // With axes the name/option/value derive from the values (S4/S6);
+          // a client-sent name is ignored, as it is today with option+value.
+          ...(axisValues
+            ? {
+                ...this.variantAxisColumns(axisValues),
+                optionValues: {
+                  upsert: axisValues.map((entry) => ({
+                    where: {
+                      variantId_axisId: { variantId, axisId: entry.axisId },
+                    },
+                    create: {
+                      axisId: entry.axisId,
+                      value: entry.value,
+                      tenantId,
+                    },
+                    update: { value: entry.value },
+                  })),
+                },
+              }
+            : {}),
+          ...(!axes.length &&
+          (dto.name !== undefined ||
+            dto.option !== undefined ||
+            dto.value !== undefined)
             ? {
                 name: this.resolveVariantName(
                   dto.name ?? variant.name,
@@ -1605,10 +1882,10 @@ export class ProductsService {
                 ),
               }
             : {}),
-          ...(dto.option !== undefined
+          ...(!axes.length && dto.option !== undefined
             ? { option: dto.option?.trim() || null }
             : {}),
-          ...(dto.value !== undefined
+          ...(!axes.length && dto.value !== undefined
             ? { value: dto.value?.trim() || null }
             : {}),
           ...(dto.sku !== undefined
@@ -1643,6 +1920,7 @@ export class ProductsService {
               ? { onlineStockPresentationCustomQty: null }
               : {}),
         },
+        include: { optionValues: VARIANT_OPTION_VALUES_SELECT },
       });
 
       if (rearmEligible) {
@@ -1652,8 +1930,10 @@ export class ProductsService {
         });
       }
 
-      return this.enrichVariantCostResponse(updatedVariant);
+      return presentVariant(this.enrichVariantCostResponse(updatedVariant));
     });
+    // S3 — a lost race on the unique combination index is the same 409.
+    return updated.catch(rethrowCombinationConflict);
   }
 
   async removeVariant(productId: string, variantId: string) {
@@ -2625,6 +2905,8 @@ export class ProductsService {
       }>;
       option?: string | null;
       value?: string | null;
+      combinationKey?: string | null;
+      optionValues?: VariantOptionValueRow[];
       catalogPublishMode?: CatalogPublishMode;
       onlineStockPresentation?: CatalogStockPresentation | null;
       onlineStockPresentationCustomQty?: number | null;
@@ -2633,7 +2915,8 @@ export class ProductsService {
     reservedForBackorders = 0,
   ) {
     return {
-      ...this.enrichVariantCostResponse(variant),
+      // multi-axis-variants (S6) — adds `options` in axis order.
+      ...presentVariant(this.enrichVariantCostResponse(variant)),
       // restock-backorder / T5b — `availableToSell` is the variant `quantity`.
       ...backorderStockFields(variant.quantity, reservedForBackorders),
       minQuantity: variant.minQuantity ?? 0,
@@ -2799,6 +3082,11 @@ export class ProductsService {
             // audit-fixes PRODUCTOS-08.
             archivedAt: true,
             archivedBy: true,
+            // multi-axis-variants (S1, S6).
+            axes: {
+              orderBy: { position: 'asc' },
+              select: { id: true, name: true, position: true },
+            },
           },
         }),
         tenantClient.priceList.findMany({
@@ -2814,6 +3102,7 @@ export class ProductsService {
               where: { productId },
               include: {
                 images: true,
+                optionValues: VARIANT_OPTION_VALUES_SELECT,
                 variantPrices: {
                   orderBy: { priceList: { globalPriceList: { name: 'asc' } } },
                   include: {
@@ -2864,6 +3153,8 @@ export class ProductsService {
       satKeyDescription: satKey?.description ?? null,
       category: relations?.category ?? null,
       brand: relations?.brand ?? null,
+      // multi-axis-variants (S6) — ordered axes; `[]` for name-only variants.
+      axes: relations?.axes ?? [],
       priceCents: publicoPriceCents,
       priceDecimal: publicoPriceCents / 100,
       priceLists: priceLists.map((pl) =>
