@@ -165,6 +165,23 @@ const PUBLISHED_DOCUMENT_INCLUDE = {
 } as const;
 
 /**
+ * multi-axis-variants T3 (S6/S8) — a variant's axis values with their axis,
+ * so the mapper can list `options: [{axis, value}]` in axis order.
+ */
+const VARIANT_OPTION_VALUES_SELECT = {
+  select: {
+    value: true,
+    axis: { select: { name: true, position: true } },
+  },
+} as const;
+
+/** multi-axis-variants T3 (S6) — the product's axes in position order. */
+const PRODUCT_AXES_SELECT = {
+  orderBy: { position: 'asc' },
+  select: { name: true, position: true },
+} as const;
+
+/**
  * audit-fixes D33 — the price-list name a customer sees: the list's
  * `customerFacingName` when set (non-blank), else its internal name.
  */
@@ -403,6 +420,17 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
                     mode: 'insensitive' as const,
                   },
                 },
+                // multi-axis-variants T3 (S8) — any axis value.
+                {
+                  optionValues: {
+                    some: {
+                      value: {
+                        contains: q,
+                        mode: 'insensitive' as const,
+                      },
+                    },
+                  },
+                },
               ],
             },
           },
@@ -500,7 +528,13 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
       CROSS JOIN LATERAL (
         SELECT lower(translate(
                  concat_ws(' ', p.name, b.name, c.name, (
-                   SELECT string_agg(concat_ws(' ', v.name, v.option, v.value), ' ')
+                   SELECT string_agg(concat_ws(' ', v.name, v.option, v.value, (
+                            -- multi-axis-variants T3 (S8) — any axis value.
+                            SELECT string_agg(ov.value, ' ')
+                            FROM variant_option_values ov
+                            WHERE ov."variantId" = v.id
+                              AND ov."tenantId" = v."tenantId"
+                          )), ' ')
                    FROM variants v
                    WHERE v."productId" = p.id
                      AND v."tenantId" = p."tenantId"
@@ -710,7 +744,13 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
               variants: {
                 some: {
                   ...publicVariant,
-                  OR: [{ name: ci }, { option: ci }, { value: ci }],
+                  OR: [
+                    { name: ci },
+                    { option: ci },
+                    { value: ci },
+                    // multi-axis-variants T3 (S8) — any axis value.
+                    { optionValues: { some: { value: ci } } },
+                  ],
                 },
               },
             },
@@ -1214,9 +1254,12 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
           select: { priceCents: true },
           take: 1,
         },
+        // multi-axis-variants T3 (S6).
+        axes: PRODUCT_AXES_SELECT,
         variants: {
           where: publicVariant,
           include: {
+            optionValues: VARIANT_OPTION_VALUES_SELECT,
             images: {
               orderBy: [{ isMain: 'desc' }, { sortOrder: 'asc' }],
               take: 1,
@@ -1547,12 +1590,16 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
           select: { priceCents: true },
           take: 1,
         },
+        // multi-axis-variants T3 (S6).
+        axes: PRODUCT_AXES_SELECT,
         variants: {
           where: { catalogPublishMode: { not: 'OFF' } },
           // include carries every variant scalar — catalogPublishMode
           // included — so the mapper's defensive OFF filter (F1.WU5c2)
           // always sees the mode.
           include: {
+            // multi-axis-variants T3 (S6).
+            optionValues: VARIANT_OPTION_VALUES_SELECT,
             images: {
               orderBy: [{ isMain: 'desc' }, { sortOrder: 'asc' }],
               take: 1,
@@ -1665,6 +1712,8 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
           // F1.WU5c2 — carried so the mapper can defensively filter OFF
           // variants for alternate/legacy callers.
           catalogPublishMode: true,
+          // multi-axis-variants T3 (S6) — the chatbot lists `options`.
+          optionValues: VARIANT_OPTION_VALUES_SELECT,
           variantPrices: {
             where: variantPriceWhere,
             select: { priceCents: true },

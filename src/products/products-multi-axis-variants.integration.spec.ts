@@ -605,6 +605,38 @@ describeIfDb('multi-axis variants (PostgreSQL, T1)', () => {
     });
   });
 
+  // ── T3 S8 — product word search (GET /products; the POS catalog
+  // `searchForPOS` shares the same `productWordSearchWhere`) ─────────────
+  // No query change: the WHERE matches every word against the variant name,
+  // and with axes that name is composed from every axis value (S4).
+
+  describe('S8 product search matches any axis value', () => {
+    const searchIds = async (search: string) => {
+      const res = await request(server())
+        .get('/products')
+        .query({ search })
+        .set(auth);
+      expect(res.status).toBe(200);
+      return (res.body as Array<{ id: string }>).map((p) => p.id);
+    };
+
+    it('finds the product by its second-axis value, alone or with other words', async () => {
+      const collar = await sizeColorProduct();
+      const other = await createProduct({
+        name: 'Croqueta',
+        hasVariants: true,
+        variants: [{ name: '1 kg' }],
+      });
+      expect(other.status).toBe(201);
+
+      expect(await searchIds('Rojo')).toEqual([collar.id]);
+      expect(await searchIds('azul')).toEqual([collar.id]);
+      expect(await searchIds('collar grande rojo')).toEqual([collar.id]);
+      // Previous behavior: a name-only variant still matches by its name.
+      expect(await searchIds('1 kg')).toEqual([other.body.id]);
+    });
+  });
+
   // ── Previous behavior: no axes ───────────────────────────────────────
 
   describe('a product without axes behaves as before', () => {

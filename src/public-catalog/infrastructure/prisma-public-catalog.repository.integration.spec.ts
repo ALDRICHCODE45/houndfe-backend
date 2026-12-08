@@ -2360,4 +2360,190 @@ describeIfDb('PrismaPublicCatalogRepository (Integration - Real DB)', () => {
       expect(after.viaFind.get(product)).toEqual([twoUrl]);
     });
   });
+
+  // ── multi-axis-variants T3 (S8) — search any axis value; detail carries
+  // the product axes and every variant's values. The second-axis value is
+  // stored ONLY in variant_option_values (the variant keeps a legacy name,
+  // like a backfilled row), so a hit proves the search reads axis values
+  // directly instead of relying on the composed-name text.
+  describe('multi-axis variants (T3 / S8)', () => {
+    const ctx = (tenantId: string, globalPriceListId: string) => ({
+      tenantId,
+      tenantSlug: tenantSlug(tenantId),
+      globalPriceListId,
+      name: 'ma',
+      isCatalogDefault: true,
+      stockPresentationDefaults: defaultStockPresentation,
+    });
+
+    /** One priced variant product with axes Talla (first) + Color. */
+    async function seedTwoAxisWorld(colorValue: string) {
+      const tenant = (
+        await seedTenant('ma', { isActive: true, catalogPublished: true })
+      ).id;
+      currentTenantId = tenant;
+      const gSel = await seedGlobalPriceList('ma-sel');
+      await seedBinding({
+        tenantId: tenant,
+        globalPriceListId: gSel,
+        isCatalogDefault: true,
+      });
+      const product = await seedProduct(tenant, 'ma-axes', { variants: true });
+      const row = await seedProductPrice(tenant, product, gSel, 2500);
+      const variant = await seedVariant(product, tenant, 'plain', 'INHERIT');
+      await seedVariantPrice(tenant, variant, row, 2600);
+      // Created out of order on purpose: position decides the order.
+      const color = await prisma.productAxis.create({
+        data: {
+          productId: product,
+          tenantId: tenant,
+          name: 'Color',
+          position: 1,
+        },
+      });
+      const size = await prisma.productAxis.create({
+        data: {
+          productId: product,
+          tenantId: tenant,
+          name: 'Talla',
+          position: 0,
+        },
+      });
+      await prisma.variant.update({
+        where: { id: variant },
+        data: { option: 'Talla', value: 'Chico' },
+      });
+      await prisma.variantOptionValue.createMany({
+        data: [
+          {
+            variantId: variant,
+            axisId: color.id,
+            tenantId: tenant,
+            value: colorValue,
+          },
+          {
+            variantId: variant,
+            axisId: size.id,
+            tenantId: tenant,
+            value: 'Chico',
+          },
+        ],
+      });
+
+      // Previous behavior: an axis-less product with a name-only variant.
+      const plain = await seedProduct(tenant, 'ma-plain', { variants: true });
+      const plainRow = await seedProductPrice(tenant, plain, gSel, 2500);
+      const plainVariant = await seedVariant(plain, tenant, 'solo', 'INHERIT');
+      await seedVariantPrice(tenant, plainVariant, plainRow, 2600);
+      await prisma.variant.update({
+        where: { id: plainVariant },
+        data: { name: 'Bulto ma-legacy', option: null, value: null },
+      });
+      return { tenant, gSel, product, variant, plain, plainVariant };
+    }
+
+    const token = () => `zq${randomUUID().slice(0, 6)}`;
+
+    it('listPublicProducts matches a second-axis value; a name-only variant still matches by name', async () => {
+      const color = token();
+      const w = await seedTwoAxisWorld(color);
+
+      const byAxis = await repo.listPublicProducts({
+        tenantId: w.tenant,
+        context: ctx(w.tenant, w.gSel),
+        filters: { ...listParams, q: color.toUpperCase() },
+      });
+      expect(byAxis.items.map((p) => p.id)).toEqual([w.product]);
+
+      const byName = await repo.listPublicProducts({
+        tenantId: w.tenant,
+        context: ctx(w.tenant, w.gSel),
+        filters: { ...listParams, q: 'ma-legacy' },
+      });
+      expect(byName.items.map((p) => p.id)).toEqual([w.plain]);
+    });
+
+    it('findProducts matches a second-axis value on the public phrase path and the chatbot token path', async () => {
+      const color = token();
+      const w = await seedTwoAxisWorld(color);
+      const find = (q: string, chatbotTokenSearch: boolean) =>
+        repo.findProducts({
+          q,
+          chatbotTokenSearch,
+          sort: 'relevance',
+          page: 1,
+          limit: 20,
+        });
+
+      expect((await find(color, false)).items.map((p) => p.id)).toEqual([
+        w.product,
+      ]);
+      // Token path: the axis value alone (a product-name word would hit
+      // through the OR fallback anyway).
+      const tokenHit = await find(color, true);
+      expect(tokenHit.items.map((p) => p.id)).toEqual([w.product]);
+      // Previous behavior: name-only variant text still matches.
+      expect((await find('ma-legacy', false)).items.map((p) => p.id)).toEqual([
+        w.plain,
+      ]);
+      expect((await find('bulto', true)).items.map((p) => p.id)).toEqual([
+        w.plain,
+      ]);
+    });
+
+    it('detail reads carry the axes in position order and every variant value', async () => {
+      const w = await seedTwoAxisWorld('Azul');
+
+      const contextual = await repo.getPublicProductDetail({
+        tenantId: w.tenant,
+        productId: w.product,
+        context: ctx(w.tenant, w.gSel),
+      });
+      const legacy = await repo.findProductById(w.product, w.gSel);
+
+      for (const detail of [contextual, legacy]) {
+        expect(detail?.axes?.map((a) => a.name)).toEqual(['Talla', 'Color']);
+        const values = detail?.variants[0].optionValues ?? [];
+        expect(
+          [...values]
+            .sort((a, b) => a.axis.position - b.axis.position)
+            .map((v) => [v.axis.name, v.value]),
+        ).toEqual([
+          ['Talla', 'Chico'],
+          ['Color', 'Azul'],
+        ]);
+        expect(detail?.variants[0]).toMatchObject({
+          option: 'Talla',
+          value: 'Chico',
+        });
+      }
+
+      // The chatbot list projection carries the values too.
+      const listed = await repo.findProducts({
+        q: 'ma-axes',
+        sort: 'relevance',
+        page: 1,
+        limit: 20,
+      });
+      expect(listed.items[0].variants[0].optionValues).toHaveLength(2);
+    });
+
+    it('an axis-less product reads axes [] and optionValues [] (previous behavior)', async () => {
+      const w = await seedTwoAxisWorld('Azul');
+
+      const detail = await repo.getPublicProductDetail({
+        tenantId: w.tenant,
+        productId: w.plain,
+        context: ctx(w.tenant, w.gSel),
+      });
+
+      expect(detail?.axes).toEqual([]);
+      expect(detail?.variants[0]).toMatchObject({
+        name: 'Bulto ma-legacy',
+        option: null,
+        value: null,
+        optionValues: [],
+      });
+    });
+  });
 });

@@ -272,11 +272,19 @@ export class LowStockOutboxDispatcher {
           select: {
             option: true,
             value: true,
+            name: true,
+            combinationKey: true,
           },
         });
-        variantDescription = variant
-          ? [variant.option, variant.value].filter(Boolean).join(': ') || null
-          : null;
+        // A variant of a product with axes has a combination key; its
+        // composed name ("Chico / Azul") names every axis value.
+        if (variant?.combinationKey) {
+          variantDescription = variant.name;
+        } else {
+          variantDescription = variant
+            ? [variant.option, variant.value].filter(Boolean).join(': ') || null
+            : null;
+        }
       }
 
       const appBaseUrl = this.configService.get<string>('APP_WEB_URL') ?? '';

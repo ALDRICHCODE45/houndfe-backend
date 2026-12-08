@@ -6,7 +6,9 @@ import {
 import type { PublicCatalogProductCard } from '../dto/public-product-card.dto';
 import type {
   PublicCatalogProductDetail,
+  PublicProductAxisDto,
   PublicVariantDto,
+  PublicVariantOptionDto,
 } from '../dto/public-product-detail.dto';
 import type {
   PublicCatalogContextualProductBody,
@@ -43,6 +45,34 @@ import {
   type StockPresentationMappingResult,
 } from './public-stock-presentation.mapper';
 
+/**
+ * multi-axis-variants T3 (S6) — a variant's value on one axis as the
+ * repository projects it. Optional on the input types: projections that do
+ * not list variant options (cards) and legacy typed fixtures omit it.
+ */
+export interface VariantOptionValueRow {
+  value: string;
+  axis: { name: string; position: number };
+}
+
+/** S6 — `[{axis, value}]` in axis order; `[]` for a name-only variant. */
+export function toVariantOptions(
+  rows: readonly VariantOptionValueRow[] | null | undefined,
+): PublicVariantOptionDto[] {
+  return [...(rows ?? [])]
+    .sort((left, right) => left.axis.position - right.axis.position)
+    .map((row) => ({ axis: row.axis.name, value: row.value }));
+}
+
+/** S6 — the product's axes in position order; `[]` without axes. */
+function toProductAxes(
+  axes: ReadonlyArray<{ name: string; position: number }> | null | undefined,
+): PublicProductAxisDto[] {
+  return [...(axes ?? [])]
+    .sort((left, right) => left.position - right.position)
+    .map((axis) => ({ name: axis.name, position: axis.position }));
+}
+
 // Input types — what we expect from Prisma includes
 export interface ProductWithIncludes {
   id: string;
@@ -67,6 +97,8 @@ export interface ProductWithIncludes {
     minQuantity: number;
     /** F1.WU5c2 — carried from the repository projection for the defensive OFF filter. */
     catalogPublishMode?: string | null;
+    /** multi-axis-variants T3 (S6) — axis values (chatbot list projection). */
+    optionValues?: VariantOptionValueRow[];
     variantPrices: Array<{ priceCents: number }>;
   }>;
 }
@@ -85,6 +117,8 @@ export interface ProductDetailWithIncludes extends PersistedStockPresentationOve
   brand: { name: string } | null;
   images: Array<{ id: string; url: string; isMain: boolean }>;
   priceLists: Array<{ priceCents: number }>;
+  /** multi-axis-variants T3 (S6) — the product's axes. */
+  axes?: Array<{ name: string; position: number }>;
   variants: Array<{
     id: string;
     name: string;
@@ -97,6 +131,8 @@ export interface ProductDetailWithIncludes extends PersistedStockPresentationOve
     /** F3.WU9 correction — persisted per-variant presentation override. */
     onlineStockPresentation?: StockPresentationSource['onlineStockPresentation'];
     onlineStockPresentationCustomQty?: StockPresentationSource['onlineStockPresentationCustomQty'];
+    /** multi-axis-variants T3 (S6) — the variant's axis values. */
+    optionValues?: VariantOptionValueRow[];
     images: Array<{ url: string }>;
     variantPrices: Array<{ priceCents: number }>;
   }>;
@@ -195,6 +231,7 @@ export function toPublicProductDetail(
     name: v.name,
     option: v.option,
     value: v.value,
+    options: toVariantOptions(v.optionValues),
     image: v.images[0] ? { url: v.images[0].url } : null,
     price: priceHidden
       ? { priceCents: null, hidden: true }
@@ -237,6 +274,7 @@ export function toPublicProductDetail(
         },
     availability: computeAggregateAvailability(product as ProductWithIncludes),
     hasVariants: product.hasVariants,
+    axes: toProductAxes(product.axes),
     variants,
     rating: null,
     featuredLabel: null,
@@ -402,6 +440,7 @@ export function toPublicProductDetailForContext(
       name: v.name,
       option: v.option,
       value: v.value,
+      options: toVariantOptions(v.optionValues),
       image: v.images[0] ? { url: v.images[0].url } : null,
       price: priceHidden
         ? { priceCents: null, hidden: true }
@@ -449,6 +488,7 @@ export function toPublicProductDetailForContext(
     availability: productStock.status,
     stockPresentation: productStock,
     hasVariants: product.hasVariants,
+    axes: toProductAxes(product.axes),
     variants,
     rating: null,
     featuredLabel: null,

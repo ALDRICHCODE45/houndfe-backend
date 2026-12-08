@@ -38,9 +38,10 @@ import {
   businessToday,
   sumExpiredLotQuantity,
 } from '../../inventory/domain/fefo-allocator';
-import type {
-  ProductDetailWithIncludes,
-  ProductWithIncludes,
+import {
+  toVariantOptions,
+  type ProductDetailWithIncludes,
+  type ProductWithIncludes,
 } from '../../public-catalog/application/mappers/public-product.mapper';
 import type {
   CatalogItemResponse,
@@ -1245,6 +1246,8 @@ function toCatalogItemResponse(
       name: variant.name,
       option: variant.option,
       value: variant.value,
+      // multi-axis-variants T3 (S8) — every axis value, in axis order.
+      options: toVariantOptions(variant.optionValues),
       priceCents: variant.variantPrices[0]?.priceCents ?? null,
       stock: {
         status: deriveStockState(
@@ -1272,6 +1275,8 @@ function toStockCheckResponse(
       name: variant.name,
       option: variant.option,
       value: variant.value,
+      // multi-axis-variants T3 (S8) — every axis value, in axis order.
+      options: toVariantOptions(variant.optionValues),
       stock: product.useStock
         ? {
             status: deriveStockState(
