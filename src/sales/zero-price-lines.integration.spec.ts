@@ -409,6 +409,136 @@ describeIfDb(
       });
     });
 
+    // ─────────────── T1 review — the read reprice is narrow and best-effort ───────────────
+
+    describe('T1 review — the draft read reprice', () => {
+      // R3-001 — only the stale $0.00 line moves on read; a priced line whose
+      // catalog price changed keeps its price and still answers 409.
+      it('a mixed draft: the read reprices ONLY the stale $0.00 line; the changed priced line keeps its price and the charge answers 409', async () => {
+        const s = await shop();
+        const p = await variantProduct(s, {
+          parentPublic: 38_900,
+          variantPublic: 0,
+        });
+        const food = await plainProduct(s, 1_000);
+        const saleId = await draft(s);
+        const added = await addItem(s, saleId, { productId: food });
+        expect(added.status).toBe(200);
+        const foodId = added.body.items[0].id as string;
+        const staleId = await staleZeroLine(s, saleId, p);
+        await prisma.priceList.updateMany({
+          where: { productId: food, globalPriceListId: publicListId },
+          data: { priceCents: 1_200 },
+        });
+
+        const read = await getDraft(s, saleId);
+        expect(read.status).toBe(200);
+        const price = (id: string) =>
+          read.body.items.find((i: { id: string }) => i.id === id)
+            .unitPriceCents as number;
+        expect(price(staleId)).toBe(38_900);
+        expect(price(foodId)).toBe(1_000);
+        expect(read.body.totalCents).toBe(39_900);
+        expect(
+          (await prisma.saleItem.findUniqueOrThrow({ where: { id: foodId } }))
+            .unitPriceCents,
+        ).toBe(1_000);
+
+        const res = await charge(s, saleId, cash(39_900));
+        expect(res.status).toBe(409);
+        expect(res.body.error).toBe('PRICE_OUT_OF_DATE');
+      });
+
+      // R3-002 — a read never waits behind a charge holding the sales row.
+      it('a busy sales row: GET /sales/drafts/:id and GET /sales/drafts answer at once with the draft as stored; a later read reprices', async () => {
+        const s = await shop();
+        const p = await variantProduct(s, {
+          parentPublic: 38_900,
+          variantPublic: 0,
+        });
+        const saleId = await draft(s);
+        const staleId = await staleZeroLine(s, saleId, p);
+
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => (release = resolve));
+        let lockedSignal!: () => void;
+        const locked = new Promise<void>((resolve) => (lockedSignal = resolve));
+        const holder = prisma.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT id FROM sales WHERE id = ${saleId} FOR UPDATE`;
+            lockedSignal();
+            await released;
+          },
+          { timeout: 30_000 },
+        );
+        await locked;
+        const safety = setTimeout(() => release(), 6_000);
+        try {
+          const started = Date.now();
+          const [one, list] = await Promise.all([
+            getDraft(s, saleId),
+            listDrafts(s),
+          ]);
+          const elapsed = Date.now() - started;
+          expect(one.status).toBe(200);
+          expect(one.body.items[0]).toMatchObject({
+            id: staleId,
+            unitPriceCents: 0,
+          });
+          expect(list.status).toBe(200);
+          expect(
+            list.body.find((d: { id: string }) => d.id === saleId).items[0]
+              .unitPriceCents,
+          ).toBe(0);
+          expect(elapsed).toBeLessThan(3_000);
+        } finally {
+          clearTimeout(safety);
+          release();
+          await holder;
+        }
+
+        const later = await getDraft(s, saleId);
+        expect(later.body.items[0].unitPriceCents).toBe(38_900);
+      });
+
+      // T1 review R3-004 — through HTTP: the only price is a 0 MAYOREO row.
+      it('a draft in MAYOREO whose only price is a 0 MAYOREO row answers 422 LINE_PRICE_MISSING at charge', async () => {
+        const s = await shop();
+        const mayoreo = await mayoreoList();
+        const productId = randomUUID();
+        await prisma.product.create({
+          data: {
+            id: productId,
+            tenantId: s.tenantId,
+            name: 'Sin PUBLICO',
+            sellInPos: true,
+            useStock: false,
+          },
+        });
+        await prisma.priceList.create({
+          data: {
+            tenantId: s.tenantId,
+            productId,
+            globalPriceListId: mayoreo,
+            priceCents: 0,
+          },
+        });
+        const saleId = await draft(s, mayoreo);
+        const added = await addItem(s, saleId, { productId });
+        expect(added.status).toBe(200);
+        expect(added.body.items[0].unitPriceCents).toBe(0);
+
+        const res = await charge(s, saleId, cash(0));
+        expect(res.status).toBe(422);
+        expect(res.body).toMatchObject({
+          error: 'LINE_PRICE_MISSING',
+          items: [
+            { itemId: added.body.items[0].id, productName: 'Sin PUBLICO' },
+          ],
+        });
+      });
+    });
+
     // ─────────────────────────── S2 — add / list resolution ───────────────────────────
 
     describe('S2 — an unpriced variant takes its parent price (pins of D15)', () => {

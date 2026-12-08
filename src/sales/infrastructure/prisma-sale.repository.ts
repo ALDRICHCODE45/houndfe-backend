@@ -1357,6 +1357,20 @@ export class PrismaSaleRepository implements ISaleRepository {
     await this.lockSaleRow(id, this.requireTenantId());
   }
 
+  /** See `ISaleRepository.tryLockSaleForUpdate` (SKIP LOCKED + lock_timeout). */
+  async tryLockSaleForUpdate(id: string): Promise<boolean> {
+    const tenantId = this.requireTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    // Transaction-scoped: bounds the pets / sale_items locks the save takes.
+    await prisma.$executeRaw`SET LOCAL lock_timeout = '2s'`;
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM sales
+      WHERE id = ${id} AND "tenantId" = ${tenantId}
+      FOR UPDATE SKIP LOCKED
+    `;
+    return rows.length === 1;
+  }
+
   /** Whether a stored line of the sale points to a pet (index on petId). */
   private async persistedLinesHavePet(
     saleId: string,

@@ -31,7 +31,13 @@ No hay cambios de contrato para S2. Las respuestas del borrador, de la cotizaci�
 - su precio base está en $0.00;
 - el catálogo hoy sí le da precio.
 
-El borrador se recalcula igual que en cualquier edición (promociones incluidas). La respuesta ya trae el precio nuevo.
+Solo cambia el precio base de **esas** líneas. Las demás líneas conservan su precio tal cual. Como cambió el precio de una línea, las promociones se vuelven a evaluar sobre los precios del borrador: pueden cambiar los descuentos de promociones de línea o de pedido, pero ningún otro precio base. La respuesta ya trae el precio nuevo.
+
+Detalles de la lectura:
+
+- **Nunca falla por esto.** Si la corrección no se puede hacer, el `GET` responde **200** con el borrador tal como está guardado y se reintenta en la siguiente lectura. Pasa, por ejemplo, si el catálogo da un error, si la venta está bloqueada porque se está cobrando o editando en ese momento, o si se agota el tiempo de espera. La lectura no espera a un cobro en curso.
+- **Costo acotado:** una sola consulta de precios por borrador, aunque tenga varias líneas en $0.00. Una línea que el catálogo no puede cotizar se queda en $0.00 (`LINE_PRICE_MISSING` al cobrar).
+- **Quién escribe:** es la única escritura posible en una lectura. Solo sube a su precio de catálogo una línea en $0.00 sin precio manual y sin descuento manual. Solo pasa al leer **sus propios** borradores: si un gerente abre el borrador de otro usuario, lo recibe tal como está guardado. No cambia ningún permiso.
 
 Para el FE, el flujo que ya tienen converge solo:
 
@@ -43,7 +49,7 @@ Normalmente ni siquiera hay 409: al abrir el borrador, el `GET` ya lo corrige an
 
 Lo que **no** cambia:
 
-- Una línea con precio distinto de 0 cuyo precio cambió en el catálogo sigue respondiendo **409 `PRICE_OUT_OF_DATE`** al cobrar, igual que hoy. La lectura **no** la vuelve a cotizar; se corrige con cualquier edición del borrador (por ejemplo, volver a elegir la lista).
+- Una línea con precio distinto de 0 cuyo precio cambió en el catálogo sigue respondiendo **409 `PRICE_OUT_OF_DATE`** al cobrar, igual que hoy. La lectura **no** la vuelve a cotizar; se corrige con cualquier edición del borrador (por ejemplo, volver a elegir la lista). Esto vale también cuando el mismo borrador tiene una línea en $0.00 que la lectura sí corrige.
 - Las líneas con precio manual no se tocan.
 
 ## S6 · Error nuevo: `422 LINE_PRICE_MISSING`

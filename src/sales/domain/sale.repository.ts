@@ -232,6 +232,16 @@ export interface ISaleRepository {
    */
   lockSaleForUpdate(id: string): Promise<void>;
 
+  /**
+   * zero-price-lines / T1 review R3-002 — the non-blocking twin of
+   * `lockSaleForUpdate` for best-effort work (the draft READ reprice): takes
+   * the sales row `FOR UPDATE SKIP LOCKED` and caps every later lock wait of
+   * the SAME transaction with a short `lock_timeout`. Returns false, without
+   * waiting, when another transaction (a charge, an edit) holds the row or
+   * the row does not exist. Must run inside `runInTransaction`.
+   */
+  tryLockSaleForUpdate(id: string): Promise<boolean>;
+
   acquireChargeIdempotency(
     saleId: string,
     key: string,

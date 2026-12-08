@@ -11,6 +11,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
@@ -789,6 +790,26 @@ function isStaleZeroLine(item: {
   return (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) === 0;
 }
 
+/** zero-price-lines / S2 — the draft-read shape the stale-line reprice reads. */
+interface StaleZeroDraftLine {
+  id: string;
+  priceSource: string;
+  appliedPriceListId: string | null;
+  productId: string;
+  variantId: string | null;
+  quantity: number;
+  unitPriceCents: number;
+  prePriceCentsBeforeDiscount: number | null;
+  discountType: string | null;
+  promotionId: string | null;
+}
+
+interface StaleZeroDraft {
+  id: string;
+  globalPriceListId?: string | null;
+  items: ReadonlyArray<StaleZeroDraftLine>;
+}
+
 /** zero-price-lines / review R3-001 — approver snapshot fallbacks. */
 export const APPROVER_NAME_MISSING = 'Usuario sin nombre';
 export const APPROVER_USER_DELETED = 'Usuario eliminado';
@@ -824,6 +845,8 @@ function grossLinesCents(sale: Sale): number {
 
 @Injectable()
 export class SalesService {
+  private readonly logger = new Logger(SalesService.name);
+
   constructor(
     @Inject(SALE_REPOSITORY)
     private readonly saleRepo: ISaleRepository,
@@ -1018,6 +1041,12 @@ export class SalesService {
     sale: Sale,
     botEligibleOnly = false,
     treatCustomerAsUnregistered = false,
+    /**
+     * zero-price-lines / T1 review R3-001 — `repriceLines: false` skips step
+     * (2): the promotion pass runs on the line prices as they are (the draft
+     * READ reprice moves only the stale $0.00 lines itself).
+     */
+    options: { repriceLines?: boolean } = {},
   ): Promise<{
     promotionCapacityDemands: PromotionCapacityClaim[];
     capacityExcludedPromotionIds: string[];
@@ -1044,7 +1073,9 @@ export class SalesService {
     //     not, by design.
     //     S4 — bot pricing (ONLINE, `botEligibleOnly`) never shows the
     //     POS fallback marker, so it skips the marker's names lookup.
-    await this.repriceNonStickyLines(sale, !botEligibleOnly);
+    if (options.repriceLines !== false) {
+      await this.repriceNonStickyLines(sale, !botEligibleOnly);
+    }
 
     // (3) Build input + (4) call engine — see `buildPosEvalInput`.
     //     `effectiveUnitPriceCents` reads the post-reprice
@@ -2900,7 +2931,13 @@ export class SalesService {
     ) {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
     }
-    if (await this.repriceStaleZeroLines(draft)) {
+    // T1 review R1-001 — only the owner's read may write (see
+    // `tryRepriceStaleZeroLines`); a manager reading another user's draft
+    // gets it as stored.
+    if (
+      draft.userId === userId &&
+      (await this.tryRepriceStaleZeroLines(draft))
+    ) {
       return (await this.saleRepo.findDraftResponseById(saleId)) ?? draft;
     }
     return draft;
@@ -2912,7 +2949,7 @@ export class SalesService {
     const drafts = await this.saleRepo.findDraftResponsesByUserId(userId);
     let repriced = false;
     for (const draft of drafts) {
-      if (await this.repriceStaleZeroLines(draft)) repriced = true;
+      if (await this.tryRepriceStaleZeroLines(draft)) repriced = true;
     }
     return repriced ? this.saleRepo.findDraftResponsesByUserId(userId) : drafts;
   }
@@ -2925,52 +2962,159 @@ export class SalesService {
    * charge validates it. Reads never reprice silently at charge time (the
    * cashier must see the price they collect).
    *
-   * Scope: non-custom lines without a manual discount whose base price is 0
-   * (`prePriceCentsBeforeDiscount ?? unitPriceCents`). A non-zero line whose
-   * price changed keeps today's behaviour (409 at charge, no read reprice).
-   * A line nothing prices stays at $0.00 (LINE_PRICE_MISSING at charge).
+   * T1 review — what this may do, and nothing more:
+   *   - R1-001 (writes on a read): the ONLY write is raising the base price
+   *     of a non-custom, undiscounted $0.00 line (`isStaleZeroLine`) to its
+   *     catalog price, then re-evaluating promotions (see R3-001). It runs
+   *     only on the draft OWNER's reads (`getDraft` checks it,
+   *     `getUserDrafts` lists only the caller's drafts). No permission is
+   *     added: a read-only principal can only trigger that same correction.
+   *   - R3-001 (scope): only those stale lines are quoted and repriced. Every
+   *     other line keeps its price verbatim, so a priced line whose catalog
+   *     price changed still answers 409 PRICE_OUT_OF_DATE at charge. Because
+   *     a line price changed, promotions are re-evaluated on the prices as
+   *     they are (`recomputePricingAndPromotions` with `repriceLines: false`):
+   *     line/order promotion discounts may change, base prices do not.
+   *   - R3-002 (best-effort): any failure (resolver, lock timeout, save) is
+   *     logged and the draft is answered as stored; the sales row is taken
+   *     `SKIP LOCKED` with a short `lock_timeout`, so a read never waits
+   *     behind a charge or an edit (the next read retries).
+   *   - R3-003 (cost): nothing when the draft has no stale line; otherwise
+   *     ONE batched resolver call for all its stale lines (each line's own
+   *     list and the default list together), and a transaction only when
+   *     that call prices at least one of them. A line the catalog cannot
+   *     price stays at $0.00 (LINE_PRICE_MISSING at charge), at the cost of
+   *     that one batch per read.
    *
-   * Cost: nothing when no such line exists; otherwise one resolver call per
-   * candidate line and, only when one is priced, the same locked recompute
-   * + `saveDraftItems` every draft mutation runs. Returns true when the
-   * draft was saved.
+   * Returns true when the draft was saved.
    */
-  private async repriceStaleZeroLines(draft: {
-    id: string;
-    globalPriceListId?: string | null;
-    items: ReadonlyArray<{
-      priceSource: string;
-      appliedPriceListId: string | null;
-      productId: string;
-      variantId: string | null;
-      quantity: number;
-      unitPriceCents: number;
-      prePriceCentsBeforeDiscount: number | null;
-      discountType: string | null;
-      promotionId: string | null;
-    }>;
-  }): Promise<boolean> {
+  private async tryRepriceStaleZeroLines(
+    draft: StaleZeroDraft,
+  ): Promise<boolean> {
+    try {
+      return await this.repriceStaleZeroLines(draft);
+    } catch (error) {
+      this.logger.warn(
+        `zero-price read reprice skipped for draft ${draft.id}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  private async repriceStaleZeroLines(draft: StaleZeroDraft): Promise<boolean> {
     const candidates = (draft.items ?? []).filter(isStaleZeroLine);
     if (candidates.length === 0) return false;
-    let anyPriced = false;
+    const saleListId = draft.globalPriceListId ?? null;
+    const defaultListId = await this.resolveDefaultGlobalPriceListId();
+
+    // R3-003 — one batch: per stale line, its effective list (per-item
+    // override row, else the sale list, else the default list) and the
+    // default list, mirroring the charge validation's precedence.
+    const effectiveOf = (item: StaleZeroDraftLine) =>
+      item.appliedPriceListId !== null
+        ? { priceListId: item.appliedPriceListId, global: false }
+        : saleListId !== null
+          ? { priceListId: saleListId, global: true }
+          : defaultListId !== null
+            ? { priceListId: defaultListId, global: true }
+            : null;
+    const inputs: Array<{
+      productId: string;
+      variantId: string | null;
+      priceListId: string;
+      globalPriceListId?: string;
+      quantity: number;
+    }> = [];
     for (const item of candidates) {
-      const cents = await this.resolveChargeValidationPrice(item, {
-        globalPriceListId: draft.globalPriceListId ?? null,
-      });
-      if (cents !== null) {
-        anyPriced = true;
-        break;
+      const effective = effectiveOf(item);
+      const lists = [
+        ...(effective ? [effective] : []),
+        ...(defaultListId !== null && effective?.priceListId !== defaultListId
+          ? [{ priceListId: defaultListId, global: true }]
+          : []),
+      ];
+      for (const list of lists) {
+        inputs.push({
+          productId: item.productId,
+          variantId: item.variantId,
+          priceListId: list.priceListId,
+          ...(list.global ? { globalPriceListId: list.priceListId } : {}),
+          quantity: item.quantity,
+        });
       }
     }
-    if (!anyPriced) return false;
+    if (inputs.length === 0) return false;
+    const prices = await this.productsService.batchResolvePriceMap(inputs);
+    const priceIn = (item: StaleZeroDraftLine, listId: string | null) => {
+      if (listId === null) return null;
+      const cents = prices
+        .get(`${item.productId}::${item.variantId ?? ''}::${listId}`)
+        ?.get(item.quantity);
+      return cents !== undefined && cents > 0 ? cents : null;
+    };
+    const quotes = new Map<
+      string,
+      { line: StaleZeroDraftLine; cents: number; fellBack: boolean }
+    >();
+    for (const item of candidates) {
+      const effectiveId = effectiveOf(item)?.priceListId ?? null;
+      const own = priceIn(item, effectiveId);
+      const fallback = own === null ? priceIn(item, defaultListId) : null;
+      const cents = own ?? fallback;
+      if (cents === null) continue;
+      quotes.set(item.id, {
+        line: item,
+        cents,
+        fellBack: own === null && effectiveId !== defaultListId,
+      });
+    }
+    if (quotes.size === 0) return false;
+
     return this.saleRepo.runInTransaction(async () => {
-      await this.saleRepo.lockSaleForUpdate(draft.id);
+      // R3-002 — never wait behind a charge / edit holding the row.
+      if (!(await this.saleRepo.tryLockSaleForUpdate(draft.id))) return false;
       const sale = await this.saleRepo.findById(draft.id);
       if (!sale || sale.status !== 'DRAFT') return false;
-      const stale = sale.items.filter(isStaleZeroLine);
-      if (stale.length === 0) return false;
-      await this.recomputePricingAndPromotions(sale);
-      if (!stale.some((item) => !isStaleZeroLine(item))) return false;
+      // The quotes hold only if the sale list and the line did not change
+      // since the read.
+      if (sale.globalPriceListId !== saleListId) return false;
+      const fellBack: SaleItem[] = [];
+      let changed = false;
+      for (const item of sale.items) {
+        const quote = quotes.get(item.id);
+        if (
+          !quote ||
+          !isStaleZeroLine(item) ||
+          item.productId !== quote.line.productId ||
+          item.variantId !== quote.line.variantId ||
+          item.quantity !== quote.line.quantity ||
+          item.appliedPriceListId !== quote.line.appliedPriceListId
+        ) {
+          continue;
+        }
+        item.reprice({
+          priceCents: quote.cents,
+          priceSource: 'price_list',
+          appliedPriceListId: item.appliedPriceListId,
+        });
+        item.clearPriceFallback();
+        if (quote.fellBack) fellBack.push(item);
+        changed = true;
+      }
+      if (!changed) return false;
+      if (defaultListId !== null) {
+        await this.markPriceFallbacks(
+          fellBack,
+          saleListId ?? defaultListId,
+          defaultListId,
+        );
+      }
+      // R3-001 — promotions only: no other line is repriced.
+      await this.recomputePricingAndPromotions(sale, false, false, {
+        repriceLines: false,
+      });
       await this.saleRepo.saveDraftItems(sale);
       return true;
     });
