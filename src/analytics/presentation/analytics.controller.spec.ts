@@ -126,6 +126,8 @@ const sellerReportResponse: SellerSalesReportResponseDto = {
     rows: [],
   },
   topProducts: [],
+  zeroPriceLines: [],
+  zeroPriceLinesTruncated: false,
   dailyTotals: [],
   previousPeriod: {
     from: '2025-12-01',

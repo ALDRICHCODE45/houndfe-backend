@@ -11,6 +11,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
@@ -94,6 +95,7 @@ import type { OverrideItemPriceDto } from './dto/override-item-price.dto';
 import type { AvailablePricesResponseDto } from './dto/available-prices-response.dto';
 import type { ApplyItemDiscountDto } from './dto/apply-item-discount.dto';
 import type { ChargeSaleDto } from './dto/charge-sale.dto';
+import type { GiftItemDto } from './dto/gift-item.dto';
 import type { SetPriceListDto } from './dto/set-price-list.dto';
 import type { ListSalesQueryDto } from './dto/list-sales-query.dto';
 import type { ListApplicablePromotionsResponseDto } from './dto/list-applicable-promotions-response.dto';
@@ -772,6 +774,62 @@ export class CustomerArchivedError extends EntityAlreadyExistsError {
 }
 
 /**
+ * zero-price-lines / S2 — a line repricing would move off $0.00: not custom,
+ * no manual discount (both keep their price verbatim on every recompute) and
+ * a base price of 0.
+ */
+function isStaleZeroLine(item: {
+  priceSource: string;
+  unitPriceCents: number;
+  prePriceCentsBeforeDiscount: number | null;
+  discountType: string | null;
+  promotionId: string | null;
+}): boolean {
+  if (item.priceSource === 'custom') return false;
+  if (item.discountType !== null && item.promotionId === null) return false;
+  return (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) === 0;
+}
+
+/** zero-price-lines / S2 — the draft-read shape the stale-line reprice reads. */
+interface StaleZeroDraftLine {
+  id: string;
+  priceSource: string;
+  appliedPriceListId: string | null;
+  productId: string;
+  variantId: string | null;
+  quantity: number;
+  unitPriceCents: number;
+  prePriceCentsBeforeDiscount: number | null;
+  discountType: string | null;
+  promotionId: string | null;
+}
+
+interface StaleZeroDraft {
+  id: string;
+  globalPriceListId?: string | null;
+  items: ReadonlyArray<StaleZeroDraftLine>;
+}
+
+/** zero-price-lines / review R3-001 — approver snapshot fallbacks. */
+export const APPROVER_NAME_MISSING = 'Usuario sin nombre';
+export const APPROVER_USER_DELETED = 'Usuario eliminado';
+
+/**
+ * zero-price-lines / review R3-001 — the approver name snapshotted on a
+ * gift / approved unpriced line is never empty: a blank user name becomes
+ * «Usuario sin nombre» and a user that cannot be read «Usuario eliminado».
+ * The email is never used: the name is printed on the customer's ticket
+ * and the seller report carries no contact data.
+ */
+function approverNameSnapshot(
+  names: ReadonlyMap<string, string>,
+  userId: string,
+): string {
+  if (!names.has(userId)) return APPROVER_USER_DELETED;
+  return names.get(userId)!.trim() || APPROVER_NAME_MISSING;
+}
+
+/**
  * audit-fixes D9 — Σ line price before any discount or promotion × quantity
  * (`prePriceCentsBeforeDiscount`, else the charged unit price): the
  * `beforeUnitPriceCents` of a sale-level ZERO_TOTAL audit row.
@@ -787,6 +845,8 @@ function grossLinesCents(sale: Sale): number {
 
 @Injectable()
 export class SalesService {
+  private readonly logger = new Logger(SalesService.name);
+
   constructor(
     @Inject(SALE_REPOSITORY)
     private readonly saleRepo: ISaleRepository,
@@ -981,6 +1041,12 @@ export class SalesService {
     sale: Sale,
     botEligibleOnly = false,
     treatCustomerAsUnregistered = false,
+    /**
+     * zero-price-lines / T1 review R3-001 — `repriceLines: false` skips step
+     * (2): the promotion pass runs on the line prices as they are (the draft
+     * READ reprice moves only the stale $0.00 lines itself).
+     */
+    options: { repriceLines?: boolean } = {},
   ): Promise<{
     promotionCapacityDemands: PromotionCapacityClaim[];
     capacityExcludedPromotionIds: string[];
@@ -1007,7 +1073,9 @@ export class SalesService {
     //     not, by design.
     //     S4 — bot pricing (ONLINE, `botEligibleOnly`) never shows the
     //     POS fallback marker, so it skips the marker's names lookup.
-    await this.repriceNonStickyLines(sale, !botEligibleOnly);
+    if (options.repriceLines !== false) {
+      await this.repriceNonStickyLines(sale, !botEligibleOnly);
+    }
 
     // (3) Build input + (4) call engine — see `buildPosEvalInput`.
     //     `effectiveUnitPriceCents` reads the post-reprice
@@ -1289,7 +1357,13 @@ export class SalesService {
       // S4 — a custom price never comes from the fallback. A manual-discount
       // line keeps its price verbatim, so it keeps its marker too.
       if (item.priceSource === 'custom') item.clearPriceFallback();
-      if (item.priceSource === 'custom' || isManualDiscount) {
+      // zero-price-lines / S3 (verify M1) — a line approved at $0.00 by the
+      // charge stays at $0.00 through the charge recompute.
+      if (
+        item.priceSource === 'custom' ||
+        isManualDiscount ||
+        item.isUnpricedApproved()
+      ) {
         continue;
       }
       // S4 — every repriced line starts unmarked; `repriceFromDefaultList`
@@ -1339,7 +1413,11 @@ export class SalesService {
     for (const item of sale.items) {
       const isManualDiscount =
         item.discountType !== null && item.promotionId === null;
-      if (item.priceSource === 'custom' || isManualDiscount) {
+      if (
+        item.priceSource === 'custom' ||
+        isManualDiscount ||
+        item.isUnpricedApproved()
+      ) {
         continue;
       }
       const effectiveListId = item.appliedPriceListId ?? effectiveGlobalListId;
@@ -1490,16 +1568,22 @@ export class SalesService {
    * pos-sale-ux-fixes / S3 — the charge-validation twin of
    * `repriceFromDefaultList`: the tier-aware default-list price. When the
    * default list has no row for the product the resolver omits it and the
-   * PUBLICO base price (`getProductInfoForSale`) is consulted; that reports
-   * 0 for a missing row, so a result ≤ 0 there means nothing prices the
-   * product and the non-custom line cannot be charged (PRICE_OUT_OF_DATE).
-   * A PUBLICO row that really holds 0 is resolved by the first step and kept.
+   * PUBLICO base price (`getProductInfoForSale`) is consulted.
+   *
+   * Both steps apply the shared D15 rule of `ProductsService` (a variant
+   * without its own positive price is priced like its parent product).
+   *
+   * zero-price-lines / S6 — `null` = nothing prices the line: the default
+   * list resolves ≤ 0 (a PUBLICO row at 0 is "no price", the catalog creates
+   * unpriced rows at 0) and so does the PUBLICO base price, for the variant
+   * AND its parent. The charge reports it as LINE_PRICE_MISSING (never
+   * PRICE_OUT_OF_DATE).
    */
   private async resolveDefaultListValidationPrice(item: {
     productId: string;
     variantId: string | null;
     quantity: number;
-  }): Promise<number> {
+  }): Promise<number | null> {
     const defaultListId = await this.resolveDefaultGlobalPriceListId();
     if (defaultListId !== null) {
       const prices = await this.productsService.batchResolvePriceMap([
@@ -1514,7 +1598,7 @@ export class SalesService {
       const cents = prices
         .get(`${item.productId}::${item.variantId ?? ''}::${defaultListId}`)
         ?.get(item.quantity);
-      if (cents !== undefined) return cents;
+      if (cents !== undefined && cents > 0) return cents;
     }
     const publicBaseCents = (
       await this.productsService.getProductInfoForSale(
@@ -1522,13 +1606,7 @@ export class SalesService {
         item.variantId,
       )
     ).unitPriceCents;
-    if (publicBaseCents <= 0) {
-      throw new BusinessRuleViolationError(
-        'PRICE_OUT_OF_DATE',
-        'PRICE_OUT_OF_DATE',
-      );
-    }
-    return publicBaseCents;
+    return publicBaseCents > 0 ? publicBaseCents : null;
   }
 
   /**
@@ -1709,18 +1787,9 @@ export class SalesService {
     }
     for (const item of items) {
       if (references.has(item.id)) continue;
-      try {
-        const cents = await this.resolveDefaultListValidationPrice(item);
-        if (cents > 0) references.set(item.id, cents);
-      } catch (error) {
-        // PRICE_OUT_OF_DATE = nothing prices the product: no reference.
-        if (
-          !(error instanceof BusinessRuleViolationError) ||
-          error.code !== 'PRICE_OUT_OF_DATE'
-        ) {
-          throw error;
-        }
-      }
+      // null = nothing prices the product: no reference.
+      const cents = await this.resolveDefaultListValidationPrice(item);
+      if (cents !== null) references.set(item.id, cents);
     }
     return references;
   }
@@ -1758,6 +1827,9 @@ export class SalesService {
     kind: 'PRICE_OVERRIDE' | 'DISCOUNT';
     afterUnitPriceCents: number;
   } | null {
+    // zero-price-lines / S4 — a gift carries its own approval and its units
+    // cannot grow (GIFT_QUANTITY_LOCKED, no stacking): never re-measured.
+    if (item.isGift()) return null;
     const manualDiscount =
       item.discountType !== null &&
       item.promotionId === null &&
@@ -2046,8 +2118,10 @@ export class SalesService {
     }
 
     // Calculate cumulative quantity if stacking same product+variant
+    // zero-price-lines / S4 — never stacks onto a gift (see Sale.addItem).
     const existingItem = sale.items.find(
       (item) =>
+        !item.isGift() &&
         item.productId === dto.productId &&
         item.variantId === (dto.variantId ?? null),
     );
@@ -2129,8 +2203,10 @@ export class SalesService {
         addTo(fresh);
         await recheckStacked(fresh);
         if (dto.petId !== undefined) {
-          const line = fresh.items.find((i) =>
-            i.matches(productInfo.productId, productInfo.variantId),
+          const line = fresh.items.find(
+            (i) =>
+              !i.isGift() &&
+              i.matches(productInfo.productId, productInfo.variantId),
           );
           await this.applyLinePet(fresh, line!, dto.petId);
         }
@@ -2169,75 +2245,101 @@ export class SalesService {
     itemId: string,
     dto: UpdateItemQuantityDto,
   ) {
-    // Load sale
-    const sale = await this.saleRepo.findById(saleId);
-    if (!sale) {
-      throw new EntityNotFoundError('Sale', saleId);
-    }
+    // zero-price-lines / verify L1 — the single draft lock order (sales row
+    // FOR UPDATE, then the draft re-read under it), like the read reprice,
+    // addItem and the gift routes: a concurrent gift either commits first
+    // (and is read here) or waits for this commit, so this save never writes
+    // a stale copy that drops it.
+    const changed = await this.saleRepo.runInTransaction(async () => {
+      await this.saleRepo.lockSaleForUpdate(saleId);
+      // Load sale (under the row lock, see above)
+      const sale = await this.saleRepo.findById(saleId);
+      if (!sale) {
+        throw new EntityNotFoundError('Sale', saleId);
+      }
 
-    // Enforce ownership
-    if (sale.userId !== userId) {
-      throw new BusinessRuleViolationError(
-        `User ${userId} does not own this sale`,
+      // Enforce ownership
+      if (sale.userId !== userId) {
+        throw new BusinessRuleViolationError(
+          `User ${userId} does not own this sale`,
+        );
+      }
+      sale.ensureDraft();
+
+      // Find the item to get product/variant info
+      const item = sale.items.find((i) => i.id === itemId);
+      if (!item) {
+        throw new BusinessRuleViolationError(
+          `Item ${itemId} not found in sale`,
+        );
+      }
+
+      const previousQuantity = item.quantity;
+
+      // zero-price-lines / S4 — the gift approval covered its units only: more
+      // units need a new gift (undo, change the quantity, gift again). Fewer
+      // units are fine.
+      if (item.isGift() && dto.quantity > previousQuantity) {
+        throw new BusinessRuleViolationError(
+          'GIFT_QUANTITY_LOCKED',
+          'GIFT_QUANTITY_LOCKED',
+          { itemId },
+        );
+      }
+
+      // Check stock for new quantity
+      const stockCheck = await this.productsService.checkStockAvailability(
+        item.productId,
+        item.variantId,
+        dto.quantity,
       );
-    }
-    sale.ensureDraft();
 
-    // Find the item to get product/variant info
-    const item = sale.items.find((i) => i.id === itemId);
-    if (!item) {
-      throw new BusinessRuleViolationError(`Item ${itemId} not found in sale`);
-    }
+      // restock-backorder / T5b — same advisory rule as add-item.
+      const stockWarning = reservedStockWarning(stockCheck, dto.quantity);
+      if (!stockCheck.available && !stockWarning) {
+        throw new BusinessRuleViolationError(
+          `Insufficient stock for product ${item.productId}. ` +
+            `Available: ${stockCheck.currentStock}, Requested: ${dto.quantity}`,
+        );
+      }
 
-    const previousQuantity = item.quantity;
+      // Update quantity
+      sale.updateItemQuantity(itemId, dto.quantity);
 
-    // Check stock for new quantity
-    const stockCheck = await this.productsService.checkStockAvailability(
-      item.productId,
-      item.variantId,
-      dto.quantity,
-    );
-
-    // restock-backorder / T5b — same advisory rule as add-item.
-    const stockWarning = reservedStockWarning(stockCheck, dto.quantity);
-    if (!stockCheck.available && !stockWarning) {
-      throw new BusinessRuleViolationError(
-        `Insufficient stock for product ${item.productId}. ` +
-          `Available: ${stockCheck.currentStock}, Requested: ${dto.quantity}`,
+      // pos-manager-approval / L8 — a manual price is re-measured against the
+      // tier reference of the NEW quantity (before the recompute, like the
+      // override route; sticky lines keep their manual price anyway).
+      const audit = await this.recheckManualPriceForQuantity(
+        sale,
+        itemId,
+        userId,
+        dto,
       );
-    }
 
-    // Update quantity
-    sale.updateItemQuantity(itemId, dto.quantity);
+      // Work Unit 4 — recompute (qty change can flip eligibility / re-apply).
+      await this.recomputePricingAndPromotions(sale);
 
-    // pos-manager-approval / L8 — a manual price is re-measured against the
-    // tier reference of the NEW quantity (before the recompute, like the
-    // override route; sticky lines keep their manual price anyway).
-    const audit = await this.recheckManualPriceForQuantity(
-      sale,
-      itemId,
-      userId,
-      dto,
-    );
-
-    // Work Unit 4 — recompute (qty change can flip eligibility / re-apply).
-    await this.recomputePricingAndPromotions(sale);
-
-    await this.saveWithManualPriceAudit(sale, audit, (value) =>
-      this.saleRepo.saveDraftItems(value),
-    );
+      await this.saveWithManualPriceAudit(sale, audit, (value) =>
+        this.saleRepo.saveDraftItems(value),
+      );
+      return { sale, previousQuantity, stockWarning };
+    });
 
     this.eventEmitter.emit(
       'sale.item.quantity.changed',
       new SaleItemQuantityChangedEvent(
         saleId,
         itemId,
-        previousQuantity,
+        changed.previousQuantity,
         dto.quantity,
       ),
     );
 
-    return withStockWarning(sale.toResponse(), itemId, stockWarning);
+    return withStockWarning(
+      changed.sale.toResponse(),
+      itemId,
+      changed.stockWarning,
+    );
   }
 
   /**
@@ -2829,13 +2931,193 @@ export class SalesService {
     ) {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
     }
+    // T1 review R1-001 — only the owner's read may write (see
+    // `tryRepriceStaleZeroLines`); a manager reading another user's draft
+    // gets it as stored.
+    if (
+      draft.userId === userId &&
+      (await this.tryRepriceStaleZeroLines(draft))
+    ) {
+      return (await this.saleRepo.findDraftResponseById(saleId)) ?? draft;
+    }
     return draft;
   }
 
   async getUserDrafts(userId: string) {
     // drafts-customer-summary — each row also carries `customer` and
     // `shippingAddress` (same shape as the single-draft responses).
-    return this.saleRepo.findDraftResponsesByUserId(userId);
+    const drafts = await this.saleRepo.findDraftResponsesByUserId(userId);
+    let repriced = false;
+    for (const draft of drafts) {
+      if (await this.tryRepriceStaleZeroLines(draft)) repriced = true;
+    }
+    return repriced ? this.saleRepo.findDraftResponsesByUserId(userId) : drafts;
+  }
+
+  /**
+   * zero-price-lines / S2 — a draft line stored at $0.00 by an older build
+   * (before the D15 parent-price rule) that the catalog prices NOW is
+   * repriced on the draft READ, so the charge's 409 PRICE_OUT_OF_DATE → FE
+   * refetch loop converges: the refetch shows the real price and the next
+   * charge validates it. Reads never reprice silently at charge time (the
+   * cashier must see the price they collect).
+   *
+   * T1 review — what this may do, and nothing more:
+   *   - R1-001 (writes on a read): the ONLY write is raising the base price
+   *     of a non-custom, undiscounted $0.00 line (`isStaleZeroLine`) to its
+   *     catalog price, then re-evaluating promotions (see R3-001). It runs
+   *     only on the draft OWNER's reads (`getDraft` checks it,
+   *     `getUserDrafts` lists only the caller's drafts). No permission is
+   *     added: a read-only principal can only trigger that same correction.
+   *   - R3-001 (scope): only those stale lines are quoted and repriced. Every
+   *     other line keeps its price verbatim, so a priced line whose catalog
+   *     price changed still answers 409 PRICE_OUT_OF_DATE at charge. Because
+   *     a line price changed, promotions are re-evaluated on the prices as
+   *     they are (`recomputePricingAndPromotions` with `repriceLines: false`):
+   *     line/order promotion discounts may change, base prices do not.
+   *   - R3-002 (best-effort): any failure (resolver, lock timeout, save) is
+   *     logged and the draft is answered as stored; the sales row is taken
+   *     `SKIP LOCKED` with a short `lock_timeout`, so a read never waits
+   *     behind a charge or an edit (the next read retries).
+   *   - R3-003 (cost): nothing when the draft has no stale line; otherwise
+   *     ONE batched resolver call for all its stale lines (each line's own
+   *     list and the default list together), and a transaction only when
+   *     that call prices at least one of them. A line the catalog cannot
+   *     price stays at $0.00 (LINE_PRICE_MISSING at charge), at the cost of
+   *     that one batch per read.
+   *
+   * Returns true when the draft was saved.
+   */
+  private async tryRepriceStaleZeroLines(
+    draft: StaleZeroDraft,
+  ): Promise<boolean> {
+    try {
+      return await this.repriceStaleZeroLines(draft);
+    } catch (error) {
+      this.logger.warn(
+        `zero-price read reprice skipped for draft ${draft.id}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return false;
+    }
+  }
+
+  private async repriceStaleZeroLines(draft: StaleZeroDraft): Promise<boolean> {
+    const candidates = (draft.items ?? []).filter(isStaleZeroLine);
+    if (candidates.length === 0) return false;
+    const saleListId = draft.globalPriceListId ?? null;
+    const defaultListId = await this.resolveDefaultGlobalPriceListId();
+
+    // R3-003 — one batch: per stale line, its effective list (per-item
+    // override row, else the sale list, else the default list) and the
+    // default list, mirroring the charge validation's precedence.
+    const effectiveOf = (item: StaleZeroDraftLine) =>
+      item.appliedPriceListId !== null
+        ? { priceListId: item.appliedPriceListId, global: false }
+        : saleListId !== null
+          ? { priceListId: saleListId, global: true }
+          : defaultListId !== null
+            ? { priceListId: defaultListId, global: true }
+            : null;
+    const inputs: Array<{
+      productId: string;
+      variantId: string | null;
+      priceListId: string;
+      globalPriceListId?: string;
+      quantity: number;
+    }> = [];
+    for (const item of candidates) {
+      const effective = effectiveOf(item);
+      const lists = [
+        ...(effective ? [effective] : []),
+        ...(defaultListId !== null && effective?.priceListId !== defaultListId
+          ? [{ priceListId: defaultListId, global: true }]
+          : []),
+      ];
+      for (const list of lists) {
+        inputs.push({
+          productId: item.productId,
+          variantId: item.variantId,
+          priceListId: list.priceListId,
+          ...(list.global ? { globalPriceListId: list.priceListId } : {}),
+          quantity: item.quantity,
+        });
+      }
+    }
+    if (inputs.length === 0) return false;
+    const prices = await this.productsService.batchResolvePriceMap(inputs);
+    const priceIn = (item: StaleZeroDraftLine, listId: string | null) => {
+      if (listId === null) return null;
+      const cents = prices
+        .get(`${item.productId}::${item.variantId ?? ''}::${listId}`)
+        ?.get(item.quantity);
+      return cents !== undefined && cents > 0 ? cents : null;
+    };
+    const quotes = new Map<
+      string,
+      { line: StaleZeroDraftLine; cents: number; fellBack: boolean }
+    >();
+    for (const item of candidates) {
+      const effectiveId = effectiveOf(item)?.priceListId ?? null;
+      const own = priceIn(item, effectiveId);
+      const fallback = own === null ? priceIn(item, defaultListId) : null;
+      const cents = own ?? fallback;
+      if (cents === null) continue;
+      quotes.set(item.id, {
+        line: item,
+        cents,
+        fellBack: own === null && effectiveId !== defaultListId,
+      });
+    }
+    if (quotes.size === 0) return false;
+
+    return this.saleRepo.runInTransaction(async () => {
+      // R3-002 — never wait behind a charge / edit holding the row.
+      if (!(await this.saleRepo.tryLockSaleForUpdate(draft.id))) return false;
+      const sale = await this.saleRepo.findById(draft.id);
+      if (!sale || sale.status !== 'DRAFT') return false;
+      // The quotes hold only if the sale list and the line did not change
+      // since the read.
+      if (sale.globalPriceListId !== saleListId) return false;
+      const fellBack: SaleItem[] = [];
+      let changed = false;
+      for (const item of sale.items) {
+        const quote = quotes.get(item.id);
+        if (
+          !quote ||
+          !isStaleZeroLine(item) ||
+          item.productId !== quote.line.productId ||
+          item.variantId !== quote.line.variantId ||
+          item.quantity !== quote.line.quantity ||
+          item.appliedPriceListId !== quote.line.appliedPriceListId
+        ) {
+          continue;
+        }
+        item.reprice({
+          priceCents: quote.cents,
+          priceSource: 'price_list',
+          appliedPriceListId: item.appliedPriceListId,
+        });
+        item.clearPriceFallback();
+        if (quote.fellBack) fellBack.push(item);
+        changed = true;
+      }
+      if (!changed) return false;
+      if (defaultListId !== null) {
+        await this.markPriceFallbacks(
+          fellBack,
+          saleListId ?? defaultListId,
+          defaultListId,
+        );
+      }
+      // R3-001 — promotions only: no other line is repriced.
+      await this.recomputePricingAndPromotions(sale, false, false, {
+        repriceLines: false,
+      });
+      await this.saleRepo.saveDraftItems(sale);
+      return true;
+    });
   }
 
   /**
@@ -3731,6 +4013,150 @@ export class SalesService {
     return sale.toResponse();
   }
 
+  /**
+   * zero-price-lines / S4 — «Regalar»
+   * (`POST /sales/drafts/:id/items/:itemId/gift`). The line becomes a gift: a
+   * 100% manual line discount on its price before any discount/promotion
+   * (`SaleItem.applyGift`) plus the GIFT flag with the approver. The
+   * approval is mandatory and verified by the MANAGER_APPROVAL port
+   * (membership + validate:PriceOverride + PIN with lockout, its errors
+   * unchanged); refusals come before the PIN: GIFT_NOT_APPLICABLE
+   * {itemId, cause: LINE_HAS_NO_PRICE | ALREADY_GIFTED}. The draft write and
+   * the GIFT audit row commit together. The promotion engine then excludes
+   * the line like any manual discount.
+   */
+  async giftItem(
+    saleId: string,
+    itemId: string,
+    dto: GiftItemDto,
+    actorId: string,
+  ) {
+    // verify L1 — one transaction in the single draft lock order (sales row
+    // FOR UPDATE, then the draft re-read under it), like the read reprice and
+    // addItem: a concurrent line edit either commits first (and is read
+    // here) or waits for this commit, so it can never save a stale copy that
+    // drops the gift and orphans its GIFT audit row. A refused PIN attempt is
+    // persisted by the approval port on its own connection.
+    return this.saleRepo.runInTransaction(async () => {
+      const sale = await this.loadLockedEditableDraftForLine(saleId, actorId);
+      const item = this.findDraftLine(sale, itemId);
+      const beforeUnitPriceCents =
+        item.prePriceCentsBeforeDiscount ?? item.unitPriceCents;
+      if (item.isGift() || beforeUnitPriceCents <= 0) {
+        throw new BusinessRuleViolationError(
+          'GIFT_NOT_APPLICABLE',
+          'GIFT_NOT_APPLICABLE',
+          {
+            itemId,
+            cause: item.isGift() ? 'ALREADY_GIFTED' : 'LINE_HAS_NO_PRICE',
+          },
+        );
+      }
+
+      const tenantId = this.tenantPrisma.getTenantId();
+      await this.requireManagerApproval().verify({
+        tenantId,
+        approverUserId: dto.approval.approverUserId,
+        pin: dto.approval.pin,
+      });
+      const approverUserId = dto.approval.approverUserId;
+      const names = await this.approverNames([approverUserId]);
+      const reason = dto.reason?.trim() ? dto.reason.trim() : null;
+
+      item.applyGift({
+        approverUserId,
+        approverName: approverNameSnapshot(names, approverUserId),
+        reason,
+      });
+      await this.recomputePricingAndPromotions(sale);
+
+      await this.tenantPrisma.runInTransaction(async () => {
+        await this.saleRepo.save(sale);
+        await this.tenantPrisma.getClient().saleManualPriceAudit.create({
+          data: {
+            tenantId,
+            saleId,
+            saleItemId: itemId,
+            kind: 'GIFT',
+            actorUserId: actorId,
+            approverUserId,
+            reason,
+            beforeUnitPriceCents,
+            afterUnitPriceCents: 0,
+            referencePriceCents: beforeUnitPriceCents,
+            reductionPercent: 100,
+            thresholdPercent: null,
+            approvalRequired: true,
+          },
+        });
+      });
+      return sale.toResponse();
+    });
+  }
+
+  /**
+   * zero-price-lines / S4 — undo a gift
+   * (`DELETE /sales/drafts/:id/items/:itemId/gift`). No PIN: undoing raises
+   * the price. The gift's discount is removed and the line goes back to its
+   * normal repricing (current catalog price, promotions). Idempotent: a line
+   * that is not a gift returns the draft unchanged.
+   */
+  async removeGift(saleId: string, itemId: string, actorId: string) {
+    // verify L1 — same lock order as `giftItem`.
+    const { sale, changed } = await this.saleRepo.runInTransaction(async () => {
+      const locked = await this.loadLockedEditableDraftForLine(saleId, actorId);
+      const item = this.findDraftLine(locked, itemId);
+      // Idempotent: a line that is not a gift is answered unchanged.
+      if (!item.isGift()) return { sale: locked, changed: false };
+
+      locked.removeItemDiscount(itemId);
+      await this.recomputePricingAndPromotions(locked);
+      await this.saleRepo.save(locked);
+      return { sale: locked, changed: true };
+    });
+    if (!changed) return sale.toResponse();
+    this.eventEmitter.emit(
+      'sale.item.discount.removed',
+      new SaleItemDiscountRemovedEvent(saleId, itemId, actorId, new Date()),
+    );
+    return sale.toResponse();
+  }
+
+  /**
+   * zero-price-lines / S4 — the line-route guards (same codes as /discount),
+   * run on the draft re-read under the sales row lock (verify L1). Must be
+   * called inside `saleRepo.runInTransaction`.
+   */
+  private async loadLockedEditableDraftForLine(
+    saleId: string,
+    actorId: string,
+  ): Promise<Sale> {
+    await this.saleRepo.lockSaleForUpdate(saleId);
+    const sale = await this.saleRepo.findById(saleId);
+    if (!sale)
+      throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
+    if (sale.status !== 'DRAFT')
+      throw new BusinessRuleViolationError('SALE_NOT_DRAFT', 'SALE_NOT_DRAFT');
+    if (sale.userId !== actorId) {
+      throw new BusinessRuleViolationError(
+        'SALE_UPDATE_FORBIDDEN',
+        'SALE_UPDATE_FORBIDDEN',
+      );
+    }
+    return sale;
+  }
+
+  private findDraftLine(sale: Sale, itemId: string): SaleItem {
+    const item = sale.items.find((i) => i.id === itemId);
+    if (!item) {
+      throw new BusinessRuleViolationError(
+        'SALE_ITEM_NOT_FOUND',
+        'SALE_ITEM_NOT_FOUND',
+      );
+    }
+    return item;
+  }
+
   async applyGlobalDiscount(
     saleId: string,
     dto: ApplyItemDiscountDto,
@@ -3832,8 +4258,9 @@ export class SalesService {
       );
     }
 
+    // zero-price-lines / S4 — gifts keep their discount (Sale skips them).
     const discountedItemIds = sale.items
-      .filter((item) => item.discountType !== null)
+      .filter((item) => item.discountType !== null && !item.isGift())
       .map((item) => item.id);
 
     sale.removeGlobalDiscount();
@@ -4455,6 +4882,10 @@ export class SalesService {
    * `globalPriceListId` discriminator so the query uses the FK
    * rather than treating the `sale.globalPriceListId` UUID as a
    * `PriceList.id`.
+   *
+   * zero-price-lines / S6 — `null` = no price anywhere (the line's list,
+   * the sale list and the default list, variant and parent): the caller
+   * reports LINE_PRICE_MISSING.
    */
   private async resolveChargeValidationPrice(
     item: {
@@ -4465,7 +4896,7 @@ export class SalesService {
       quantity: number;
     },
     sale: { globalPriceListId: string | null },
-  ): Promise<number> {
+  ): Promise<number | null> {
     if (item.priceSource === 'price_list' && item.appliedPriceListId) {
       const listCents = await this.productsService.resolveListPrice(
         item.appliedPriceListId,
@@ -4493,9 +4924,10 @@ export class SalesService {
       }::${sale.globalPriceListId}`;
       const inner = tierMap.get(key);
       const cents = inner?.get(item.quantity);
-      if (cents !== undefined) return cents;
+      if (cents !== undefined && cents > 0) return cents;
       // S3 — no usable price in the sale list (missing row or a non-default
       // price ≤ 0, omitted by the resolver): reprice quoted the default list.
+      // S6 — a default sale list resolving 0 is "no price" too.
       return this.resolveDefaultListValidationPrice(item);
     }
     // No list on the line nor on the sale: repricing quoted the default list
@@ -4811,13 +5243,28 @@ export class SalesService {
         sale.markForDelivery();
       }
 
+      // zero-price-lines / S6 — lines nothing prices are collected and
+      // reported together AFTER the per-line price check (a genuine price
+      // change still answers 409 first, so the refetch shows fresh prices)
+      // and BEFORE the zero-total gate.
+      const unpricedLines: SaleItem[] = [];
       for (const item of sale.items) {
         if (item.priceSource === 'custom') continue;
+        // zero-price-lines / S4 (verify M1, M2) — a gift is already approved
+        // at $0.00: it never becomes an unpriced line and skips the price
+        // comparison (its `prePriceCentsBeforeDiscount` is the reference
+        // price it was gifted at, kept on purpose; a later list or catalog
+        // change must not answer an endless 409 PRICE_OUT_OF_DATE).
+        if (item.isGift()) continue;
 
         const currentCents = await this.resolveChargeValidationPrice(
           item,
           sale,
         );
+        if (currentCents === null) {
+          unpricedLines.push(item);
+          continue;
+        }
 
         const expectedBaseCents =
           item.prePriceCentsBeforeDiscount ?? item.unitPriceCents;
@@ -4828,6 +5275,11 @@ export class SalesService {
           );
         }
       }
+      const unpricedLineApprovals = await this.gateUnpricedLines(
+        sale,
+        unpricedLines,
+        dto,
+      );
 
       // Work Unit 5 — re-run the same engine call `addItem/qty/remove/assign`
       // already use, INSIDE the charge tx. A qty change between the last draft
@@ -5155,6 +5607,29 @@ export class SalesService {
         });
       }
 
+      // zero-price-lines / S3 — one audit row per approved unpriced line, in
+      // the SAME ambient transaction as the confirmation (the line flag rode
+      // `items` above).
+      if (unpricedLineApprovals.length > 0) {
+        await this.tenantPrisma.getClient().saleManualPriceAudit.createMany({
+          data: unpricedLineApprovals.map((approval) => ({
+            tenantId,
+            saleId,
+            saleItemId: approval.itemId,
+            kind: 'UNPRICED_LINE_ZERO' as const,
+            actorUserId: actorId,
+            approverUserId: approval.approverUserId,
+            reason: approval.reason,
+            beforeUnitPriceCents: approval.beforeUnitPriceCents,
+            afterUnitPriceCents: 0,
+            referencePriceCents: null,
+            reductionPercent: null,
+            thresholdPercent: null,
+            approvalRequired: true,
+          })),
+        });
+      }
+
       await this.publishSaleConfirmedEvent({
         saleId,
         tenantId,
@@ -5219,6 +5694,150 @@ export class SalesService {
 
       return payload;
     });
+  }
+
+  /**
+   * zero-price-lines / S6 — a non-custom line nothing prices (variant and
+   * parent unpriced in every applicable list, see
+   * `resolveChargeValidationPrice`) cannot be charged:
+   * 422 LINE_PRICE_MISSING { items: [{ itemId, productName, variantName }] },
+   * every such line of the draft, in draft order. Runs inside the charge
+   * transaction before the zero-total gate and before any stock, folio or
+   * money write, so a refusal leaves the draft untouched.
+   *
+   * zero-price-lines / S3 — `dto.unpricedLineApprovals` lets such a line be
+   * charged at $0.00, one manager approval per line. Order (no PIN is
+   * checked unless the charge can pass this gate):
+   *   1. an entry for a line that is not in the draft (ITEM_NOT_FOUND) or
+   *      that has a price (LINE_HAS_PRICE: priced, custom or gifted) →
+   *      422 UNPRICED_LINE_APPROVAL_NOT_APPLICABLE { items: [{itemId, cause}] };
+   *   2. unpriced lines without an entry → LINE_PRICE_MISSING listing only
+   *      them;
+   *   3. each distinct `{approverUserId, pin}` is verified once by the
+   *      MANAGER_APPROVAL port (membership + validate:PriceOverride + PIN with
+   *      lockout; its errors pass through unchanged);
+   *   4. each approved line gets the `unpriced_approved` flag and is forced
+   *      to $0.00 with any discount cleared (verify M1: the approval is for
+   *      $0.00, whatever price the line still carried); the recompute that
+   *      follows keeps it there. The caller writes the UNPRICED_LINE_ZERO
+   *      audit rows (before = the line's unit price before the approval,
+   *      after = 0) after the confirmation.
+   * Gifts never reach this gate (the charge loop skips them).
+   * The zero-total gate still runs afterwards (S5 unchanged).
+   */
+  private async gateUnpricedLines(
+    sale: Sale,
+    lines: readonly SaleItem[],
+    dto: ChargeSaleDto,
+  ): Promise<
+    Array<{
+      itemId: string;
+      approverUserId: string;
+      reason: string | null;
+      beforeUnitPriceCents: number;
+    }>
+  > {
+    const approvals = dto.unpricedLineApprovals ?? [];
+    const unpricedIds = new Set(lines.map((line) => line.id));
+    const notApplicable = approvals.flatMap((entry) => {
+      if (unpricedIds.has(entry.itemId)) return [];
+      const inDraft = sale.items.some((item) => item.id === entry.itemId);
+      return [
+        {
+          itemId: entry.itemId,
+          cause: inDraft ? 'LINE_HAS_PRICE' : 'ITEM_NOT_FOUND',
+        },
+      ];
+    });
+    if (notApplicable.length > 0) {
+      throw new BusinessRuleViolationError(
+        'UNPRICED_LINE_APPROVAL_NOT_APPLICABLE',
+        'UNPRICED_LINE_APPROVAL_NOT_APPLICABLE',
+        { items: notApplicable },
+      );
+    }
+
+    const approvedIds = new Set(approvals.map((entry) => entry.itemId));
+    const missing = lines.filter((line) => !approvedIds.has(line.id));
+    if (missing.length > 0) {
+      throw new BusinessRuleViolationError(
+        'LINE_PRICE_MISSING',
+        'LINE_PRICE_MISSING',
+        {
+          items: missing.map((line) => ({
+            itemId: line.id,
+            productName: line.productName,
+            variantName: line.variantName,
+          })),
+        },
+      );
+    }
+    if (approvals.length === 0) return [];
+
+    const managerApproval = this.requireManagerApproval();
+    const tenantId = this.tenantPrisma.getTenantId();
+    const verified = new Set<string>();
+    for (const entry of approvals) {
+      const pair = JSON.stringify([
+        entry.approval.approverUserId,
+        entry.approval.pin,
+      ]);
+      if (verified.has(pair)) continue;
+      await managerApproval.verify({
+        tenantId,
+        approverUserId: entry.approval.approverUserId,
+        pin: entry.approval.pin,
+      });
+      verified.add(pair);
+    }
+
+    const names = await this.approverNames(
+      approvals.map((entry) => entry.approval.approverUserId),
+    );
+    return approvals.map((entry) => {
+      const reason = entry.reason?.trim() ? entry.reason.trim() : null;
+      const approverUserId = entry.approval.approverUserId;
+      const line = sale.items.find((item) => item.id === entry.itemId)!;
+      const beforeUnitPriceCents = line.unitPriceCents;
+      line.markUnpricedApproved({
+        approverUserId,
+        approverName: approverNameSnapshot(names, approverUserId),
+        reason,
+      });
+      return {
+        itemId: entry.itemId,
+        approverUserId,
+        reason,
+        beforeUnitPriceCents,
+      };
+    });
+  }
+
+  /** zero-price-lines / T2 — fail closed when the approval port is absent. */
+  private requireManagerApproval(): ManagerApprovalPort {
+    if (!this.managerApproval) {
+      throw new BusinessRuleViolationError(
+        'MANAGER_APPROVAL_UNAVAILABLE',
+        'MANAGER_APPROVAL_UNAVAILABLE',
+      );
+    }
+    return this.managerApproval;
+  }
+
+  /**
+   * zero-price-lines / T2 — approver display names (snapshot on the line);
+   * see `approverNameSnapshot` for the never-empty fallback.
+   */
+  private async approverNames(
+    userIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const ids = [...new Set(userIds)];
+    if (ids.length === 0) return new Map();
+    const users = await this.tenantPrisma.getClient().user.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true },
+    });
+    return new Map(users.map((user) => [user.id, user.name] as const));
   }
 
   /**

@@ -166,6 +166,8 @@ function makeSellerReport(): SellerSalesReportResponseDto {
       ],
     },
     topProducts: [],
+    zeroPriceLines: [],
+    zeroPriceLinesTruncated: false,
     dailyTotals: [],
     previousPeriod: {
       from: '2025-12-01',
@@ -589,6 +591,56 @@ describe('PdfGenerationService', () => {
         subtotalCents: 11_950,
         discountAmountCents: 11_950,
       });
+    });
+
+    it('zero-price-lines: a gift line carries «Regalo · Aprobó: <approver>» (never the internal reason)', async () => {
+      const [line] = await receiptItems([
+        {
+          ...baseItem,
+          quantity: 1,
+          unitPriceCents: 0,
+          subtotalCents: 0,
+          discountType: 'percentage',
+          discountValue: 100,
+          discountAmountCents: 38_900,
+          discountTitle: 'Regalo',
+          prePriceCentsBeforeDiscount: 38_900,
+          zeroPriceApproval: {
+            kind: 'gift',
+            approverUserId: 'manager-1',
+            approverName: 'Gerente Uno',
+            reason: 'Cliente frecuente',
+          },
+        },
+      ]);
+
+      expect(line).toMatchObject({
+        unitPriceCents: 0,
+        baseUnitPriceCents: 38_900,
+        discountTitle: 'Regalo',
+        note: 'Regalo · Aprobó: Gerente Uno',
+      });
+      expect(JSON.stringify(line)).not.toContain('Cliente frecuente');
+    });
+
+    it('zero-price-lines: an approved unpriced line carries «Sin precio · Aprobó: <approver>»; other lines no note', async () => {
+      const [unpriced, plain] = await receiptItems([
+        {
+          ...baseItem,
+          unitPriceCents: 0,
+          subtotalCents: 0,
+          zeroPriceApproval: {
+            kind: 'unpriced_approved',
+            approverUserId: 'manager-1',
+            approverName: 'Gerente Uno',
+            reason: null,
+          },
+        },
+        { ...baseItem, zeroPriceApproval: null },
+      ]);
+
+      expect(unpriced.note).toBe('Sin precio · Aprobó: Gerente Uno');
+      expect(plain.note).toBeNull();
     });
 
     it('falls back to the unit price for a line without a per-line discount (never divides)', async () => {

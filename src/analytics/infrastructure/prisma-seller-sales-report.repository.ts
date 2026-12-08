@@ -27,7 +27,9 @@ import {
   ANALYTICS_TIME_ZONE,
   SELLER_SALES_REPORT_ROW_LIMIT,
   SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT,
+  SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT,
 } from '../domain/analytics.constants';
+import { approverNameOrFallback } from '../domain/zero-price-approver-name';
 import {
   SellerReportRowLimitExceededError,
   SellerSalesReportContractError,
@@ -40,6 +42,7 @@ import {
   type SellerSalesReportRange,
   type SellerSalesReportResult,
   type SellerSalesReportTopProduct,
+  type SellerSalesReportZeroPriceLine,
 } from '../domain/seller-sales-report.repository';
 
 type Raw = Record<string, unknown>;
@@ -158,6 +161,30 @@ function mapTopProduct(row: Raw): SellerSalesReportTopProduct {
       row['netSalesCents'],
       'top.netSalesCents',
     ),
+  };
+}
+
+function mapZeroPriceLine(row: Raw): SellerSalesReportZeroPriceLine {
+  const kind = row['zeroPriceKind'];
+  if (kind !== 'GIFT' && kind !== 'UNPRICED_APPROVED') {
+    throw new SellerSalesReportContractError('Bad zeroPriceKind');
+  }
+  return {
+    saleId: requiredText(row['saleId'], 'zero.saleId'),
+    folio: nullableText(row['folio'], 'zero.folio'),
+    confirmedAt: validDate(row['confirmedAt'], 'zero.confirmedAt'),
+    productName: requiredText(row['productName'], 'zero.productName'),
+    variantName: nullableText(row['variantName'], 'zero.variantName'),
+    quantity: safeNonNegativeInt(row['quantity'], 'zero.quantity'),
+    kind: kind === 'GIFT' ? 'gift' : 'unpriced_approved',
+    approverUserId: requiredText(row['approverUserId'], 'zero.approverUserId'),
+    // review R3-001 — a blank / missing snapshot never fails the report.
+    approverName: approverNameOrFallback(row['approverName']),
+    reason: nullableText(row['reason'], 'zero.reason'),
+    listUnitPriceCents:
+      kind === 'GIFT' && row['listUnitPriceCents'] !== null
+        ? safeNonNegativeInt(row['listUnitPriceCents'], 'zero.listUnitPrice')
+        : null,
   };
 }
 
@@ -354,6 +381,37 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
     `;
     const previousPeriod = mapPreviousPeriod(previousRows, range);
 
+    // zero-price-lines / T2 — gifts and approved unpriced lines, with who
+    // approved. Review R1-001 / R3-002: read ONLY the confirmed sales already
+    // loaded above (at most SELLER_SALES_REPORT_ROW_LIMIT ids, primary-key
+    // lookups, no second range scan of the seller's sales) and cap the lines
+    // with the same limit: one extra row tells whether the list was cut
+    // (`zeroPriceLinesTruncated`).
+    const confirmedIds = confirmed.map((row) => row.id);
+    const zeroPriceRows = await prisma.$queryRaw<Raw[]>`
+      SELECT s."id" AS "saleId", s."folio", s."confirmedAt",
+        si."productName", si."variantName", si."quantity",
+        si."zeroPriceKind"::text AS "zeroPriceKind",
+        si."zeroPriceApproverUserId" AS "approverUserId",
+        si."zeroPriceApproverName" AS "approverName",
+        si."zeroPriceReason" AS "reason",
+        si."prePriceCentsBeforeDiscount" AS "listUnitPriceCents"
+      FROM "sale_items" si
+      JOIN "sales" s ON s."id" = si."saleId" AND s."tenantId" = ${tenantId}
+      WHERE si."tenantId" = ${tenantId} AND s."sellerUserId" = ${sellerUserId}
+        AND s."id" = ANY(${confirmedIds}::text[])
+        AND si."zeroPriceKind" IS NOT NULL
+        AND si."zeroPriceApproverUserId" IS NOT NULL
+        AND s."status" = 'CONFIRMED'
+      ORDER BY s."confirmedAt" ASC, s."id" ASC, si."createdAt" ASC, si."id" ASC
+      LIMIT ${SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT + 1}
+    `;
+    const zeroPriceLinesTruncated =
+      zeroPriceRows.length > SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT;
+    const zeroPriceLines = zeroPriceRows
+      .slice(0, SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT)
+      .map(mapZeroPriceLine);
+
     return {
       tenantId,
       seller,
@@ -361,6 +419,8 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
       canceled,
       rowCount,
       topProducts,
+      zeroPriceLines,
+      zeroPriceLinesTruncated,
       previousPeriod,
     };
   }

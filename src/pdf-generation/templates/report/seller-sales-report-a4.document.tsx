@@ -37,6 +37,7 @@ import type {
   SellerSalesReportCanceledRowDto,
   SellerSalesReportConfirmedRowDto,
   SellerSalesReportResponseDto,
+  SellerSalesReportZeroPriceLineDto,
 } from '../../../analytics/dto/seller-sales-report-response.dto';
 
 /** Packaged wordmark now lives in the kit; re-exported for compatibility. */
@@ -71,6 +72,15 @@ const CANCELED_COLUMNS: readonly LedgerColumn[] = [
   { key: 'confirmedAt', label: 'Confirmada', flex: 1.8 },
   { key: 'canceledAt', label: 'Cancelada', flex: 1.8 },
   { key: 'total', label: 'Total', flex: 1.1, align: 'right' },
+];
+
+/** zero-price-lines / T2 — gifts and approved unpriced lines. */
+const ZERO_PRICE_COLUMNS: readonly LedgerColumn[] = [
+  { key: 'folio', label: 'Folio', flex: 1.3 },
+  { key: 'product', label: 'Producto', flex: 2.6 },
+  { key: 'kind', label: 'Tipo', flex: 1.6 },
+  { key: 'approver', label: 'Aprobó', flex: 1.6 },
+  { key: 'value', label: 'Valor', flex: 1.1, align: 'right' },
 ];
 
 /** Saldo colour rule: warning while owed, success when settled. */
@@ -111,6 +121,23 @@ export function SellerSalesReportA4Document({
             emptyText="Sin ventas confirmadas en el periodo."
           />
         </A4Section>
+        {(report.zeroPriceLines ?? []).length > 0 ? (
+          <A4Section
+            title="Regalos y líneas sin precio"
+            aside="en $0.00 con aprobación de gerente"
+            hint={
+              report.zeroPriceLinesTruncated
+                ? `Lista recortada: solo las primeras ${report.rowLimit} líneas del periodo.`
+                : undefined
+            }
+          >
+            <LedgerTable
+              columns={ZERO_PRICE_COLUMNS}
+              rows={report.zeroPriceLines.map(zeroPriceRow)}
+              emptyText="---"
+            />
+          </A4Section>
+        ) : null}
       </A4Page>
       <A4Page footerLabel={footerLabel} continuation={continuation}>
         <A4Section
@@ -146,6 +173,33 @@ function confirmedRow(r: SellerSalesReportConfirmedRowDto): LedgerRowData {
         text: STATUS_LABELS[r.paymentStatus],
         bold: r.paymentStatus !== 'PAID',
       },
+    },
+  };
+}
+
+/**
+ * zero-price-lines / T2 — «Regalo» (value = list price × qty given away) or
+ * «Sin precio» (no value); the manager's reason rides under the type.
+ */
+function zeroPriceRow(
+  r: SellerSalesReportZeroPriceLineDto,
+  index: number,
+): LedgerRowData {
+  const kind = r.kind === 'gift' ? 'Regalo' : 'Sin precio';
+  const product = r.variantName
+    ? `${r.productName} · ${r.variantName}`
+    : r.productName;
+  return {
+    key: `${r.saleId}-${index}`,
+    cells: {
+      folio: formatFolio(r.folio),
+      product: `${product} (${r.quantity})`,
+      kind: r.reason ? { text: kind, sub: r.reason } : kind,
+      approver: r.approverName || '—',
+      value:
+        r.listUnitPriceCents === null
+          ? '—'
+          : formatA4Money(r.listUnitPriceCents * r.quantity),
     },
   };
 }

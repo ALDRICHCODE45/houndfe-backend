@@ -130,6 +130,8 @@ export const TICKET_STYLES = StyleSheet.create({
   },
   itemDiscountTitle: { ...text, flexShrink: 1, paddingRight: px(8) },
   itemDiscountAmount: { ...text, flexShrink: 0, textAlign: 'right' },
+  // zero-price-lines / T2 — «Regalo · Aprobó: X» / «Sin precio · Aprobó: X».
+  itemNote: { ...text },
   empty: { ...text, paddingVertical: px(4), ...dottedRow },
 
   // ── Summary rows (Subtotal … Cambio) ──

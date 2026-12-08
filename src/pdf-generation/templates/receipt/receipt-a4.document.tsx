@@ -148,9 +148,13 @@ function ItemsSection({ items }: { items: readonly ReceiptLineItem[] }) {
     return {
       key: `${item.productName}-${index}`,
       cells: {
-        description: item.variantName
-          ? { text: item.productName, sub: item.variantName }
-          : item.productName,
+        description: (() => {
+          // zero-price-lines / T2 — the approval note rides the sub line.
+          const sub = [item.variantName, item.note?.trim()]
+            .filter((part): part is string => Boolean(part))
+            .join('\n');
+          return sub ? { text: item.productName, sub } : item.productName;
+        })(),
         qty: `${formatQuantity(item.quantity)} × ${formatA4Money(
           hasDiscount ? baseCents : item.unitPriceCents,
         )}`,

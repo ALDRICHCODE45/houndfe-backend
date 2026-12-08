@@ -37,6 +37,7 @@ import { UpdateItemQuantityDto } from './dto/update-item-quantity.dto';
 import { OverrideItemPriceDto } from './dto/override-item-price.dto';
 import { ApplyItemDiscountDto } from './dto/apply-item-discount.dto';
 import { ChargeSaleDto } from './dto/charge-sale.dto';
+import { GiftItemDto } from './dto/gift-item.dto';
 import { AssignCustomerDto } from './dto/assign-customer.dto';
 import { SetShippingAddressDto } from './dto/set-shipping-address.dto';
 import { ApplyManualPromotionDto } from './dto/apply-manual-promotion.dto';
@@ -291,6 +292,35 @@ export class SalesController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.salesService.removeItemDiscount(id, itemId, user.userId);
+  }
+
+  /**
+   * zero-price-lines / S4 — «Regalar»: the line costs $0.00 with a manager
+   * approval (`approval` mandatory; the approver needs
+   * `validate:PriceOverride`, checked by the approval port). The caller only
+   * needs `update:Sale`, like every draft edit.
+   */
+  @Post(':id/items/:itemId/gift')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'Sale'])
+  giftItem(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: GiftItemDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.salesService.giftItem(id, itemId, dto, user.userId);
+  }
+
+  /** zero-price-lines / S4 — undo a gift (no PIN: the price goes up). */
+  @Delete(':id/items/:itemId/gift')
+  @RequirePermissions(['update', 'Sale'])
+  removeGift(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.salesService.removeGift(id, itemId, user.userId);
   }
 
   @Patch(':id/discount')

@@ -49,6 +49,10 @@ interface LineSeed {
   promotionId?: string | null;
   rewardKind?: 'BUY_X_GET_Y' | 'ADVANCED' | null;
   createdAt?: string;
+  zeroPriceKind?: 'GIFT' | 'UNPRICED_APPROVED' | null;
+  zeroPriceApproverUserId?: string | null;
+  zeroPriceApproverName?: string | null;
+  zeroPriceReason?: string | null;
 }
 
 describeIfDb(
@@ -183,6 +187,10 @@ describeIfDb(
             promotionId: line.promotionId ?? null,
             rewardKind: line.rewardKind ?? null,
             createdAt: line.createdAt ? new Date(line.createdAt) : undefined,
+            zeroPriceKind: line.zeroPriceKind ?? null,
+            zeroPriceApproverUserId: line.zeroPriceApproverUserId ?? null,
+            zeroPriceApproverName: line.zeroPriceApproverName ?? null,
+            zeroPriceReason: line.zeroPriceReason ?? null,
           },
         });
       }
@@ -550,6 +558,125 @@ describeIfDb(
         [bxgy, 3, 2_000],
         [advanced, 2, 1_000],
       ]);
+    });
+
+    it('zero-price-lines: lists the gift / approved unpriced lines of the confirmed sales in range with who approved', async () => {
+      const harness = await seedProduct('Arnés');
+      const unpriced = await seedProduct('Arnés sin precio');
+      const food = await seedProduct('Croquetas');
+      const otherSeller = await seedUser('other');
+      const gift = {
+        productId: harness,
+        productName: 'Arnés',
+        variantName: 'Mediano',
+        quantity: 2,
+        unitPriceCents: 0,
+        prePriceCentsBeforeDiscount: 38_900,
+        discountAmountCents: 38_900,
+        zeroPriceKind: 'GIFT' as const,
+        zeroPriceApproverUserId: userId,
+        zeroPriceApproverName: 'Gerente Uno',
+        zeroPriceReason: 'Cliente frecuente',
+      };
+      const giftSale = await seedSale({ at: '2026-01-02T12:00:00.000Z' }, [
+        gift,
+        {
+          productId: food,
+          productName: 'Croquetas',
+          quantity: 1,
+          unitPriceCents: 1_000,
+        },
+      ]);
+      const unpricedSale = await seedSale(
+        { at: '2026-01-03T12:00:00.000Z', totalCents: 0 },
+        [
+          {
+            productId: unpriced,
+            productName: 'Arnés sin precio',
+            quantity: 1,
+            unitPriceCents: 0,
+            zeroPriceKind: 'UNPRICED_APPROVED',
+            zeroPriceApproverUserId: userId,
+            zeroPriceApproverName: 'Gerente Uno',
+          },
+        ],
+      );
+      // Excluded: canceled, out of range, another seller.
+      await seedSale({ at: '2026-01-02T12:00:00.000Z', status: 'CANCELED' }, [
+        gift,
+      ]);
+      await seedSale({ at: '2026-01-09T12:00:00.000Z' }, [gift]);
+      await seedSale(
+        { at: '2026-01-02T12:00:00.000Z', sellerUserId: otherSeller },
+        [gift],
+      );
+
+      const result = await report('2026-01-01', '2026-01-04');
+
+      expect(result.zeroPriceLines).toEqual([
+        {
+          saleId: giftSale,
+          folio: null,
+          confirmedAt: '2026-01-02T12:00:00.000Z',
+          productName: 'Arnés',
+          variantName: 'Mediano',
+          quantity: 2,
+          kind: 'gift',
+          approverUserId: userId,
+          approverName: 'Gerente Uno',
+          reason: 'Cliente frecuente',
+          listUnitPriceCents: 38_900,
+        },
+        {
+          saleId: unpricedSale,
+          folio: null,
+          confirmedAt: '2026-01-03T12:00:00.000Z',
+          productName: 'Arnés sin precio',
+          variantName: null,
+          quantity: 1,
+          kind: 'unpriced_approved',
+          approverUserId: userId,
+          approverName: 'Gerente Uno',
+          reason: null,
+          listUnitPriceCents: null,
+        },
+      ]);
+      // The gift counts its units at $0.00 in topProducts.
+      expect(
+        result.topProducts.find((p) => p.productId === harness),
+      ).toMatchObject({ quantity: 2, netSalesCents: 0 });
+    });
+
+    // review R3-001 — an empty approver snapshot stored in the DB must not
+    // break the whole report; the line renders with the fallback name.
+    it('zero-price-lines: a line with an empty approver name snapshot still renders the report', async () => {
+      const unpriced = await seedProduct('Arnés sin precio');
+      const saleId = await seedSale(
+        { at: '2026-01-03T12:00:00.000Z', totalCents: 0 },
+        [
+          {
+            productId: unpriced,
+            productName: 'Arnés sin precio',
+            quantity: 1,
+            unitPriceCents: 0,
+            zeroPriceKind: 'UNPRICED_APPROVED',
+            zeroPriceApproverUserId: userId,
+            zeroPriceApproverName: '',
+          },
+        ],
+      );
+
+      const result = await report('2026-01-01', '2026-01-04');
+
+      expect(result.zeroPriceLines).toEqual([
+        expect.objectContaining({
+          saleId,
+          kind: 'unpriced_approved',
+          approverUserId: userId,
+          approverName: 'Usuario sin nombre',
+        }),
+      ]);
+      expect(result.zeroPriceLinesTruncated).toBe(false);
     });
 
     it('does not apply the row cap to previousPeriod (aggregate only)', async () => {

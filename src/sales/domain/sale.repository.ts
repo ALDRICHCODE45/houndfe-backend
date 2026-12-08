@@ -1,7 +1,7 @@
 import type { SaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type { StaffSaleHoldView } from './sale-hold';
 import { Sale } from './sale.entity';
-import { SaleItem } from './sale-item.entity';
+import { SaleItem, type SaleItemZeroPriceApproval } from './sale-item.entity';
 import type { ShippingAddressSnapshot } from './shipping-address-snapshot';
 import type { SaleShippingAddressView } from './shipping-address-source-status';
 import type {
@@ -231,6 +231,16 @@ export interface ISaleRepository {
    * T3).
    */
   lockSaleForUpdate(id: string): Promise<void>;
+
+  /**
+   * zero-price-lines / T1 review R3-002 — the non-blocking twin of
+   * `lockSaleForUpdate` for best-effort work (the draft READ reprice): takes
+   * the sales row `FOR UPDATE SKIP LOCKED` and caps every later lock wait of
+   * the SAME transaction with a short `lock_timeout`. Returns false, without
+   * waiting, when another transaction (a charge, an edit) holds the row or
+   * the row does not exist. Must run inside `runInTransaction`.
+   */
+  tryLockSaleForUpdate(id: string): Promise<boolean>;
 
   acquireChargeIdempotency(
     saleId: string,
@@ -805,6 +815,8 @@ export interface ISaleRepository {
       promotionId: string | null;
       /** customer-pets / T3 (contract §4.1): the line's pet or null. */
       pet: SaleLinePetView | null;
+      /** zero-price-lines / T2 — gift / approved unpriced line, or null. */
+      zeroPriceApproval: SaleItemZeroPriceApproval | null;
     }>;
     payments: Array<{
       paymentId: string;

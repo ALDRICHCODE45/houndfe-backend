@@ -280,6 +280,38 @@ describe('ReceiptA4Document', () => {
       expect(text).toContain('$2,872.50');
     });
 
+    it('zero-price-lines: prints the line note (gift / unpriced approval) under the description', () => {
+      const text = textOf({
+        ...receipt,
+        items: [
+          {
+            productName: 'Arnés',
+            variantName: 'Mediano',
+            quantity: 1,
+            unitPriceCents: 0,
+            baseUnitPriceCents: 38_900,
+            discountTitle: 'Regalo',
+            discountAmountCents: 38_900,
+            subtotalCents: 0,
+            note: 'Regalo · Aprobó: Gerente Uno',
+          },
+          {
+            productName: 'Arnés sin precio',
+            variantName: null,
+            quantity: 1,
+            unitPriceCents: 0,
+            subtotalCents: 0,
+            note: 'Sin precio · Aprobó: Gerente Uno',
+          },
+        ],
+      });
+
+      expect(text).toContain('Mediano');
+      expect(text).toContain('Regalo · Aprobó: Gerente Uno');
+      expect(text).toContain('Sin precio · Aprobó: Gerente Uno');
+      expect(text).toContain('-$389.00');
+    });
+
     it('prints a placeholder for a sale with no items', () => {
       expect(textOf({ ...receipt, items: [] })).toContain('---');
     });

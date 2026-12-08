@@ -68,7 +68,30 @@ export interface SaleItemProps {
    * list because the requested list had no usable price. Null otherwise.
    */
   priceFallback?: SaleItemPriceFallback | null;
+  /**
+   * zero-price-lines / T2 (S3, S4) — the line is at $0.00 with a manager's
+   * approval (gift or approved unpriced line). Null otherwise.
+   */
+  zeroPriceApproval?: SaleItemZeroPriceApproval | null;
 }
+
+/**
+ * zero-price-lines / T2 — why a line sits at $0.00 with an approval:
+ *   - `gift` (S4 «Regalar»): a 100% manual line discount, see
+ *     `SaleItem.applyGift`;
+ *   - `unpriced_approved` (S3): nothing prices the line and a manager
+ *     approved charging it at $0.00 (set by the charge).
+ * `approverName` is a snapshot taken at approval time; `reason` is optional.
+ */
+export interface SaleItemZeroPriceApproval {
+  kind: 'gift' | 'unpriced_approved';
+  approverUserId: string;
+  approverName: string;
+  reason: string | null;
+}
+
+/** zero-price-lines / S4 — the label of the gift's line discount. */
+export const GIFT_DISCOUNT_TITLE = 'Regalo';
 
 /**
  * pos-sale-ux-fixes / S4 — the S3 fallback marker: the line asked
@@ -225,6 +248,9 @@ export class SaleItem {
   /** pos-sale-ux-fixes / S4 — see `SaleItemPriceFallback`. */
   private _priceFallback: SaleItemPriceFallback | null = null;
 
+  /** zero-price-lines / T2 — see `SaleItemZeroPriceApproval`. */
+  private _zeroPriceApproval: SaleItemZeroPriceApproval | null = null;
+
   private constructor(
     public readonly id: string,
     public readonly saleId: string,
@@ -295,6 +321,9 @@ export class SaleItem {
     item._priceFallback = props.priceFallback
       ? { ...props.priceFallback }
       : null;
+    item._zeroPriceApproval = props.zeroPriceApproval
+      ? { ...props.zeroPriceApproval }
+      : null;
     return item;
   }
 
@@ -331,6 +360,9 @@ export class SaleItem {
     item.hydratePet(props);
     item._priceFallback = props.priceFallback
       ? { ...props.priceFallback }
+      : null;
+    item._zeroPriceApproval = props.zeroPriceApproval
+      ? { ...props.zeroPriceApproval }
       : null;
     return item;
   }
@@ -479,6 +511,68 @@ export class SaleItem {
     };
   }
 
+  get zeroPriceApproval(): SaleItemZeroPriceApproval | null {
+    return this._zeroPriceApproval ? { ...this._zeroPriceApproval } : null;
+  }
+
+  /** zero-price-lines / S4 — the line is a gift («Regalo»). */
+  isGift(): boolean {
+    return this._zeroPriceApproval?.kind === 'gift';
+  }
+
+  /**
+   * zero-price-lines / S4 — «Regalar»: the line costs $0.00 through a 100%
+   * MANUAL line discount (promotionId null) on its price before any
+   * discount or promotion, plus the GIFT flag. Being a manual discount the
+   * line is sticky: the repricing pass skips it and the promotion engine
+   * excludes it (`hasManualDiscount`), so totals, the subtotal/discount
+   * split, the receipt and refunds all read it like any manual discount.
+   * Bypasses `applyDiscount`'s 1..99% clamp on purpose (only this method
+   * may reach 100%). A line at $0.00 cannot be gifted (GIFT_NOT_APPLICABLE).
+   */
+  applyGift(approval: Omit<SaleItemZeroPriceApproval, 'kind'>): void {
+    const baseline = this._prePriceCentsBeforeDiscount ?? this._unitPriceCents;
+    if (baseline <= 0) {
+      throw new InvalidArgumentError('GIFT_NOT_APPLICABLE');
+    }
+    this.clearDiscountFields();
+    this._prePriceCentsBeforeDiscount = baseline;
+    this._discountType = 'percentage';
+    this._discountValue = 100;
+    this._discountAmountCents = baseline;
+    this._discountTitle = GIFT_DISCOUNT_TITLE;
+    this._discountedAt = new Date();
+    this._unitPriceCents = 0;
+    this._promotionId = null;
+    this._zeroPriceApproval = { kind: 'gift', ...approval };
+  }
+
+  /**
+   * zero-price-lines / S3 — a line nothing prices, approved to be charged at
+   * $0.00. The approval is ALWAYS for $0.00 (verify M1): the unit price is
+   * forced to 0 and any discount (a sticky manual one included) is cleared,
+   * so a line that kept an old price (deleted catalog row) or a manually
+   * discounted price is never charged above $0.00 under the «Sin precio»
+   * flag. A gift is already approved at $0.00 and never becomes an unpriced
+   * line (the charge excludes gifts), so it is refused here.
+   */
+  markUnpricedApproved(
+    approval: Omit<SaleItemZeroPriceApproval, 'kind'>,
+  ): void {
+    if (this.isGift()) {
+      throw new InvalidArgumentError('UNPRICED_APPROVAL_ON_GIFT');
+    }
+    this.clearDiscountFields();
+    this._unitPriceCents = 0;
+    this._priceFallback = null;
+    this._zeroPriceApproval = { kind: 'unpriced_approved', ...approval };
+  }
+
+  /** zero-price-lines / S3 — the line was approved at $0.00 (unpriced). */
+  isUnpricedApproved(): boolean {
+    return this._zeroPriceApproval?.kind === 'unpriced_approved';
+  }
+
   changeQuantity(newQuantity: number): void {
     if (newQuantity < 1) {
       throw new InvalidArgumentError('Quantity must be at least 1');
@@ -573,6 +667,8 @@ export class SaleItem {
     // Tag the discount as promo-sourced when input.promotionId is provided;
     // null = manual free-form discount (existing call sites unchanged).
     this._promotionId = input.promotionId ?? null;
+    // zero-price-lines / S4 — a discount replacing a gift ends the gift.
+    this.clearGift();
   }
 
   removeDiscount(): void {
@@ -738,6 +834,14 @@ export class SaleItem {
     // this: a stale rewardKind would mislabel a non-reward line as
     // BXGY/ADVANCED on the next toResponse() read.
     this._rewardKind = null;
+    // zero-price-lines / S4 — the gift IS the discount: no discount, no gift.
+    this.clearGift();
+  }
+
+  private clearGift(): void {
+    if (this._zeroPriceApproval?.kind === 'gift') {
+      this._zeroPriceApproval = null;
+    }
   }
 
   toResponse() {
@@ -820,6 +924,9 @@ export class SaleItem {
         petSpeciesSnapshot: this._petSpeciesSnapshot,
         petStatus: this._petStatus,
       }),
+      // zero-price-lines / T2 — `{kind, approverUserId, approverName, reason}`
+      // when the line is at $0.00 with an approval (gift / unpriced), else null.
+      zeroPriceApproval: this.zeroPriceApproval,
     };
   }
 }

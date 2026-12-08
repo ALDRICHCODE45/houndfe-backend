@@ -476,6 +476,39 @@ describe('ReceiptTicketDocument', () => {
       expect(text).not.toContain('$888.30');
     });
 
+    it('zero-price-lines: prints the line note (gift / unpriced approval) under the line', () => {
+      const text = textOf({
+        ...receipt,
+        items: [
+          {
+            productName: 'Arnés',
+            variantName: null,
+            quantity: 1,
+            unitPriceCents: 0,
+            baseUnitPriceCents: 38_900,
+            discountTitle: 'Regalo',
+            discountAmountCents: 38_900,
+            subtotalCents: 0,
+            note: 'Regalo · Aprobó: Gerente Uno',
+          },
+          {
+            productName: 'Arnés sin precio',
+            variantName: 'Mediano',
+            quantity: 1,
+            unitPriceCents: 0,
+            subtotalCents: 0,
+            note: 'Sin precio · Aprobó: Gerente Uno',
+          },
+        ],
+      });
+
+      expect(text).toContain('1 × $389.00 $389.00');
+      expect(text).toContain('Regalo -$389.00');
+      expect(text).toContain('Regalo · Aprobó: Gerente Uno');
+      expect(text).toContain('Mediano · 1 × $0.00 $0.00');
+      expect(text).toContain('Sin precio · Aprobó: Gerente Uno');
+    });
+
     it('falls back to «Descuento» when the promo title is missing', () => {
       const text = textOf({
         ...receipt,

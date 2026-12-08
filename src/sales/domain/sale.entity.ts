@@ -1014,9 +1014,12 @@ export class Sale {
     // Validate item data
     const newItem = SaleItem.create(itemProps);
 
-    // Check if item with same product+variant exists (stacking logic)
-    const existingItem = this._items.find((item) =>
-      item.matches(newItem.productId, newItem.variantId),
+    // Check if item with same product+variant exists (stacking logic).
+    // zero-price-lines / S4 — never onto a gift: the approval covered its
+    // units only, so new units open a normally priced line.
+    const existingItem = this._items.find(
+      (item) =>
+        !item.isGift() && item.matches(newItem.productId, newItem.variantId),
     );
 
     if (existingItem) {
@@ -1159,6 +1162,12 @@ export class Sale {
     const strategy = input.strategy ?? 'replace';
 
     for (const item of this._items) {
+      // zero-price-lines / S4 — a global discount never touches a gift (it
+      // would raise its price and drop the manager's approval).
+      if (item.isGift()) {
+        skippedItems.push({ itemId: item.id, reason: 'GIFT' });
+        continue;
+      }
       if (strategy === 'skip' && item.discountType !== null) {
         skippedItems.push({
           itemId: item.id,
@@ -1231,6 +1240,8 @@ export class Sale {
 
   removeGlobalDiscount(): Sale {
     for (const item of this._items) {
+      // zero-price-lines / S4 — gifts are undone only through their own route.
+      if (item.isGift()) continue;
       item.removeDiscount();
     }
 

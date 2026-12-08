@@ -40,6 +40,8 @@ export const SELLER_SALES_REPORT_RESPONSE_KEYS = [
   'confirmed',
   'canceled',
   'topProducts',
+  'zeroPriceLines',
+  'zeroPriceLinesTruncated',
   'dailyTotals',
   'previousPeriod',
 ] as const;
@@ -53,6 +55,21 @@ export const SELLER_SALES_REPORT_TOP_PRODUCT_KEYS = [
   'variantName',
   'quantity',
   'netSalesCents',
+] as const;
+
+/** zero-price-lines / T2 — one gift / approved unpriced line. */
+export const SELLER_SALES_REPORT_ZERO_PRICE_LINE_KEYS = [
+  'saleId',
+  'folio',
+  'confirmedAt',
+  'productName',
+  'variantName',
+  'quantity',
+  'kind',
+  'approverUserId',
+  'approverName',
+  'reason',
+  'listUnitPriceCents',
 ] as const;
 
 export const SELLER_SALES_REPORT_DAILY_TOTAL_KEYS = [
@@ -130,6 +147,28 @@ export interface SellerSalesReportTopProductDto {
   netSalesCents: number;
 }
 
+/**
+ * zero-price-lines / T2 — a line of a confirmed sale in the period at $0.00
+ * with a manager's approval: `gift` = «Regalo» (S4), `unpriced_approved` =
+ * «Sin precio, aprobado» (S3). `approverName` is the name at approval time;
+ * `listUnitPriceCents` is the gift's unit price before the gift (null for an
+ * unpriced line). Oldest sale first.
+ */
+export interface SellerSalesReportZeroPriceLineDto {
+  saleId: string;
+  folio: string | null;
+  /** ISO UTC instant of the sale confirmation. */
+  confirmedAt: string;
+  productName: string;
+  variantName: string | null;
+  quantity: number;
+  kind: 'gift' | 'unpriced_approved';
+  approverUserId: string;
+  approverName: string;
+  reason: string | null;
+  listUnitPriceCents: number | null;
+}
+
 export interface SellerSalesReportDailyTotalDto {
   /** Local `YYYY-MM-DD` in `timeZone`. */
   date: string;
@@ -205,6 +244,13 @@ export interface SellerSalesReportResponseDto {
   canceled: SellerSalesReportCanceledSectionDto;
   /** At most 5: `quantity` desc, `netSalesCents` desc, `productId`. */
   topProducts: SellerSalesReportTopProductDto[];
+  /**
+   * zero-price-lines / T2 — gifts and approved unpriced lines of the
+   * `confirmed.rows` sales, at most `rowLimit` lines.
+   */
+  zeroPriceLines: SellerSalesReportZeroPriceLineDto[];
+  /** True when the period had more such lines than `rowLimit` (list cut). */
+  zeroPriceLinesTruncated: boolean;
   dailyTotals: SellerSalesReportDailyTotalDto[];
   previousPeriod: SellerSalesReportPreviousPeriodDto;
 }

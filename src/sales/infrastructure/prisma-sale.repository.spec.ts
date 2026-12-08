@@ -2617,6 +2617,11 @@ describe('PrismaSaleRepository', () => {
             // pos-sale-ux-fixes / S4 — the fallback marker's two FK columns.
             priceFallbackRequestedListId: 'gpl-mayoreo',
             priceFallbackUsedListId: 'gpl-publico',
+            // zero-price-lines / T2 — no $0.00 approval on the line.
+            zeroPriceKind: null,
+            zeroPriceApproverUserId: null,
+            zeroPriceApproverName: null,
+            zeroPriceReason: null,
             tenantId: 'tenant-1',
           },
         ],
@@ -3015,6 +3020,10 @@ describe('PrismaSaleRepository', () => {
             // pos-sale-ux-fixes / S4 — no fallback marker.
             priceFallbackRequestedListId: null,
             priceFallbackUsedListId: null,
+            zeroPriceKind: null,
+            zeroPriceApproverUserId: null,
+            zeroPriceApproverName: null,
+            zeroPriceReason: null,
             tenantId: 'tenant-1',
           },
         ],
@@ -3147,6 +3156,10 @@ describe('PrismaSaleRepository', () => {
             // pos-sale-ux-fixes / S4 — no fallback marker.
             priceFallbackRequestedListId: null,
             priceFallbackUsedListId: null,
+            zeroPriceKind: null,
+            zeroPriceApproverUserId: null,
+            zeroPriceApproverName: null,
+            zeroPriceReason: null,
             tenantId: 'tenant-1',
           },
         ],

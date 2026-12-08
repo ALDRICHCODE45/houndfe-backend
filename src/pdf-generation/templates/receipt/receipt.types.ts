@@ -28,6 +28,12 @@ export interface ReceiptCustomer {
 export type ReceiptLineItem = LineItem & {
   /** Unit price before any per-line discount (`prePrice ?? unitPrice`). */
   baseUnitPriceCents?: number | null;
+  /**
+   * zero-price-lines / T2 — one printed line under the product when it is at
+   * $0.00 with a manager's approval: «Regalo · Aprobó: X» (S4) or «Sin
+   * precio · Aprobó: X» (S3). Absent / null → nothing printed.
+   */
+  note?: string | null;
 };
 
 export interface ReceiptDocumentProps {

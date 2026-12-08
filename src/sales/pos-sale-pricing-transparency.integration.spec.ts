@@ -774,7 +774,11 @@ describeDb(
       ).resolves.toBe(800);
     });
 
-    it('S3 follow-up — a product with no PUBLICO row (only a 0 Mayoreo row) is not chargeable at $0', async () => {
+    // zero-price-lines / S6 — the line stays at $0.00 and the charge
+    // validation resolves NO price (null), which the charge reports as
+    // 422 LINE_PRICE_MISSING (asserted through HTTP in
+    // zero-price-lines.integration.spec.ts, T1 review R3-004).
+    it('S3 follow-up — a product with no PUBLICO row (only a 0 Mayoreo row) stays at $0.00 in Mayoreo and charge validation resolves no price (null)', async () => {
       const f = await fixture();
       const product = await db.product.create({
         data: {
@@ -804,7 +808,7 @@ describeDb(
       expect(reloaded!.items[0].unitPriceCents).toBe(0);
       await expect(
         f.run(() => chargeValidation()(reloaded!.items[0], reloaded)),
-      ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+      ).resolves.toBeNull();
     });
   },
 );

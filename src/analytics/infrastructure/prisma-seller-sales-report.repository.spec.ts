@@ -125,6 +125,151 @@ const run = async (responses: unknown[][] = standard()) => {
 };
 
 describe('PrismaSellerSalesReportRepository.findBySeller', () => {
+  it('zero-price-lines: reads gift / unpriced lines last, tenant- and seller-scoped, and maps them', async () => {
+    const { result, calls } = await run([
+      ...standard(),
+      [
+        {
+          saleId: 'sale-1',
+          folio: 'V-0001',
+          confirmedAt: at('2026-01-05T10:00:00.000Z'),
+          productName: 'Arnés',
+          variantName: null,
+          quantity: 2,
+          zeroPriceKind: 'GIFT',
+          approverUserId: 'manager-1',
+          approverName: 'Gerente Uno',
+          reason: 'Cliente frecuente',
+          listUnitPriceCents: 38_900,
+        },
+        {
+          saleId: 'sale-1',
+          folio: 'V-0001',
+          confirmedAt: at('2026-01-05T10:00:00.000Z'),
+          productName: 'Sin precio',
+          variantName: 'Mediano',
+          quantity: 1,
+          zeroPriceKind: 'UNPRICED_APPROVED',
+          approverUserId: 'manager-1',
+          approverName: 'Gerente Uno',
+          reason: null,
+          listUnitPriceCents: 0,
+        },
+      ],
+    ]);
+    const sql = calls[6].text;
+    expect(sql).toContain('si."zeroPriceKind" IS NOT NULL');
+    expect(sql).toContain(`s."status" = 'CONFIRMED'`);
+    expect(calls[6].values).toEqual(
+      expect.arrayContaining([TENANT, SELLER_ID, ['sale-1']]),
+    );
+    expect(result.zeroPriceLines).toEqual([
+      {
+        saleId: 'sale-1',
+        folio: 'V-0001',
+        confirmedAt: at('2026-01-05T10:00:00.000Z'),
+        productName: 'Arnés',
+        variantName: null,
+        quantity: 2,
+        kind: 'gift',
+        approverUserId: 'manager-1',
+        approverName: 'Gerente Uno',
+        reason: 'Cliente frecuente',
+        listUnitPriceCents: 38_900,
+      },
+      {
+        saleId: 'sale-1',
+        folio: 'V-0001',
+        confirmedAt: at('2026-01-05T10:00:00.000Z'),
+        productName: 'Sin precio',
+        variantName: 'Mediano',
+        quantity: 1,
+        kind: 'unpriced_approved',
+        approverUserId: 'manager-1',
+        approverName: 'Gerente Uno',
+        reason: null,
+        listUnitPriceCents: null,
+      },
+    ]);
+  });
+
+  const zeroSqlRow = (overrides: Record<string, unknown> = {}) => ({
+    saleId: 'sale-1',
+    folio: 'A-1',
+    confirmedAt: at('2026-01-05T18:30:00.000Z'),
+    productName: 'Arnés',
+    variantName: null,
+    quantity: 1,
+    zeroPriceKind: 'GIFT',
+    approverUserId: 'manager-1',
+    approverName: 'Gerente Uno',
+    reason: null,
+    listUnitPriceCents: 38_900,
+    ...overrides,
+  });
+
+  // review R3-001 — an empty / missing approver snapshot never breaks the
+  // whole report: the line renders with a fallback name.
+  it.each([[''], ['   '], [null]])(
+    'zero-price-lines: an approver name snapshot of %p renders the fallback name',
+    async (approverName) => {
+      const { result } = await run([
+        ...standard(),
+        [zeroSqlRow({ approverName })],
+      ]);
+      expect(result.zeroPriceLines).toHaveLength(1);
+      expect(result.zeroPriceLines[0].approverName).toBe('Usuario sin nombre');
+    },
+  );
+
+  // review R1-001 / R3-002 — the zero-price query reads only the capped set
+  // of confirmed sales the report already loaded, with the same row cap.
+  it('zero-price-lines: restricted to the loaded confirmed sale ids and LIMITed to the row cap + 1', async () => {
+    const { calls, result } = await run([
+      target,
+      [counts(2n, 0n)],
+      [confirmedSqlRow({ id: 'sale-a' }), confirmedSqlRow({ id: 'sale-b' })],
+      [],
+      [],
+      [previousSqlRow()],
+      [zeroSqlRow({ saleId: 'sale-a' })],
+    ]);
+    const sql = calls[6].text;
+    expect(sql).toMatch(/s\."id" = ANY\(__VALUE__::text\[\]\)/);
+    expect(sql).toMatch(/LIMIT __VALUE__\s*$/);
+    expect(sql).not.toContain('"confirmedAt" >= ');
+    expect(calls[6].values).toEqual(
+      expect.arrayContaining([
+        ['sale-a', 'sale-b'],
+        SELLER_SALES_REPORT_ROW_LIMIT + 1,
+      ]),
+    );
+    expect(result.zeroPriceLines).toHaveLength(1);
+    expect(result.zeroPriceLinesTruncated).toBe(false);
+  });
+
+  it('zero-price-lines: more lines than the row cap are cut to the cap and flagged truncated', async () => {
+    const many = Array.from(
+      { length: SELLER_SALES_REPORT_ROW_LIMIT + 1 },
+      (_, i) => zeroSqlRow({ productName: `Línea ${i}` }),
+    );
+    const { result } = await run([...standard(), many]);
+    expect(result.zeroPriceLines).toHaveLength(SELLER_SALES_REPORT_ROW_LIMIT);
+    expect(result.zeroPriceLines.at(-1)!.productName).toBe(
+      `Línea ${SELLER_SALES_REPORT_ROW_LIMIT - 1}`,
+    );
+    expect(result.zeroPriceLinesTruncated).toBe(true);
+
+    const exact = await run([
+      ...standard(),
+      many.slice(0, SELLER_SALES_REPORT_ROW_LIMIT),
+    ]);
+    expect(exact.result.zeroPriceLines).toHaveLength(
+      SELLER_SALES_REPORT_ROW_LIMIT,
+    );
+    expect(exact.result.zeroPriceLinesTruncated).toBe(false);
+  });
+
   it('runs one RepeatableRead transaction and reads the ambient client inside it', async () => {
     const { runInTransaction, getClient, calls } = await run();
     expect(runInTransaction).toHaveBeenCalledTimes(1);
@@ -133,7 +278,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
       'RepeatableRead',
     );
     expect(getClient).toHaveBeenCalled();
-    expect(calls).toHaveLength(6);
+    // zero-price-lines / T2 — the gifts / unpriced lines query is the 7th.
+    expect(calls).toHaveLength(7);
   });
 
   it('maps the snapshot into normalized rows and the combined rowCount', async () => {
@@ -175,6 +321,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
           netSalesCents: 9_000,
         },
       ],
+      zeroPriceLines: [],
+      zeroPriceLinesTruncated: false,
       previousPeriod: {
         from: '2025-12-01',
         to: FROM,
@@ -323,7 +471,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
     ]);
     expect(result.rowCount).toBe(SELLER_SALES_REPORT_ROW_LIMIT);
     expect(result.confirmed).toHaveLength(SELLER_SALES_REPORT_ROW_LIMIT);
-    expect(calls).toHaveLength(6);
+    // zero-price-lines / T2 — the gifts / unpriced lines query is the 7th.
+    expect(calls).toHaveLength(7);
   });
 
   it('scopes every source by the explicit tenant and converts both bounds twice', async () => {

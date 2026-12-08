@@ -68,6 +68,9 @@ function harness(
       snapshots.push(value.toResponse());
       return Promise.resolve();
     }),
+    // zero-price-lines / verify L1 — updateItemQuantity takes the row lock.
+    runInTransaction: jest.fn((work: () => Promise<unknown>) => work()),
+    lockSaleForUpdate: jest.fn().mockResolvedValue(undefined),
   };
   const products = {
     checkStockAvailability: jest

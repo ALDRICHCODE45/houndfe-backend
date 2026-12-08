@@ -28,6 +28,7 @@ import {
 import {
   SaleItem,
   type SaleItemPriceFallback,
+  type SaleItemZeroPriceApproval,
 } from '../domain/sale-item.entity';
 import { toSaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type {
@@ -261,6 +262,41 @@ function priceFallbackWriteColumns(item: SaleItem) {
   };
 }
 
+/**
+ * zero-price-lines / T2 — the $0.00 approval flag of a loaded line. Null
+ * unless kind and approver id are both present (a partial row reads as «no
+ * approval»).
+ */
+export function zeroPriceApprovalOf(item: {
+  zeroPriceKind?: 'GIFT' | 'UNPRICED_APPROVED' | null;
+  zeroPriceApproverUserId?: string | null;
+  zeroPriceApproverName?: string | null;
+  zeroPriceReason?: string | null;
+}): SaleItemZeroPriceApproval | null {
+  if (!item.zeroPriceKind || !item.zeroPriceApproverUserId) return null;
+  return {
+    kind: item.zeroPriceKind === 'GIFT' ? 'gift' : 'unpriced_approved',
+    approverUserId: item.zeroPriceApproverUserId,
+    approverName: item.zeroPriceApproverName ?? '',
+    reason: item.zeroPriceReason ?? null,
+  };
+}
+
+/** zero-price-lines / T2 — the flag's write columns. */
+function zeroPriceWriteColumns(item: SaleItem) {
+  const approval = item.zeroPriceApproval;
+  return {
+    zeroPriceKind: approval
+      ? approval.kind === 'gift'
+        ? ('GIFT' as const)
+        : ('UNPRICED_APPROVED' as const)
+      : null,
+    zeroPriceApproverUserId: approval?.approverUserId ?? null,
+    zeroPriceApproverName: approval?.approverName ?? null,
+    zeroPriceReason: approval?.reason ?? null,
+  };
+}
+
 /** The pet columns of a loaded line, as `SaleItem.fromPersistence` takes them. */
 function petColumnsOf(item: {
   petId?: string | null;
@@ -305,6 +341,10 @@ type PrismaSaleItemRow = Prisma.SaleItemGetPayload<{
     promotionId: true;
     priceFallbackRequestedListId: true;
     priceFallbackUsedListId: true;
+    zeroPriceKind: true;
+    zeroPriceApproverUserId: true;
+    zeroPriceApproverName: true;
+    zeroPriceReason: true;
     tenantId: true;
   };
 }>;
@@ -479,6 +519,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       promotionId: item.promotionId,
       ...this.petWriteColumns(item, livePets),
       ...priceFallbackWriteColumns(item),
+      ...zeroPriceWriteColumns(item),
       tenantId,
     };
   }
@@ -613,6 +654,10 @@ export class PrismaSaleRepository implements ISaleRepository {
           promotionId: true,
           priceFallbackRequestedListId: true,
           priceFallbackUsedListId: true,
+          zeroPriceKind: true,
+          zeroPriceApproverUserId: true,
+          zeroPriceApproverName: true,
+          zeroPriceReason: true,
           tenantId: true,
         },
       });
@@ -920,6 +965,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         promotionId: item.promotionId ?? null,
         ...petColumnsOf(item),
         priceFallback: priceFallbackOf(item),
+        zeroPriceApproval: zeroPriceApprovalOf(item),
       })),
       createdAt: persistedSale.createdAt,
       updatedAt: persistedSale.updatedAt,
@@ -1039,6 +1085,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         promotionId: item.promotionId ?? null,
         ...petColumnsOf(item),
         priceFallback: priceFallbackOf(item),
+        zeroPriceApproval: zeroPriceApprovalOf(item),
       })),
       createdAt: saleData.createdAt,
       updatedAt: saleData.updatedAt,
@@ -1262,6 +1309,7 @@ export class PrismaSaleRepository implements ISaleRepository {
           promotionId: item.promotionId ?? null,
           ...petColumnsOf(item),
           priceFallback: priceFallbackOf(item),
+          zeroPriceApproval: zeroPriceApprovalOf(item),
         })),
         confirmedAt: (saleData as any).confirmedAt,
         folio: (saleData as any).folio,
@@ -1309,6 +1357,20 @@ export class PrismaSaleRepository implements ISaleRepository {
 
   async lockSaleForUpdate(id: string): Promise<void> {
     await this.lockSaleRow(id, this.requireTenantId());
+  }
+
+  /** See `ISaleRepository.tryLockSaleForUpdate` (SKIP LOCKED + lock_timeout). */
+  async tryLockSaleForUpdate(id: string): Promise<boolean> {
+    const tenantId = this.requireTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    // Transaction-scoped: bounds the pets / sale_items locks the save takes.
+    await prisma.$executeRaw`SET LOCAL lock_timeout = '2s'`;
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM sales
+      WHERE id = ${id} AND "tenantId" = ${tenantId}
+      FOR UPDATE SKIP LOCKED
+    `;
+    return rows.length === 1;
   }
 
   /** Whether a stored line of the sale points to a pet (index on petId). */
@@ -1432,6 +1494,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         promotionId: item.promotionId ?? null,
         ...petColumnsOf(item),
         priceFallback: priceFallbackOf(item),
+        zeroPriceApproval: zeroPriceApprovalOf(item),
       })),
       createdAt: persistedSale.createdAt,
       updatedAt: persistedSale.updatedAt,
@@ -1725,6 +1788,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             promotionId: item.promotionId,
             ...this.petWriteColumns(item, livePets),
             ...priceFallbackWriteColumns(item),
+            ...zeroPriceWriteColumns(item),
             tenantId,
           })) as Prisma.SaleItemCreateManyInput[],
         });
@@ -2844,6 +2908,11 @@ export class PrismaSaleRepository implements ISaleRepository {
             petNameSnapshot: true,
             petSpeciesSnapshot: true,
             pet: { select: { status: true } },
+            // zero-price-lines / T2 — the $0.00 approval flag (gift / unpriced).
+            zeroPriceKind: true,
+            zeroPriceApproverUserId: true,
+            zeroPriceApproverName: true,
+            zeroPriceReason: true,
           },
         },
         payments: {
@@ -3023,6 +3092,8 @@ export class PrismaSaleRepository implements ISaleRepository {
             petSpeciesSnapshot: item.petSpeciesSnapshot,
             petStatus: item.pet?.status ?? null,
           }),
+          // zero-price-lines / T2 — «Regalo» / «Sin precio» with who approved.
+          zeroPriceApproval: zeroPriceApprovalOf(item),
         };
       }),
       payments: sale.payments.map((payment) => {
