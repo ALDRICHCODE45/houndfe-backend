@@ -49,6 +49,7 @@ import { SaleHoldController } from './sale-hold.controller';
 import { SaleHoldService } from './sale-hold.service';
 import { SaleHoldExpireService } from './sale-hold-expire.service';
 import { SaleHoldSweepScheduler } from './sale-hold-sweep.scheduler';
+import { PaymentReminderSweepStore } from './payment-reminder-sweep.store';
 import { SaleHoldSweepStore } from './sale-hold-sweep.store';
 import { TenantModule } from '../shared/tenant/tenant.module';
 import { OutboxModule } from '../shared/outbox/outbox.module';
@@ -156,6 +157,8 @@ import {
     // pay-in-store-pickup / T2 — reminder and expiry sweep of the holds.
     SaleHoldSweepStore,
     SaleHoldSweepScheduler,
+    // payment-reminders / T1 — payment reminder sweep (on the hold clock).
+    PaymentReminderSweepStore,
     SaleHoldExpireService,
     SaleStockService,
     {

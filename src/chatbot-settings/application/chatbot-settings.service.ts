@@ -126,7 +126,11 @@ export interface TenantRef {
   name: string;
 }
 
-/** Fields copied by apply-to-all (§5.5: hours, closed dates, times, scheduling). */
+/**
+ * Fields copied by apply-to-all (§5.5: hours, closed dates, times, scheduling).
+ * payment-reminders / T1: `paymentDeadlineHours` and `paymentRemindersEnabled`
+ * are per branch (owner D1, D2) and never copied.
+ */
 const COPIED = [
   'openingHours',
   'closedDates',
@@ -172,6 +176,8 @@ const toColumns = (s: AttentionSettings) => ({
   slotMinutes: s.scheduling.slotMinutes,
   slotsOffered: s.scheduling.slotsOffered,
   maxScheduledPerSlot: s.scheduling.maxScheduledPerSlot,
+  paymentDeadlineHours: s.paymentDeadlineHours,
+  paymentRemindersEnabled: s.paymentRemindersEnabled,
 });
 
 const isUniqueViolation = (error: unknown): boolean =>
@@ -292,9 +298,12 @@ export class ChatbotSettingsService {
           (entry) =>
             !input.slas.some((given) => given.subtype === entry.subtype),
         );
+        // payment-reminders / T1: the same for the two payment reminder fields.
         const next =
           input.startTimeoutSeconds == null ||
           input.templateLanguageCode == null ||
+          input.paymentDeadlineHours == null ||
+          input.paymentRemindersEnabled == null ||
           slaMissing
             ? normalizeSettingsInput({
                 ...input,
@@ -303,6 +312,11 @@ export class ChatbotSettingsService {
                   input.startTimeoutSeconds ?? before.startTimeoutSeconds,
                 templateLanguageCode:
                   input.templateLanguageCode ?? before.templateLanguageCode,
+                paymentDeadlineHours:
+                  input.paymentDeadlineHours ?? before.paymentDeadlineHours,
+                paymentRemindersEnabled:
+                  input.paymentRemindersEnabled ??
+                  before.paymentRemindersEnabled,
               })
             : validated;
         if (row && settingsEqual(before, next)) return false;

@@ -79,6 +79,7 @@ import {
   shippingQuoteHttpError,
   type BotShipping,
 } from './bot-shipping';
+import { salePaymentState } from '../../sales/domain/sale-payment-state';
 
 // ── Bot Sale Input Types ────────────────────────────────────────────────────
 
@@ -146,6 +147,12 @@ type CatalogSearchInput = {
 const ORDER_HISTORY_INCLUDE = {
   items: { include: { pet: { select: { status: true } } } },
   payments: true,
+  // payment-reminders / T1 (S5): the PENDING receipt probe of `paymentState`.
+  receiptEvidences: {
+    where: { status: 'PENDING' },
+    select: { id: true },
+    take: 1,
+  },
 } satisfies Prisma.SaleInclude;
 
 type OrderHistorySaleRecord = Prisma.SaleGetPayload<{
@@ -1341,6 +1348,14 @@ function toOrderHistoryResponse(
             zipCode: sale.shippingZipCode,
           }
         : null,
+    // payment-reminders / T1 (S5): live payment fields of each order.
+    paymentDueAt: sale.paymentDueAt?.toISOString() ?? null,
+    paymentState: salePaymentState({
+      status: sale.status,
+      paymentStatus: sale.paymentStatus ?? null,
+      paidCents: sale.paidCents,
+      pendingReceipt: (sale.receiptEvidences ?? []).length > 0,
+    }),
   };
 }
 

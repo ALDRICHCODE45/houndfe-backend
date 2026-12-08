@@ -1,3 +1,5 @@
+import type { SalePaymentState } from '../../../sales/domain/sale-payment-state';
+
 /**
  * Pet of an order line (contract §4.1). `id`, `name` and `species` are the
  * line's own snapshot; `status` is the pet's CURRENT status, `null` when the
@@ -43,4 +45,11 @@ export interface OrderHistoryResponse {
     street: string | null;
     zipCode: string | null;
   } | null;
+  /**
+   * payment-reminders / T1 (S5) — `Sale.paymentDueAt` (ISO), null for sales
+   * confirmed before the release or pay-in-store sales.
+   */
+  paymentDueAt: string | null;
+  /** payment-reminders / T1 (S5) — live payment state (see `salePaymentState`). */
+  paymentState: SalePaymentState;
 }

@@ -33,6 +33,8 @@ export const FEED_TYPE = {
   pickupExtended: 'sale.pickup_extended',
   /** T6 / S12: the hold lapsed with a payment or a pending receipt; NOT cancelled. */
   pickupExpiredReview: 'sale.pickup_expired_review',
+  /** payment-reminders / T1 (S4): unpaid bot sale, AFTER_ORDER / BEFORE_DUE. */
+  paymentReminder: 'sale.payment_reminder',
   // Restock backorder (restock-backorder / T2b, contract §10): the only
   // BACKORDER-level items (`requestId` and `saleId` NULL, `backorderId` set).
   backorderReserved: 'backorder.reserved',
@@ -50,6 +52,7 @@ const SALE_FEED_TYPES: readonly string[] = [
   FEED_TYPE.pickupExpired,
   FEED_TYPE.pickupExtended,
   FEED_TYPE.pickupExpiredReview,
+  FEED_TYPE.paymentReminder,
 ];
 
 /** A sale-level item: it has a `saleId` and no request (no request audit). */
@@ -354,6 +357,8 @@ export function classifyOutcome(
       current.type === FEED_TYPE.scheduledReminder ||
       // Pay-in-store hold (T3): a reminder after the deadline, or an expiry or
       // extension notice days later, is useless; nothing waits for a window.
+      // payment-reminders / T1: the same for `sale.payment_reminder` (outside
+      // the window AFTER_ORDER is ACKed STALE; BEFORE_DUE uses a template).
       isSaleFeedType(current.type) ||
       // Restock backorder (T2b): an arrival or expiry notice that waits for a
       // window or a session is stale by the time it is sent (24 h deadline).
@@ -906,6 +911,34 @@ export function buildPickupExtendedPayload(
     direction: pickupHoldDirection(input.holdUntil, input.previousHoldUntil),
     holdVersion: input.holdVersion,
     conversationRef: input.conversationRef,
+  };
+}
+
+// ------------------------------------------- payment reminders (S25, T1)
+
+/**
+ * `sale.payment_reminder` (payment-reminders / T1, S4; exact v0.3 wire
+ * contract): an unpaid bot sale. `dueAt` is `Sale.paymentDueAt` (never null:
+ * candidates require it); `kind` is the reminder, and the partial unique
+ * index of migration 20261220000000 keys on it (one item per sale and kind).
+ * No version and no branch name. `conversationRef` is the one chat of the
+ * sale customer's phone key, else `null`.
+ */
+export function buildPaymentReminderPayload(input: {
+  saleId: string;
+  folio: string | null;
+  totalCents: number;
+  dueAt: Date;
+  conversationRef: string | null;
+  kind: 'AFTER_ORDER' | 'BEFORE_DUE';
+}): Record<string, unknown> {
+  return {
+    saleId: input.saleId,
+    folio: input.folio,
+    totalCents: input.totalCents,
+    dueAt: input.dueAt.toISOString(),
+    conversationRef: input.conversationRef,
+    kind: input.kind,
   };
 }
 

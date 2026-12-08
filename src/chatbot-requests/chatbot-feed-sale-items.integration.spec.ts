@@ -47,6 +47,7 @@ import {
   enqueuePickupExpired,
   enqueuePickupExpiredReview,
   enqueuePickupExtended,
+  enqueuePaymentReminder,
   enqueuePickupReminder,
   type PickupFeedSale,
 } from './infrastructure/sale-feed-writes';
@@ -638,6 +639,127 @@ describeIfDb('sale-level feed items (PostgreSQL)', () => {
         s.id,
       ),
     ).rejects.toThrow(/chatbot_feed_items_subject_chk/);
+  });
+
+  // ------------------------------------- payment-reminders / T1 (S4)
+
+  describe('sale.payment_reminder (payment-reminders / T1)', () => {
+    const DUE = new Date('2026-12-12T15:00:00.000Z');
+    /** An unpaid bot sale (not pay-in-store) of a customer with a chat. */
+    async function unpaid(b: Bot) {
+      const s = await sale(b);
+      await prisma.sale.update({
+        where: { id: s.id },
+        data: {
+          paymentIntent: null,
+          holdExpiresAt: null,
+          holdVersion: 0,
+          paymentDueAt: DUE,
+        },
+      });
+      return s;
+    }
+    const remind = (
+      b: Bot,
+      s: { id: string; folio: string | null; customerId: string | null },
+      kind: 'AFTER_ORDER' | 'BEFORE_DUE',
+    ) =>
+      inTx(b.tenantId, () =>
+        enqueuePaymentReminder(
+          tenantPrisma.getClient(),
+          b.tenantId,
+          { ...s, totalCents: 45_000, paymentDueAt: DUE },
+          kind,
+        ),
+      );
+
+    it('is a sale item with the exact v0.3 payload, served by the real feed', async () => {
+      const b = await bot();
+      const s = await unpaid(b);
+      await chat(b, s.customerKey as string);
+
+      expect(await remind(b, s, 'AFTER_ORDER')).toBe(true);
+
+      const res = await feed(b).expect(200);
+      expect(res.body.items).toEqual([
+        {
+          cursor: expect.stringMatching(/^\d{12}$/),
+          deliveryId: expect.any(String),
+          type: 'sale.payment_reminder',
+          requestId: null,
+          saleId: s.id,
+          conversationRef: `wa:${s.customerKey}`,
+          payload: {
+            saleId: s.id,
+            folio: s.folio,
+            totalCents: 45_000,
+            dueAt: DUE.toISOString(),
+            conversationRef: `wa:${s.customerKey}`,
+            kind: 'AFTER_ORDER',
+          },
+          notBefore: null,
+          expiresAt: null,
+        },
+      ]);
+    });
+
+    it('is exactly once per (sale, kind); the pickup items of the same sale are unaffected', async () => {
+      const b = await bot();
+      const s = await unpaid(b);
+
+      expect(await remind(b, s, 'AFTER_ORDER')).toBe(true);
+      expect(await remind(b, s, 'AFTER_ORDER')).toBe(false);
+      expect(await remind(b, s, 'BEFORE_DUE')).toBe(true);
+      expect(await remind(b, s, 'BEFORE_DUE')).toBe(false);
+      // Previous behavior: the pickup dedup (per holdVersion) still holds.
+      expect(await enqueue.reminder(b, s, 1)).toBe(true);
+      expect(await enqueue.reminder(b, s, 1)).toBe(false);
+
+      const rows = await saleItems(b.tenantId, s.id);
+      expect(
+        rows.map((r) => [r.type, (r.payload as { kind?: string }).kind]),
+      ).toEqual([
+        ['sale.payment_reminder', 'AFTER_ORDER'],
+        ['sale.payment_reminder', 'BEFORE_DUE'],
+        ['sale.pickup_reminder', undefined],
+      ]);
+    });
+
+    it('ACK: both deferrals are refused (422 OUTCOME_NOT_ALLOWED, like every sale item); STALE applies once', async () => {
+      const b = await bot();
+      const s = await unpaid(b);
+      await remind(b, s, 'BEFORE_DUE');
+      const [item] = await saleItems(b.tenantId, s.id);
+
+      for (const outcomeName of [
+        'DEFERRED_WINDOW_CLOSED',
+        'DEFERRED_HUMAN_SESSION',
+      ]) {
+        const res = await outcome(b, item.deliveryId, {
+          attemptId: randomUUID(),
+          outcome: outcomeName,
+          attemptedAt: AT,
+        });
+        expect([outcomeName, res.status, res.body.code]).toEqual([
+          outcomeName,
+          422,
+          'OUTCOME_NOT_ALLOWED',
+        ]);
+      }
+      expect((await saleItems(b.tenantId, s.id))[0].outcome).toBeNull();
+
+      await outcome(b, item.deliveryId, {
+        attemptId: randomUUID(),
+        outcome: 'STALE',
+      }).expect(200);
+      const [row] = await saleItems(b.tenantId, s.id);
+      expect([row.outcome, row.ackedAt !== null]).toEqual(['STALE', true]);
+      expect(
+        await prisma.chatbotRequestEvent.count({
+          where: { tenantId: b.tenantId },
+        }),
+      ).toBe(0);
+    });
   });
 
   // The shared client lives once per spec file (module registry) and is never

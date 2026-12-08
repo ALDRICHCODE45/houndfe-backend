@@ -6201,6 +6201,11 @@ export class SalesService {
         shippingAddressSnapshot: sale.shippingAddressSnapshot,
         sellerUserId: input.cashierUserId,
         dueDate,
+        // payment-reminders / T1 (S1): the business payment deadline
+        // (`confirmedAt + paymentDeadlineHours`), apart from the 15-day
+        // credit `dueDate`. Pay-in-store is declared AFTER this confirm
+        // (PATCH /chatbot-api/sales/:id/payment-intent), which clears it.
+        paymentDueFromSettings: true,
         confirmedAt,
         folio,
         items: sale.items,

@@ -490,6 +490,12 @@ export interface ISaleRepository {
     customerId?: string | null;
     sellerUserId?: string | null;
     dueDate?: Date | null;
+    /**
+     * payment-reminders / T1 (S1): bot confirmations only. When `true`, the
+     * row also gets `paymentDueAt = confirmedAt + paymentDeadlineHours`, the
+     * tenant's chatbot attention setting read on the same transaction.
+     */
+    paymentDueFromSettings?: boolean;
     confirmedAt: Date;
     folio: string;
     /**

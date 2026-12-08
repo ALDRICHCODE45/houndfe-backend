@@ -185,10 +185,16 @@ export class CheckoutService {
     if (!this.holds) return { status: 'succeeded', checkout };
     // `checkout` stays the byte-identical creation receipt; `hold` is the
     // sale's CURRENT pay-in-store hold (null when no intent was declared).
+    // payment-reminders / T1 (S5): `paymentDueAt` and `paymentState` are live
+    // reads next to it (the bot re-checks them before a payment reminder).
+    const live = await this.holds.findBotSaleState(checkout.sale.saleId);
+    if (!live) return { status: 'succeeded', checkout, hold: null };
     return {
       status: 'succeeded',
       checkout,
-      hold: await this.holds.findHold(checkout.sale.saleId),
+      hold: live.hold,
+      paymentDueAt: live.paymentDueAt,
+      paymentState: live.paymentState,
     };
   }
 

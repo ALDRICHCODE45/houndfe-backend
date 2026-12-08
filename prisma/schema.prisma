@@ -1718,6 +1718,16 @@ model Sale {
   holdStage      Int               @default(0) @db.SmallInt
   holdVersion    Int               @default(0)
 
+  // payment-reminders / T1 (chatbot S25, owner D1-D3) — payment deadline of a
+  // bot sale: `confirmedAt + ChatbotAttentionSettings.paymentDeadlineHours`,
+  // set by `confirmBotSale` (not backfilled: older sales keep NULL, D3) and
+  // cleared when the bot marks the sale pay-in-store. Separate from the
+  // 15-day credit `dueDate`. `paymentReminderStage`: 0 none, 1 AFTER_ORDER
+  // sent, 2 done (written by the payment reminder sweep). Partial index
+  // `sales_payment_reminder_due_idx` is migration-only (20261220000000).
+  paymentDueAt         DateTime?
+  paymentReminderStage Int       @default(0)
+
   // Relations
   tenant             Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   user               User                  @relation("SaleCashier", fields: [userId], references: [id], onDelete: Restrict)
@@ -4555,6 +4565,11 @@ model ChatbotAttentionSettings {
   startTimeoutSeconds       Int                     @default(120)
   // Unit 11 slice 2 (S16 8): language code of `template.requested`.
   templateLanguageCode      String                  @default("es_MX")
+  // payment-reminders / T1 (S1, S2): the bot sale payment deadline in hours
+  // (CHECK 1..720, migration-authoritative) and the per-branch reminder
+  // switch (off until the owner turns it on).
+  paymentDeadlineHours      Int                     @default(48)
+  paymentRemindersEnabled   Boolean                 @default(false)
   schedulingEnabled         Boolean
   slotMinutes               Int
   slotsOffered              Int

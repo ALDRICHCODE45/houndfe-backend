@@ -1,6 +1,7 @@
 import type { PickupLocation } from '../../../shipping/pickup/application/pickup-location.service';
 import type { BotSaleResponse } from './bot-sale.response';
 import type { SaleHoldView } from '../../../sales/domain/sale-hold';
+import type { SalePaymentState } from '../../../sales/domain/sale-payment-state';
 
 export interface CheckoutResponse {
   status: 'created';
@@ -31,5 +32,16 @@ export type CheckoutStatusResponse =
        * when no payment intent was declared.
        */
       hold?: SaleHoldView | null;
+      /**
+       * payment-reminders / T1 (S5) — `Sale.paymentDueAt` (ISO), null for
+       * sales confirmed before the release or pay-in-store sales.
+       */
+      paymentDueAt?: string | null;
+      /**
+       * payment-reminders / T1 (S5) — live read. Precedence: CANCELED > PAID
+       * > PARTIALLY_PAID > RECEIPT_PENDING > PENDING. The bot sends a payment
+       * reminder only when `PENDING`.
+       */
+      paymentState?: SalePaymentState;
     }
   | { status: 'not_observed'; checkout: null };

@@ -15,6 +15,10 @@ import {
   toSaleHoldView,
   type SaleHoldView,
 } from './domain/sale-hold';
+import {
+  salePaymentState,
+  type SalePaymentState,
+} from './domain/sale-payment-state';
 
 /** Code-only error envelope `{ statusCode, error, message }` (no row data). */
 export function saleHoldError(statusCode: number, code: string): HttpException {
@@ -31,6 +35,14 @@ export interface PayInStoreResponse {
   paymentIntent: 'IN_STORE';
   holdUntil: string;
   reminderAt: string | null;
+}
+
+/** Live hold and payment fields of a bot sale (checkout status). */
+export interface BotSaleLiveState {
+  hold: SaleHoldView | null;
+  /** ISO; null for sales confirmed before the release or pay-in-store. */
+  paymentDueAt: string | null;
+  paymentState: SalePaymentState;
 }
 
 /** Payload of the in-process `sale.hold.updated` event (staff edit). */
@@ -124,6 +136,11 @@ export class SaleHoldService {
         holdReminderAt: reminderAt,
         holdStage: HOLD_STAGE.NONE,
         holdVersion: { increment: 1 },
+        // payment-reminders / T1 (S1): a pay-in-store sale has its own
+        // deadline and reminder (`sale.pickup_reminder`), never a payment
+        // reminder: its payment deadline is cleared (the reminder sweep also
+        // re-checks the hold under its row lock).
+        paymentDueAt: null,
       },
     });
 
@@ -265,5 +282,40 @@ export class SaleHoldService {
       select: SALE_HOLD_SELECT,
     });
     return row ? toSaleHoldView(row) : null;
+  }
+
+  /**
+   * The live state of a bot sale on `GET /chatbot-api/checkouts/status`: the
+   * pay-in-store hold (T1) and, payment-reminders / T1 (S5), the payment
+   * deadline and `paymentState`. One read (the PENDING receipt probe is a
+   * nested `take: 1`). `null` when the sale is not in the tenant.
+   */
+  async findBotSaleState(saleId: string): Promise<BotSaleLiveState | null> {
+    const row = await this.tenantPrisma.getClient().sale.findFirst({
+      where: { id: saleId, tenantId: this.tenantPrisma.getTenantId() },
+      select: {
+        ...SALE_HOLD_SELECT,
+        status: true,
+        paymentStatus: true,
+        paidCents: true,
+        paymentDueAt: true,
+        receiptEvidences: {
+          where: { status: 'PENDING' },
+          select: { id: true },
+          take: 1,
+        },
+      },
+    });
+    if (!row) return null;
+    return {
+      hold: toSaleHoldView(row),
+      paymentDueAt: row.paymentDueAt?.toISOString() ?? null,
+      paymentState: salePaymentState({
+        status: row.status,
+        paymentStatus: row.paymentStatus,
+        paidCents: row.paidCents,
+        pendingReceipt: row.receiptEvidences.length > 0,
+      }),
+    };
   }
 }

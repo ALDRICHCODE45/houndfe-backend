@@ -114,6 +114,19 @@ export class PutChatbotSettingsDto {
   @Type(() => SchedulingDto)
   scheduling!: SchedulingDto;
 
+  /**
+   * Additive (payment-reminders / T1, S1): hours a bot sale has to be paid.
+   * Absent keeps the stored value. Range (1..720) in the domain.
+   */
+  @IsOptional()
+  @IsInt()
+  paymentDeadlineHours?: number;
+
+  /** Additive (payment-reminders / T1, S2): absent keeps the stored value. */
+  @IsOptional()
+  @IsBoolean()
+  paymentRemindersEnabled?: boolean;
+
   /** Read-only (§12.9): accepted and ignored. */
   @IsOptional()
   @IsObject()

@@ -65,6 +65,8 @@ export interface SettingsRow {
   slotMinutes: number;
   slotsOffered: number;
   maxScheduledPerSlot: number;
+  paymentDeadlineHours: number;
+  paymentRemindersEnabled: boolean;
 }
 
 /** The stored map with sorted keys (JSONB does not keep the written order). */
@@ -101,6 +103,8 @@ export function rowToSettings(row: SettingsRow): AttentionSettings {
       slotsOffered: row.slotsOffered,
       maxScheduledPerSlot: row.maxScheduledPerSlot,
     },
+    paymentDeadlineHours: row.paymentDeadlineHours,
+    paymentRemindersEnabled: row.paymentRemindersEnabled,
   };
 }
 
@@ -136,7 +140,8 @@ export async function readSettingsRow(
              "enabledSubtypes"::text[] AS "enabledSubtypes",
              "receiptCloseMarginMinutes", "startTimeoutSeconds",
              "templateLanguageCode", "schedulingEnabled", "slotMinutes",
-             "slotsOffered", "maxScheduledPerSlot"
+             "slotsOffered", "maxScheduledPerSlot",
+             "paymentDeadlineHours", "paymentRemindersEnabled"
       FROM "chatbot_attention_settings"
       WHERE "tenantId" = ${tenantId}
       ${mode}`);
@@ -166,6 +171,24 @@ export async function readWindowWarningMinutes(
   );
   return (
     rows[0]?.windowWarningMinutes ?? defaultSettings().windowWarningMinutes
+  );
+}
+
+/**
+ * payment-reminders / T1 (S1): the tenant's bot sale payment deadline in
+ * hours, or the default while it has no settings row. One primary-key read,
+ * on the caller's (transaction) client.
+ */
+export async function readPaymentDeadlineHours(
+  db: RawDb,
+  tenantId: string,
+): Promise<number> {
+  const rows = await db.$queryRaw<Array<{ paymentDeadlineHours: number }>>(
+    Prisma.sql`SELECT "paymentDeadlineHours" FROM "chatbot_attention_settings"
+      WHERE "tenantId" = ${tenantId}`,
+  );
+  return (
+    rows[0]?.paymentDeadlineHours ?? defaultSettings().paymentDeadlineHours
   );
 }
 

@@ -19,10 +19,13 @@ import {
 import { isCalendarDate } from '../../chatbot-requests/domain/business-hours-calendar';
 import {
   collectFieldErrors,
+  DEFAULT_PAYMENT_DEADLINE_HOURS,
   DEFAULT_START_TIMEOUT_SECONDS,
   DEFAULT_TEMPLATE_LANGUAGE_CODE,
   MAX_CLOSED_DATES,
   MAX_REASON_LENGTH,
+  PAYMENT_DEADLINE_MAX_HOURS,
+  PAYMENT_DEADLINE_MIN_HOURS,
   MAX_SLA_MINUTES,
   SettingsValidationError,
   START_TIMEOUT_MAX_SECONDS,
@@ -33,6 +36,9 @@ import {
 } from './chatbot-settings-validation';
 
 export {
+  DEFAULT_PAYMENT_DEADLINE_HOURS,
+  PAYMENT_DEADLINE_MAX_HOURS,
+  PAYMENT_DEADLINE_MIN_HOURS,
   DEFAULT_START_TIMEOUT_SECONDS,
   DEFAULT_TEMPLATE_LANGUAGE_CODE,
   MAX_CLOSED_DATES,
@@ -84,6 +90,13 @@ export interface AttentionSettings {
   /** S16 8: language code `template.requested` carries (`es_MX`). */
   templateLanguageCode: string;
   scheduling: SchedulingSettings;
+  /**
+   * payment-reminders / T1 (S1, D1): hours a bot sale has to be paid
+   * (`Sale.paymentDueAt = confirmedAt + paymentDeadlineHours`), 1..720.
+   */
+  paymentDeadlineHours: number;
+  /** payment-reminders / T1 (S2, D2): the branch's reminder switch. */
+  paymentRemindersEnabled: boolean;
 }
 
 /** What `normalizeSettingsInput` accepts: the validated body of a PUT. */
@@ -105,6 +118,9 @@ export interface AttentionSettingsInput {
   startTimeoutSeconds?: number | null;
   templateLanguageCode?: string | null;
   scheduling: SchedulingSettings;
+  /** Optional (additive, payment-reminders): absent keeps the stored value. */
+  paymentDeadlineHours?: number | null;
+  paymentRemindersEnabled?: boolean | null;
 }
 
 export const DEFAULT_TEMPLATE_COST_TEXT =
@@ -177,6 +193,8 @@ export function defaultSettings(): AttentionSettings {
       slotsOffered: 3,
       maxScheduledPerSlot: 3,
     },
+    paymentDeadlineHours: DEFAULT_PAYMENT_DEADLINE_HOURS,
+    paymentRemindersEnabled: false,
   };
 }
 
@@ -384,6 +402,11 @@ function normalizeCore(input: AttentionSettingsInput): AttentionSettings {
     if (!enabled.includes(subtype)) enabled.push(subtype);
   }
 
+  const remindersEnabled = input.paymentRemindersEnabled ?? false;
+  if (typeof remindersEnabled !== 'boolean') {
+    throw invalid('paymentRemindersEnabled must be a boolean');
+  }
+
   const scheduling = input.scheduling;
   return {
     openingHours,
@@ -433,6 +456,13 @@ function normalizeCore(input: AttentionSettingsInput): AttentionSettings {
         'scheduling.maxScheduledPerSlot',
       ),
     },
+    paymentDeadlineHours: integerIn(
+      input.paymentDeadlineHours ?? DEFAULT_PAYMENT_DEADLINE_HOURS,
+      PAYMENT_DEADLINE_MIN_HOURS,
+      PAYMENT_DEADLINE_MAX_HOURS,
+      'paymentDeadlineHours',
+    ),
+    paymentRemindersEnabled: remindersEnabled,
   };
 }
 

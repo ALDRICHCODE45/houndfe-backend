@@ -58,6 +58,14 @@ export const START_TIMEOUT_MIN_SECONDS = 30;
 export const START_TIMEOUT_MAX_SECONDS = 600;
 export const DEFAULT_START_TIMEOUT_SECONDS = 120;
 
+/**
+ * payment-reminders / T1 (S1, D1): the bot sale payment deadline. One hour
+ * to 30 days (the migration CHECK repeats both); 48 h by default.
+ */
+export const PAYMENT_DEADLINE_MIN_HOURS = 1;
+export const PAYMENT_DEADLINE_MAX_HOURS = 720;
+export const DEFAULT_PAYMENT_DEADLINE_HOURS = 48;
+
 /** S16 8: the WhatsApp template language code, `xx` or `xx_YY` (Meta's shape). */
 export const TEMPLATE_LANGUAGE_CODE = /^[a-z]{2,3}(_[A-Z]{2})?$/;
 export const DEFAULT_TEMPLATE_LANGUAGE_CODE = 'es_MX';
@@ -140,6 +148,25 @@ export function collectFieldErrors(input: unknown): FieldError[] {
     )
   ) {
     add('startTimeoutSeconds', 'OUT_OF_RANGE');
+  }
+  // Additive (payment-reminders): absent or null keeps the stored value.
+  if (
+    body.paymentDeadlineHours !== undefined &&
+    body.paymentDeadlineHours !== null &&
+    !inRange(
+      body.paymentDeadlineHours,
+      PAYMENT_DEADLINE_MIN_HOURS,
+      PAYMENT_DEADLINE_MAX_HOURS,
+    )
+  ) {
+    add('paymentDeadlineHours', 'OUT_OF_RANGE');
+  }
+  if (
+    body.paymentRemindersEnabled !== undefined &&
+    body.paymentRemindersEnabled !== null &&
+    typeof body.paymentRemindersEnabled !== 'boolean'
+  ) {
+    add('paymentRemindersEnabled', 'INVALID_TYPE');
   }
   const language = body.templateLanguageCode;
   if (

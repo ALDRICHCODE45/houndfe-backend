@@ -1,8 +1,10 @@
 /**
  * pay-in-store-pickup / T3 (S2, S3, S6) — the sale-level items of the bot
  * feed: `sale.pickup_reminder`, `sale.pickup_expired`, `sale.pickup_extended`
- * and (T6 / S12) `sale.pickup_expired_review`. Every payload carries the
- * branch display name (`branchName`, the tenant's `name`).
+ * and (T6 / S12) `sale.pickup_expired_review`. Every pickup payload carries
+ * the branch display name (`branchName`, the tenant's `name`).
+ * payment-reminders / T1 adds `sale.payment_reminder` (`enqueuePaymentReminder`,
+ * at the end of this file).
  *
  * Always on the caller's transaction (the hold change and its item commit or
  * roll back together) through `insertFeedItems`, so they share the feed's
@@ -19,6 +21,7 @@
  */
 import { canonicalPhone } from '../domain/canonical-phone';
 import {
+  buildPaymentReminderPayload,
   buildPickupExpiredPayload,
   buildPickupExpiredReviewPayload,
   buildPickupExtendedPayload,
@@ -213,4 +216,55 @@ export function enqueuePickupExtended(
         ...context,
       }),
   );
+}
+
+/** What a payment reminder needs of the sale (under the sweep's row lock). */
+export interface PaymentReminderFeedSale {
+  id: string;
+  folio: string | null;
+  totalCents: number;
+  paymentDueAt: Date;
+  customerId: string | null;
+}
+
+/**
+ * `sale.payment_reminder` (payment-reminders / T1, S4): the payment reminder
+ * sweep's AFTER_ORDER or BEFORE_DUE item, on the caller's transaction (the
+ * stage write commits with it). Exactly once per (sale, kind): the partial
+ * unique index `chatbot_feed_items_sale_payment_reminder_uq` (migration
+ * 20261220000000) with `ON CONFLICT DO NOTHING`, so a replica or a retry is a
+ * no-op (`false`). Payload per the v0.3 wire contract (no branch name).
+ */
+export async function enqueuePaymentReminder(
+  tx: TenantClient,
+  tenantId: string,
+  sale: PaymentReminderFeedSale,
+  kind: 'AFTER_ORDER' | 'BEFORE_DUE',
+): Promise<boolean> {
+  const conversationRef = await saleConversationRef(
+    tx,
+    tenantId,
+    sale.customerId,
+  );
+  const inserted = await insertFeedItems(
+    tx,
+    tenantId,
+    [
+      {
+        saleId: sale.id,
+        type: FEED_TYPE.paymentReminder,
+        conversationRef,
+        payload: buildPaymentReminderPayload({
+          saleId: sale.id,
+          folio: sale.folio,
+          totalCents: sale.totalCents,
+          dueAt: sale.paymentDueAt,
+          conversationRef,
+          kind,
+        }),
+      },
+    ],
+    { skipDuplicates: true },
+  );
+  return inserted > 0;
 }

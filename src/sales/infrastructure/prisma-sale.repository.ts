@@ -53,6 +53,8 @@ import type {
 } from '../dto/sales-list-filter.types';
 import { ListSalesShipmentStatus } from '../dto/list-sales-query.dto';
 import { toStaffSaleHoldView } from '../domain/sale-hold';
+import { paymentDueAtFor } from '../domain/payment-reminder';
+import { readPaymentDeadlineHours } from '../../chatbot-requests/infrastructure/chatbot-sla-policy';
 import {
   loadOrderDetailFacts,
   toOrderDetailView,
@@ -1586,6 +1588,12 @@ export class PrismaSaleRepository implements ISaleRepository {
     customerId?: string | null;
     sellerUserId?: string | null;
     dueDate?: Date | null;
+    /**
+     * payment-reminders / T1 (S1): bot confirmations only. When `true`, the
+     * row also gets `paymentDueAt = confirmedAt + paymentDeadlineHours`, the
+     * tenant's chatbot attention setting read on the same transaction.
+     */
+    paymentDueFromSettings?: boolean;
     confirmedAt: Date;
     folio: string;
     /**
@@ -1653,6 +1661,12 @@ export class PrismaSaleRepository implements ISaleRepository {
     if ('customerId' in input) data.customerId = input.customerId ?? null;
     if ('sellerUserId' in input) data.sellerUserId = input.sellerUserId ?? null;
     if ('dueDate' in input) data.dueDate = input.dueDate ?? null;
+    if (input.paymentDueFromSettings === true) {
+      data.paymentDueAt = paymentDueAtFor(
+        input.confirmedAt,
+        await readPaymentDeadlineHours(prisma, tenantId),
+      );
+    }
 
     // Work Unit 5 — W1 in-tx SaleItem re-write. Must run inside the SAME
     // `runInTransaction` block as the Sale.updateMany + SalePayment.create

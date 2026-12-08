@@ -465,6 +465,9 @@ d('chatbot-api by-phone + order history with pets (PostgreSQL)', () => {
           'items',
           'payments',
           'shippingAddress',
+          // payment-reminders / T1 (S5): additive live payment fields.
+          'paymentDueAt',
+          'paymentState',
         ].sort(),
       );
       expect(Object.keys(res.body[2].items[0]).sort()).toEqual(

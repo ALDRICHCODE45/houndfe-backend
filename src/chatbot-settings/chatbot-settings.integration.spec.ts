@@ -358,6 +358,9 @@ describeIfDb('chatbot attention settings (PostgreSQL)', () => {
         'closedDates',
         'enabledSubtypes',
         'openingHours',
+        // payment-reminders / T1 (S1, S2): additive.
+        'paymentDeadlineHours',
+        'paymentRemindersEnabled',
         'receiptCloseMarginMinutes',
         'scheduling',
         'slas',
@@ -1646,6 +1649,129 @@ describeIfDb('chatbot attention settings (PostgreSQL)', () => {
   });
 
   // -------------------------- a committed write whose recompute fails
+
+  describe('payment reminders (payment-reminders / T1, S1, S2)', () => {
+    let tenantP: string;
+
+    beforeAll(async () => {
+      tenantP = randomUUID();
+      tenants.push(tenantP);
+      await prisma.tenant.create({
+        data: { id: tenantP, name: 'Sucursal Pagos', slug: `cs-${tenantP}` },
+      });
+    });
+
+    it('GET without a row: a 48 h deadline and the reminders OFF', async () => {
+      const res = await get(tenantP).expect(200);
+      expect(res.body).toMatchObject({
+        version: 0,
+        paymentDeadlineHours: 48,
+        paymentRemindersEnabled: false,
+      });
+    });
+
+    it('a body without the new fields still saves as before and keeps the defaults (previous behavior)', async () => {
+      const res = await put(tenantP, body(ALWAYS_OPEN(), 0)).expect(200);
+      expect(res.body).toMatchObject({
+        version: 1,
+        paymentDeadlineHours: 48,
+        paymentRemindersEnabled: false,
+        recompute: 'DONE',
+      });
+    });
+
+    it('PUT edits both with the settings permission; GET and the row return them', async () => {
+      await put(
+        tenantP,
+        body(
+          {
+            ...ALWAYS_OPEN(),
+            paymentDeadlineHours: 72,
+            paymentRemindersEnabled: true,
+          },
+          1,
+        ),
+        'viewer',
+      ).expect(403);
+      const res = await put(
+        tenantP,
+        body(
+          {
+            ...ALWAYS_OPEN(),
+            paymentDeadlineHours: 72,
+            paymentRemindersEnabled: true,
+          },
+          1,
+        ),
+      ).expect(200);
+      expect(res.body).toMatchObject({
+        version: 2,
+        paymentDeadlineHours: 72,
+        paymentRemindersEnabled: true,
+      });
+      expect((await get(tenantP)).body).toMatchObject({
+        paymentDeadlineHours: 72,
+        paymentRemindersEnabled: true,
+      });
+      expect(
+        await prisma.chatbotAttentionSettings.findUniqueOrThrow({
+          where: { tenantId: tenantP },
+          select: { paymentDeadlineHours: true, paymentRemindersEnabled: true },
+        }),
+      ).toEqual({ paymentDeadlineHours: 72, paymentRemindersEnabled: true });
+      const event = await prisma.chatbotAttentionSettingsEvent.findFirstOrThrow(
+        { where: { tenantId: tenantP, toVersion: 2 } },
+      );
+      expect(event.data).toEqual({
+        changed: ['paymentDeadlineHours', 'paymentRemindersEnabled'],
+      });
+    });
+
+    it('an older client that omits them keeps the stored values (additive)', async () => {
+      const res = await put(
+        tenantP,
+        body({ ...ALWAYS_OPEN(), windowWarningMinutes: 30 }, 2),
+      ).expect(200);
+      expect(res.body).toMatchObject({
+        version: 3,
+        windowWarningMinutes: 30,
+        paymentDeadlineHours: 72,
+        paymentRemindersEnabled: true,
+      });
+    });
+
+    it.each([0, 721])(
+      'paymentDeadlineHours %p is a 400 located at paymentDeadlineHours; nothing saved',
+      async (hours) => {
+        const res = await put(
+          tenantP,
+          body({ ...ALWAYS_OPEN(), paymentDeadlineHours: hours }, 3),
+        ).expect(400);
+        expect(res.body).toMatchObject({
+          statusCode: 400,
+          code: 'VALIDATION_ERROR',
+          reason: 'INVALID_CHATBOT_SETTINGS',
+        });
+        expect(res.body.fieldErrors).toContainEqual({
+          path: 'paymentDeadlineHours',
+          code: 'OUT_OF_RANGE',
+        });
+        expect((await get(tenantP)).body.version).toBe(3);
+      },
+    );
+
+    it('a non-boolean switch or a non-integer deadline is a 400 (DTO)', async () => {
+      await put(
+        tenantP,
+        body({ ...ALWAYS_OPEN(), paymentRemindersEnabled: 'yes' }, 3),
+      ).expect(400);
+      await put(
+        tenantP,
+        body({ ...ALWAYS_OPEN(), paymentDeadlineHours: 1.5 }, 3),
+      ).expect(400);
+      expect((await get(tenantP)).body.version).toBe(3);
+    });
+  });
 
   describe('recompute failure after a committed write', () => {
     const real = recomputeModule.recomputeOpenRequests;
