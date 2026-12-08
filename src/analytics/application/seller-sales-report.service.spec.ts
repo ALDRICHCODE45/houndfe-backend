@@ -76,6 +76,7 @@ const snapshot = (
   canceled: [canceled()],
   rowCount: 2,
   topProducts: [topProduct()],
+  zeroPriceLines: [],
   previousPeriod: {
     from: '2025-12-01',
     to: FROM,
@@ -99,6 +100,41 @@ describe('SellerSalesReportService', () => {
     jest.setSystemTime(new Date('2026-03-01T12:00:00.000Z'));
   });
   afterEach(() => jest.useRealTimers());
+
+  it('zero-price-lines: maps gifts / approved unpriced lines (ISO date) and rejects a bad kind or quantity', async () => {
+    const line = {
+      saleId: 'sale-1',
+      folio: 'V-0001',
+      confirmedAt: new Date('2026-01-02T18:00:00.000Z'),
+      productName: 'Arnés',
+      variantName: null,
+      quantity: 2,
+      kind: 'gift' as const,
+      approverUserId: 'manager-1',
+      approverName: 'Gerente Uno',
+      reason: null,
+      listUnitPriceCents: 38_900,
+    };
+    const { service } = makeService(snapshot({ zeroPriceLines: [line] }));
+    const result = await service.getSellerReport(SELLER_ID, {
+      from: FROM,
+      to: TO,
+    });
+    expect(result.zeroPriceLines).toEqual([
+      { ...line, confirmedAt: '2026-01-02T18:00:00.000Z' },
+    ]);
+
+    for (const bad of [
+      { ...line, kind: 'courtesy' as never },
+      { ...line, quantity: -1 },
+    ]) {
+      await expect(
+        makeService(
+          snapshot({ zeroPriceLines: [bad] }),
+        ).service.getSellerReport(SELLER_ID, { from: FROM, to: TO }),
+      ).rejects.toMatchObject({ code: SELLER_SALES_REPORT_CONTRACT_ERROR });
+    }
+  });
 
   it('delegates once with the seller id and normalized range', async () => {
     const { service, findBySeller } = makeService(snapshot());
@@ -173,6 +209,7 @@ describe('SellerSalesReportService', () => {
           netSalesCents: 9_000,
         },
       ],
+      zeroPriceLines: [],
       dailyTotals: januaryDays({
         '2026-01-05': { saleCount: 1, netSalesCents: 10_000 },
       }),
@@ -364,6 +401,7 @@ describe('SellerSalesReportService', () => {
         'timeZone',
         'to',
         'topProducts',
+        'zeroPriceLines',
         'dailyTotals',
         'previousPeriod',
       ].sort(),

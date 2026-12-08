@@ -40,6 +40,7 @@ import {
   SELLER_SALES_REPORT_DAILY_TOTAL_KEYS,
   SELLER_SALES_REPORT_PREVIOUS_PERIOD_KEYS,
   SELLER_SALES_REPORT_RESPONSE_KEYS,
+  SELLER_SALES_REPORT_ZERO_PRICE_LINE_KEYS,
   SELLER_SALES_REPORT_TOP_PRODUCT_KEYS,
   type SellerSalesReportResponseDto,
 } from '../dto/seller-sales-report-response.dto';
@@ -232,6 +233,21 @@ const SELLER_REPORT_RESPONSE: SellerSalesReportResponseDto = {
       variantName: '2 kg',
       quantity: 3,
       netSalesCents: 9_000,
+    },
+  ],
+  zeroPriceLines: [
+    {
+      saleId: 'sale-1',
+      folio: 'V-0001',
+      confirmedAt: '2026-01-02T18:00:00.000Z',
+      productName: 'Arnés',
+      variantName: 'Mediano',
+      quantity: 1,
+      kind: 'gift',
+      approverUserId: 'manager-1',
+      approverName: 'Gerente Uno',
+      reason: 'Cliente frecuente',
+      listUnitPriceCents: 38_900,
     },
   ],
   dailyTotals: [{ date: RANGE.from, saleCount: 1, netSalesCents: 10_000 }],
@@ -606,7 +622,10 @@ describe('Analytics HTTP contract (bas-3b / OI-2 S4)', () => {
       expect(Object.keys(body).sort()).toEqual(
         [...SELLER_SALES_REPORT_RESPONSE_KEYS].sort(),
       );
-      expect(SELLER_SALES_REPORT_RESPONSE_KEYS).toHaveLength(15);
+      expect(SELLER_SALES_REPORT_RESPONSE_KEYS).toHaveLength(16);
+      expect(Object.keys(body.zeroPriceLines[0]).sort()).toEqual(
+        [...SELLER_SALES_REPORT_ZERO_PRICE_LINE_KEYS].sort(),
+      );
       expect(Object.keys(body.confirmed.rows[0]).sort()).toEqual(
         [...SELLER_SALES_REPORT_CONFIRMED_ROW_KEYS].sort(),
       );

@@ -27,6 +27,7 @@ import {
   type SellerSalesReportConfirmedRow,
   type SellerSalesReportPreviousPeriod,
   type SellerSalesReportTopProduct,
+  type SellerSalesReportZeroPriceLine,
 } from '../domain/seller-sales-report.repository';
 import type { BranchSalesSummaryQueryDto } from '../dto/branch-sales-summary-query.dto';
 import type {
@@ -38,6 +39,7 @@ import type {
   SellerSalesReportResponseDto,
   SellerSalesReportSummaryDto,
   SellerSalesReportTopProductDto,
+  SellerSalesReportZeroPriceLineDto,
 } from '../dto/seller-sales-report-response.dto';
 
 const PAYMENT_STATUSES: readonly SellerReportPaymentStatus[] = [
@@ -165,6 +167,9 @@ export class SellerSalesReportService {
         rows: canceledRows,
       },
       topProducts: this.topProducts(result.topProducts),
+      zeroPriceLines: (result.zeroPriceLines ?? []).map((row) =>
+        this.zeroPriceLine(row),
+      ),
       dailyTotals: this.dailyTotals(result.confirmed, query),
       previousPeriod: this.previousPeriod(result.previousPeriod, query),
     };
@@ -215,6 +220,31 @@ export class SellerSalesReportService {
       quantity: nonNegativeSafeInt(row.quantity, 'top.quantity'),
       netSalesCents: nonNegativeSafeInt(row.netSalesCents, 'top.netSalesCents'),
     }));
+  }
+
+  /** zero-price-lines / T2 — gifts / approved unpriced lines, as stored. */
+  private zeroPriceLine(
+    row: SellerSalesReportZeroPriceLine,
+  ): SellerSalesReportZeroPriceLineDto {
+    if (row.kind !== 'gift' && row.kind !== 'unpriced_approved') {
+      throw new SellerSalesReportContractError('Bad zeroPriceLines.kind');
+    }
+    return {
+      saleId: requiredText(row.saleId, 'zero.saleId'),
+      folio: nullableText(row.folio, 'zero.folio'),
+      confirmedAt: validDate(row.confirmedAt, 'zero.confirmedAt').toISOString(),
+      productName: requiredText(row.productName, 'zero.productName'),
+      variantName: nullableText(row.variantName, 'zero.variantName'),
+      quantity: nonNegativeSafeInt(row.quantity, 'zero.quantity'),
+      kind: row.kind,
+      approverUserId: requiredText(row.approverUserId, 'zero.approverUserId'),
+      approverName: requiredText(row.approverName, 'zero.approverName'),
+      reason: nullableText(row.reason, 'zero.reason'),
+      listUnitPriceCents:
+        row.listUnitPriceCents === null
+          ? null
+          : nonNegativeSafeInt(row.listUnitPriceCents, 'zero.listUnitPrice'),
+    };
   }
 
   /** One zero-filled entry per local day of `[from, to)`, summed like `summary`. */

@@ -1,5 +1,6 @@
 import type { SaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type { SaleCancelReason } from '../domain/sale.entity';
+import type { SaleItemZeroPriceApproval } from '../domain/sale-item.entity';
 import type { SaleRefundMethod } from '../domain/sale.repository';
 import type { SaleShippingAddressDto } from './sale-shipping-address.dto';
 import type { StaffSaleHoldView } from '../domain/sale-hold';
@@ -101,6 +102,13 @@ export interface SaleDetailItemDto {
    * a pet and erased pets.
    */
   pet: SaleLinePetView | null;
+  /**
+   * zero-price-lines / T2 (S3, S4): the line is at $0.00 with a manager's
+   * approval. `kind` `gift` = «Regalo» (S4); `unpriced_approved` = «Sin
+   * precio, aprobado» (S3). `approverName` is the name at approval time.
+   * Null for every other line.
+   */
+  zeroPriceApproval: SaleItemZeroPriceApproval | null;
 }
 
 export interface SaleDetailPaymentDto {

@@ -95,6 +95,7 @@ function makeReport(
       rows: canceledRows,
     },
     topProducts: [],
+    zeroPriceLines: [],
     dailyTotals: [],
     previousPeriod: {
       from: '2025-12-01',
@@ -367,6 +368,53 @@ describe('SellerSalesReportA4Document', () => {
     expect(withoutFolio).toContain('—');
     expect(empty).toContain('Sin ventas confirmadas en el periodo.');
     expect(empty).toContain('Sin ventas canceladas en el periodo.');
+  });
+
+  it('zero-price-lines: lists gifts and approved unpriced lines with who approved, only when there are any', () => {
+    const report: SellerSalesReportResponseDto = {
+      ...makeReport(),
+      zeroPriceLines: [
+        {
+          saleId: 'sale-1',
+          folio: 'V-0007',
+          confirmedAt: '2026-01-02T18:00:00.000Z',
+          productName: 'Arnés',
+          variantName: 'Mediano',
+          quantity: 2,
+          kind: 'gift',
+          approverUserId: 'manager-1',
+          approverName: 'Gerente Uno',
+          reason: 'Cliente frecuente',
+          listUnitPriceCents: 38_900,
+        },
+        {
+          saleId: 'sale-2',
+          folio: 'V-0008',
+          confirmedAt: '2026-01-03T18:00:00.000Z',
+          productName: 'Arnés sin precio',
+          variantName: null,
+          quantity: 1,
+          kind: 'unpriced_approved',
+          approverUserId: 'manager-1',
+          approverName: 'Gerente Uno',
+          reason: null,
+          listUnitPriceCents: null,
+        },
+      ],
+    };
+    const text = renderText(report);
+
+    expect(text).toContain('Regalos y líneas sin precio');
+    expect(text).toContain('V-0007');
+    expect(text).toContain('Arnés · Mediano');
+    expect(text).toContain('Regalo');
+    expect(text).toContain('$778.00');
+    expect(text).toContain('Cliente frecuente');
+    expect(text).toContain('Sin precio');
+    expect(text).toContain('Gerente Uno');
+    expect(renderText(makeReport())).not.toContain(
+      'Regalos y líneas sin precio',
+    );
   });
 
   it('groups money with es-MX separators and two decimals', () => {

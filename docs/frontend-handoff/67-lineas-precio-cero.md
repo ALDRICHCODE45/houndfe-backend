@@ -1,6 +1,6 @@
 # 67 · Líneas en $0.00: precio del producto principal y error `LINE_PRICE_MISSING` (backend, 2026-12-08)
 
-Branch `fix/zero-price-lines` (solo local: sin push, sin deploy). Specs de `odd/tasks/zero-price-lines.md` (mensaje FE 3f973ab1). Esta es la **parte 1** (T1: S1, S2, S6). La parte 2 (T2: aprobación por línea S3, «Regalar» S4, S5 sin cambios) se agrega a este mismo archivo después.
+Branch `fix/zero-price-lines` (solo local: sin push, sin deploy). Specs de `odd/tasks/zero-price-lines.md` (mensaje FE 3f973ab1). **Parte 1** (T1: S1, S2, S6) y **parte 2** (T2: aprobación por línea S3, «Regalar» S4, S5 sin cambios), más abajo.
 
 ## El problema (S1)
 
@@ -91,3 +91,211 @@ Con `LINE_PRICE_MISSING`, marcar las líneas de `items[]` en el carrito, por eje
 - La alta de líneas no cambia. Una variante sin precio en ningún lado sigue entrando al borrador a $0.00; el bloqueo es al cobrar.
 - El bot (`/chatbot-api` checkout y vista previa) usa la misma regla de herencia y **sus contratos de error no cambian**.
 - El catálogo público ya aplicaba D15 en su propia consulta; no cambia.
+
+---
+
+# Parte 2 · Línea en $0.00 aprobada (S3), «Regalar» (S4) y total en $0.00 (S5)
+
+Las dos aprobaciones usan la **misma maquinaria** que la aprobación de precio manual y la de total en $0.00:
+
+- mismo cuerpo `approval: { approverUserId, pin }`;
+- quien aprueba debe ser miembro activo de la sucursal con el permiso **`validate:PriceOverride`** (permisos, nunca roles);
+- mismo PIN con bloqueo: 5 PIN incorrectos seguidos bloquean el PIN 15 minutos;
+- mismos errores: `APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}` (todos 422). Un intento fallido cuenta aunque la petición falle.
+
+Cada aprobación deja un registro de auditoría (`sale_manual_price_audits`) con quién cobró, quién aprobó y el motivo. Además la línea queda marcada con quién aprobó.
+
+## Campo nuevo en las líneas: `zeroPriceApproval`
+
+Aparece en todas las líneas de:
+
+- el borrador (`GET /sales/drafts/:id`, `GET /sales/drafts` y todas las respuestas de edición);
+- el detalle de la venta (`GET /sales/:id`, `items[]`).
+
+```json
+"zeroPriceApproval": {
+  "kind": "gift",
+  "approverUserId": "8c3f…",
+  "approverName": "Gerente Uno",
+  "reason": "Cliente frecuente"
+}
+```
+
+- `kind`: `"gift"` = **Regalo** (S4); `"unpriced_approved"` = **Sin precio, aprobado** (S3).
+- `approverName`: el nombre de quien aprobó **en el momento de aprobar**. No cambia si después le cambian el nombre al usuario.
+- `reason`: el motivo, o `null`.
+- `null` en cualquier otra línea.
+
+Texto sugerido en la UI: «Regalo · aprobó Gerente Uno» y «Sin precio · aprobó Gerente Uno».
+
+## S3 · Cobrar en $0.00 una línea sin precio
+
+Es la salida a `422 LINE_PRICE_MISSING` (parte 1): con la aprobación de un gerente, la línea se cobra en $0.00.
+
+**Contrato:** un campo opcional nuevo en el cuerpo del cobro, `unpricedLineApprovals`, con **una aprobación por línea**.
+
+```http
+POST /sales/drafts/:id/charge
+Idempotency-Key: …
+
+{
+  "payments": [{ "method": "cash", "amountCents": 1000 }],
+  "unpricedLineApprovals": [
+    {
+      "itemId": "f6231455-f3b5-4ce8-8a5d-920418da5311",
+      "approval": { "approverUserId": "8c3f…", "pin": "2468" },
+      "reason": "Muestra sin precio"
+    }
+  ]
+}
+```
+
+- `itemId`: el `id` de la línea, tal como llega en `LINE_PRICE_MISSING.items[].itemId`. No se puede repetir.
+- `approval`: obligatorio en cada entrada. Puede ser el mismo gerente para varias líneas; el mismo `approverUserId` + PIN se valida una sola vez por cobro.
+- `reason`: **opcional**. Si se manda, de 3 a 200 caracteres (se recortan los espacios de los extremos).
+- Máximo 100 entradas.
+
+Respuesta: la misma `201` de siempre. La línea queda en $0.00 con `zeroPriceApproval.kind = "unpriced_approved"`.
+
+### Flujo sugerido
+
+1. Cobrar → `422 LINE_PRICE_MISSING { items }`.
+2. Para cada línea de `items`, ofrecer «Cobrar en $0.00 con autorización». El gerente elige su usuario y escribe su PIN. El motivo es opcional.
+3. Reintentar el cobro con `unpricedLineApprovals`. Usa una `Idempotency-Key` nueva, porque el cobro anterior falló.
+
+### Orden de las revisiones
+
+Ningún PIN se valida mientras el cobro no pueda pasar esta revisión, así que no se gastan intentos:
+
+1. **409 `PRICE_OUT_OF_DATE`**, igual que antes.
+2. **422 `UNPRICED_LINE_APPROVAL_NOT_APPLICABLE`**: hay una entrada para una línea que no está en el borrador o que sí tiene precio. Se listan todas las entradas inválidas:
+
+   ```json
+   {
+     "statusCode": 422,
+     "error": "UNPRICED_LINE_APPROVAL_NOT_APPLICABLE",
+     "message": "UNPRICED_LINE_APPROVAL_NOT_APPLICABLE",
+     "items": [
+       { "itemId": "…", "cause": "LINE_HAS_PRICE" },
+       { "itemId": "…", "cause": "ITEM_NOT_FOUND" }
+     ]
+   }
+   ```
+
+   `LINE_HAS_PRICE` también aplica a líneas con precio manual o con regalo.
+3. **422 `LINE_PRICE_MISSING`**: quedan líneas sin precio y sin aprobación. `items` trae **solo esas** (la aprobación parcial no basta).
+4. Se valida cada aprobación. Si falla, se devuelven los errores de aprobación de siempre.
+5. **422 `ZERO_TOTAL_APPROVAL_REQUIRED`** si el total queda en $0.00 (S5, ver abajo).
+
+Si cualquier paso falla no se escribe nada: el borrador queda en `DRAFT`, sin folio, sin stock, sin pagos y sin auditoría. Solo queda registrado el intento de PIN fallido.
+
+**Idempotencia:** igual que el resto del cobro. `unpricedLineApprovals` **no** entra en el hash de la `Idempotency-Key`, igual que `approval` y `reason`. Un reintento con la misma llave después de un `201` devuelve el mismo resultado y no crea otra auditoría.
+
+## S4 · «Regalar» una línea
+
+### `POST /sales/drafts/:id/items/:itemId/gift`
+
+```http
+POST /sales/drafts/:id/items/:itemId/gift
+{ "approval": { "approverUserId": "8c3f…", "pin": "2468" }, "reason": "Cliente frecuente" }
+```
+
+- Permiso de quien llama: `update:Sale` (el mismo que para editar el borrador). Quien aprueba necesita `validate:PriceOverride`.
+- `approval`: **obligatorio**. Si falta → 400.
+- `reason`: **opcional**. Si se manda, de 3 a 200 caracteres.
+- Respuesta **200**: el borrador completo, igual que en las otras ediciones. La línea regalada queda así:
+
+```json
+{
+  "id": "…",
+  "unitPriceCents": 0,
+  "prePriceCentsBeforeDiscount": 38900,
+  "discountType": "percentage",
+  "discountValue": 100,
+  "discountAmountCents": 38900,
+  "discountTitle": "Regalo",
+  "promotionId": null,
+  "subtotalCents": 0,
+  "appliedPromotion": { "promotionId": null, "title": "Regalo", "discountCents": 38900 },
+  "zeroPriceApproval": { "kind": "gift", "approverUserId": "8c3f…", "approverName": "Gerente Uno", "reason": "Cliente frecuente" }
+}
+```
+
+Errores:
+
+| Código | HTTP | Cuándo |
+| --- | --- | --- |
+| `GIFT_NOT_APPLICABLE` `{itemId, cause: "LINE_HAS_NO_PRICE"}` | 422 | La línea ya está en $0.00 (para esas está S3). |
+| `GIFT_NOT_APPLICABLE` `{itemId, cause: "ALREADY_GIFTED"}` | 422 | La línea ya es regalo. |
+| `SALE_ITEM_NOT_FOUND` | 404 | La línea no existe. |
+| `SALE_NOT_DRAFT` | 409 | La venta ya no es borrador. |
+| `SALE_UPDATE_FORBIDDEN` | 403 | El borrador es de otro usuario. |
+| errores de aprobación | 422 | Los de siempre (ver arriba). |
+
+Las validaciones de la línea van antes del PIN, así que no gastan intentos.
+
+### `DELETE /sales/drafts/:id/items/:itemId/gift`
+
+Deshace el regalo. **No pide PIN**, porque deshacerlo sube el precio. La línea vuelve a cotizarse normalmente (precio actual del catálogo y promociones). Responde **200** con el borrador. Es idempotente: si la línea no es regalo, devuelve el borrador sin cambios. Mismos errores 404/409/403.
+
+### Cómo se comporta un regalo
+
+- **Mecanismo:** el regalo es un **descuento manual del 100 %** sobre el precio de la línea antes de descuentos y promociones, marcado con `zeroPriceApproval.kind = "gift"`. Se eligió así porque las líneas con descuento manual ya tienen todo resuelto: totales, el desglose subtotal/descuento, el ticket y las devoluciones. El regalo se comporta igual en todos esos lugares.
+- **Promociones:** igual que con cualquier descuento manual, la línea regalada **no participa en promociones**. Si tenía una promoción de línea, el regalo la reemplaza. Al deshacer el regalo, las promociones vuelven a evaluarse.
+- **Recotizar no lo pisa:** cambiar la lista de precios de la venta, abrir el borrador o que cambie el catálogo no tocan la línea regalada.
+- **Descuento global:** `PATCH /sales/drafts/:id/discount` **se salta** la línea regalada. Aparece en `skippedItems` con `reason: "GIFT"`. `DELETE /sales/drafts/:id/discount` **no** quita el regalo.
+- **Descuento o precio manual sobre la línea:** `PATCH …/items/:itemId/discount`, `DELETE …/items/:itemId/discount` o `PATCH …/items/:itemId/price` reemplazan el regalo y le quitan la marca. Todos suben el precio, y el descuento nuevo pasa por la aprobación de siempre si corresponde. Para deshacer un regalo, usar el `DELETE …/gift`.
+- **Cantidad:** el regalo cubre solo sus piezas.
+  - Subir la cantidad de una línea regalada → **422 `GIFT_QUANTITY_LOCKED` `{itemId}`**. Para dar más piezas: deshacer, cambiar la cantidad y volver a regalar.
+  - Bajar la cantidad sí se puede.
+  - Volver a agregar el mismo producto abre **otra línea con su precio normal**; no se suma al regalo.
+- **Cobro:** al cobrar se revisa el precio igual que en cualquier línea con descuento manual. Si el precio de catálogo cambió, el cobro responde `409 PRICE_OUT_OF_DATE`.
+
+## S5 · Total en $0.00: sin cambios
+
+La aprobación de total en $0.00 (`ZERO_TOTAL_APPROVAL_REQUIRED`, `approval` + `reason` en el cuerpo del cobro) **sigue siendo obligatoria siempre que el total sea $0.00**, aunque el total llegue a cero solo por regalos o por líneas sin precio aprobadas. Por ejemplo, un borrador con una sola línea regalada necesita, al cobrar, `approval` + `reason` del total en $0.00. Un borrador con una sola línea sin precio necesita las dos cosas en el mismo cobro: `unpricedLineApprovals` y `approval` + `reason`.
+
+Implementamos la opción conservadora que pidió el dueño («zero-total approval unchanged»). La alternativa sería dar por cubierto el total en $0.00 cuando todas las líneas en $0.00 ya tienen su aprobación. Tiene sentido, porque el gerente ya autorizó cada línea, pero se pierde la confirmación explícita de «esta venta no cobra nada». Si el dueño la prefiere, es un cambio chico en el backend.
+
+## Ticket y reportes
+
+- **Ticket y PDF A4 de la venta:** debajo de la línea se imprime una nota con quién aprobó. El motivo **no** se imprime, porque el ticket lo recibe el cliente; queda en el detalle de la venta, en la auditoría y en el reporte.
+  - **Regalo:** `1 × $389.00 $389.00`, luego `Regalo -$389.00` y luego **«Regalo · Aprobó: Gerente Uno»**.
+  - **Sin precio:** `1 × $0.00 $0.00` y luego **«Sin precio · Aprobó: Gerente Uno»**.
+- **Reporte de ventas por vendedor** (`GET /analytics/sales/sellers/:id/report` y su PDF): bloque nuevo **`zeroPriceLines`**, con las líneas regaladas o aprobadas sin precio de las ventas confirmadas del periodo, de la más antigua a la más nueva. El PDF agrega la sección «Regalos y líneas sin precio» solo si hay líneas.
+
+  ```json
+  "zeroPriceLines": [
+    {
+      "saleId": "…",
+      "folio": "V-0007",
+      "confirmedAt": "2026-01-02T18:00:00.000Z",
+      "productName": "Arnés",
+      "variantName": "Mediano",
+      "quantity": 2,
+      "kind": "gift",
+      "approverUserId": "8c3f…",
+      "approverName": "Gerente Uno",
+      "reason": "Cliente frecuente",
+      "listUnitPriceCents": 38900
+    }
+  ]
+  ```
+
+  `listUnitPriceCents` es el precio unitario antes del regalo; es `null` en las líneas sin precio. En `topProducts`, el regalo cuenta sus piezas con venta neta $0.00.
+
+## Por qué el motivo es opcional (S3 y S4)
+
+- La auditoría ya guarda quién cobró, quién aprobó (con su PIN) y la línea.
+- En S3 el motivo ya se conoce: el producto no tiene precio en el catálogo. Exigirlo solo agregaría fricción en la caja.
+- Cuando se manda, sigue la regla de todos los motivos de aprobación: de 3 a 200 caracteres, con los espacios de los extremos recortados.
+- Lo que sí sigue obligatorio es el motivo de la aprobación de total en $0.00 (S5 sin cambios).
+
+## Alcance y notas (parte 2)
+
+- La migración `20261221000000_zero_price_gift` agrega:
+  - los tipos de auditoría `UNPRICED_LINE_ZERO` y `GIFT`;
+  - cuatro columnas a `sale_items`, todas aceptan nulo;
+  - un ajuste al CHECK de auditoría: el aprobador sigue siendo obligatorio, pero el motivo es opcional solo para esos dos tipos.
+- Las cotizaciones no tienen regalo.
+- El bot no cambia.

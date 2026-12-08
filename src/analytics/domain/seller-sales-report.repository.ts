@@ -103,6 +103,26 @@ export interface SellerSalesReportTopProduct {
 }
 
 /** Same-length CONFIRMED aggregate ending at the report's `from` (not capped). */
+/**
+ * zero-price-lines / T2 — a line of a confirmed sale in range that sits at
+ * $0.00 with a manager's approval: `gift` (S4 «Regalo») or
+ * `unpriced_approved` (S3, nothing priced it). `listUnitPriceCents` is the
+ * gift's price before the gift (null for an unpriced line).
+ */
+export interface SellerSalesReportZeroPriceLine {
+  saleId: string;
+  folio: string | null;
+  confirmedAt: Date;
+  productName: string;
+  variantName: string | null;
+  quantity: number;
+  kind: 'gift' | 'unpriced_approved';
+  approverUserId: string;
+  approverName: string;
+  reason: string | null;
+  listUnitPriceCents: number | null;
+}
+
 export interface SellerSalesReportPreviousPeriod {
   from: string;
   to: string;
@@ -119,6 +139,8 @@ export interface SellerSalesReportResult {
   rowCount: number;
   /** At most `SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT`, already ordered. */
   topProducts: SellerSalesReportTopProduct[];
+  /** zero-price-lines / T2 — oldest sale first, then line creation. */
+  zeroPriceLines: SellerSalesReportZeroPriceLine[];
   previousPeriod: SellerSalesReportPreviousPeriod;
 }
 

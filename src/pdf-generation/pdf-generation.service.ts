@@ -98,6 +98,20 @@ const UNNAMED_SELLER = 'Vendedor sin nombre';
  * backfill migration; the shortened `COT-` + 8 hex id is only a defensive
  * fallback for a folio-less DTO (never the full UUID).
  */
+/**
+ * zero-price-lines / T2 — the receipt note of a line at $0.00 with a
+ * manager's approval. Only the approver's name is printed; the reason stays
+ * in the sale detail and the audit trail.
+ */
+export function zeroPriceNote(
+  approval: SaleDetailResponseDto['items'][number]['zeroPriceApproval'],
+): string | null {
+  if (!approval) return null;
+  const label = approval.kind === 'gift' ? 'Regalo' : 'Sin precio';
+  const approver = approval.approverName.trim();
+  return approver ? `${label} · Aprobó: ${approver}` : label;
+}
+
 function printedQuotationFolio(quotation: QuotationResponseDto): string {
   const folio = quotation.folio?.trim();
   return folio ? folio : formatQuotationFolio(quotation.id);
@@ -327,6 +341,9 @@ export class PdfGenerationService implements OnModuleInit {
       discountTitle: item.discountTitle,
       discountAmountCents: item.discountAmountCents,
       subtotalCents: item.subtotalCents,
+      // zero-price-lines / T2 — «Regalo» / «Sin precio» with who approved.
+      // The approval reason is internal: never printed for the customer.
+      note: zeroPriceNote(item.zeroPriceApproval),
     }));
 
     // Custom Payment Methods (custom-payment-methods / WU2 — D10):

@@ -40,6 +40,7 @@ import {
   type SellerSalesReportRange,
   type SellerSalesReportResult,
   type SellerSalesReportTopProduct,
+  type SellerSalesReportZeroPriceLine,
 } from '../domain/seller-sales-report.repository';
 
 type Raw = Record<string, unknown>;
@@ -158,6 +159,29 @@ function mapTopProduct(row: Raw): SellerSalesReportTopProduct {
       row['netSalesCents'],
       'top.netSalesCents',
     ),
+  };
+}
+
+function mapZeroPriceLine(row: Raw): SellerSalesReportZeroPriceLine {
+  const kind = row['zeroPriceKind'];
+  if (kind !== 'GIFT' && kind !== 'UNPRICED_APPROVED') {
+    throw new SellerSalesReportContractError('Bad zeroPriceKind');
+  }
+  return {
+    saleId: requiredText(row['saleId'], 'zero.saleId'),
+    folio: nullableText(row['folio'], 'zero.folio'),
+    confirmedAt: validDate(row['confirmedAt'], 'zero.confirmedAt'),
+    productName: requiredText(row['productName'], 'zero.productName'),
+    variantName: nullableText(row['variantName'], 'zero.variantName'),
+    quantity: safeNonNegativeInt(row['quantity'], 'zero.quantity'),
+    kind: kind === 'GIFT' ? 'gift' : 'unpriced_approved',
+    approverUserId: requiredText(row['approverUserId'], 'zero.approverUserId'),
+    approverName: requiredText(row['approverName'] ?? '', 'zero.approverName'),
+    reason: nullableText(row['reason'], 'zero.reason'),
+    listUnitPriceCents:
+      kind === 'GIFT' && row['listUnitPriceCents'] !== null
+        ? safeNonNegativeInt(row['listUnitPriceCents'], 'zero.listUnitPrice')
+        : null,
   };
 }
 
@@ -354,6 +378,28 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
     `;
     const previousPeriod = mapPreviousPeriod(previousRows, range);
 
+    // zero-price-lines / T2 — gifts and approved unpriced lines of the same
+    // confirmed sales (bounded by the row cap above), with who approved.
+    const zeroPriceRows = await prisma.$queryRaw<Raw[]>`
+      SELECT s."id" AS "saleId", s."folio", s."confirmedAt",
+        si."productName", si."variantName", si."quantity",
+        si."zeroPriceKind"::text AS "zeroPriceKind",
+        si."zeroPriceApproverUserId" AS "approverUserId",
+        si."zeroPriceApproverName" AS "approverName",
+        si."zeroPriceReason" AS "reason",
+        si."prePriceCentsBeforeDiscount" AS "listUnitPriceCents"
+      FROM "sale_items" si
+      JOIN "sales" s ON s."id" = si."saleId" AND s."tenantId" = ${tenantId}
+      WHERE si."tenantId" = ${tenantId} AND s."sellerUserId" = ${sellerUserId}
+        AND si."zeroPriceKind" IS NOT NULL
+        AND si."zeroPriceApproverUserId" IS NOT NULL
+        AND s."status" = 'CONFIRMED' AND s."confirmedAt" IS NOT NULL
+        AND s."confirmedAt" >= ((${range.from}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
+        AND s."confirmedAt" < ((${range.to}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
+      ORDER BY s."confirmedAt" ASC, s."id" ASC, si."createdAt" ASC, si."id" ASC
+    `;
+    const zeroPriceLines = zeroPriceRows.map(mapZeroPriceLine);
+
     return {
       tenantId,
       seller,
@@ -361,6 +407,7 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
       canceled,
       rowCount,
       topProducts,
+      zeroPriceLines,
       previousPeriod,
     };
   }

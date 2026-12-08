@@ -1828,6 +1828,15 @@ model SaleItem {
   // list is deleted (the read then reports no marker).
   priceFallbackRequestedListId String?
   priceFallbackUsedListId      String?
+  // zero-price-lines / T2 (S3, S4) — the line is at $0.00 with a manager's
+  // approval: GIFT (S4 «Regalar», a 100% manual line discount) or
+  // UNPRICED_APPROVED (S3, nothing prices the line; approved at charge).
+  // Approver id without FK plus a name snapshot (like the audit trail, the
+  // ticket shows who approved at the time). All null = no approval.
+  zeroPriceKind               SaleItemZeroPriceKind?
+  zeroPriceApproverUserId     String?
+  zeroPriceApproverName       String?
+  zeroPriceReason             String?
   tenantId                    String
   createdAt                   DateTime              @default(now())
   updatedAt                   DateTime              @updatedAt
@@ -5645,6 +5654,18 @@ enum SaleManualPriceChangeKind {
   // audit-fixes D9 — a $0.00 charge approved by a manager. Sale-level row:
   // `saleItemId` null, before = the pre-discount subtotal, after = 0.
   ZERO_TOTAL
+  // zero-price-lines / S3 — a line nothing prices, charged at $0.00 with a
+  // per-line approval (before = after = 0, written with the charge).
+  UNPRICED_LINE_ZERO
+  // zero-price-lines / S4 — «Regalar»: before = the line's price before any
+  // discount, after = 0.
+  GIFT
+}
+
+// zero-price-lines / T2 — why a sale line sits at $0.00 with an approval.
+enum SaleItemZeroPriceKind {
+  GIFT
+  UNPRICED_APPROVED
 }
 
 // S2 + L4 — one row per line for EVERY manual price change of a POS draft

@@ -1,6 +1,7 @@
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayUnique,
   IsArray,
   IsBoolean,
   IsIn,
@@ -45,6 +46,32 @@ export class ChargePaymentEntryDto {
   @IsUUID('all', { message: 'INVALID_PAYMENT_METHOD_ID' })
   paymentMethodId?: string;
 }
+
+/**
+ * zero-price-lines / S3 — one line nothing prices, approved to be charged at
+ * $0.00: `approval` has the exact shape of the zero-total approval
+ * (`{ approverUserId, pin }`, `validate:PriceOverride` + PIN with lockout);
+ * `reason` is optional (trimmed, 3–200 chars when sent, like every other
+ * approval reason).
+ */
+export class UnpricedLineApprovalDto {
+  @IsUUID('all', { message: 'unpricedLineApprovals.itemId must be a UUID' })
+  itemId!: string;
+
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ManagerApprovalDto)
+  approval!: ManagerApprovalDto;
+
+  @IsOptional()
+  @Transform(trimReason)
+  @IsString()
+  @Length(MANUAL_PRICE_REASON_MIN, MANUAL_PRICE_REASON_MAX)
+  reason?: string;
+}
+
+/** zero-price-lines / S3 — most approvals one charge can carry. */
+export const MAX_UNPRICED_LINE_APPROVALS = 100;
 
 export class ChargeSaleDto {
   @IsOptional()
@@ -111,4 +138,19 @@ export class ChargeSaleDto {
   @ValidateNested()
   @Type(() => ManagerApprovalDto)
   approval?: ManagerApprovalDto;
+
+  // zero-price-lines / S3 — per-line approvals for lines nothing prices
+  // (otherwise 422 LINE_PRICE_MISSING). One entry per line (`itemId` unique);
+  // an entry for a priced or unknown line is 422
+  // UNPRICED_LINE_APPROVAL_NOT_APPLICABLE. Not part of the idempotency hash
+  // (same rule as `approval` / `reason`).
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_UNPRICED_LINE_APPROVALS)
+  @ArrayUnique((entry: UnpricedLineApprovalDto) => entry?.itemId, {
+    message: 'unpricedLineApprovals.itemId must be unique',
+  })
+  @ValidateNested({ each: true })
+  @Type(() => UnpricedLineApprovalDto)
+  unpricedLineApprovals?: UnpricedLineApprovalDto[];
 }

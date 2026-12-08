@@ -1,7 +1,7 @@
 import type { SaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type { StaffSaleHoldView } from './sale-hold';
 import { Sale } from './sale.entity';
-import { SaleItem } from './sale-item.entity';
+import { SaleItem, type SaleItemZeroPriceApproval } from './sale-item.entity';
 import type { ShippingAddressSnapshot } from './shipping-address-snapshot';
 import type { SaleShippingAddressView } from './shipping-address-source-status';
 import type {
@@ -799,6 +799,8 @@ export interface ISaleRepository {
       promotionId: string | null;
       /** customer-pets / T3 (contract §4.1): the line's pet or null. */
       pet: SaleLinePetView | null;
+      /** zero-price-lines / T2 — gift / approved unpriced line, or null. */
+      zeroPriceApproval: SaleItemZeroPriceApproval | null;
     }>;
     payments: Array<{
       paymentId: string;

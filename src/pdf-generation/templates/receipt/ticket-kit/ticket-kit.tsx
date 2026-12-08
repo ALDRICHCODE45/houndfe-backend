@@ -92,6 +92,8 @@ export interface TicketItemProps {
   discountAmountCents?: number | null;
   /** NET line subtotal (what the line costs after its own discount). */
   subtotalCents: number;
+  /** zero-price-lines / T2 — approval note printed under the line. */
+  note?: string | null;
 }
 
 /**
@@ -117,6 +119,7 @@ export function TicketItem({
   discountTitle,
   discountAmountCents,
   subtotalCents,
+  note,
 }: TicketItemProps) {
   const baseCents = baseUnitPriceCents ?? unitPriceCents;
   const grossCents = Math.round(baseCents * quantity);
@@ -151,6 +154,11 @@ export function TicketItem({
             {formatA4Money(-lineDiscountCents)}
           </Text>
         </View>
+      ) : null}
+      {note?.trim() ? (
+        <Text style={TICKET_STYLES.itemNote}>
+          {softBreakLongTokens(note.trim())}
+        </Text>
       ) : null}
     </View>
   );
