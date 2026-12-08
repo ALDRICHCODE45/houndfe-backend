@@ -52,7 +52,7 @@ Mismos endpoints y mismos permisos que hoy. **No hay endpoint nuevo ni permiso n
 ### 2.3 Sugerencia de UI
 
 - Sección «Recordatorios de pago» con un interruptor («Enviar recordatorios de pago por WhatsApp») y un número «Plazo para pagar (horas)».
-- Texto de ayuda: «Se manda un recordatorio 3 horas después del pedido y otro 24 horas antes del plazo (este último solo si el plazo es de más de 24 horas; con plazos de hasta 27 horas se manda uno solo, a las 3 horas). Ningún recordatorio sale antes de las 3 horas. No aplica a pedidos de pago en tienda.»
+- Texto de ayuda: «Se manda un recordatorio 3 horas después del pedido y otro 24 horas antes del plazo (este último solo si el plazo es de más de 24 horas; con plazos de hasta 27 horas se manda uno solo, a las 3 horas). Ningún recordatorio sale antes de las 3 horas, y con un plazo de 3 horas o menos no sale ninguno. No aplica a pedidos de pago en tienda.»
 
 ---
 
@@ -153,6 +153,8 @@ Precedencia de `paymentState`: `CANCELED` > `PAID` > `PARTIALLY_PAID` > `RECEIPT
 ### 3.6 Pago en tienda
 
 El pago en tienda se declara **después** de confirmar (`PATCH /chatbot-api/sales/:saleId/payment-intent`). Ese PATCH ahora **borra** `paymentDueAt`, y el barrido además re-verifica el apartado. Una venta de pago en tienda solo recibe `sale.pickup_reminder`, nunca `sale.payment_reminder`. Si el bot marca pago en tienda después de que ya salió un `AFTER_ORDER` (más de 3 h tarde), el ítem ya encolado no se retira: `paymentDueAt` vuelve `null` en las lecturas.
+
+**Regla del re-chequeo (verificación M1):** el bot manda un `sale.payment_reminder` solo si, en la lectura en vivo, `paymentState === 'PENDING'` **y** `paymentDueAt !== null`. Si cualquiera de las dos falla (incluido el caso de pago en tienda, donde `paymentState` sigue en `PENDING` pero `paymentDueAt` es `null`), el bot hace ACK `STALE`.
 
 ---
 
