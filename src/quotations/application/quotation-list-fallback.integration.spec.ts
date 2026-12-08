@@ -203,6 +203,7 @@ describeDb(
         cls.runWith({ tenantId, userId: sellerId, isSuperAdmin: false }, work);
 
       return {
+        tenantId,
         sellerId,
         especialId: especial.id,
         mayoreoId: mayoreo.id,
@@ -301,6 +302,61 @@ describeDb(
       );
 
       expect(switched.items[0].unitPriceCents).toBe(PUBLIC_CENTS);
+    });
+
+    // zero-price-lines / T1 (S2) — pin of the shared resolver for the
+    // quotation caller family: a variant with its own price keeps it, a
+    // variant without one is quoted at its parent's price (D15).
+    it('variants: an own PUBLICO price is kept, an unpriced variant takes the parent PUBLICO price', async () => {
+      const f = await fixture();
+      const tenantId = f.tenantId;
+      const variantProduct = async (variantPublic: number) => {
+        const product = await db.product.create({
+          data: {
+            tenantId,
+            name: `Arnés ${variantPublic}`,
+            hasVariants: true,
+            sellInPos: true,
+            useStock: false,
+            ivaRate: 'IVA_16',
+            chargeProductTaxes: true,
+          },
+        });
+        const variant = await db.variant.create({
+          data: { tenantId, productId: product.id, name: 'Mediano' },
+        });
+        const publicRow = await db.priceList.create({
+          data: {
+            tenantId,
+            productId: product.id,
+            globalPriceListId: publicListId,
+            priceCents: 38_900,
+          },
+        });
+        await db.variantPrice.create({
+          data: {
+            tenantId,
+            variantId: variant.id,
+            priceListId: publicRow.id,
+            priceCents: variantPublic,
+          },
+        });
+        return { productId: product.id, variantId: variant.id };
+      };
+      const own = await variantProduct(50_000);
+      const inherits = await variantProduct(0);
+
+      const opened = await f.run(() => quotations.openDraft(f.sellerId, {}));
+      for (const p of [own, inherits]) {
+        await f.run(() =>
+          quotations.addItem(opened.id, { ...p, quantity: 1 } as never),
+        );
+      }
+      const quoted = await f.run(() => quotations.findOne(opened.id));
+      const price = (productId: string) =>
+        quoted.items.find((i) => i.productId === productId)!.unitPriceCents;
+      expect(price(own.productId)).toBe(50_000);
+      expect(price(inherits.productId)).toBe(38_900);
     });
   },
 );

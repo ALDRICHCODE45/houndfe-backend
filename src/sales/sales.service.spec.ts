@@ -8947,6 +8947,32 @@ describe('SalesService', () => {
       expect(saleRepo.findDraftResponseById).not.toHaveBeenCalled();
     });
 
+    // zero-price-lines / S2 — the read reprice of stale $0.00 lines costs
+    // nothing for drafts without one: no resolver call, no transaction.
+    it('a draft without a non-custom $0.00 line is read as before (no reprice work)', async () => {
+      const sale = Sale.create({ id: 'sale-priced', userId: 'user-1' });
+      sale.addItem({
+        id: 'item-priced',
+        saleId: sale.id,
+        productId: 'prod-1',
+        variantId: null,
+        productName: 'Croquetas',
+        variantName: null,
+        quantity: 1,
+        unitPriceCents: 1000,
+        unitPriceCurrency: 'MXN',
+      });
+      saleRepo.findDraftResponsesByUserId.mockResolvedValue([asRow(sale)]);
+
+      const result = await service.getUserDrafts('user-1');
+
+      expect(result).toEqual([asRow(sale)]);
+      expect(productsService.batchResolvePriceMap).not.toHaveBeenCalled();
+      expect(productsService.getProductInfoForSale).not.toHaveBeenCalled();
+      expect(saleRepo.runInTransaction).not.toHaveBeenCalled();
+      expect(saleRepo.findDraftResponsesByUserId).toHaveBeenCalledTimes(1);
+    });
+
     // S15: Create Unlimited Drafts per User
     it('should allow a user to create 6+ drafts in sequence (unlimited)', async () => {
       const userId = 'user-unlimited';
@@ -14323,7 +14349,9 @@ describe('SalesService', () => {
         ['without a sale list', null],
         ['under a sale list without a price', 'gpl-mayoreo'],
       ])(
-        'a product with no PUBLICO row answers PRICE_OUT_OF_DATE (%s)',
+        // zero-price-lines / S6 — null = no price anywhere (the charge
+        // reports LINE_PRICE_MISSING, never PRICE_OUT_OF_DATE).
+        'a product with no PUBLICO row resolves no price (%s)',
         async (_label, list) => {
           (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
             new Map(),
@@ -14336,11 +14364,11 @@ describe('SalesService', () => {
 
           await expect(
             validateWith(service)(sale.items[0], sale),
-          ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+          ).resolves.toBeNull();
         },
       );
 
-      it('a per-item override list at 0 with no PUBLICO row answers PRICE_OUT_OF_DATE', async () => {
+      it('a per-item override list at 0 with no PUBLICO row resolves no price (S6)', async () => {
         productsService.resolveListPrice.mockResolvedValue(0);
         (productsService.batchResolvePriceMap as jest.Mock).mockResolvedValue(
           new Map(),
@@ -14354,7 +14382,7 @@ describe('SalesService', () => {
 
         await expect(
           validateWith(service)(sale.items[0], sale),
-        ).rejects.toMatchObject({ code: 'PRICE_OUT_OF_DATE' });
+        ).resolves.toBeNull();
       });
     });
   });

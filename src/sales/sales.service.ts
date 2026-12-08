@@ -772,6 +772,23 @@ export class CustomerArchivedError extends EntityAlreadyExistsError {
 }
 
 /**
+ * zero-price-lines / S2 — a line repricing would move off $0.00: not custom,
+ * no manual discount (both keep their price verbatim on every recompute) and
+ * a base price of 0.
+ */
+function isStaleZeroLine(item: {
+  priceSource: string;
+  unitPriceCents: number;
+  prePriceCentsBeforeDiscount: number | null;
+  discountType: string | null;
+  promotionId: string | null;
+}): boolean {
+  if (item.priceSource === 'custom') return false;
+  if (item.discountType !== null && item.promotionId === null) return false;
+  return (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) === 0;
+}
+
+/**
  * audit-fixes D9 — Σ line price before any discount or promotion × quantity
  * (`prePriceCentsBeforeDiscount`, else the charged unit price): the
  * `beforeUnitPriceCents` of a sale-level ZERO_TOTAL audit row.
@@ -1490,16 +1507,22 @@ export class SalesService {
    * pos-sale-ux-fixes / S3 — the charge-validation twin of
    * `repriceFromDefaultList`: the tier-aware default-list price. When the
    * default list has no row for the product the resolver omits it and the
-   * PUBLICO base price (`getProductInfoForSale`) is consulted; that reports
-   * 0 for a missing row, so a result ≤ 0 there means nothing prices the
-   * product and the non-custom line cannot be charged (PRICE_OUT_OF_DATE).
-   * A PUBLICO row that really holds 0 is resolved by the first step and kept.
+   * PUBLICO base price (`getProductInfoForSale`) is consulted.
+   *
+   * Both steps apply the shared D15 rule of `ProductsService` (a variant
+   * without its own positive price is priced like its parent product).
+   *
+   * zero-price-lines / S6 — `null` = nothing prices the line: the default
+   * list resolves ≤ 0 (a PUBLICO row at 0 is "no price", the catalog creates
+   * unpriced rows at 0) and so does the PUBLICO base price, for the variant
+   * AND its parent. The charge reports it as LINE_PRICE_MISSING (never
+   * PRICE_OUT_OF_DATE).
    */
   private async resolveDefaultListValidationPrice(item: {
     productId: string;
     variantId: string | null;
     quantity: number;
-  }): Promise<number> {
+  }): Promise<number | null> {
     const defaultListId = await this.resolveDefaultGlobalPriceListId();
     if (defaultListId !== null) {
       const prices = await this.productsService.batchResolvePriceMap([
@@ -1514,7 +1537,7 @@ export class SalesService {
       const cents = prices
         .get(`${item.productId}::${item.variantId ?? ''}::${defaultListId}`)
         ?.get(item.quantity);
-      if (cents !== undefined) return cents;
+      if (cents !== undefined && cents > 0) return cents;
     }
     const publicBaseCents = (
       await this.productsService.getProductInfoForSale(
@@ -1522,13 +1545,7 @@ export class SalesService {
         item.variantId,
       )
     ).unitPriceCents;
-    if (publicBaseCents <= 0) {
-      throw new BusinessRuleViolationError(
-        'PRICE_OUT_OF_DATE',
-        'PRICE_OUT_OF_DATE',
-      );
-    }
-    return publicBaseCents;
+    return publicBaseCents > 0 ? publicBaseCents : null;
   }
 
   /**
@@ -1709,18 +1726,9 @@ export class SalesService {
     }
     for (const item of items) {
       if (references.has(item.id)) continue;
-      try {
-        const cents = await this.resolveDefaultListValidationPrice(item);
-        if (cents > 0) references.set(item.id, cents);
-      } catch (error) {
-        // PRICE_OUT_OF_DATE = nothing prices the product: no reference.
-        if (
-          !(error instanceof BusinessRuleViolationError) ||
-          error.code !== 'PRICE_OUT_OF_DATE'
-        ) {
-          throw error;
-        }
-      }
+      // null = nothing prices the product: no reference.
+      const cents = await this.resolveDefaultListValidationPrice(item);
+      if (cents !== null) references.set(item.id, cents);
     }
     return references;
   }
@@ -2829,13 +2837,80 @@ export class SalesService {
     ) {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
     }
+    if (await this.repriceStaleZeroLines(draft)) {
+      return (await this.saleRepo.findDraftResponseById(saleId)) ?? draft;
+    }
     return draft;
   }
 
   async getUserDrafts(userId: string) {
     // drafts-customer-summary — each row also carries `customer` and
     // `shippingAddress` (same shape as the single-draft responses).
-    return this.saleRepo.findDraftResponsesByUserId(userId);
+    const drafts = await this.saleRepo.findDraftResponsesByUserId(userId);
+    let repriced = false;
+    for (const draft of drafts) {
+      if (await this.repriceStaleZeroLines(draft)) repriced = true;
+    }
+    return repriced ? this.saleRepo.findDraftResponsesByUserId(userId) : drafts;
+  }
+
+  /**
+   * zero-price-lines / S2 — a draft line stored at $0.00 by an older build
+   * (before the D15 parent-price rule) that the catalog prices NOW is
+   * repriced on the draft READ, so the charge's 409 PRICE_OUT_OF_DATE → FE
+   * refetch loop converges: the refetch shows the real price and the next
+   * charge validates it. Reads never reprice silently at charge time (the
+   * cashier must see the price they collect).
+   *
+   * Scope: non-custom lines without a manual discount whose base price is 0
+   * (`prePriceCentsBeforeDiscount ?? unitPriceCents`). A non-zero line whose
+   * price changed keeps today's behaviour (409 at charge, no read reprice).
+   * A line nothing prices stays at $0.00 (LINE_PRICE_MISSING at charge).
+   *
+   * Cost: nothing when no such line exists; otherwise one resolver call per
+   * candidate line and, only when one is priced, the same locked recompute
+   * + `saveDraftItems` every draft mutation runs. Returns true when the
+   * draft was saved.
+   */
+  private async repriceStaleZeroLines(draft: {
+    id: string;
+    globalPriceListId?: string | null;
+    items: ReadonlyArray<{
+      priceSource: string;
+      appliedPriceListId: string | null;
+      productId: string;
+      variantId: string | null;
+      quantity: number;
+      unitPriceCents: number;
+      prePriceCentsBeforeDiscount: number | null;
+      discountType: string | null;
+      promotionId: string | null;
+    }>;
+  }): Promise<boolean> {
+    const candidates = (draft.items ?? []).filter(isStaleZeroLine);
+    if (candidates.length === 0) return false;
+    let anyPriced = false;
+    for (const item of candidates) {
+      const cents = await this.resolveChargeValidationPrice(item, {
+        globalPriceListId: draft.globalPriceListId ?? null,
+      });
+      if (cents !== null) {
+        anyPriced = true;
+        break;
+      }
+    }
+    if (!anyPriced) return false;
+    return this.saleRepo.runInTransaction(async () => {
+      await this.saleRepo.lockSaleForUpdate(draft.id);
+      const sale = await this.saleRepo.findById(draft.id);
+      if (!sale || sale.status !== 'DRAFT') return false;
+      const stale = sale.items.filter(isStaleZeroLine);
+      if (stale.length === 0) return false;
+      await this.recomputePricingAndPromotions(sale);
+      if (!stale.some((item) => !isStaleZeroLine(item))) return false;
+      await this.saleRepo.saveDraftItems(sale);
+      return true;
+    });
   }
 
   /**
@@ -4455,6 +4530,10 @@ export class SalesService {
    * `globalPriceListId` discriminator so the query uses the FK
    * rather than treating the `sale.globalPriceListId` UUID as a
    * `PriceList.id`.
+   *
+   * zero-price-lines / S6 — `null` = no price anywhere (the line's list,
+   * the sale list and the default list, variant and parent): the caller
+   * reports LINE_PRICE_MISSING.
    */
   private async resolveChargeValidationPrice(
     item: {
@@ -4465,7 +4544,7 @@ export class SalesService {
       quantity: number;
     },
     sale: { globalPriceListId: string | null },
-  ): Promise<number> {
+  ): Promise<number | null> {
     if (item.priceSource === 'price_list' && item.appliedPriceListId) {
       const listCents = await this.productsService.resolveListPrice(
         item.appliedPriceListId,
@@ -4493,9 +4572,10 @@ export class SalesService {
       }::${sale.globalPriceListId}`;
       const inner = tierMap.get(key);
       const cents = inner?.get(item.quantity);
-      if (cents !== undefined) return cents;
+      if (cents !== undefined && cents > 0) return cents;
       // S3 — no usable price in the sale list (missing row or a non-default
       // price ≤ 0, omitted by the resolver): reprice quoted the default list.
+      // S6 — a default sale list resolving 0 is "no price" too.
       return this.resolveDefaultListValidationPrice(item);
     }
     // No list on the line nor on the sale: repricing quoted the default list
@@ -4811,6 +4891,11 @@ export class SalesService {
         sale.markForDelivery();
       }
 
+      // zero-price-lines / S6 — lines nothing prices are collected and
+      // reported together AFTER the per-line price check (a genuine price
+      // change still answers 409 first, so the refetch shows fresh prices)
+      // and BEFORE the zero-total gate.
+      const unpricedLines: SaleItem[] = [];
       for (const item of sale.items) {
         if (item.priceSource === 'custom') continue;
 
@@ -4818,6 +4903,10 @@ export class SalesService {
           item,
           sale,
         );
+        if (currentCents === null) {
+          unpricedLines.push(item);
+          continue;
+        }
 
         const expectedBaseCents =
           item.prePriceCentsBeforeDiscount ?? item.unitPriceCents;
@@ -4828,6 +4917,7 @@ export class SalesService {
           );
         }
       }
+      this.gateUnpricedLines(unpricedLines);
 
       // Work Unit 5 — re-run the same engine call `addItem/qty/remove/assign`
       // already use, INSIDE the charge tx. A qty change between the last draft
@@ -5219,6 +5309,34 @@ export class SalesService {
 
       return payload;
     });
+  }
+
+  /**
+   * zero-price-lines / S6 — a non-custom line nothing prices (variant and
+   * parent unpriced in every applicable list, see
+   * `resolveChargeValidationPrice`) cannot be charged:
+   * 422 LINE_PRICE_MISSING { items: [{ itemId, productName, variantName }] },
+   * every such line of the draft, in draft order. Runs inside the charge
+   * transaction before the zero-total gate and before any stock, folio or
+   * money write, so a refusal leaves the draft untouched.
+   *
+   * T2 seam (S3 per-line approval): this is the single place that decides
+   * whether an unpriced line blocks the charge. A per-line approval filters
+   * `lines` here (approved lines pass at $0.00) before the throw.
+   */
+  private gateUnpricedLines(lines: readonly SaleItem[]): void {
+    if (lines.length === 0) return;
+    throw new BusinessRuleViolationError(
+      'LINE_PRICE_MISSING',
+      'LINE_PRICE_MISSING',
+      {
+        items: lines.map((line) => ({
+          itemId: line.id,
+          productName: line.productName,
+          variantName: line.variantName,
+        })),
+      },
+    );
   }
 
   /**
