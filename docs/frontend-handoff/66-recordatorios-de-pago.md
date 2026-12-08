@@ -52,7 +52,7 @@ Mismos endpoints y mismos permisos que hoy. **No hay endpoint nuevo ni permiso n
 ### 2.3 Sugerencia de UI
 
 - Sección «Recordatorios de pago» con un interruptor («Enviar recordatorios de pago por WhatsApp») y un número «Plazo para pagar (horas)».
-- Texto de ayuda: «Se manda un recordatorio 3 horas después del pedido y otro 24 horas antes del plazo (este último solo si el plazo es de más de 24 horas). No aplica a pedidos de pago en tienda.»
+- Texto de ayuda: «Se manda un recordatorio 3 horas después del pedido y otro 24 horas antes del plazo (este último solo si el plazo es de más de 24 horas; con plazos de hasta 27 horas se manda uno solo, a las 3 horas). Ningún recordatorio sale antes de las 3 horas. No aplica a pedidos de pago en tienda.»
 
 ---
 
@@ -74,11 +74,13 @@ Una venta es candidata si cumple **todo**:
 | `kind` | Se emite | Condición |
 |---|---|---|
 | `AFTER_ORDER` | confirmación + 3 h | todavía no se mandó ninguno |
-| `BEFORE_DUE` | `paymentDueAt` − 24 h | solo si el plazo de la venta es **mayor a 24 h** |
+| `BEFORE_DUE` | `paymentDueAt` − 24 h, **pero nunca antes de confirmación + 3 h** | solo si el plazo de la venta es **mayor a 24 h** |
 
+- **Ningún recordatorio sale antes de las 3 h** de confirmado el pedido.
 - Máximo **dos** por venta, nunca una ráfaga: si cuando toca `BEFORE_DUE` el `AFTER_ORDER` no salió (por ejemplo, el interruptor estaba apagado), sale **solo** `BEFORE_DUE`.
-- Pasado `paymentDueAt` ya no sale ninguno.
-- Con el interruptor apagado no sale nada y no se avanza nada: al prenderlo se manda lo que toque **desde ese momento**.
+- Plazo de **más de 24 h y hasta 27 h** (p. ej. 25 h): `paymentDueAt − 24 h` caería antes de las 3 h. En ese caso sale **un solo** recordatorio, `BEFORE_DUE`, a las **3 h**; `AFTER_ORDER` no sale. Con 28 h o más salen los dos (con 48 h: `AFTER_ORDER` a las 3 h y `BEFORE_DUE` a las 24 h, sin cambios).
+- Pasado `paymentDueAt` ya no sale ninguno. El barrido cierra esas ventas (etapa 2) **con el interruptor prendido o apagado**: prenderlo después del plazo no manda nada para ellas.
+- Con el interruptor apagado no sale nada y no se avanza nada **antes del plazo**: si se prende antes de `paymentDueAt`, se manda lo que toque **desde ese momento**.
 - Un comprobante `PENDING` pausa los recordatorios; si se rechaza, la venta vuelve a ser candidata.
 - Un ítem ya encolado **no se retira** aunque la venta se pague o se cancele después: el bot re-verifica antes de mandar (§3.5).
 
@@ -157,5 +159,5 @@ El pago en tienda se declara **después** de confirmar (`PATCH /chatbot-api/sale
 ## 4. Orden de deploy
 
 1. El bot acepta `sale.payment_reminder` y despliega su re-verificación (`STALE`).
-2. El backend despliega columnas, índices, barrido y campos de lectura, con el interruptor apagado.
+2. El backend despliega columnas, índices, barrido y campos de lectura, con el interruptor apagado. **Desplegar en horario de poco tráfico:** el `CREATE INDEX` sobre `sales` toma un candado `SHARE` durante toda la construcción (recorre la tabla completa) y mientras tanto **toda escritura de ventas espera** (cobros, pagos, cancelaciones, checkouts del bot); las lecturas siguen. No se puede usar `CREATE INDEX CONCURRENTLY` porque Prisma corre cada migración dentro de una transacción y `CONCURRENTLY` no se permite ahí. `lock_timeout` (5 s) solo limita la espera para tomar el candado, no la construcción.
 3. El dueño prende el interruptor por sucursal desde la pantalla de configuración.

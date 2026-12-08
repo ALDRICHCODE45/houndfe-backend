@@ -21,21 +21,35 @@
 --      NOTHING. The existing "chatbot_feed_items_sale_hold_uq" keys on
 --      payload->>'holdVersion', NULL for this type, so it never collides.
 --   5. Partial index "sales_payment_reminder_due_idx" on "paymentDueAt" over
---      the OPEN candidates only (stage < 2, deadline set, CONFIRMED, CREDIT,
---      nothing paid, no pay-in-store hold): a payment, a cancellation or a
---      pay-in-store hold takes the row out of the index with no stage write,
---      so the sweep's scan stays proportional to the unpaid bot orders.
+--      the OPEN rows only (stage < 2, deadline set, CONFIRMED, ONLINE, CREDIT,
+--      nothing paid, no payment intent, no pay-in-store hold). Its WHERE is
+--      exactly the sweep's `PAYMENT_REMINDER_OPEN_PREDICATE`
+--      (src/sales/payment-reminder-sweep.store.ts), so the candidate read and
+--      the deadline close both use it. A row leaves the index when it is
+--      paid, cancelled or marked pay-in-store (no stage write), when its
+--      reminders are done (stage 2), or when its deadline passes: such rows
+--      are closed at stage 2 by the sweep
+--      whatever the switch, in bounded batches every tick. So the index holds
+--      only unpaid bot orders whose deadline has not passed yet, also for
+--      branches whose switch stays off.
 --
 -- Locks: ADD COLUMN with no default or a constant default is metadata-only
--- (PostgreSQL 11+). The CHECK is a plain ADD CONSTRAINT: Prisma runs this
--- file in ONE transaction, so a NOT VALID + VALIDATE split would keep the
--- ACCESS EXCLUSIVE lock until COMMIT anyway; it scans
--- "chatbot_attention_settings" (one row per branch). CREATE INDEX
--- (non-concurrent, same transaction) holds SHARE on "sales" while it scans
--- the table (blocks sale writes, not reads) and builds over zero matching
--- rows (no sale has "paymentDueAt" yet); the feed index scans
--- "chatbot_feed_items" (purged after 30 days). Run it at low traffic.
--- `SET LOCAL lock_timeout` bounds every lock wait to 5 s.
+-- (PostgreSQL 11+), but still takes ACCESS EXCLUSIVE on "sales" and
+-- "chatbot_attention_settings" until COMMIT. The CHECK is a plain ADD
+-- CONSTRAINT: Prisma runs this file in ONE transaction, so a NOT VALID +
+-- VALIDATE split would keep the ACCESS EXCLUSIVE lock until COMMIT anyway;
+-- it scans "chatbot_attention_settings" (one row per branch).
+--
+-- R4-002: CREATE INDEX "sales_payment_reminder_due_idx" holds a
+-- SHARE lock on "sales" for the whole build: it scans the full table (it
+-- matches zero rows, no sale has "paymentDueAt" yet, but the scan is the
+-- cost) and, while it runs, every sale write (charge, payment, cancel, bot
+-- checkout) waits; reads go on. CREATE INDEX CONCURRENTLY would avoid that, but it cannot run inside
+-- a transaction block and Prisma runs each migration file in one transaction,
+-- so it is not possible here. Deploy this migration at low traffic. The feed
+-- index scans "chatbot_feed_items" (purged after 30 days) the same way.
+-- `SET LOCAL lock_timeout` bounds every lock WAIT to 5 s (it does not bound
+-- the build itself).
 --
 -- Failed deploy (e.g. lock timeout): nothing was applied (one transaction).
 -- Run
@@ -75,5 +89,6 @@ CREATE UNIQUE INDEX "chatbot_feed_items_sale_payment_reminder_uq"
 -- authoritative)
 CREATE INDEX "sales_payment_reminder_due_idx" ON "sales" ("paymentDueAt")
   WHERE "paymentReminderStage" < 2 AND "paymentDueAt" IS NOT NULL
-    AND "status" = 'CONFIRMED' AND "paymentStatus" = 'CREDIT'
-    AND "paidCents" = 0 AND "holdExpiresAt" IS NULL;
+    AND "status" = 'CONFIRMED' AND "channel" = 'ONLINE'
+    AND "paymentStatus" = 'CREDIT' AND "paidCents" = 0
+    AND "paymentIntent" IS NULL AND "holdExpiresAt" IS NULL;

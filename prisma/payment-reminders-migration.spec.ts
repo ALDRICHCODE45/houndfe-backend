@@ -6,6 +6,13 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { PAYMENT_REMINDER_OPEN_PREDICATE } from '../src/sales/payment-reminder-sweep.store';
+
+const INDEX_PREDICATE =
+  `"paymentReminderStage" < 2 AND "paymentDueAt" IS NOT NULL ` +
+  `AND "status" = 'CONFIRMED' AND "channel" = 'ONLINE' ` +
+  `AND "paymentStatus" = 'CREDIT' AND "paidCents" = 0 ` +
+  `AND "paymentIntent" IS NULL AND "holdExpiresAt" IS NULL`;
 
 describe('payment reminders schema + migration drift guard', () => {
   const schemaText = fs.readFileSync(
@@ -74,10 +81,28 @@ describe('payment reminders schema + migration drift guard', () => {
     );
   });
 
-  it('S4: the sweep index covers only open candidates (stage < 2, deadline set, unpaid CREDIT, not pay-in-store)', () => {
-    expect(flat).toMatch(
-      /CREATE INDEX "sales_payment_reminder_due_idx" ON "sales" \("paymentDueAt"\) WHERE "paymentReminderStage" < 2 AND "paymentDueAt" IS NOT NULL AND "status" = 'CONFIRMED' AND "paymentStatus" = 'CREDIT' AND "paidCents" = 0 AND "holdExpiresAt" IS NULL/,
+  it('S4/R4-001: the sweep index covers only open candidates (stage < 2, deadline set, unpaid ONLINE CREDIT, no intent, no hold)', () => {
+    expect(flat).toContain(
+      `CREATE INDEX "sales_payment_reminder_due_idx" ON "sales" ("paymentDueAt") WHERE ${INDEX_PREDICATE}`,
     );
+  });
+
+  it('R4-001: the sweep statements repeat the index predicate exactly (so both stay on the partial index)', () => {
+    expect(PAYMENT_REMINDER_OPEN_PREDICATE.replace(/\bs\./g, '')).toBe(
+      INDEX_PREDICATE,
+    );
+  });
+
+  it('R4-001: the index comment says rows past the deadline are closed whatever the switch', () => {
+    expect(sql).toMatch(
+      /closed at stage 2 by the sweep\s+--\s+whatever the switch/,
+    );
+  });
+
+  it('R4-002: the header warns about the SHARE lock of CREATE INDEX on sales and why not CONCURRENTLY', () => {
+    expect(sql).toMatch(/SHARE lock on "sales"/);
+    expect(sql).toMatch(/CONCURRENTLY/);
+    expect(sql).toMatch(/low traffic/);
   });
 
   it('is additive: no DROP, no backfill of paymentDueAt (D3: only new sales)', () => {

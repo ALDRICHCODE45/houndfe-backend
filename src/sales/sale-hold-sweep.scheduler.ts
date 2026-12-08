@@ -79,9 +79,16 @@ export class SaleHoldSweepScheduler {
   private async tickPaymentReminders(): Promise<void> {
     const total = await this.paymentReminders.tick();
     // Counts only, and only when something happened.
-    if (total.afterOrder + total.beforeDue + total.closed + total.failed > 0) {
+    if (
+      total.afterOrder +
+        total.beforeDue +
+        total.closed +
+        total.expired +
+        total.failed >
+      0
+    ) {
       this.logger.log(
-        `payment reminder sweep: ${total.afterOrder} after-order, ${total.beforeDue} before-due, ${total.closed} closed, ${total.stale} stale, ${total.skipped} skipped, ${total.failed} failed`,
+        `payment reminder sweep: ${total.afterOrder} after-order, ${total.beforeDue} before-due, ${total.closed} closed, ${total.expired} expired, ${total.stale} stale, ${total.skipped} skipped, ${total.failed} failed`,
       );
     }
   }

@@ -100,10 +100,55 @@ describe('planPaymentReminder (S4)', () => {
     expect(planPaymentReminder(twelve, at(11))).toEqual({ kind: 'wait' });
   });
 
-  it('a deadline just over 24 h still gets BEFORE_DUE', () => {
-    const just = facts({ paymentDueAt: at(25) });
-    expect(planPaymentReminder(just, at(3))).toMatchObject({
-      reminder: 'BEFORE_DUE',
+  describe('R3-001: deadline over 24 h but at most 27 h (BEFORE_DUE would precede AFTER_ORDER)', () => {
+    it.each([25, 26, 27])(
+      'a %p h deadline: nothing before +3 h, then ONE BEFORE_DUE at +3 h that closes (stage 2)',
+      (hours) => {
+        const short = facts({ paymentDueAt: at(hours) });
+        expect(planPaymentReminder(short, at(1))).toEqual({ kind: 'wait' });
+        expect(planPaymentReminder(short, at(2.99))).toEqual({
+          kind: 'wait',
+        });
+        expect(planPaymentReminder(short, at(3))).toEqual({
+          kind: 'send',
+          reminder: 'BEFORE_DUE',
+          nextStage: PAYMENT_REMINDER_STAGE.DONE,
+        });
+      },
+    );
+
+    it('a 28 h deadline keeps both: AFTER_ORDER at +3 h, BEFORE_DUE at +4 h', () => {
+      const d28 = facts({ paymentDueAt: at(28) });
+      expect(planPaymentReminder(d28, at(3))).toMatchObject({
+        reminder: 'AFTER_ORDER',
+      });
+      const sent = { ...d28, stage: PAYMENT_REMINDER_STAGE.AFTER_ORDER };
+      expect(planPaymentReminder(sent, at(3.99))).toEqual({ kind: 'wait' });
+      expect(planPaymentReminder(sent, at(4))).toMatchObject({
+        reminder: 'BEFORE_DUE',
+      });
+    });
+
+    it('a 48 h deadline is unchanged: nothing at +1 h, AFTER_ORDER at +3 h, BEFORE_DUE at +24 h', () => {
+      expect(planPaymentReminder(facts(), at(1))).toEqual({ kind: 'wait' });
+      expect(planPaymentReminder(facts(), at(3))).toMatchObject({
+        reminder: 'AFTER_ORDER',
+      });
+      const sent = facts({ stage: PAYMENT_REMINDER_STAGE.AFTER_ORDER });
+      expect(planPaymentReminder(sent, at(24))).toMatchObject({
+        reminder: 'BEFORE_DUE',
+      });
+    });
+
+    it('no reminder of any kind is ever planned before +3 h', () => {
+      for (const hours of [1, 2, 4, 24, 25, 26, 27, 28, 48, 720]) {
+        for (const t of [0, 1, 2, 2.99]) {
+          // A 1-2 h deadline may already be closed; it never sends.
+          expect(
+            planPaymentReminder(facts({ paymentDueAt: at(hours) }), at(t)).kind,
+          ).not.toBe('send');
+        }
+      }
     });
   });
 

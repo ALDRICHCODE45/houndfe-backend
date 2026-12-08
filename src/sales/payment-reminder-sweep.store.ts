@@ -6,14 +6,20 @@
  * clock (`SaleHoldSweepScheduler.poll`), never with a timer of its own. One
  * candidate = ONE short transaction:
  *
+ *   0. R4-001: every tick first closes (stage 2), in one bounded statement,
+ *      the open rows whose `paymentDueAt` has passed, WHATEVER the switch:
+ *      past the deadline nothing can ever be sent (the deadline-passed
+ *      rule), so a switched-off tenant's rows never pile up in the index;
  *   1. candidates are read WITHOUT locks through the partial index
- *      `sales_payment_reminder_due_idx` (stage < 2, deadline set, CONFIRMED,
- *      CREDIT, nothing paid, no pay-in-store hold), joined to the tenants
- *      whose `paymentRemindersEnabled` is ON, minus sales with a PENDING
- *      receipt, and only when something is due (AFTER_ORDER, BEFORE_DUE or
- *      the deadline itself). A switched-off tenant's rows are never read, so
- *      their stage never moves (S2: turning it on later sends what is due
- *      from then). Oldest deadline first, keyset (`paymentDueAt`, id);
+ *      `sales_payment_reminder_due_idx` (`PAYMENT_REMINDER_OPEN_PREDICATE`:
+ *      stage < 2, deadline set, unpaid ONLINE CONFIRMED CREDIT, no payment
+ *      intent, no hold), joined to the tenants whose
+ *      `paymentRemindersEnabled` is ON, minus sales with a PENDING receipt
+ *      or no customer, and only when a reminder is due BEFORE the deadline
+ *      (AFTER_ORDER, or BEFORE_DUE no earlier than +3 h). A switched-off
+ *      tenant's rows are never read, so their stage never moves before the
+ *      deadline (S2: turning it on in time sends what is due from then).
+ *      Oldest deadline first, keyset (`paymentDueAt`, id);
  *   2. inside the tenant runner and one tenant transaction, the SALE row is
  *      taken `FOR UPDATE SKIP LOCKED` (a payment, a receipt confirmation, a
  *      pay-in-store mark or another replica holding it means "not now") and
@@ -56,6 +62,8 @@ export interface PaymentReminderSweepResult {
   /** Locked or gone. */
   skipped: number;
   failed: number;
+  /** R4-001: open rows past the deadline closed in bulk (any switch state). */
+  expired: number;
 }
 
 export interface PaymentReminderCursor {
@@ -85,7 +93,10 @@ interface LockedSale {
   stage: number;
 }
 
-type Outcome = keyof Omit<PaymentReminderSweepResult, 'candidates' | 'failed'>;
+type Outcome = keyof Omit<
+  PaymentReminderSweepResult,
+  'candidates' | 'failed' | 'expired'
+>;
 
 export const PAYMENT_REMINDER_FAILURE_BACKOFF_MS = 60_000;
 const MAX_BACKED_OFF = 1_000;
@@ -99,7 +110,24 @@ export const emptyPaymentReminderResult = (): PaymentReminderSweepResult => ({
   stale: 0,
   skipped: 0,
   failed: 0,
+  expired: 0,
 });
+
+/**
+ * R4-001: the open-candidate predicate, EXACTLY the WHERE of the partial
+ * index `sales_payment_reminder_due_idx` (migration 20261220000000; the
+ * drift spec compares both), so the candidate read and the deadline close
+ * both stay on that index. A constant: no input ever reaches it.
+ */
+export const PAYMENT_REMINDER_OPEN_PREDICATE =
+  `s."paymentReminderStage" < 2 AND s."paymentDueAt" IS NOT NULL ` +
+  `AND s."status" = 'CONFIRMED' AND s."channel" = 'ONLINE' ` +
+  `AND s."paymentStatus" = 'CREDIT' AND s."paidCents" = 0 ` +
+  `AND s."paymentIntent" IS NULL AND s."holdExpiresAt" IS NULL`;
+const OPEN = Prisma.raw(PAYMENT_REMINDER_OPEN_PREDICATE);
+
+/** Rows closed per tick by the deadline close (the rest go next tick). */
+const EXPIRED_CLOSE_LIMIT = 500;
 
 @Injectable()
 export class PaymentReminderSweepStore {
@@ -117,6 +145,7 @@ export class PaymentReminderSweepStore {
   /** One bounded run (5 × 100, oldest deadline first): the seam of the specs. */
   async tick(now: Date = new Date()): Promise<PaymentReminderSweepResult> {
     const total = emptyPaymentReminderResult();
+    total.expired = await this.closeExpired(now);
     let after: PaymentReminderCursor | null = null;
     for (let batch = 0; batch < MAX_BATCHES_PER_TICK; batch++) {
       const { last, ...result } = await this.runBatch(now, after);
@@ -136,6 +165,23 @@ export class PaymentReminderSweepStore {
     return total;
   }
 
+  /**
+   * R4-001: closes (stage 2) up to `EXPIRED_CLOSE_LIMIT` open rows whose
+   * deadline passed, any tenant, any switch state. Rows another transaction
+   * holds are skipped (next tick). Takes only sale row locks, never the feed
+   * lock, so it cannot deadlock with an enqueuer. Overridable seam.
+   */
+  closeExpired(now: Date): Promise<number> {
+    return this.prisma.$executeRaw(Prisma.sql`
+      UPDATE "sales" SET "paymentReminderStage" = ${PAYMENT_REMINDER_STAGE.DONE}
+      WHERE "id" IN (
+        SELECT s."id" FROM "sales" s
+        WHERE ${OPEN} AND s."paymentDueAt" <= ${now}
+        LIMIT ${EXPIRED_CLOSE_LIMIT}
+        FOR UPDATE SKIP LOCKED)
+        AND "paymentReminderStage" < ${PAYMENT_REMINDER_STAGE.DONE}`);
+  }
+
   /** The due candidates, oldest deadline first. Overridable seam of the specs. */
   protected readCandidates(
     now: Date,
@@ -150,22 +196,20 @@ export class PaymentReminderSweepStore {
       FROM "sales" s
       JOIN "chatbot_attention_settings" c
         ON c."tenantId" = s."tenantId" AND c."paymentRemindersEnabled"
-      WHERE s."paymentReminderStage" < ${PAYMENT_REMINDER_STAGE.DONE}
-        AND s."paymentDueAt" IS NOT NULL
-        AND s."status" = 'CONFIRMED' AND s."paymentStatus" = 'CREDIT'
-        AND s."paidCents" = 0 AND s."holdExpiresAt" IS NULL
-        AND s."channel" = 'ONLINE' AND s."paymentIntent" IS NULL
+      WHERE ${OPEN}
         AND s."customerId" IS NOT NULL AND s."confirmedAt" IS NOT NULL
         AND NOT EXISTS (
           SELECT 1 FROM "receipt_evidences" r
           WHERE r."tenantId" = s."tenantId" AND r."saleId" = s."id"
             AND r."status" = 'PENDING')
-        AND (s."paymentDueAt" <= ${now}
-             OR (s."paymentDueAt" <= ${beforeDueCut}
-                 AND s."paymentDueAt" - s."confirmedAt"
-                     > ${BEFORE_DUE_LEAD_MS} * interval '1 millisecond')
-             OR (s."paymentReminderStage" = ${PAYMENT_REMINDER_STAGE.NONE}
-                 AND s."confirmedAt" <= ${afterOrderCut}))
+        -- Nothing is ever sent before +3 h (R3-001) nor at/after the
+        -- deadline (R4-001: the deadline close above owns those rows).
+        AND s."paymentDueAt" > ${now}
+        AND s."confirmedAt" <= ${afterOrderCut}
+        AND ((s."paymentDueAt" <= ${beforeDueCut}
+              AND s."paymentDueAt" - s."confirmedAt"
+                  > ${BEFORE_DUE_LEAD_MS} * interval '1 millisecond')
+             OR s."paymentReminderStage" = ${PAYMENT_REMINDER_STAGE.NONE})
       ${after ? Prisma.sql`AND (s."paymentDueAt", s."id") > (${after.dueAt}, ${after.id})` : Prisma.empty}
       ${excluded.length > 0 ? Prisma.sql`AND s."id" NOT IN (${Prisma.join(excluded)})` : Prisma.empty}
       ORDER BY s."paymentDueAt", s."id" LIMIT ${this.batchSize}`);

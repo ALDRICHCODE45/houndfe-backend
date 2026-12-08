@@ -2513,4 +2513,132 @@ describeIfDb('chatbot attention settings (PostgreSQL)', () => {
       );
     });
   });
+
+  // Last on purpose: the earlier apply-to-all tests count APPLIED_TO_ALL
+  // events of the whole table.
+  describe('R3-002: apply-to-all never copies the payment reminder fields', () => {
+    const actor: string = randomUUID();
+    const source: string = randomUUID();
+    const withRow: string = randomUUID();
+    const noRow: string = randomUUID();
+
+    beforeAll(async () => {
+      for (const [id, name] of [
+        [source, 'Origen pagos'],
+        [withRow, 'Destino con fila'],
+        [noRow, 'Destino sin fila'],
+      ]) {
+        tenants.push(id);
+        await prisma.tenant.create({
+          data: { id, name, slug: `cs-${id}` },
+        });
+      }
+      await prisma.user.create({
+        data: {
+          id: actor,
+          email: `${actor}@settings.test`,
+          hashedPassword: 'x',
+          name: 'Dueña',
+        },
+      });
+      const allBranches = await prisma.permission.upsert({
+        where: {
+          subject_action: {
+            subject: 'ChatbotSettingsAllBranches',
+            action: 'update',
+          },
+        },
+        create: { subject: 'ChatbotSettingsAllBranches', action: 'update' },
+        update: {},
+      });
+      for (const tenantId of [source, withRow, noRow]) {
+        const role = await prisma.role.create({
+          data: {
+            tenantId,
+            name: `admin ${tenantId}`,
+            permissions: { create: [{ permissionId: allBranches.id }] },
+          },
+        });
+        roleIds.push(role.id);
+        await prisma.tenantMembership.create({
+          data: { userId: actor, tenantId, roleId: role.id },
+        });
+      }
+      // Source: 72 h, reminders ON, and a closed date to copy.
+      await request(server())
+        .put('/chatbot-settings')
+        .set(as('manager', source, actor))
+        .send(
+          body(
+            {
+              ...ALWAYS_OPEN(),
+              closedDates: ['2026-12-24'],
+              paymentDeadlineHours: 72,
+              paymentRemindersEnabled: true,
+            },
+            0,
+          ),
+        )
+        .expect(200);
+      // Target with a row: 12 h, reminders OFF.
+      await request(server())
+        .put('/chatbot-settings')
+        .set(as('manager', withRow, actor))
+        .send(body({ ...ALWAYS_OPEN(), paymentDeadlineHours: 12 }, 0))
+        .expect(200);
+    });
+
+    afterAll(async () => {
+      await prisma.tenantMembership.deleteMany({ where: { userId: actor } });
+      await prisma.user.deleteMany({ where: { id: actor } });
+    });
+
+    it('copies the shared fields and keeps each branch payment deadline and switch (also the defaults of a branch with no row)', async () => {
+      const res = await request(server())
+        .post('/chatbot-settings/apply-to-all-tenants')
+        .set(as('admin', source, actor))
+        .send({})
+        .expect(200);
+      expect(
+        res.body.tenantsApplied
+          .map((t: { tenantId: string }) => t.tenantId)
+          .sort(),
+      ).toEqual([withRow, noRow].sort());
+
+      const rows = await root.chatbotAttentionSettings.findMany({
+        where: { tenantId: { in: [source, withRow, noRow] } },
+        select: {
+          tenantId: true,
+          closedDates: true,
+          paymentDeadlineHours: true,
+          paymentRemindersEnabled: true,
+        },
+      });
+      const byTenant = Object.fromEntries(rows.map((r) => [r.tenantId, r]));
+      expect(byTenant[source]).toMatchObject({
+        paymentDeadlineHours: 72,
+        paymentRemindersEnabled: true,
+      });
+      expect(byTenant[withRow]).toMatchObject({
+        closedDates: ['2026-12-24'],
+        paymentDeadlineHours: 12,
+        paymentRemindersEnabled: false,
+      });
+      // Created by the copy: the defaults, never the source's 72 h / ON.
+      expect(byTenant[noRow]).toMatchObject({
+        closedDates: ['2026-12-24'],
+        paymentDeadlineHours: 48,
+        paymentRemindersEnabled: false,
+      });
+      const events = await prisma.chatbotAttentionSettingsEvent.findMany({
+        where: { tenantId: { in: [withRow, noRow] }, type: 'APPLIED_TO_ALL' },
+      });
+      for (const event of events) {
+        const changed = (event.data as { changed: string[] }).changed;
+        expect(changed).not.toContain('paymentDeadlineHours');
+        expect(changed).not.toContain('paymentRemindersEnabled');
+      }
+      expect(events).toHaveLength(2);
+    });
+  });
 });

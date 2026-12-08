@@ -618,6 +618,115 @@ d('payment reminders (PostgreSQL)', () => {
       expect(row.paymentReminderStage).toBe(0);
     });
 
+    it('R4-001: switch OFF and the deadline passes: the row closes at stage 2 (no item), so it leaves the scan', async () => {
+      const s = await sucursal({ paymentRemindersEnabled: false });
+      const sale = await checkout(s);
+      const due = sale.paymentDueAt as Date;
+
+      await sweep.tick(at(due, -1));
+      expect((await saleRow(sale.saleId)).paymentReminderStage).toBe(0);
+
+      const result = await sweep.tick(at(due, 0.01));
+      expect(result.expired).toBeGreaterThanOrEqual(1);
+      expect((await saleRow(sale.saleId)).paymentReminderStage).toBe(2);
+      expect(await items(sale.saleId)).toHaveLength(0);
+
+      // Turning the switch on afterwards sends nothing for it.
+      await prisma.chatbotAttentionSettings.update({
+        where: { tenantId: s.tenantId },
+        data: { paymentRemindersEnabled: true },
+      });
+      await sweep.tick(at(due, 1));
+      expect(await items(sale.saleId)).toHaveLength(0);
+    });
+
+    it('R4-001: past the deadline even a receipt-pending row closes; a paid one is untouched (not in the index)', async () => {
+      const s = await sucursal();
+      const receipt = await checkout(s);
+      await pendingReceipt(s, receipt.saleId);
+      const paid = await checkout(s);
+      await pay(s, paid.saleId, PRICE);
+
+      await sweep.tick(at(paid.paymentDueAt as Date, 1));
+      expect((await saleRow(receipt.saleId)).paymentReminderStage).toBe(2);
+      expect((await saleRow(paid.saleId)).paymentReminderStage).toBe(0);
+      expect(await items(receipt.saleId)).toHaveLength(0);
+    });
+
+    it('R4-001: switch turned on before the deadline passes: the due reminder is still sent', async () => {
+      const s = await sucursal({ paymentRemindersEnabled: false });
+      const sale = await checkout(s);
+      const due = sale.paymentDueAt as Date;
+      await sweep.tick(at(sale.confirmedAt, 3.1));
+      await sweep.tick(at(due, -23.9));
+      expect(await items(sale.saleId)).toHaveLength(0);
+
+      await prisma.chatbotAttentionSettings.update({
+        where: { tenantId: s.tenantId },
+        data: { paymentRemindersEnabled: true },
+      });
+      await sweep.tick(at(due, -0.5));
+      expect(await kinds(sale.saleId)).toEqual(['BEFORE_DUE']);
+      expect((await saleRow(sale.saleId)).paymentReminderStage).toBe(2);
+    });
+
+    it('R3-001: a 25 h deadline sends nothing at +1 h and ONE BEFORE_DUE at +3 h', async () => {
+      const s = await sucursal({
+        paymentRemindersEnabled: true,
+        paymentDeadlineHours: 25,
+      });
+      const sale = await checkout(s);
+      await sweep.tick(at(sale.confirmedAt, 1));
+      await sweep.tick(at(sale.confirmedAt, 2.9));
+      expect(await items(sale.saleId)).toHaveLength(0);
+      expect((await saleRow(sale.saleId)).paymentReminderStage).toBe(0);
+
+      await sweep.tick(at(sale.confirmedAt, 3.1));
+      await sweep.tick(at(sale.confirmedAt, 10));
+      expect(await kinds(sale.saleId)).toEqual(['BEFORE_DUE']);
+      expect((await saleRow(sale.saleId)).paymentReminderStage).toBe(2);
+    });
+
+    it('R3-003: runBatch SQL: the keyset cursor skips what it already saw and a failing candidate is backed off (excluded) for the window', async () => {
+      const s = await sucursal();
+      const a = await checkout(s);
+      const b = await checkout(s);
+      const c = await checkout(s);
+      const now = at(c.confirmedAt, 3.1);
+
+      // Keyset: start after `a` -> `a` is not read, `b` and `c` are.
+      await sweep.runBatch(now, {
+        dueAt: a.paymentDueAt as Date,
+        id: a.saleId,
+      });
+      expect(await items(a.saleId)).toHaveLength(0);
+      expect(await kinds(b.saleId)).toEqual(['AFTER_ORDER']);
+      expect(await kinds(c.saleId)).toEqual(['AFTER_ORDER']);
+
+      // `a` fails once: the batch goes on, `a` is backed off.
+      type Handle = (candidate: { id: string }, at: Date) => Promise<string>;
+      const seam = sweep as unknown as { handle: Handle };
+      const real = seam.handle.bind(sweep) as Handle;
+      const handle = jest
+        .spyOn(seam, 'handle')
+        .mockImplementation((candidate: { id: string }, when: Date) =>
+          candidate.id === a.saleId
+            ? Promise.reject(new Error('boom'))
+            : real(candidate, when),
+        );
+      const failed = await sweep.runBatch(now);
+      expect(failed.failed).toBeGreaterThanOrEqual(1);
+      expect(await items(a.saleId)).toHaveLength(0);
+      handle.mockRestore();
+
+      // Within the window the read excludes it (`NOT IN`): still nothing.
+      await sweep.runBatch(new Date(now.getTime() + 1000));
+      expect(await items(a.saleId)).toHaveLength(0);
+      // After the window it is read and sent.
+      await sweep.runBatch(new Date(now.getTime() + 61_000));
+      expect(await kinds(a.saleId)).toEqual(['AFTER_ORDER']);
+    });
+
     it('tenant isolation: one branch switched on never sends for another branch switched off', async () => {
       const on = await sucursal();
       const off = await sucursal({ paymentRemindersEnabled: false });

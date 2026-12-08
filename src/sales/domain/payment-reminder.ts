@@ -10,7 +10,11 @@
  *
  *   - `send AFTER_ORDER` stage 0 and `confirmedAt + 3 h` reached -> stage 1.
  *   - `send BEFORE_DUE`  stage < 2, the sale's own deadline is longer than
- *                        24 h and `paymentDueAt - 24 h` reached -> stage 2.
+ *                        24 h and `max(paymentDueAt - 24 h, confirmedAt + 3 h)`
+ *                        reached -> stage 2. No reminder is ever sent before
+ *                        +3 h: with a deadline of more than 24 h and at most
+ *                        27 h, the single reminder is BEFORE_DUE at +3 h
+ *                        (R3-001).
  *                        When both are due (AFTER_ORDER's time passed
  *                        unsent, e.g. the switch was off), ONLY BEFORE_DUE
  *                        is sent: never more than two, never a burst.
@@ -110,18 +114,20 @@ export function planPaymentReminder(
 
   if (t >= dueAt) return { kind: 'close' };
 
+  const afterOrderAt = confirmedAt + AFTER_ORDER_DELAY_MS;
   const beforeDueApplies = dueAt - confirmedAt > BEFORE_DUE_LEAD_MS;
-  if (beforeDueApplies && t >= dueAt - BEFORE_DUE_LEAD_MS) {
+  // R3-001: never earlier than AFTER_ORDER's time. A deadline over 24 h but
+  // at most 27 h puts `dueAt - 24 h` at or before `confirmedAt + 3 h`: then
+  // the ONE reminder is BEFORE_DUE, sent at +3 h, and AFTER_ORDER never goes.
+  const beforeDueAt = Math.max(dueAt - BEFORE_DUE_LEAD_MS, afterOrderAt);
+  if (beforeDueApplies && t >= beforeDueAt) {
     return {
       kind: 'send',
       reminder: 'BEFORE_DUE',
       nextStage: PAYMENT_REMINDER_STAGE.DONE,
     };
   }
-  if (
-    facts.stage === PAYMENT_REMINDER_STAGE.NONE &&
-    t >= confirmedAt + AFTER_ORDER_DELAY_MS
-  ) {
+  if (facts.stage === PAYMENT_REMINDER_STAGE.NONE && t >= afterOrderAt) {
     return {
       kind: 'send',
       reminder: 'AFTER_ORDER',
