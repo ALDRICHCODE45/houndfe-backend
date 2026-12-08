@@ -250,6 +250,7 @@ const SELLER_REPORT_RESPONSE: SellerSalesReportResponseDto = {
       listUnitPriceCents: 38_900,
     },
   ],
+  zeroPriceLinesTruncated: false,
   dailyTotals: [{ date: RANGE.from, saleCount: 1, netSalesCents: 10_000 }],
   previousPeriod: {
     from: '2025-12-01',
@@ -622,7 +623,7 @@ describe('Analytics HTTP contract (bas-3b / OI-2 S4)', () => {
       expect(Object.keys(body).sort()).toEqual(
         [...SELLER_SALES_REPORT_RESPONSE_KEYS].sort(),
       );
-      expect(SELLER_SALES_REPORT_RESPONSE_KEYS).toHaveLength(16);
+      expect(SELLER_SALES_REPORT_RESPONSE_KEYS).toHaveLength(17);
       expect(Object.keys(body.zeroPriceLines[0]).sort()).toEqual(
         [...SELLER_SALES_REPORT_ZERO_PRICE_LINE_KEYS].sort(),
       );

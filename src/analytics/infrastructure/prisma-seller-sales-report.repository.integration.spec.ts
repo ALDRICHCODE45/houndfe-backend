@@ -647,6 +647,38 @@ describeIfDb(
       ).toMatchObject({ quantity: 2, netSalesCents: 0 });
     });
 
+    // review R3-001 — an empty approver snapshot stored in the DB must not
+    // break the whole report; the line renders with the fallback name.
+    it('zero-price-lines: a line with an empty approver name snapshot still renders the report', async () => {
+      const unpriced = await seedProduct('Arnés sin precio');
+      const saleId = await seedSale(
+        { at: '2026-01-03T12:00:00.000Z', totalCents: 0 },
+        [
+          {
+            productId: unpriced,
+            productName: 'Arnés sin precio',
+            quantity: 1,
+            unitPriceCents: 0,
+            zeroPriceKind: 'UNPRICED_APPROVED',
+            zeroPriceApproverUserId: userId,
+            zeroPriceApproverName: '',
+          },
+        ],
+      );
+
+      const result = await report('2026-01-01', '2026-01-04');
+
+      expect(result.zeroPriceLines).toEqual([
+        expect.objectContaining({
+          saleId,
+          kind: 'unpriced_approved',
+          approverUserId: userId,
+          approverName: 'Usuario sin nombre',
+        }),
+      ]);
+      expect(result.zeroPriceLinesTruncated).toBe(false);
+    });
+
     it('does not apply the row cap to previousPeriod (aggregate only)', async () => {
       await prisma.sale.createMany({
         data: Array.from({ length: 1_001 }, () => ({

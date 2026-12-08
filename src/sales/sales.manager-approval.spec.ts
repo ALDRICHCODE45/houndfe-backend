@@ -73,6 +73,10 @@ function harness(opts: {
       savedInTransaction.push(inTransaction.value);
       return Promise.resolve(value);
     }),
+    // zero-price-lines / verify L1 — updateItemQuantity runs under the sales
+    // row lock (the audit transaction above is what `savedInTransaction` sees).
+    runInTransaction: jest.fn((work: () => Promise<unknown>) => work()),
+    lockSaleForUpdate: jest.fn().mockResolvedValue(undefined),
   };
   const products = {
     resolveListPrice: jest.fn().mockResolvedValue(700),

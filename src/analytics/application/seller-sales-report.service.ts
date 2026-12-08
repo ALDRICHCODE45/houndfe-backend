@@ -18,6 +18,7 @@ import {
   SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT,
 } from '../domain/analytics.constants';
 import { enumerateLocalCalendarDates } from '../domain/local-calendar-dates';
+import { approverNameOrFallback } from '../domain/zero-price-approver-name';
 import {
   SELLER_SALES_REPORT_REPOSITORY,
   SellerSalesReportContractError,
@@ -170,6 +171,7 @@ export class SellerSalesReportService {
       zeroPriceLines: (result.zeroPriceLines ?? []).map((row) =>
         this.zeroPriceLine(row),
       ),
+      zeroPriceLinesTruncated: result.zeroPriceLinesTruncated === true,
       dailyTotals: this.dailyTotals(result.confirmed, query),
       previousPeriod: this.previousPeriod(result.previousPeriod, query),
     };
@@ -238,7 +240,8 @@ export class SellerSalesReportService {
       quantity: nonNegativeSafeInt(row.quantity, 'zero.quantity'),
       kind: row.kind,
       approverUserId: requiredText(row.approverUserId, 'zero.approverUserId'),
-      approverName: requiredText(row.approverName, 'zero.approverName'),
+      // review R3-001 — a blank snapshot never fails the whole report.
+      approverName: approverNameOrFallback(row.approverName),
       reason: nullableText(row.reason, 'zero.reason'),
       listUnitPriceCents:
         row.listUnitPriceCents === null

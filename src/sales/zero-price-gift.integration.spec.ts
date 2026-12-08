@@ -592,6 +592,100 @@ describeIfDb(
         ]);
       });
 
+      // verify M1 — an approved unpriced line is ALWAYS charged at $0.00,
+      // even with a sticky manual discount on an old price.
+      it('a $10 line with a 10% manual discount whose catalog price goes to 0 is charged at $0.00 once approved', async () => {
+        const s = await shop();
+        const collar = await plainProduct(s, 1_000, 'Collar');
+        const food = await plainProduct(s, 500, 'Croquetas');
+        const saleId = await draft(s);
+        const itemId = await addItem(s, saleId, { productId: collar });
+        await addItem(s, saleId, { productId: food });
+        const discounted = await request(server())
+          .patch(`/sales/drafts/${saleId}/items/${itemId}/discount`)
+          .set('Authorization', `Bearer ${s.cashier.token}`)
+          .send({
+            type: 'percentage',
+            percent: 10,
+            approval: managerApproval(s),
+            reason: 'Cliente frecuente',
+          });
+        expect(discounted.status).toBe(200);
+        expect(
+          discounted.body.items.find((i: { id: string }) => i.id === itemId)
+            .unitPriceCents,
+        ).toBe(900);
+        await prisma.priceList.updateMany({
+          where: { productId: collar },
+          data: { priceCents: 0 },
+        });
+
+        const missing = await charge(s, saleId, cash(500));
+        expect(missing.status).toBe(422);
+        expect(missing.body.error).toBe('LINE_PRICE_MISSING');
+
+        const res = await charge(s, saleId, {
+          ...cash(500),
+          unpricedLineApprovals: [{ itemId, approval: managerApproval(s) }],
+        });
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(500);
+
+        const line = await prisma.saleItem.findUniqueOrThrow({
+          where: { id: itemId },
+        });
+        expect(line).toMatchObject({
+          unitPriceCents: 0,
+          discountType: null,
+          discountAmountCents: null,
+          prePriceCentsBeforeDiscount: null,
+          zeroPriceKind: 'UNPRICED_APPROVED',
+        });
+        const rows = (await audits(s, saleId)).filter(
+          (r) => r.kind === 'UNPRICED_LINE_ZERO',
+        );
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          saleItemId: itemId,
+          beforeUnitPriceCents: 900,
+          afterUnitPriceCents: 0,
+        });
+      });
+
+      it('a line whose catalog row was deleted (it keeps its old price) is charged at $0.00 once approved', async () => {
+        const s = await shop();
+        const collar = await plainProduct(s, 1_000, 'Collar');
+        const food = await plainProduct(s, 500, 'Croquetas');
+        const saleId = await draft(s);
+        const itemId = await addItem(s, saleId, { productId: collar });
+        await addItem(s, saleId, { productId: food });
+        await prisma.priceList.deleteMany({ where: { productId: collar } });
+
+        const missing = await charge(s, saleId, cash(500));
+        expect(missing.status).toBe(422);
+        expect(missing.body.error).toBe('LINE_PRICE_MISSING');
+
+        const res = await charge(s, saleId, {
+          ...cash(500),
+          unpricedLineApprovals: [{ itemId, approval: managerApproval(s) }],
+        });
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(500);
+        expect(
+          await prisma.saleItem.findUniqueOrThrow({ where: { id: itemId } }),
+        ).toMatchObject({
+          unitPriceCents: 0,
+          zeroPriceKind: 'UNPRICED_APPROVED',
+        });
+        const rows = await audits(s, saleId);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          kind: 'UNPRICED_LINE_ZERO',
+          beforeUnitPriceCents: 1_000,
+          afterUnitPriceCents: 0,
+        });
+      });
+
       it('idempotency: a same-key retry replays the payload without a second audit row', async () => {
         const s = await shop();
         const priced = await plainProduct(s, 1_000);
@@ -927,6 +1021,290 @@ describeIfDb(
           'GIFT',
           'ZERO_TOTAL',
         ]);
+      });
+
+      // review R3-003 — ALREADY_GIFTED, refused before the PIN.
+      it('gifting a gift again answers GIFT_NOT_APPLICABLE ALREADY_GIFTED before any PIN', async () => {
+        const s = await shop();
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        expect(
+          (await gift(s, saleId, giftId, { approval: managerApproval(s) }))
+            .status,
+        ).toBe(200);
+
+        const again = await gift(s, saleId, giftId, {
+          approval: managerApproval(s, WRONG_PIN),
+        });
+        expect(again.status).toBe(422);
+        expect(again.body).toMatchObject({
+          error: 'GIFT_NOT_APPLICABLE',
+          itemId: giftId,
+          cause: 'ALREADY_GIFTED',
+        });
+        // The wrong PIN was never checked.
+        expect((await pinRow(s.manager.userId)).failedAttempts).toBe(0);
+        expect((await audits(s, saleId)).map((r) => r.kind)).toEqual(['GIFT']);
+      });
+
+      // review R3-003 — a manual price / discount over a gift replaces it and
+      // goes through the normal manual-price approval.
+      it('PATCH discount / PATCH price over a gift clear it and need the normal approval; DELETE discount clears it', async () => {
+        const s = await shop();
+        await prisma.tenantPosSettings.create({
+          data: {
+            tenantId: s.tenantId,
+            manualPriceManagerApprovalPercent: 10,
+          },
+        });
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        const regift = async () =>
+          expect(
+            (await gift(s, saleId, giftId, { approval: managerApproval(s) }))
+              .status,
+          ).toBe(200);
+        const line = (body: { items: Array<{ id: string }> }) =>
+          body.items.find((i) => i.id === giftId) as unknown as {
+            unitPriceCents: number;
+            discountType: string | null;
+            zeroPriceApproval: { kind: string } | null;
+          };
+        const patchDiscount = (body: object) =>
+          request(server())
+            .patch(`/sales/drafts/${saleId}/items/${giftId}/discount`)
+            .set('Authorization', `Bearer ${s.cashier.token}`)
+            .send(body);
+        const patchPrice = (body: object) =>
+          request(server())
+            .patch(`/sales/drafts/${saleId}/items/${giftId}/price`)
+            .set('Authorization', `Bearer ${s.cashier.token}`)
+            .send(body);
+        await regift();
+
+        // PATCH discount: 50% is beyond the 10% threshold → normal approval.
+        const unapproved = await patchDiscount({
+          type: 'percentage',
+          percent: 50,
+        });
+        expect(unapproved.status).toBe(422);
+        expect(unapproved.body.error).toBe('APPROVAL_REQUIRED');
+        expect(line((await getDraft(s, saleId)).body)).toMatchObject({
+          unitPriceCents: 0,
+          zeroPriceApproval: { kind: 'gift' },
+        });
+        const discounted = await patchDiscount({
+          type: 'percentage',
+          percent: 50,
+          approval: managerApproval(s),
+          reason: 'Descuento autorizado',
+        });
+        expect(discounted.status).toBe(200);
+        expect(line(discounted.body)).toMatchObject({
+          unitPriceCents: 19_450,
+          discountType: 'percentage',
+          zeroPriceApproval: null,
+        });
+
+        // PATCH price: a custom price beyond the threshold → normal approval.
+        await regift();
+        const unapprovedPrice = await patchPrice({ customPriceCents: 30_000 });
+        expect(unapprovedPrice.status).toBe(422);
+        expect(unapprovedPrice.body.error).toBe('APPROVAL_REQUIRED');
+        const priced = await patchPrice({
+          customPriceCents: 30_000,
+          approval: managerApproval(s),
+          reason: 'Precio autorizado',
+        });
+        expect(priced.status).toBe(200);
+        expect(line(priced.body)).toMatchObject({
+          unitPriceCents: 30_000,
+          discountType: null,
+          zeroPriceApproval: null,
+        });
+
+        // DELETE discount over a gift raises the price: no approval, gift gone.
+        const bareId = await addItem(s, saleId, {
+          productId: await plainProduct(s, 5_000, 'Collar'),
+        });
+        expect(
+          (await gift(s, saleId, bareId, { approval: managerApproval(s) }))
+            .status,
+        ).toBe(200);
+        const removed = await request(server())
+          .delete(`/sales/drafts/${saleId}/items/${bareId}/discount`)
+          .set('Authorization', `Bearer ${s.cashier.token}`);
+        expect(removed.status).toBe(200);
+        expect(
+          removed.body.items.find((i: { id: string }) => i.id === bareId),
+        ).toMatchObject({
+          unitPriceCents: 5_000,
+          discountType: null,
+          zeroPriceApproval: null,
+        });
+      });
+
+      // verify M2 — a gift skips the charge-time price comparison: a later
+      // price-list change never answers an endless 409 PRICE_OUT_OF_DATE.
+      it('gift → the sale switches to MAYOREO → the charge succeeds (S5 approval when the total is $0.00)', async () => {
+        const s = await shop();
+        const mayoreo = await mayoreoList();
+        const harness = await plainProduct(s, 38_900, 'Arnés', [
+          { globalId: mayoreo, cents: 30_000 },
+        ]);
+        const food = await plainProduct(s, 1_000, 'Croquetas', [
+          { globalId: mayoreo, cents: 800 },
+        ]);
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        await addItem(s, saleId, { productId: food });
+        expect(
+          (await gift(s, saleId, giftId, { approval: managerApproval(s) }))
+            .status,
+        ).toBe(200);
+        const listed = await request(server())
+          .put(`/sales/drafts/${saleId}/price-list`)
+          .set('Authorization', `Bearer ${s.cashier.token}`)
+          .send({ globalPriceListId: mayoreo });
+        expect(listed.status).toBe(200);
+        // The gift keeps its reference price (the price it was gifted at).
+        expect(
+          listed.body.items.find((i: { id: string }) => i.id === giftId),
+        ).toMatchObject({
+          unitPriceCents: 0,
+          prePriceCentsBeforeDiscount: 38_900,
+        });
+
+        const res = await charge(s, saleId, cash(800));
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(800);
+
+        // Gift only, total $0.00: still S5, then 201.
+        const saleId2 = await draft(s);
+        const giftId2 = await addItem(s, saleId2, { productId: harness });
+        await gift(s, saleId2, giftId2, { approval: managerApproval(s) });
+        await request(server())
+          .put(`/sales/drafts/${saleId2}/price-list`)
+          .set('Authorization', `Bearer ${s.cashier.token}`)
+          .send({ globalPriceListId: mayoreo });
+        const refused = await charge(s, saleId2, cash(0));
+        expect(refused.status).toBe(422);
+        expect(refused.body.error).toBe('ZERO_TOTAL_APPROVAL_REQUIRED');
+        const approved = await charge(s, saleId2, {
+          ...cash(0),
+          approval: managerApproval(s),
+          reason: 'Regalo total',
+        });
+        expect(approved.status).toBe(201);
+        expect(approved.body.totalCents).toBe(0);
+      });
+
+      // verify M1 — a gift is already approved at $0.00: losing its catalog
+      // price never turns it into an unpriced line.
+      it('a gift whose product loses its price is charged as a gift, never LINE_PRICE_MISSING', async () => {
+        const s = await shop();
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const food = await plainProduct(s, 1_000);
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        await addItem(s, saleId, { productId: food });
+        await gift(s, saleId, giftId, { approval: managerApproval(s) });
+        await prisma.priceList.updateMany({
+          where: { productId: harness },
+          data: { priceCents: 0 },
+        });
+
+        // An approval for the gift is refused: it is not an unpriced line.
+        const entry = await charge(s, saleId, {
+          ...cash(1_000),
+          unpricedLineApprovals: [
+            { itemId: giftId, approval: managerApproval(s) },
+          ],
+        });
+        expect(entry.status).toBe(422);
+        expect(entry.body).toMatchObject({
+          error: 'UNPRICED_LINE_APPROVAL_NOT_APPLICABLE',
+          items: [{ itemId: giftId, cause: 'LINE_HAS_PRICE' }],
+        });
+
+        const res = await charge(s, saleId, cash(1_000));
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(1_000);
+        const line = await prisma.saleItem.findUniqueOrThrow({
+          where: { id: giftId },
+        });
+        expect(line).toMatchObject({
+          unitPriceCents: 0,
+          prePriceCentsBeforeDiscount: 38_900,
+          zeroPriceKind: 'GIFT',
+        });
+        expect((await audits(s, saleId)).map((r) => r.kind)).toEqual(['GIFT']);
+      });
+
+      // review R3-001 — the approver name snapshot is never empty.
+      it('an approver with an empty name is snapshotted as «Usuario sin nombre»', async () => {
+        const s = await shop();
+        await prisma.user.update({
+          where: { id: s.manager.userId },
+          data: { name: '' },
+        });
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        const res = await gift(s, saleId, giftId, {
+          approval: managerApproval(s),
+        });
+        expect(res.status).toBe(200);
+        expect(
+          res.body.items.find((i: { id: string }) => i.id === giftId)
+            .zeroPriceApproval.approverName,
+        ).toBe('Usuario sin nombre');
+        expect(
+          (await prisma.saleItem.findUniqueOrThrow({ where: { id: giftId } }))
+            .zeroPriceApproverName,
+        ).toBe('Usuario sin nombre');
+      });
+
+      // verify L1 — the gift route and a concurrent quantity edit serialize on
+      // the sales row lock: the gift is never dropped by a stale save and its
+      // GIFT audit row always matches a gifted line.
+      it('a gift and a concurrent quantity edit of another line both land', async () => {
+        const s = await shop();
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const food = await plainProduct(s, 1_000);
+        for (let round = 0; round < 5; round += 1) {
+          const saleId = await draft(s);
+          const giftId = await addItem(s, saleId, { productId: harness });
+          const foodId = await addItem(s, saleId, {
+            productId: food,
+            quantity: 3,
+          });
+          const [gifted, lowered] = await Promise.all([
+            gift(s, saleId, giftId, { approval: managerApproval(s) }),
+            request(server())
+              .patch(`/sales/drafts/${saleId}/items/${foodId}`)
+              .set('Authorization', `Bearer ${s.cashier.token}`)
+              .send({ quantity: 2 }),
+          ]);
+          expect(gifted.status).toBe(200);
+          expect(lowered.status).toBe(200);
+          const giftLine = await prisma.saleItem.findUniqueOrThrow({
+            where: { id: giftId },
+          });
+          expect(giftLine).toMatchObject({
+            unitPriceCents: 0,
+            zeroPriceKind: 'GIFT',
+          });
+          expect(
+            (await prisma.saleItem.findUniqueOrThrow({ where: { id: foodId } }))
+              .quantity,
+          ).toBe(2);
+          expect((await audits(s, saleId)).map((r) => r.kind)).toEqual([
+            'GIFT',
+          ]);
+        }
       });
 
       it('pin — cancelling a sale with a gifted line refunds only what was paid', async () => {

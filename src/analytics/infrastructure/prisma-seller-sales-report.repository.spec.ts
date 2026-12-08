@@ -161,7 +161,7 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
     expect(sql).toContain('si."zeroPriceKind" IS NOT NULL');
     expect(sql).toContain(`s."status" = 'CONFIRMED'`);
     expect(calls[6].values).toEqual(
-      expect.arrayContaining([TENANT, SELLER_ID, FROM, TO]),
+      expect.arrayContaining([TENANT, SELLER_ID, ['sale-1']]),
     );
     expect(result.zeroPriceLines).toEqual([
       {
@@ -191,6 +191,83 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
         listUnitPriceCents: null,
       },
     ]);
+  });
+
+  const zeroSqlRow = (overrides: Record<string, unknown> = {}) => ({
+    saleId: 'sale-1',
+    folio: 'A-1',
+    confirmedAt: at('2026-01-05T18:30:00.000Z'),
+    productName: 'Arnés',
+    variantName: null,
+    quantity: 1,
+    zeroPriceKind: 'GIFT',
+    approverUserId: 'manager-1',
+    approverName: 'Gerente Uno',
+    reason: null,
+    listUnitPriceCents: 38_900,
+    ...overrides,
+  });
+
+  // review R3-001 — an empty / missing approver snapshot never breaks the
+  // whole report: the line renders with a fallback name.
+  it.each([[''], ['   '], [null]])(
+    'zero-price-lines: an approver name snapshot of %p renders the fallback name',
+    async (approverName) => {
+      const { result } = await run([
+        ...standard(),
+        [zeroSqlRow({ approverName })],
+      ]);
+      expect(result.zeroPriceLines).toHaveLength(1);
+      expect(result.zeroPriceLines[0].approverName).toBe('Usuario sin nombre');
+    },
+  );
+
+  // review R1-001 / R3-002 — the zero-price query reads only the capped set
+  // of confirmed sales the report already loaded, with the same row cap.
+  it('zero-price-lines: restricted to the loaded confirmed sale ids and LIMITed to the row cap + 1', async () => {
+    const { calls, result } = await run([
+      target,
+      [counts(2n, 0n)],
+      [confirmedSqlRow({ id: 'sale-a' }), confirmedSqlRow({ id: 'sale-b' })],
+      [],
+      [],
+      [previousSqlRow()],
+      [zeroSqlRow({ saleId: 'sale-a' })],
+    ]);
+    const sql = calls[6].text;
+    expect(sql).toMatch(/s\."id" = ANY\(__VALUE__::text\[\]\)/);
+    expect(sql).toMatch(/LIMIT __VALUE__\s*$/);
+    expect(sql).not.toContain('"confirmedAt" >= ');
+    expect(calls[6].values).toEqual(
+      expect.arrayContaining([
+        ['sale-a', 'sale-b'],
+        SELLER_SALES_REPORT_ROW_LIMIT + 1,
+      ]),
+    );
+    expect(result.zeroPriceLines).toHaveLength(1);
+    expect(result.zeroPriceLinesTruncated).toBe(false);
+  });
+
+  it('zero-price-lines: more lines than the row cap are cut to the cap and flagged truncated', async () => {
+    const many = Array.from(
+      { length: SELLER_SALES_REPORT_ROW_LIMIT + 1 },
+      (_, i) => zeroSqlRow({ productName: `Línea ${i}` }),
+    );
+    const { result } = await run([...standard(), many]);
+    expect(result.zeroPriceLines).toHaveLength(SELLER_SALES_REPORT_ROW_LIMIT);
+    expect(result.zeroPriceLines.at(-1)!.productName).toBe(
+      `Línea ${SELLER_SALES_REPORT_ROW_LIMIT - 1}`,
+    );
+    expect(result.zeroPriceLinesTruncated).toBe(true);
+
+    const exact = await run([
+      ...standard(),
+      many.slice(0, SELLER_SALES_REPORT_ROW_LIMIT),
+    ]);
+    expect(exact.result.zeroPriceLines).toHaveLength(
+      SELLER_SALES_REPORT_ROW_LIMIT,
+    );
+    expect(exact.result.zeroPriceLinesTruncated).toBe(false);
   });
 
   it('runs one RepeatableRead transaction and reads the ambient client inside it', async () => {
@@ -245,6 +322,7 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
         },
       ],
       zeroPriceLines: [],
+      zeroPriceLinesTruncated: false,
       previousPeriod: {
         from: '2025-12-01',
         to: FROM,

@@ -41,6 +41,7 @@ export const SELLER_SALES_REPORT_RESPONSE_KEYS = [
   'canceled',
   'topProducts',
   'zeroPriceLines',
+  'zeroPriceLinesTruncated',
   'dailyTotals',
   'previousPeriod',
 ] as const;
@@ -243,8 +244,13 @@ export interface SellerSalesReportResponseDto {
   canceled: SellerSalesReportCanceledSectionDto;
   /** At most 5: `quantity` desc, `netSalesCents` desc, `productId`. */
   topProducts: SellerSalesReportTopProductDto[];
-  /** zero-price-lines / T2 — gifts and approved unpriced lines. */
+  /**
+   * zero-price-lines / T2 — gifts and approved unpriced lines of the
+   * `confirmed.rows` sales, at most `rowLimit` lines.
+   */
   zeroPriceLines: SellerSalesReportZeroPriceLineDto[];
+  /** True when the period had more such lines than `rowLimit` (list cut). */
+  zeroPriceLinesTruncated: boolean;
   dailyTotals: SellerSalesReportDailyTotalDto[];
   previousPeriod: SellerSalesReportPreviousPeriodDto;
 }

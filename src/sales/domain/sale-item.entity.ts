@@ -549,12 +549,28 @@ export class SaleItem {
 
   /**
    * zero-price-lines / S3 — a line nothing prices, approved to be charged at
-   * $0.00. Only the flag: the price is already 0.
+   * $0.00. The approval is ALWAYS for $0.00 (verify M1): the unit price is
+   * forced to 0 and any discount (a sticky manual one included) is cleared,
+   * so a line that kept an old price (deleted catalog row) or a manually
+   * discounted price is never charged above $0.00 under the «Sin precio»
+   * flag. A gift is already approved at $0.00 and never becomes an unpriced
+   * line (the charge excludes gifts), so it is refused here.
    */
   markUnpricedApproved(
     approval: Omit<SaleItemZeroPriceApproval, 'kind'>,
   ): void {
+    if (this.isGift()) {
+      throw new InvalidArgumentError('UNPRICED_APPROVAL_ON_GIFT');
+    }
+    this.clearDiscountFields();
+    this._unitPriceCents = 0;
+    this._priceFallback = null;
     this._zeroPriceApproval = { kind: 'unpriced_approved', ...approval };
+  }
+
+  /** zero-price-lines / S3 — the line was approved at $0.00 (unpriced). */
+  isUnpricedApproved(): boolean {
+    return this._zeroPriceApproval?.kind === 'unpriced_approved';
   }
 
   changeQuantity(newQuantity: number): void {

@@ -78,6 +78,8 @@ function makeMockSaleRepo(overrides: Partial<ISaleRepository> = {}) {
     markSettlementIdempotencySucceeded: jest.fn(),
     settleRefund: jest.fn(),
     runInTransaction: jest.fn(async (cb: any) => cb()),
+    // zero-price-lines / verify L1 — updateItemQuantity takes the row lock.
+    lockSaleForUpdate: jest.fn().mockResolvedValue(undefined),
     allocateNextFolio: jest.fn(),
     persistChargeConfirmation: jest.fn(),
     persistCancellation: jest.fn(),

@@ -89,6 +89,22 @@ describe('zero price gift schema + migration drift guard (S3, S4)', () => {
     expect(saleItemsDdl).not.toMatch(/NOT NULL|DEFAULT|REFERENCES/);
   });
 
+  // verify L4 — the rollback runbook states its data loss and its
+  // precondition.
+  it('the rollback runbook states the lost gift marks on confirmed sales and clearing draft gifts first', () => {
+    const header = sql
+      .split('\n')
+      .filter((line) => line.trim().startsWith('--'))
+      .join(' ')
+      .replace(/--/g, ' ')
+      .replace(/\s+/g, ' ');
+    expect(header).toMatch(
+      /loses the gift \/ approved-unpriced marks .* on CONFIRMED sales/,
+    );
+    expect(header).toContain('keeps its 100% manual line discount');
+    expect(header).toMatch(/Clear DRAFT gifts first/);
+  });
+
   it('relaxes the audit CHECK only for the new kinds: approver always, reason optional', () => {
     expect(ddlFlat).toContain(
       'ALTER TABLE "sale_manual_price_audits" DROP CONSTRAINT "sale_manual_price_audits_approver_when_required", ADD CONSTRAINT "sale_manual_price_audits_approver_when_required" CHECK ( NOT "approvalRequired" OR ( "approverUserId" IS NOT NULL AND ("reason" IS NOT NULL OR "kind"::text IN (\'UNPRICED_LINE_ZERO\', \'GIFT\')) ) );',

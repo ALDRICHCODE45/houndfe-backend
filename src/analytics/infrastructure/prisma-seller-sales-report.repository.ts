@@ -27,7 +27,9 @@ import {
   ANALYTICS_TIME_ZONE,
   SELLER_SALES_REPORT_ROW_LIMIT,
   SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT,
+  SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT,
 } from '../domain/analytics.constants';
+import { approverNameOrFallback } from '../domain/zero-price-approver-name';
 import {
   SellerReportRowLimitExceededError,
   SellerSalesReportContractError,
@@ -176,7 +178,8 @@ function mapZeroPriceLine(row: Raw): SellerSalesReportZeroPriceLine {
     quantity: safeNonNegativeInt(row['quantity'], 'zero.quantity'),
     kind: kind === 'GIFT' ? 'gift' : 'unpriced_approved',
     approverUserId: requiredText(row['approverUserId'], 'zero.approverUserId'),
-    approverName: requiredText(row['approverName'] ?? '', 'zero.approverName'),
+    // review R3-001 — a blank / missing snapshot never fails the report.
+    approverName: approverNameOrFallback(row['approverName']),
     reason: nullableText(row['reason'], 'zero.reason'),
     listUnitPriceCents:
       kind === 'GIFT' && row['listUnitPriceCents'] !== null
@@ -378,8 +381,13 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
     `;
     const previousPeriod = mapPreviousPeriod(previousRows, range);
 
-    // zero-price-lines / T2 — gifts and approved unpriced lines of the same
-    // confirmed sales (bounded by the row cap above), with who approved.
+    // zero-price-lines / T2 — gifts and approved unpriced lines, with who
+    // approved. Review R1-001 / R3-002: read ONLY the confirmed sales already
+    // loaded above (at most SELLER_SALES_REPORT_ROW_LIMIT ids, primary-key
+    // lookups, no second range scan of the seller's sales) and cap the lines
+    // with the same limit: one extra row tells whether the list was cut
+    // (`zeroPriceLinesTruncated`).
+    const confirmedIds = confirmed.map((row) => row.id);
     const zeroPriceRows = await prisma.$queryRaw<Raw[]>`
       SELECT s."id" AS "saleId", s."folio", s."confirmedAt",
         si."productName", si."variantName", si."quantity",
@@ -391,14 +399,18 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
       FROM "sale_items" si
       JOIN "sales" s ON s."id" = si."saleId" AND s."tenantId" = ${tenantId}
       WHERE si."tenantId" = ${tenantId} AND s."sellerUserId" = ${sellerUserId}
+        AND s."id" = ANY(${confirmedIds}::text[])
         AND si."zeroPriceKind" IS NOT NULL
         AND si."zeroPriceApproverUserId" IS NOT NULL
-        AND s."status" = 'CONFIRMED' AND s."confirmedAt" IS NOT NULL
-        AND s."confirmedAt" >= ((${range.from}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
-        AND s."confirmedAt" < ((${range.to}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
+        AND s."status" = 'CONFIRMED'
       ORDER BY s."confirmedAt" ASC, s."id" ASC, si."createdAt" ASC, si."id" ASC
+      LIMIT ${SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT + 1}
     `;
-    const zeroPriceLines = zeroPriceRows.map(mapZeroPriceLine);
+    const zeroPriceLinesTruncated =
+      zeroPriceRows.length > SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT;
+    const zeroPriceLines = zeroPriceRows
+      .slice(0, SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT)
+      .map(mapZeroPriceLine);
 
     return {
       tenantId,
@@ -408,6 +420,7 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
       rowCount,
       topProducts,
       zeroPriceLines,
+      zeroPriceLinesTruncated,
       previousPeriod,
     };
   }

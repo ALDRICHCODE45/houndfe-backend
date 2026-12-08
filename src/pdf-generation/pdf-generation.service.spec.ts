@@ -167,6 +167,7 @@ function makeSellerReport(): SellerSalesReportResponseDto {
     },
     topProducts: [],
     zeroPriceLines: [],
+    zeroPriceLinesTruncated: false,
     dailyTotals: [],
     previousPeriod: {
       from: '2025-12-01',

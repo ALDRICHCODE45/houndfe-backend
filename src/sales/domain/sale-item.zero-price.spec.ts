@@ -125,6 +125,40 @@ describe('SaleItem — unpriced line approved at $0.00 (S3)', () => {
       reason: null,
     });
   });
+
+  // verify M1 — an approved unpriced line is ALWAYS charged at $0.00, even
+  // when it still carries an old price or a sticky manual discount.
+  it('markUnpricedApproved forces the unit price to 0 and clears a manual discount', () => {
+    const item = SaleItem.create(props({ unitPriceCents: 1_000 }));
+    item.applyDiscount({ type: 'percentage', percent: 10 });
+    expect(item.unitPriceCents).toBe(900);
+
+    item.markUnpricedApproved({ ...approval, reason: null });
+
+    expect(item.unitPriceCents).toBe(0);
+    expect(item.discountType).toBeNull();
+    expect(item.discountValue).toBeNull();
+    expect(item.discountAmountCents).toBeNull();
+    expect(item.prePriceCentsBeforeDiscount).toBeNull();
+    expect(item.promotionId).toBeNull();
+    expect(item.zeroPriceApproval?.kind).toBe('unpriced_approved');
+    expect(item.toResponse().subtotalCents).toBe(0);
+  });
+
+  it('markUnpricedApproved zeroes a line that kept an old price (deleted catalog row)', () => {
+    const item = SaleItem.create(props({ unitPriceCents: 1_000 }));
+    item.markUnpricedApproved({ ...approval, reason: null });
+    expect(item.unitPriceCents).toBe(0);
+  });
+
+  it('markUnpricedApproved never overwrites a gift', () => {
+    const item = SaleItem.create(props());
+    item.applyGift(approval);
+    expect(() =>
+      item.markUnpricedApproved({ ...approval, reason: null }),
+    ).toThrow();
+    expect(item.isGift()).toBe(true);
+  });
 });
 
 describe('Sale — gifts vs global discounts and stacking (S4)', () => {

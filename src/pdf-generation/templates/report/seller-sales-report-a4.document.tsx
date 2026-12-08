@@ -125,6 +125,11 @@ export function SellerSalesReportA4Document({
           <A4Section
             title="Regalos y líneas sin precio"
             aside="en $0.00 con aprobación de gerente"
+            hint={
+              report.zeroPriceLinesTruncated
+                ? `Lista recortada: solo las primeras ${report.rowLimit} líneas del periodo.`
+                : undefined
+            }
           >
             <LedgerTable
               columns={ZERO_PRICE_COLUMNS}

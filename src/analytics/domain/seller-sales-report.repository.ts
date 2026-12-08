@@ -139,8 +139,14 @@ export interface SellerSalesReportResult {
   rowCount: number;
   /** At most `SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT`, already ordered. */
   topProducts: SellerSalesReportTopProduct[];
-  /** zero-price-lines / T2 — oldest sale first, then line creation. */
+  /**
+   * zero-price-lines / T2 — oldest sale first, then line creation. Only the
+   * lines of the `confirmed` sales above, at most
+   * `SELLER_SALES_REPORT_ZERO_PRICE_LINES_LIMIT`.
+   */
   zeroPriceLines: SellerSalesReportZeroPriceLine[];
+  /** True when more lines existed than the cap (the list is cut). */
+  zeroPriceLinesTruncated: boolean;
   previousPeriod: SellerSalesReportPreviousPeriod;
 }
 

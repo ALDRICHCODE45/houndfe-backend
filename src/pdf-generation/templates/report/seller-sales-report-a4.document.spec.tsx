@@ -96,6 +96,7 @@ function makeReport(
     },
     topProducts: [],
     zeroPriceLines: [],
+    zeroPriceLinesTruncated: false,
     dailyTotals: [],
     previousPeriod: {
       from: '2025-12-01',
@@ -415,6 +416,34 @@ describe('SellerSalesReportA4Document', () => {
     expect(renderText(makeReport())).not.toContain(
       'Regalos y líneas sin precio',
     );
+  });
+
+  // review R1-001 — a capped zero-price list says so on the PDF.
+  it('zero-price-lines: a truncated list prints the cap notice', () => {
+    const line = {
+      saleId: 'sale-1',
+      folio: 'V-0007',
+      confirmedAt: '2026-01-02T18:00:00.000Z',
+      productName: 'Arnés',
+      variantName: null,
+      quantity: 1,
+      kind: 'gift' as const,
+      approverUserId: 'manager-1',
+      approverName: 'Gerente Uno',
+      reason: null,
+      listUnitPriceCents: 38_900,
+    };
+    const notice = 'Lista recortada: solo las primeras 1000 líneas';
+    expect(
+      renderText({
+        ...makeReport(),
+        zeroPriceLines: [line],
+        zeroPriceLinesTruncated: true,
+      }),
+    ).toContain(notice);
+    expect(
+      renderText({ ...makeReport(), zeroPriceLines: [line] }),
+    ).not.toContain(notice);
   });
 
   it('groups money with es-MX separators and two decimals', () => {

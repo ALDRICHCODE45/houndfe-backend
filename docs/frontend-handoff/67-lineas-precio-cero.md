@@ -74,7 +74,7 @@ HTTP 422
 - Se revisa **antes** de la aprobación de total en $0.00. Un borrador hecho solo de líneas sin precio responde `LINE_PRICE_MISSING` aunque mande `approval` y `reason`, y no se valida ningún PIN.
 - En el cobro, primero se revisan los cambios de precio. Si el borrador tiene a la vez una línea con precio cambiado y una sin precio, la respuesta es **409** `PRICE_OUT_OF_DATE`. Después de recargar, el siguiente cobro responde **422** `LINE_PRICE_MISSING`.
 - Si falla, no se escribe nada: el borrador queda en `DRAFT`, sin folio, sin stock ni pagos.
-- Una línea que tenía precio y cuyo producto **se quedó sin precio** en el catálogo también responde `LINE_PRICE_MISSING`. Antes respondía 409.
+- Una línea que tenía precio y cuyo producto **se quedó sin precio** en el catálogo también responde `LINE_PRICE_MISSING`. Antes respondía 409. Las líneas regaladas (parte 2) son la excepción: nunca responden `LINE_PRICE_MISSING`.
 
 Lo que **no** cambia:
 
@@ -122,7 +122,7 @@ Aparece en todas las líneas de:
 ```
 
 - `kind`: `"gift"` = **Regalo** (S4); `"unpriced_approved"` = **Sin precio, aprobado** (S3).
-- `approverName`: el nombre de quien aprobó **en el momento de aprobar**. No cambia si después le cambian el nombre al usuario.
+- `approverName`: el nombre de quien aprobó **en el momento de aprobar**. No cambia si después le cambian el nombre al usuario. **Nunca viene vacío**: si el usuario no tiene nombre se guarda «Usuario sin nombre», y si no se puede leer, «Usuario eliminado». Nunca se usa el correo, porque el nombre se imprime en el ticket del cliente.
 - `reason`: el motivo, o `null`.
 - `null` en cualquier otra línea.
 
@@ -156,6 +156,10 @@ Idempotency-Key: …
 - Máximo 100 entradas.
 
 Respuesta: la misma `201` de siempre. La línea queda en $0.00 con `zeroPriceApproval.kind = "unpriced_approved"`.
+
+**La línea aprobada se cobra siempre en $0.00.** Esto aplica aunque la línea todavía traiga un precio viejo. Por ejemplo, el producto se borró del catálogo y la línea conservó su precio anterior. También aplica si la línea tenía un descuento manual. Al aprobarla, el precio unitario queda en $0.00 y se quita cualquier descuento de esa línea. Después se recalcula la venta. En la auditoría `UNPRICED_LINE_ZERO`, el precio «antes» es el precio unitario que tenía la línea antes de aprobarla (por ejemplo $9.00 si era $10.00 con 10 % de descuento) y el «después» es $0.00.
+
+Las líneas regaladas (S4) **nunca** aparecen en `LINE_PRICE_MISSING`, aunque su producto se quede sin precio en el catálogo, porque ya están aprobadas en $0.00. Mandar una entrada de `unpricedLineApprovals` para una línea regalada responde `UNPRICED_LINE_APPROVAL_NOT_APPLICABLE` con `cause: "LINE_HAS_PRICE"`, y la marca de regalo no se toca.
 
 ### Flujo sugerido
 
@@ -249,7 +253,10 @@ Deshace el regalo. **No pide PIN**, porque deshacerlo sube el precio. La línea 
   - Subir la cantidad de una línea regalada → **422 `GIFT_QUANTITY_LOCKED` `{itemId}`**. Para dar más piezas: deshacer, cambiar la cantidad y volver a regalar.
   - Bajar la cantidad sí se puede.
   - Volver a agregar el mismo producto abre **otra línea con su precio normal**; no se suma al regalo.
-- **Cobro:** al cobrar se revisa el precio igual que en cualquier línea con descuento manual. Si el precio de catálogo cambió, el cobro responde `409 PRICE_OUT_OF_DATE`.
+- **Cobro:** la línea regalada **no pasa por la revisión de precios del cobro**, porque ya está aprobada en $0.00. Si después de regalarla cambia la lista de precios de la venta (por ejemplo, el cliente pasa a MAYOREO) o cambia el catálogo, el cobro **no** responde `409 PRICE_OUT_OF_DATE` por esa línea. Tampoco responde `LINE_PRICE_MISSING` si el producto se queda sin precio. Si el total queda en $0.00, sigue haciendo falta la aprobación de total en $0.00 (S5).
+  - **Precio de referencia:** se **conserva** el precio con el que se regaló (`prePriceCentsBeforeDiscount`, `discountAmountCents`). No se actualiza al cambiar la lista o el catálogo. Es el valor que muestran el ticket («Regalo -$389.00») y el reporte (`listUnitPriceCents`).
+  - Esto cambia lo que decía la versión anterior de este documento, que prometía un 409 si cambiaba el precio de catálogo de un regalo.
+  - Las líneas con **descuento manual** (que no son regalo) siguen igual: si el precio de catálogo cambió, el cobro responde `409 PRICE_OUT_OF_DATE`.
 
 ## S5 · Total en $0.00: sin cambios
 
@@ -284,6 +291,9 @@ Implementamos la opción conservadora que pidió el dueño («zero-total approva
 
   `listUnitPriceCents` es el precio unitario antes del regalo; es `null` en las líneas sin precio. En `topProducts`, el regalo cuenta sus piezas con venta neta $0.00.
 
+  - **Límite:** solo trae líneas de las ventas que vienen en `confirmed.rows`, y como máximo `rowLimit` (1000) líneas. Campo nuevo **`zeroPriceLinesTruncated`** (boolean): es `true` cuando el periodo tenía más líneas y la lista viene recortada a las primeras `rowLimit`, de la más antigua a la más nueva. En ese caso el PDF agrega la nota «Lista recortada: solo las primeras 1000 líneas del periodo.».
+  - Si una línea guardada tiene el nombre de quien aprobó vacío (datos viejos), el reporte muestra «Usuario sin nombre» en lugar de fallar.
+
 ## Por qué el motivo es opcional (S3 y S4)
 
 - La auditoría ya guarda quién cobró, quién aprobó (con su PIN) y la línea.
@@ -297,5 +307,7 @@ Implementamos la opción conservadora que pidió el dueño («zero-total approva
   - los tipos de auditoría `UNPRICED_LINE_ZERO` y `GIFT`;
   - cuatro columnas a `sale_items`, todas aceptan nulo;
   - un ajuste al CHECK de auditoría: el aprobador sigue siendo obligatorio, pero el motivo es opcional solo para esos dos tipos.
+- **Revertir la migración** pierde las marcas de regalo y de «sin precio» en las ventas confirmadas. El regalo conserva su descuento manual del 100 % («Regalo»), así que los totales, tickets y devoluciones no cambian, pero se lee como un descuento manual cualquiera y deja de salir en el reporte. Antes de revertir hay que deshacer los regalos de los borradores (`DELETE …/gift`) o borrar esos borradores.
+- **Concurrencia:** regalar, deshacer el regalo y cambiar la cantidad toman el candado de la venta, igual que agregar una línea. Si dos ediciones llegan a la vez, se aplican una después de la otra y ninguna pisa a la otra. No hay cambio de contrato.
 - Las cotizaciones no tienen regalo.
 - El bot no cambia.
