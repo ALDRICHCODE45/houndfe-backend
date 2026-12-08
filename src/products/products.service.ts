@@ -63,10 +63,15 @@ import {
 } from './domain/product-in-use.error';
 import type { ProductType, UnitOfMeasure } from './domain/product.entity';
 import {
+  assertAxisPermutation,
   composeVariantName,
+  findCombinationCollision,
   legacyOptionInput,
   normalizeAxisNames,
+  PRODUCT_AXES_REQUIRE_VARIANTS,
+  resolveNewAxisValues,
   resolveVariantAxisValues,
+  VARIANT_AXIS_VALUE_MISSING,
   variantCombinationKey,
   VariantCombinationDuplicateError,
   type ResolvedAxisValue,
@@ -356,6 +361,7 @@ export class ProductsService {
     if (axisNames.length && !hasVariants) {
       throw new InvalidArgumentError(
         'axes: Cannot provide axes when hasVariants is false',
+        PRODUCT_AXES_REQUIRE_VARIANTS,
       );
     }
     const draftAxes: VariantAxis[] = axisNames.map((name) => ({
@@ -1438,6 +1444,8 @@ export class ProductsService {
             { productId: id, variantCount },
           );
         }
+        // multi-axis-variants T2 — axes exist only with hasVariants.
+        await tx.productAxis.deleteMany({ where: { tenantId, productId: id } });
       }
 
       // 1. priceList write — re-routed through the tx client so it
@@ -1976,8 +1984,251 @@ export class ProductsService {
           where: { id: productId, tenantId },
           data: { hasVariants: false },
         });
+        // multi-axis-variants T2 (T1 verify L4) — axes exist only with
+        // hasVariants (create rule): a product back to no variants drops
+        // them, so re-enabling variants starts from a clean, axis-less state.
+        await tx.productAxis.deleteMany({ where: { productId, tenantId } });
       }
     });
+  }
+
+  // ==================== Axes (multi-axis-variants T2, S5) ====================
+
+  /**
+   * S5 — adds an axis at the last position. Every existing variant must get
+   * exactly one value; the product must have variants enabled (axes exist
+   * only with `hasVariants`, as on create). Adding the FIRST axis to a
+   * name-only product turns each value into the variant's name and
+   * `option`/`value` (S4/S6), so the values must then be unique (409).
+   */
+  async addAxis(
+    productId: string,
+    dto: { name: string; values?: Array<{ variantId: string; value: string }> },
+  ) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const run = this.tenantPrisma.runInTransaction(async () => {
+      const tx = this.tenantPrisma.getClient();
+      const product = await this.lockProductForAxisEdit(productId);
+      if (!product.hasVariants) {
+        throw new InvalidArgumentError(
+          'axes: Cannot add axes when hasVariants is false',
+          PRODUCT_AXES_REQUIRE_VARIANTS,
+        );
+      }
+      const axes = await this.loadProductAxes(productId);
+      const name = normalizeAxisNames([
+        ...axes.map((axis) => axis.name),
+        dto.name,
+      ])[axes.length];
+      const variants = await tx.variant.findMany({
+        where: { productId, tenantId },
+        select: { id: true },
+      });
+      const values = resolveNewAxisValues(
+        name,
+        variants.map((variant) => variant.id),
+        dto.values ?? [],
+      );
+      const axis = await tx.productAxis.create({
+        data: { productId, tenantId, name, position: axes.length },
+        select: { id: true },
+      });
+      if (values.size) {
+        await tx.variantOptionValue.createMany({
+          data: [...values].map(([variantId, value]) => ({
+            variantId,
+            axisId: axis.id,
+            tenantId,
+            value,
+          })),
+        });
+      }
+      await this.recomposeAxisVariants(productId);
+    });
+    await run.catch(rethrowCombinationConflict);
+    return this.buildFullResponse(productId);
+  }
+
+  /**
+   * S5 — renames an axis (S1 rules). Composed names do not contain axis
+   * names, but `option` mirrors the first axis name (S6), so every variant
+   * is recomposed.
+   */
+  async renameAxis(productId: string, axisId: string, dto: { name: string }) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const run = this.tenantPrisma.runInTransaction(async () => {
+      const tx = this.tenantPrisma.getClient();
+      await this.lockProductForAxisEdit(productId);
+      const axes = await this.loadProductAxes(productId);
+      const index = axes.findIndex((axis) => axis.id === axisId);
+      if (index < 0) throw new EntityNotFoundError('ProductAxis', axisId);
+      const name = normalizeAxisNames(
+        axes.map((axis) => (axis.id === axisId ? dto.name : axis.name)),
+      )[index];
+      await tx.productAxis.update({
+        where: { id: axisId, productId, tenantId },
+        data: { name },
+      });
+      await this.recomposeAxisVariants(productId);
+    });
+    await run.catch(rethrowCombinationConflict);
+    return this.buildFullResponse(productId);
+  }
+
+  /**
+   * S5 — sets the axis order (a full permutation of the product's axes) and
+   * recomposes names, combination keys and `option`/`value` (new first axis).
+   */
+  async reorderAxes(productId: string, dto: { axisIds: string[] }) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const run = this.tenantPrisma.runInTransaction(async () => {
+      const tx = this.tenantPrisma.getClient();
+      await this.lockProductForAxisEdit(productId);
+      const axes = await this.loadProductAxes(productId);
+      assertAxisPermutation(
+        axes.map((axis) => axis.id),
+        dto.axisIds,
+      );
+      for (const [position, id] of dto.axisIds.entries()) {
+        await tx.productAxis.update({
+          where: { id, productId, tenantId },
+          data: { position },
+        });
+      }
+      await this.recomposeAxisVariants(productId);
+    });
+    await run.catch(rethrowCombinationConflict);
+    return this.buildFullResponse(productId);
+  }
+
+  /**
+   * S5 — removes an axis and its values only if the remaining combinations
+   * stay unique (409 VARIANT_COMBINATION_DUPLICATE naming the collision; the
+   * transaction rolls back). Removing the LAST axis returns the product to
+   * name-only variants: names keep their composed text, `option`/`value` and
+   * `combinationKey` become null (no combination rule without axes).
+   */
+  async removeAxis(productId: string, axisId: string) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const run = this.tenantPrisma.runInTransaction(async () => {
+      const tx = this.tenantPrisma.getClient();
+      await this.lockProductForAxisEdit(productId);
+      const axes = await this.loadProductAxes(productId);
+      if (!axes.some((axis) => axis.id === axisId)) {
+        throw new EntityNotFoundError('ProductAxis', axisId);
+      }
+      // Cascades to the variants' values on this axis.
+      await tx.productAxis.delete({
+        where: { id: axisId, productId, tenantId },
+      });
+      await this.recomposeAxisVariants(productId);
+    });
+    await run.catch(rethrowCombinationConflict);
+    return this.buildFullResponse(productId);
+  }
+
+  /**
+   * Axis edits take the same locks as the variant writes: the catalog
+   * lifecycle gate (shared), then the product row FOR UPDATE, which
+   * serializes them with addVariant / updateVariant / removeVariant.
+   */
+  private async lockProductForAxisEdit(
+    productId: string,
+  ): Promise<{ id: string; hasVariants: boolean }> {
+    const tx = this.tenantPrisma.getClient();
+    const tenantId = this.tenantPrisma.getTenantId();
+    await lockCatalogLifecycle(tx, 'shared');
+    const rows = await tx.$queryRaw<{ id: string; hasVariants: boolean }[]>(
+      Prisma.sql`
+        SELECT "id", "hasVariants" FROM "products" WHERE "tenantId" = ${tenantId}
+          AND "id" = ${productId} FOR UPDATE
+      `,
+    );
+    if (rows.length !== 1) throw new EntityNotFoundError('Product', productId);
+    return rows[0];
+  }
+
+  /**
+   * S3/S4/S6 after an axis edit — compacts axis positions to 0..n-1, then
+   * rewrites every variant's name, `option`/`value` (first axis) and
+   * `combinationKey` from its stored values in axis order. Throws 409 when
+   * two variants would share a combination. Keys are cleared first so a
+   * permutation (A/B ↔ B/A) never trips the non-deferrable unique index
+   * mid-update. Only Variant rows change: sale/quotation/PO/stock snapshots
+   * are separate copies.
+   */
+  private async recomposeAxisVariants(productId: string): Promise<void> {
+    const tx = this.tenantPrisma.getClient();
+    const tenantId = this.tenantPrisma.getTenantId();
+    const axes = await tx.productAxis.findMany({
+      where: { productId, tenantId },
+      orderBy: { position: 'asc' },
+      select: { id: true, name: true, position: true },
+    });
+    for (const [position, axis] of axes.entries()) {
+      if (axis.position !== position) {
+        await tx.productAxis.update({
+          where: { id: axis.id, tenantId },
+          data: { position },
+        });
+      }
+    }
+    if (!axes.length) {
+      await tx.variant.updateMany({
+        where: { productId, tenantId },
+        data: { option: null, value: null, combinationKey: null },
+      });
+      return;
+    }
+    const variants = await tx.variant.findMany({
+      where: { productId, tenantId },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        optionValues: { select: { axisId: true, value: true } },
+      },
+    });
+    const resolved = variants.map((variant) => {
+      const byAxis = new Map(
+        variant.optionValues.map((row) => [row.axisId, row.value]),
+      );
+      const values: ResolvedAxisValue[] = axes.map((axis) => {
+        const value = byAxis.get(axis.id);
+        if (value === undefined) {
+          throw new InvalidArgumentError(
+            `the variant "${variant.name}" has no value for the axis "${axis.name}"`,
+            VARIANT_AXIS_VALUE_MISSING,
+          );
+        }
+        return { axisId: axis.id, axis: axis.name, value };
+      });
+      return { id: variant.id, name: variant.name, values };
+    });
+    const collision = findCombinationCollision(
+      resolved.map((entry) => ({
+        name: entry.name,
+        values: entry.values.map((x) => x.value),
+      })),
+    );
+    if (collision) {
+      throw new VariantCombinationDuplicateError(
+        collision.combination,
+        `La combinación "${collision.combination}" quedaría repetida en las variantes ${collision.names
+          .map((name) => `"${name}"`)
+          .join(', ')}`,
+      );
+    }
+    await tx.variant.updateMany({
+      where: { productId, tenantId },
+      data: { combinationKey: null },
+    });
+    for (const entry of resolved) {
+      await tx.variant.update({
+        where: { id: entry.id, productId, tenantId },
+        data: this.variantAxisColumns(entry.values),
+      });
+    }
   }
 
   async getVariantPrices(

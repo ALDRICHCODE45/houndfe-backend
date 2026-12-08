@@ -5,7 +5,12 @@
  */
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import {
+  assertAxisPermutation,
   axisTextKey,
+  findCombinationCollision,
+  PRODUCT_AXIS_ORDER_INVALID,
+  PRODUCT_AXIS_VARIANT_UNKNOWN,
+  resolveNewAxisValues,
   composeVariantName,
   legacyOptionInput,
   MAX_PRODUCT_AXES,
@@ -170,5 +175,113 @@ describe('VariantCombinationDuplicateError (S3)', () => {
     const error = new VariantCombinationDuplicateError('Chico / Azul');
     expect(error.code).toBe('VARIANT_COMBINATION_DUPLICATE');
     expect(error.message).toContain('Chico / Azul');
+  });
+});
+
+// ── T2 (S5) axis editing rules ──────────────────────────────────────────
+
+describe('resolveNewAxisValues (S5 add)', () => {
+  it('returns one trimmed value per variant', () => {
+    expect(
+      resolveNewAxisValues(
+        'Material',
+        ['a', 'b'],
+        [
+          { variantId: 'b', value: ' Tela ' },
+          { variantId: 'a', value: 'Piel' },
+        ],
+      ),
+    ).toEqual(
+      new Map([
+        ['b', 'Tela'],
+        ['a', 'Piel'],
+      ]),
+    );
+    expect(resolveNewAxisValues('Material', [], [])).toEqual(new Map());
+  });
+
+  it.each([
+    [
+      'a missing variant',
+      [{ variantId: 'a', value: 'Piel' }],
+      'VARIANT_AXIS_VALUE_MISSING',
+    ],
+    [
+      'a blank value',
+      [
+        { variantId: 'a', value: 'Piel' },
+        { variantId: 'b', value: ' ' },
+      ],
+      'VARIANT_AXIS_VALUE_MISSING',
+    ],
+    [
+      'a repeated variant',
+      [
+        { variantId: 'a', value: 'Piel' },
+        { variantId: 'a', value: 'Tela' },
+      ],
+      'VARIANT_AXIS_REPEATED',
+    ],
+    [
+      'a foreign variant',
+      [
+        { variantId: 'a', value: 'Piel' },
+        { variantId: 'b', value: 'Tela' },
+        { variantId: 'z', value: 'Lona' },
+      ],
+      PRODUCT_AXIS_VARIANT_UNKNOWN,
+    ],
+  ])('rejects %s', (_label, input, code) => {
+    expect(
+      codeOf(() => resolveNewAxisValues('Material', ['a', 'b'], input)),
+    ).toBe(code);
+  });
+});
+
+describe('assertAxisPermutation (S5 reorder)', () => {
+  it('accepts any full permutation', () => {
+    expect(() => assertAxisPermutation(['a', 'b'], ['b', 'a'])).not.toThrow();
+    expect(() => assertAxisPermutation([], [])).not.toThrow();
+  });
+
+  it.each([[['a']], [['a', 'a']], [['a', 'z']], [['a', 'b', 'a']]])(
+    'rejects %j',
+    (requested) => {
+      expect(codeOf(() => assertAxisPermutation(['a', 'b'], requested))).toBe(
+        PRODUCT_AXIS_ORDER_INVALID,
+      );
+    },
+  );
+});
+
+describe('findCombinationCollision (S5 remove)', () => {
+  it('names the first folded collision and its variants', () => {
+    expect(
+      findCombinationCollision([
+        { name: 'Chico / Azul', values: ['Chico'] },
+        { name: 'Grande / Azul', values: ['Grande'] },
+        { name: 'chico / Rojo', values: ['chico'] },
+      ]),
+    ).toEqual({
+      combination: 'Chico',
+      names: ['Chico / Azul', 'chico / Rojo'],
+    });
+  });
+
+  it('returns null when every combination is unique', () => {
+    expect(
+      findCombinationCollision([
+        { name: 'A', values: ['Chico', 'Azul'] },
+        { name: 'B', values: ['Azul', 'Chico'] },
+      ]),
+    ).toBeNull();
+  });
+});
+
+describe('VariantCombinationDuplicateError message override', () => {
+  it('uses the given message', () => {
+    const error = new VariantCombinationDuplicateError('Chico', 'custom');
+    expect(error.code).toBe('VARIANT_COMBINATION_DUPLICATE');
+    expect(error.message).toBe('custom');
   });
 });

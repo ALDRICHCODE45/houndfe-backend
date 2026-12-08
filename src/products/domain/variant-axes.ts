@@ -31,6 +31,10 @@ export const VARIANT_AXIS_VALUE_MISSING = 'VARIANT_AXIS_VALUE_MISSING';
 export const VARIANT_AXIS_UNKNOWN = 'VARIANT_AXIS_UNKNOWN';
 export const VARIANT_AXIS_REPEATED = 'VARIANT_AXIS_REPEATED';
 export const VARIANT_COMBINATION_DUPLICATE = 'VARIANT_COMBINATION_DUPLICATE';
+// T2 (S5) — axis editing.
+export const PRODUCT_AXES_REQUIRE_VARIANTS = 'PRODUCT_AXES_REQUIRE_VARIANTS';
+export const PRODUCT_AXIS_VARIANT_UNKNOWN = 'PRODUCT_AXIS_VARIANT_UNKNOWN';
+export const PRODUCT_AXIS_ORDER_INVALID = 'PRODUCT_AXIS_ORDER_INVALID';
 
 /**
  * S3 — 409. Extends `EntityAlreadyExistsError` so the shared
@@ -38,13 +42,16 @@ export const VARIANT_COMBINATION_DUPLICATE = 'VARIANT_COMBINATION_DUPLICATE';
  * filter change (same technique as `ProductHasActiveBackordersError`).
  */
 export class VariantCombinationDuplicateError extends EntityAlreadyExistsError {
-  constructor(combination?: string) {
+  /** `message` overrides the default text (e.g. to name the colliding variants). */
+  constructor(combination?: string, message?: string) {
     super('Variant', combination ?? VARIANT_COMBINATION_DUPLICATE);
     Object.assign(this, {
       code: VARIANT_COMBINATION_DUPLICATE,
-      message: combination
-        ? `Ya existe una variante con la combinación "${combination}"`
-        : 'Ya existe una variante con esa combinación',
+      message:
+        message ??
+        (combination
+          ? `Ya existe una variante con la combinación "${combination}"`
+          : 'Ya existe una variante con esa combinación'),
     });
   }
 }
@@ -165,6 +172,98 @@ export function resolveVariantAxisValues(
     }
     return { axisId: axis.id, axis: axis.name, value };
   });
+}
+
+/**
+ * T2 (S5) — the values of a NEW axis keyed by variant id: every variant of
+ * the product gets exactly one non-blank value (trimmed). Throws 400 with
+ * PRODUCT_AXIS_VARIANT_UNKNOWN (id not a variant of the product) /
+ * VARIANT_AXIS_REPEATED / VARIANT_AXIS_VALUE_MISSING.
+ */
+export function resolveNewAxisValues(
+  axisName: string,
+  variantIds: readonly string[],
+  input: ReadonlyArray<{ variantId: string; value: string }>,
+): Map<string, string> {
+  const known = new Set(variantIds);
+  const given = new Map<string, string>();
+  for (const entry of input) {
+    if (!known.has(entry.variantId)) {
+      throw new InvalidArgumentError(
+        `values: "${entry.variantId}" is not a variant of this product`,
+        PRODUCT_AXIS_VARIANT_UNKNOWN,
+      );
+    }
+    if (given.has(entry.variantId)) {
+      throw new InvalidArgumentError(
+        `values: the variant "${entry.variantId}" is given more than once`,
+        VARIANT_AXIS_REPEATED,
+      );
+    }
+    const value = (entry.value ?? '').trim();
+    if (!value) {
+      throw new InvalidArgumentError(
+        `values: a value for the axis "${axisName}" is required on variant "${entry.variantId}"`,
+        VARIANT_AXIS_VALUE_MISSING,
+      );
+    }
+    given.set(entry.variantId, value);
+  }
+  for (const variantId of variantIds) {
+    if (!given.has(variantId)) {
+      throw new InvalidArgumentError(
+        `values: a value for the axis "${axisName}" is required on variant "${variantId}"`,
+        VARIANT_AXIS_VALUE_MISSING,
+      );
+    }
+  }
+  return given;
+}
+
+/**
+ * T2 (S5) — `requested` must be a permutation of every current axis id
+ * (no missing, extra, foreign or repeated id). 400 PRODUCT_AXIS_ORDER_INVALID.
+ */
+export function assertAxisPermutation(
+  currentIds: readonly string[],
+  requested: readonly string[],
+): void {
+  const current = new Set(currentIds);
+  const seen = new Set<string>();
+  const valid =
+    requested.length === current.size &&
+    requested.every((id) => {
+      if (!current.has(id) || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  if (!valid) {
+    throw new InvalidArgumentError(
+      'axisIds: must list every axis of the product exactly once',
+      PRODUCT_AXIS_ORDER_INVALID,
+    );
+  }
+}
+
+/**
+ * T2 (S3/S5) — the first group of variants whose values (in axis order)
+ * fold to the same combination, or `null` when all are unique. `values` of
+ * an entry are its values in axis order; `name` is its current name.
+ */
+export function findCombinationCollision(
+  variants: ReadonlyArray<{ name: string; values: readonly string[] }>,
+): { combination: string; names: string[] } | null {
+  const groups = new Map<string, { combination: string; names: string[] }>();
+  for (const variant of variants) {
+    const key = variantCombinationKey(variant.values);
+    const group = groups.get(key) ?? {
+      combination: composeVariantName(variant.values),
+      names: [],
+    };
+    group.names.push(variant.name);
+    groups.set(key, group);
+  }
+  return [...groups.values()].find((group) => group.names.length > 1) ?? null;
 }
 
 /**

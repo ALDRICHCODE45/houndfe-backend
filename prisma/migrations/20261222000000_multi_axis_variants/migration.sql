@@ -15,8 +15,12 @@
 -- combinationKey is the variant's values in axis order, each folded with the
 -- SAME fold as ProductsService (src/products/domain/variant-axes.ts →
 -- foldSearchText): trim, collapse inner whitespace, translate the Spanish
--- accent table below, lower(); values joined by U+001F. This migration only
--- ever writes one-axis keys, so no separator appears here.
+-- accent table below, lower(); values joined by U+001F. "Whitespace" is the
+-- exact set JavaScript `trim()` and `\s` strip (ASCII \t\n\v\f\r and space,
+-- U+00A0 NBSP, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F,
+-- U+3000, U+FEFF), spelled out as a bracket expression because PostgreSQL's
+-- `\s` is locale-dependent and misses NBSP under the C locale. This
+-- migration only ever writes one-axis keys, so no separator appears here.
 --
 -- Backfill rule (S7, without breaking S2/S3). A product becomes a ONE-axis
 -- product only when ALL of these hold:
@@ -115,14 +119,14 @@ ALTER TABLE "variant_option_values" ADD CONSTRAINT "variant_option_values_axisId
 CREATE TEMP TABLE "multi_axis_backfill" AS
 WITH trimmed AS (
   SELECT v."id", v."productId", v."tenantId", v."createdAt",
-         regexp_replace(v."option", '^\s+|\s+$', '', 'g') AS "optionTrim",
-         regexp_replace(v."value", '^\s+|\s+$', '', 'g') AS "valueTrim"
+         regexp_replace(v."option", '^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+|[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$', '', 'g') AS "optionTrim",
+         regexp_replace(v."value", '^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+|[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$', '', 'g') AS "valueTrim"
   FROM "variants" v
   WHERE NOT EXISTS (SELECT 1 FROM "product_axes" a WHERE a."productId" = v."productId")
 ), keyed AS (
   SELECT t.*,
-         lower(translate(regexp_replace(coalesce(t."optionTrim", ''), '\s+', ' ', 'g'), 'áàâäãéèêëíìîïóòôöõúùûüñçÁÀÂÄÃÉÈÊËÍÌÎÏÓÒÔÖÕÚÙÛÜÑÇ', 'aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC')) AS "optionKey",
-         lower(translate(regexp_replace(coalesce(t."valueTrim", ''), '\s+', ' ', 'g'), 'áàâäãéèêëíìîïóòôöõúùûüñçÁÀÂÄÃÉÈÊËÍÌÎÏÓÒÔÖÕÚÙÛÜÑÇ', 'aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC')) AS "valueKey"
+         lower(translate(regexp_replace(coalesce(t."optionTrim", ''), '[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+', ' ', 'g'), 'áàâäãéèêëíìîïóòôöõúùûüñçÁÀÂÄÃÉÈÊËÍÌÎÏÓÒÔÖÕÚÙÛÜÑÇ', 'aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC')) AS "optionKey",
+         lower(translate(regexp_replace(coalesce(t."valueTrim", ''), '[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+', ' ', 'g'), 'áàâäãéèêëíìîïóòôöõúùûüñçÁÀÂÄÃÉÈÊËÍÌÎÏÓÒÔÖÕÚÙÛÜÑÇ', 'aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC')) AS "valueKey"
   FROM trimmed t
 ), eligible AS (
   SELECT k."productId"

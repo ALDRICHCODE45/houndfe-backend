@@ -239,6 +239,8 @@ describe('ProductsService — PATCH Variant membership invariant', () => {
         .fn<Promise<{ id: string }[]>, [unknown]>()
         .mockResolvedValue([{ id: PRODUCT_ID }]),
       variant: { count: jest.fn().mockResolvedValue(variantCount) },
+      // multi-axis-variants T2 — disabling variants drops the axes.
+      productAxis: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
     };
     const service = createService(repo, tx);
     jest
@@ -277,13 +279,16 @@ describe('ProductsService — PATCH Variant membership invariant', () => {
   });
 
   it('allows disabling variants when the qualified count is zero', async () => {
-    const { service, repo, product } = fixture(0);
+    const { service, repo, product, tx } = fixture(0);
     await service.update(PRODUCT_ID, {
       hasVariants: false,
       useStock: true,
     });
     expect(repo.save.mock.calls).toEqual([[product]]);
     expect(product.hasVariants).toBe(false);
+    expect(tx.productAxis.deleteMany).toHaveBeenCalledWith({
+      where: { tenantId: 'tenant-1', productId: PRODUCT_ID },
+    });
   });
 
   it('leaves unrelated updates of a Variant Product unchanged', async () => {
@@ -3237,6 +3242,8 @@ describe('ProductsService — remaining variant tenant-scope hardening (F1.WU4d2
         delete: jest.fn().mockResolvedValue(tenantVariantRow),
         count: jest.fn().mockResolvedValue(remainingCount),
       },
+      // multi-axis-variants T2 — the last variant out drops the axes.
+      productAxis: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
     };
     const rawPrisma = {
       variant: {
@@ -3301,6 +3308,9 @@ describe('ProductsService — remaining variant tenant-scope hardening (F1.WU4d2
       where: { id: PRODUCT_ID, tenantId: TENANT_ID },
       data: { hasVariants: false },
     });
+    expect(tenantClient.productAxis.deleteMany).toHaveBeenCalledWith({
+      where: { productId: PRODUCT_ID, tenantId: TENANT_ID },
+    });
     expect(rawPrisma.product.update).not.toHaveBeenCalled();
     expect(rawPrisma.variant.findFirst).not.toHaveBeenCalled();
     expect(rawPrisma.variant.delete).not.toHaveBeenCalled();
@@ -3316,6 +3326,7 @@ describe('ProductsService — remaining variant tenant-scope hardening (F1.WU4d2
 
     expect(tenantClient.variant.delete).toHaveBeenCalledTimes(1);
     expect(tenantClient.product.update).not.toHaveBeenCalled();
+    expect(tenantClient.productAxis.deleteMany).not.toHaveBeenCalled();
     expect(rawPrisma.product.update).not.toHaveBeenCalled();
   });
 

@@ -112,7 +112,25 @@ describeIfDb('multi-axis variants backfill (PostgreSQL, S7)', () => {
       { name: '1 kg' },
       { name: '5 kg' },
     ]);
-    const all = [uniform, mixedNames, partial, duplicateValues, nameOnly];
+    // T2 / L4(a) — Unicode whitespace JS `trim()`/`\s` strip (NBSP, em
+    // space, ideographic space, BOM…) folds like an ASCII space.
+    const unicodeSpaces = await seedProduct(tenantId, 'Arnés', [
+      { name: 'Chica', option: 'Talla\u00a0', value: '\u00a0Chica' },
+      { name: 'Mediana', option: '\u3000talla', value: 'Mediana\u2003' },
+      {
+        name: 'Extra',
+        option: 'TALLA',
+        value: 'Extra\u00a0 \u202fgrande\ufeff',
+      },
+    ]);
+    const all = [
+      uniform,
+      mixedNames,
+      partial,
+      duplicateValues,
+      nameOnly,
+      unicodeSpaces,
+    ];
 
     const variantsBefore = await prisma.variant.findMany({
       where: { productId: { in: all } },
@@ -173,14 +191,38 @@ describeIfDb('multi-axis variants backfill (PostgreSQL, S7)', () => {
     expect(observed).toBeDefined();
     const { axes, values, variants } = observed!;
 
-    // Exactly one axis, on the uniform product, named after its first variant.
-    expect(axes).toEqual([{ productId: uniform, name: 'Color', position: 0 }]);
+    // One axis on each uniform product, named after its first variant
+    // (trimmed of Unicode whitespace too, like the app's `trim()`).
+    expect([...axes].sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+      { productId: uniform, name: 'Color', position: 0 },
+      { productId: unicodeSpaces, name: 'Talla', position: 0 },
+    ]);
 
     const uniformVariants = variants.filter((v) => v.productId === uniform);
-    expect(values.map((v) => v.value).sort()).toEqual(['Azul', 'Rojo']);
+    const uniformValues = values.filter((v) =>
+      uniformVariants.some((u) => u.id === v.variantId),
+    );
+    expect(uniformValues.map((v) => v.value).sort()).toEqual(['Azul', 'Rojo']);
+    // NBSP & co.: stored value trimmed and key equal to the app fold.
+    const spacedVariants = variants.filter(
+      (v) => v.productId === unicodeSpaces,
+    );
     expect(
-      values.every((v) => uniformVariants.some((u) => u.id === v.variantId)),
-    ).toBe(true);
+      values
+        .filter((v) => spacedVariants.some((u) => u.id === v.variantId))
+        .map((v) => v.value)
+        .sort(),
+    ).toEqual(['Chica', 'Extra\u00a0 \u202fgrande', 'Mediana']);
+    expect(spacedVariants.map((v) => v.combinationKey).sort()).toEqual(
+      [
+        variantCombinationKey(['\u00a0Chica']),
+        variantCombinationKey(['Mediana\u2003']),
+        variantCombinationKey(['Extra\u00a0 \u202fgrande\ufeff']),
+      ].sort(),
+    );
+    expect(variantCombinationKey(['Extra\u00a0 \u202fgrande\ufeff'])).toBe(
+      'extra grande',
+    );
     // combinationKey equals the app fold (same key the service computes).
     expect(uniformVariants.map((v) => v.combinationKey).sort()).toEqual(
       [
@@ -200,7 +242,7 @@ describeIfDb('multi-axis variants backfill (PostgreSQL, S7)', () => {
     ).toEqual(variantsBefore);
     expect(
       variants
-        .filter((v) => v.productId !== uniform)
+        .filter((v) => v.productId !== uniform && v.productId !== unicodeSpaces)
         .every((v) => v.combinationKey === null),
     ).toBe(true);
 
