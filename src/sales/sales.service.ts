@@ -913,6 +913,29 @@ function grossLinesCents(sale: Sale): number {
   );
 }
 
+/**
+ * owner decision 2026-12-09 (#1) — «NO pedir la aprobación de total cero
+ * cuando el total es $0 solo porque todas las líneas en $0 ya tienen su
+ * aprobación (regalo con PIN o unpricedLineApprovals)». True when the sale
+ * has lines and EVERY line is a $0.00 line approved on its own: a gift
+ * (approved with a PIN when it was gifted) or an unpriced line approved in
+ * this charge (`gateUnpricedLines` flags it before this check). Any other
+ * line — a priced line brought to $0 by a 100% discount / promotion, a
+ * manual price of $0, a list price of $0 — keeps the zero-total gate. With
+ * every line at $0 there is no order discount or shipping left to explain
+ * the total either.
+ */
+function zeroTotalCoveredByLineApprovals(sale: Sale): boolean {
+  return (
+    sale.items.length > 0 &&
+    sale.items.every(
+      (item) =>
+        (item.isGift() || item.isUnpricedApproved()) &&
+        item.unitPriceCents === 0,
+    )
+  );
+}
+
 @Injectable()
 export class SalesService {
   private readonly logger = new Logger(SalesService.name);
@@ -5686,8 +5709,14 @@ export class SalesService {
       // audit-fixes D9 / VENTAS-06 — «Bloquearlo, salvo con autorización de
       // gerente». Before the stock lock, capacity claim, folio and every
       // money write, so a refusal leaves the draft untouched.
+      // owner decision 2026-12-09 (#1) — a $0.00 total made ONLY of $0 lines
+      // that already carry their own approval (gifts approved with a PIN,
+      // unpriced lines approved above in `unpricedLineApprovals`) needs no
+      // second, sale-level approval; any other cause still does.
       const zeroTotalApproval =
-        totalCents === 0 ? await this.gateZeroTotalCharge(dto) : null;
+        totalCents === 0 && !zeroTotalCoveredByLineApprovals(sale)
+          ? await this.gateZeroTotalCharge(dto)
+          : null;
 
       const tenderedCents = normalizedPayments.reduce(
         (acc, payment) => acc + payment.amountCents,
@@ -6099,7 +6128,8 @@ export class SalesService {
    *      audit rows (before = the line's unit price before the approval,
    *      after = 0) after the confirmation.
    * Gifts never reach this gate (the charge loop skips them).
-   * The zero-total gate still runs afterwards (S5 unchanged).
+   * The zero-total gate runs afterwards, except when every line is a gift
+   * or an approved unpriced line (owner decision 2026-12-09).
    */
   private async gateUnpricedLines(
     sale: Sale,
@@ -6324,6 +6354,11 @@ export class SalesService {
    * the MANAGER_APPROVAL port verifies the approver (active member holding
    * `validate:PriceOverride`, PIN with lockout). The sucursal threshold does
    * not apply: $0.00 is always gated. Fails closed when the port is absent.
+   *
+   * owner decision 2026-12-09 (#1) — NOT called when every line is a $0
+   * line already approved on its own (gift / approved unpriced line, see
+   * `zeroTotalCoveredByLineApprovals`); `approval` / `reason` are then
+   * ignored exactly like on a total > 0 (no PIN check, no ZERO_TOTAL row).
    */
   private async gateZeroTotalCharge(
     dto: ChargeSaleDto,

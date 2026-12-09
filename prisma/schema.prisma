@@ -3486,9 +3486,9 @@ model Quotation {
   // quotation-sale-conversion / T1 — the POS DRAFT sale created from this
   // quotation. Unique: one quotation ↔ at most one sale. The status flip to
   // CONVERTED_TO_SALE and this link are written in ONE row update (CAS), so
-  // the quotation row is the single concurrency anchor. SetNull: discarding
-  // the draft sale leaves the quotation CONVERTED_TO_SALE with a null link,
-  // which the conversion treats as convertible again.
+  // the quotation row is the single concurrency anchor. Discarding the draft
+  // sale puts the quotation back to SENT in the same transaction (owner
+  // decision 2026-12-09); SetNull is only the database backstop.
   convertedSaleId        String?                @unique
   convertedAt            DateTime?
   // audit-fixes COT-16 — when the quotation was sent (`send()`); a
