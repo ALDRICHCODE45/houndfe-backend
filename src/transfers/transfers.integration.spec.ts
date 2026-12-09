@@ -2049,11 +2049,22 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
     expect(received.body).toMatchObject({
       status: 'RECEIVED_WITH_DIFFERENCES',
     });
+    // Zero-receive fix: the MATCH sent for a 0 line is ignored.
     expect(received.body.lines[0]).toMatchObject({
       receivedQuantity: 0,
       shortageQuantity: 2,
-      destinationProductId: target.id,
+      destinationProductId: null,
+      warnings: ['NOT_RECEIVED'],
     });
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: target.id } }))
+        .quantity,
+    ).toBe(0);
+    expect(
+      await db.branchTransferProductLink.count({
+        where: { tenantId: dest.tenantId },
+      }),
+    ).toBe(0);
     expect(
       await db.stockMovement.count({ where: { tenantId: dest.tenantId } }),
     ).toBe(0);
@@ -2079,6 +2090,177 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
     expect(back.map((m) => [m.bucketKind, m.delta])).toEqual([
       ['PRODUCT_UNTRACKED', 2],
     ]);
+  });
+
+  it('S6 zero receive — ASK: a 0 line needs no destination and any sent one is ignored (no copy, link, kardex or cost); the whole quantity is the shortage', async () => {
+    const { source, dest } = await trio();
+    // «Alimento en hojuelas»: no match in the destination, nothing arrived.
+    const flakes = await source.product({
+      name: 'Alimento en hojuelas',
+      quantity: 3,
+      sku: `FLK-${code()}`,
+      purchaseNetCostCents: 5000,
+    });
+    const copyZero = await source.product({
+      quantity: 2,
+      sku: `CZ-${code()}`,
+    });
+    const arrived = await source.product({
+      quantity: 4,
+      sku: `ARR-${code()}`,
+    });
+    const picked = await source.product({
+      quantity: 2,
+      sku: `PK-${code()}`,
+    });
+    const matched = await source.product({
+      quantity: 5,
+      sku: `MT-${code()}`,
+      purchaseNetCostCents: 7000,
+    });
+    const destMatched = await dest.product({
+      sku: matched.sku,
+      purchaseNetCostCents: 100,
+    });
+    const sent = await sendTransfer(source, dest, [
+      line(flakes.id, 3),
+      line(copyZero.id, 2),
+      line(arrived.id, 4),
+      line(picked.id, 2),
+      line(matched.id, 5),
+    ]);
+    const ids: string[] = sent.lines.map((l: Json) => l.id);
+    const res = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [
+          receiveLine(ids[0], 0),
+          receiveLine(ids[1], 0, { mode: 'COPY' }),
+          receiveLine(ids[2], 4, { mode: 'COPY' }),
+          // A PICK of a product that does not exist here: ignored, no 400.
+          receiveLine(ids[3], '0' as unknown as number, {
+            mode: 'PICK',
+            productId: randomUUID(),
+          }),
+          receiveLine(ids[4], 0, { mode: 'MATCH' }),
+        ],
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      status: 'RECEIVED_WITH_DIFFERENCES',
+      version: 3,
+    });
+    const copyId = res.body.lines[2].destinationProductId;
+    expect(copyId).toEqual(expect.any(String));
+    expect(
+      res.body.lines.map((l: Json) => [
+        l.receivedQuantity,
+        l.shortageQuantity,
+        l.destinationProductId,
+        l.destinationVariantId,
+        l.destinationProductName,
+        l.warnings,
+      ]),
+    ).toEqual([
+      [0, 3, null, null, null, ['NOT_RECEIVED']],
+      [0, 2, null, null, null, ['NOT_RECEIVED']],
+      [4, 0, copyId, null, arrived.name, []],
+      [0, 2, null, null, null, ['NOT_RECEIVED']],
+      [0, 5, null, null, null, ['NOT_RECEIVED']],
+    ]);
+    // Only the line that arrived created a copy, a link and kardex rows.
+    const destProducts = await db.product.findMany({
+      where: { tenantId: dest.tenantId },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(destProducts.map((p) => p.id).sort()).toEqual(
+      [destMatched.id, copyId].sort(),
+    );
+    expect(
+      destProducts.find((p) => p.id === destMatched.id)!.purchaseNetCostCents,
+    ).toBe(100);
+    const links = await db.branchTransferProductLink.findMany({
+      where: { tenantId: dest.tenantId },
+    });
+    expect(links.map((l) => [l.sourceProductId, l.destProductId])).toEqual([
+      [arrived.id, copyId],
+    ]);
+    const moves = await db.stockMovement.findMany({
+      where: { tenantId: dest.tenantId },
+    });
+    expect(moves.map((m) => [m.type, m.productId, m.delta])).toEqual([
+      ['TRANSFER_IN', copyId, 4],
+    ]);
+    const stored = await db.branchTransferLine.findMany({
+      where: { transferId: sent.id },
+      orderBy: { position: 'asc' },
+    });
+    expect(
+      stored.map((l) => [l.receivedQuantity, l.destinationProductId]),
+    ).toEqual([
+      [0, null],
+      [0, null],
+      [4, copyId],
+      [0, null],
+      [0, null],
+    ]);
+
+    // The source resolves those shortages as any other (§10.3).
+    const resolve = (lineId: string, action: string, version: number) =>
+      source.call('post', `/inventory/transfers/${sent.id}/resolve-shortage`, {
+        expectedVersion: version,
+        lineId,
+        action,
+        reason: 'No llegó',
+      });
+    expect((await resolve(ids[0], 'RETURN_TO_SOURCE', 3)).status).toBe(200);
+    expect((await resolve(ids[1], 'WRITE_OFF', 4)).status).toBe(200);
+    expect((await resolve(ids[3], 'RETURN_TO_SOURCE', 5)).status).toBe(200);
+    const last = await resolve(ids[4], 'RETURN_TO_SOURCE', 6);
+    expect(last.status).toBe(200);
+    expect(last.body.status).toBe('RECEIVED');
+    const back = await db.product.findMany({
+      where: { id: { in: [flakes.id, copyZero.id, picked.id, matched.id] } },
+    });
+    const qty = new Map(back.map((p) => [p.id, p.quantity]));
+    expect([
+      qty.get(flakes.id),
+      qty.get(copyZero.id),
+      qty.get(picked.id),
+      qty.get(matched.id),
+    ]).toEqual([3, 0, 2, 5]);
+  });
+
+  it('S6 zero receive — AUTO: a 0 line without destination creates no copy; all-zero receipt writes nothing in the destination', async () => {
+    const { source, dest } = await trio();
+    await settings(dest, { copyPolicy: 'AUTO' });
+    const fresh = await source.product({ quantity: 3, sku: `AZ-${code()}` });
+    const sent = await sendTransfer(source, dest, [line(fresh.id, 3)]);
+    const res = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      { expectedVersion: 2, lines: [receiveLine(sent.lines[0].id, 0)] },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('RECEIVED_WITH_DIFFERENCES');
+    expect(res.body.lines[0]).toMatchObject({
+      receivedQuantity: 0,
+      shortageQuantity: 3,
+      destinationProductId: null,
+      destinationProductName: null,
+      warnings: ['NOT_RECEIVED'],
+    });
+    const [products, links, moves] = await Promise.all([
+      db.product.count({ where: { tenantId: dest.tenantId } }),
+      db.branchTransferProductLink.count({
+        where: { tenantId: dest.tenantId },
+      }),
+      db.stockMovement.count({ where: { tenantId: dest.tenantId } }),
+    ]);
+    expect([products, links, moves]).toEqual([0, 0, 0]);
   });
 
   it('T2 S1 — only the destination receives (source 403, third 404), once, from SENT; idempotent replay', async () => {

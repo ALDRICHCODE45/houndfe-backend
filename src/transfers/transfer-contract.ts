@@ -100,9 +100,13 @@ export type MatchedBy = 'LINK' | 'BARCODE' | 'SKU' | 'NONE';
  * Receipt warnings shown on the preview and stored on the line.
  * `DESTINATION_SCALE_MISMATCH` (bulk-selling / T3) is preview-only: the
  * receive itself refuses that destination with 409 TRANSFER_SCALE_MISMATCH.
+ * `NOT_RECEIVED` (zero receive) is receive-only: the line arrived with 0
+ * units, so it has no destination product and its whole quantity is the
+ * shortage.
  */
 export type ReceiveWarning =
   | 'DESTINATION_WITHOUT_LOTS'
+  | 'NOT_RECEIVED'
   | 'LOT_EXPIRATION_DIFFERS'
   | 'COPY_CODE_DROPPED'
   | 'DESTINATION_SCALE_MISMATCH';

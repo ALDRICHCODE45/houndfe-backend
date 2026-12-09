@@ -376,10 +376,11 @@ export const asDestination = {
     row: LockedTransfer,
     line: {
       id: string;
-      destinationProductId: string;
+      /** Zero receive: null on a line that arrived with 0 units. */
+      destinationProductId: string | null;
       destinationVariantId: string | null;
       /** Read gaps: destination names frozen at receive. */
-      destinationProductName: string;
+      destinationProductName: string | null;
       destinationVariantName: string | null;
       receivedQuantity: number;
       surplusNote: string | null;

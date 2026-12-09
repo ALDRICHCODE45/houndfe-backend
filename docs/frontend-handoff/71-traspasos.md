@@ -244,10 +244,10 @@ POST /inventory/transfers/:id/cancel
 - **Campos de la recepción** (`null` y `warnings: []` hasta que se recibe):
   - `receivedQuantity`: lo que llegó. `shortageQuantity` = `quantity` − recibido (o 0) y `surplusQuantity` = recibido − `quantity` (o 0).
   - `surplusNote`: la nota del sobrante (solo si hubo sobrante).
-  - `destinationProductId` / `destinationVariantId`: el producto (y variante) **del destino** donde entraron las unidades.
-  - `destinationProductName` / `destinationVariantName`: sus nombres, **congelados al recibir** (renombrar después el producto no los cambia). Los ven las dos sucursales; sirven para «Se guardó en …». `null` antes de recibir (y en líneas recibidas antes de este campo).
+  - `destinationProductId` / `destinationVariantId`: el producto (y variante) **del destino** donde entraron las unidades. `null` en una línea recibida con 0 (`NOT_RECEIVED`, §10.2).
+  - `destinationProductName` / `destinationVariantName`: sus nombres, **congelados al recibir** (renombrar después el producto no los cambia). Los ven las dos sucursales; sirven para «Se guardó en …». `null` antes de recibir, en líneas recibidas con 0 (y en líneas recibidas antes de este campo).
   - `shortageResolution`: `null`, o `{ "action": "RETURN_TO_SOURCE" | "WRITE_OFF", "reason": "...", "resolvedAt": "ISO", "resolvedBy": { "displayName": "Rita" } }`.
-  - `warnings`: avisos de la recepción (§10.2): `DESTINATION_WITHOUT_LOTS`, `LOT_EXPIRATION_DIFFERS`, `COPY_CODE_DROPPED`.
+  - `warnings`: avisos de la recepción (§10.2): `DESTINATION_WITHOUT_LOTS`, `LOT_EXPIRATION_DIFFERS`, `COPY_CODE_DROPPED`, `NOT_RECEIVED`.
 - **`availableAtSource`** («Disponible en CEDIS»): solo cuando la sesión es el **origen** y el traspaso está en `DRAFT`; en cualquier otro caso `null` (el destino nunca lo recibe). Se lee en vivo en cada respuesta (detalle, lista y las respuestas de crear / editar el borrador):
 
 ```json
@@ -446,12 +446,13 @@ Permiso `receive:BranchTransfer`, header `Idempotency-Key`.
 
 - **Exactamente una entrada por cada línea** del traspaso (`400 TRANSFER_LINE_NOT_FOUND` si falta o sobra alguna; un `lineId` repetido es `400 MALFORMED`).
 - `receivedQuantity`: entero ≥ 0 (número o string). 0 = no llegó nada de esa línea.
-- `destination` (opcional con `copyPolicy: AUTO`, obligatorio con `ASK`: `400 TRANSFER_DESTINATION_REQUIRED`):
+- **Línea con `receivedQuantity: 0`** (con `ASK` o `AUTO`): no necesita `destination` y, si va, **se ignora** (un `PICK` a un producto que no sirve tampoco da error; solo un `destination` mal formado sigue siendo `400 MALFORMED`). No se crea copia, no se guarda ni actualiza el vínculo, no hay `TRANSFER_IN` ni cambia el costo. La línea queda con `destinationProductId`, `destinationVariantId`, `destinationProductName` y `destinationVariantName` en `null`, `warnings: ["NOT_RECEIVED"]` y todo `quantity` como faltante (`shortageQuantity`), que el origen resuelve como cualquier otro (§10.3). El preview (§10.1) sigue mostrando la propuesta de esa línea.
+- `destination` en líneas con `receivedQuantity` > 0 (opcional con `copyPolicy: AUTO`, obligatorio con `ASK`: `400 TRANSFER_DESTINATION_REQUIRED`):
   - `MATCH`: el producto propuesto por el preview. `productId` / `variantId` son opcionales; si van, tienen que ser los de la propuesta actual (si no, o si no hay propuesta, `400 TRANSFER_DESTINATION_PRODUCT_INVALID`).
   - `COPY`: crear la copia (sin `productId` ni `variantId`; si van, `400 MALFORMED`). Si el SKU o el código de barras de la copia ya es de un producto válido del destino, las unidades entran a ese producto (no se crea otra copia ni hay 409). Dos líneas del mismo producto del origen comparten una sola copia.
   - `PICK`: otro producto del destino (`productId` obligatorio, y `variantId` si tiene variantes). Si no es un producto con stock, activo y de la sucursal, `400 TRANSFER_DESTINATION_PRODUCT_INVALID`.
   - Sin `destination` (solo `AUTO`): se aplica la propuesta; `NONE` → `COPY`.
-- La elección se guarda como **vínculo** para el próximo traspaso del mismo producto (también el de la copia), junto con el traspaso que lo guardó (`linkedFromFolio` en el siguiente preview). Recibir otra vez el mismo producto actualiza el vínculo y ese traspaso.
+- La elección (de una línea que recibió algo) se guarda como **vínculo** para el próximo traspaso del mismo producto (también el de la copia), junto con el traspaso que lo guardó (`linkedFromFolio` en el siguiente preview). Recibir otra vez el mismo producto actualiza el vínculo y ese traspaso.
 - **Lotes:** las unidades recibidas llenan los lotes enviados en su orden y después lo enviado sin lote. Cada lote se suma al lote del producto destino con el mismo número, o se crea con la caducidad (y fecha de fabricación) del origen. Si ese lote ya existe con otra caducidad, se suma igual y la línea lleva `LOT_EXPIRATION_DIFFERS`. Si el producto destino no maneja lotes (o la unidad entra a una variante), todo entra como stock sin lote y la línea lleva `DESTINATION_WITHOUT_LOTS`.
 - **Costo:** se aplica `costPolicy` del destino con el costo neto del origen por unidad, sobre el producto o la variante destino: `LAST_COST` lo reemplaza; `WEIGHTED_AVERAGE` promedia con lo que había (sin existencia o sin costo previo, igual a `LAST_COST`); `KEEP` no lo toca. Un costo de origen 0 (desconocido) no cambia nada.
 - **Diferencias:**
@@ -459,7 +460,7 @@ Permiso `receive:BranchTransfer`, header `Idempotency-Key`.
   - **Faltante** (`receivedQuantity` < `quantity`): queda en la línea (`shortageQuantity`) y el traspaso queda `RECEIVED_WITH_DIFFERENCES` hasta que el origen lo resuelva (§10.3).
   - Sin faltantes: `RECEIVED`.
 - **Efecto:** filas `TRANSFER_IN` en el kardex del destino (grupo `TRANSFER`, nota = folio), `receivedAt` / `receivedBy` en el traspaso y `version` + 1. En el origen no se escribe stock.
-- **Respuesta:** `200` con el traspaso completo (§4); cada línea con `receivedQuantity`, `shortageQuantity`, `surplusQuantity`, `surplusNote`, `destinationProductId`, `destinationVariantId`, `shortageResolution` y `warnings`. `warnings` puede traer también `COPY_CODE_DROPPED`: la copia se creó sin un SKU o código de barras que en el destino ya usaba algo que no sirve como destino.
+- **Respuesta:** `200` con el traspaso completo (§4); cada línea con `receivedQuantity`, `shortageQuantity`, `surplusQuantity`, `surplusNote`, `destinationProductId`, `destinationVariantId`, `shortageResolution` y `warnings`. `warnings` puede traer también `COPY_CODE_DROPPED`: la copia se creó sin un SKU o código de barras que en el destino ya usaba algo que no sirve como destino, y `NOT_RECEIVED`: no llegó nada de esa línea (sin producto destino).
 
 ### 10.3 Resolver un faltante: `POST /inventory/transfers/:id/resolve-shortage`
 
@@ -495,7 +496,8 @@ Avisos en la bandeja (doc de notificaciones), solo en la app, sin correo:
 - **Atorados:** resaltar las filas con `stale: true` (o filtrar con `stale=true`), por ejemplo «Enviado hace 5 días». La franja usa `staleDays` de la lista o del detalle («más de 3 días»).
 - **Pestañas:** `counts.sent`, `counts.incoming` y `counts.stale` dan el total de cada pestaña en una sola petición.
 - **Borrador:** mostrar «Disponible en CEDIS» con `availableAtSource.quantityDisplay` por línea; avisar antes de enviar si `quantity` > `availableAtSource.quantity`.
-- **Recibido:** «Se guardó en {destinationProductName}{ / destinationVariantName}».
+- **Recibido:** «Se guardó en {destinationProductName}{ / destinationVariantName}». Con `NOT_RECEIVED` (`destinationProductName: null`): «No llegó».
+- **Recibir 0:** en una línea con cantidad recibida 0 no hace falta elegir destino (se puede ocultar o deshabilitar el selector); si se manda, se ignora.
 - **Nuevo traspaso:** elegir el destino con `GET /inventory/branches` y los productos con el buscador de productos de la sucursal. Para lotes a mano, `GET /inventory/products/:id/stock` trae los lotes y su caducidad.
 - **Al enviar,** si llega `TRANSFER_INSUFFICIENT_STOCK`, marcar cada línea de `details.shortages` con su disponible y dejar editar el borrador.
 - **Recuperar:** el botón «Cancelar envío» en un traspaso `SENT` propio pide el motivo.
@@ -525,3 +527,4 @@ Avisos en la bandeja (doc de notificaciones), solo en la app, sin correo:
 17. **(Huecos de lectura) `counts.stale`** cuenta los `SENT` atorados que la sucursal ve en los dos roles (enviados por ella y por recibir), con sus propios `staleDays`; es el `total` de `stale=true`. `counts` ignora los filtros de la petición.
 18. **(Huecos de lectura) `availableAtSource`** solo existe para el origen en `DRAFT` y se lee en vivo; es la disponibilidad del producto / variante para FEFO (lotes vigentes + sin lote), aunque la línea tenga lotes elegidos a mano. El destino nunca la recibe.
 19. **(Huecos de lectura) `linkedFromFolio`** es el último traspaso que guardó o actualizó el vínculo; los vínculos anteriores a la migración dan `null`. Los nombres del destino en la línea se congelan al recibir.
+20. **(Recibir 0) Línea que no llegó:** con `receivedQuantity: 0` no se pide destino (ni con `ASK`) y el que se mande se ignora: no se crea un producto vacío en el destino ni se guarda vínculo. La línea lleva `NOT_RECEIVED` y destino `null`; las líneas recibidas en 0 antes de este cambio conservan el producto que se eligió entonces.

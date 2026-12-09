@@ -1363,7 +1363,9 @@ model BranchTransferLine {
   snapshot        Json?
   // T2 receipt (written by the destination): where the units went (ids of
   // the DESTINATION), how many arrived, the surplus note and the warnings
-  // shown to the receiver (e.g. DESTINATION_WITHOUT_LOTS).
+  // shown to the receiver (e.g. DESTINATION_WITHOUT_LOTS). A line received
+  // with 0 units has no destination (NOT_RECEIVED); bt_line_received_check
+  // (migration-only) requires destinationProductId when receivedQuantity > 0.
   destinationProductId String?
   destinationVariantId String?
   // Read gaps: names of the destination product / variant, frozen at receive
