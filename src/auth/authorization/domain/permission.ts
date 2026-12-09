@@ -233,7 +233,8 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
   },
 
   // po-receiving / T1 (S11, doc 69 §6): receive, read and reverse are
-  // separate grants; no default role assignment (r2) and no manage row.
+  // separate grants; no manage row. Default role: factory Manager only
+  // (owner, default-roles.ts PROCUREMENT_RECEIVING_GRANTS).
   {
     subject: 'ProcurementGoodsReceipt',
     action: 'read',

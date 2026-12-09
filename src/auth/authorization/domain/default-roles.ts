@@ -9,8 +9,10 @@
  *     that is not side-effect free, and older pin specs parse its text);
  *   - TenantsService.create, which seeds them into every new sucursal;
  *   - scripts/ops/grant-audit-wave1-permissions.cjs,
- *     scripts/ops/grant-audit-r2-permissions.cjs and
- *     scripts/ops/grant-barcode-permissions.cjs, for existing databases
+ *     scripts/ops/grant-audit-r2-permissions.cjs,
+ *     scripts/ops/grant-barcode-permissions.cjs and
+ *     scripts/ops/grant-procurement-receiving-permissions.cjs, for existing
+ *     databases
  *     (their delta lists are pinned by the same spec).
  *
  * Authorization is always by permission, never by role name (owner rule S4).
@@ -116,6 +118,13 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // barcode-assignment (S1) — «Gerente de fábrica: lo trae» (also D-1 rank
   // with the Cashier).
   ...g('ProductBarcode', 'update'),
+  // po-receiving (owner: «Solo Manager (todos los de recepción)») — receive,
+  // read, mark paid, reverse, close short and receiving settings. Manager
+  // only; removable from Admin → Roles.
+  ...g('ProcurementGoodsReceipt', 'read', 'create', 'update'),
+  ...g('ProcurementGoodsReceiptReversal', 'create'),
+  ...g('ProcurementOrderClosure', 'create'),
+  ...g('ProcurementReceivingSettings', 'read', 'update'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -274,6 +283,25 @@ export const BARCODE_ASSIGNMENT_GRANTS: Readonly<
 > = {
   Manager: [...g('ProductBarcode', 'update')],
   Cashier: [...g('ProductBarcode', 'update')],
+};
+
+/**
+ * po-receiving delta for EXISTING databases (owner: «Solo Manager (todos los
+ * de recepción)») = new defaults − barcode defaults (pinned by
+ * default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-procurement-receiving-permissions.cjs AFTER the barcode
+ * script; same role matching as the barcode script. The Manager is the top
+ * factory role, so nothing propagates (custom roles above it are reported).
+ */
+export const PROCUREMENT_RECEIVING_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g('ProcurementGoodsReceipt', 'read', 'create', 'update'),
+    ...g('ProcurementGoodsReceiptReversal', 'create'),
+    ...g('ProcurementOrderClosure', 'create'),
+    ...g('ProcurementReceivingSettings', 'read', 'update'),
+  ],
 };
 
 /**
