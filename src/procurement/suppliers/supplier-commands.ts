@@ -213,10 +213,16 @@ export class SupplierCommands {
         if (operation === 'DELETE') {
           // Read references WITHOUT locking orders: PO writers lock order ->
           // supplier, so supplier writers must never acquire order row locks.
-          const referenced = await tx.procurementPurchaseOrder.findFirst({
-            where: { tenantId, supplierId: target },
-            select: { id: true },
-          });
+          const referenced =
+            (await tx.procurementPurchaseOrder.findFirst({
+              where: { tenantId, supplierId: target },
+              select: { id: true },
+            })) ??
+            // po-receiving: purchases (receipts) also keep their supplier.
+            (await tx.procurementGoodsReceipt.findFirst({
+              where: { tenantId, supplierId: target },
+              select: { id: true },
+            }));
           if (referenced)
             throw new SupplierContractError('SUPPLIER_HAS_PURCHASE_ORDERS');
           let deleted: { count: number };
@@ -230,7 +236,8 @@ export class SupplierCommands {
             if (
               error instanceof Prisma.PrismaClientKnownRequestError &&
               error.code === 'P2003' &&
-              error.meta?.constraint === 'po_supplier_fk'
+              (error.meta?.constraint === 'po_supplier_fk' ||
+                error.meta?.constraint === 'gr_supplier_fk')
             )
               throw new SupplierContractError('SUPPLIER_HAS_PURCHASE_ORDERS');
             throw error;

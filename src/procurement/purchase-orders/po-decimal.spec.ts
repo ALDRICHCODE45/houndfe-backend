@@ -1,4 +1,6 @@
 import {
+  compareDecimals,
+  subtractDecimalsFloor,
   addDecimals,
   DECIMAL_UNITS,
   isQuantityAllowedForUnit,
@@ -60,4 +62,28 @@ describe('exact PO decimals', () => {
       expect(() => addDecimals('1', value)).toThrow('MALFORMED');
     },
   );
+});
+
+describe('po-receiving decimal helpers', () => {
+  it.each([
+    ['5', '2', '3'],
+    ['2.5', '0.5', '2'],
+    ['2', '5', '0'],
+    ['3', '3', '0'],
+    ['10', '0.001', '9.999'],
+  ])('max(0, %s - %s) = %s exactly', (a, b, result) => {
+    expect(subtractDecimalsFloor(a, b)).toBe(result);
+  });
+  it.each([
+    ['1', '1.0', 0],
+    ['1.5', '1.25', 1],
+    ['0.999', '1', -1],
+    ['1200', '1100', 1],
+  ] as const)('compare(%s, %s) = %s', (a, b, result) => {
+    expect(compareDecimals(a, b)).toBe(result);
+  });
+  it('rejects invalid decimals', () => {
+    expect(() => subtractDecimalsFloor('-1', '1')).toThrow('MALFORMED');
+    expect(() => compareDecimals('1', '1e3')).toThrow('MALFORMED');
+  });
 });

@@ -8,6 +8,8 @@ import type { PurchaseOrderReferenceFacts } from './po-validation';
 
 export interface PurchaseOrderReferences {
   facts: PurchaseOrderReferenceFacts;
+  /** po-receiving: productId → its non-variant lines need lots on receipt. */
+  lotTracking: ReadonlyMap<string, boolean>;
   /** Live supplier.version read under the same lock; null when absent. */
   supplierVersion: number | null;
   supplierDisplaySnapshot: SupplierDisplaySnapshot | null;
@@ -17,8 +19,53 @@ export interface PurchaseOrderReferences {
 
 export type ReferenceProduct = Pick<
   Product,
-  'id' | 'name' | 'type' | 'unit' | 'hasVariants'
+  | 'id'
+  | 'name'
+  | 'type'
+  | 'unit'
+  | 'hasVariants'
+  | 'useStock'
+  | 'useLotsAndExpirations'
 >;
+type LotTrackingProduct = Pick<
+  Product,
+  'id' | 'type' | 'hasVariants' | 'useStock' | 'useLotsAndExpirations'
+>;
+
+/**
+ * po-receiving (doc 69 §8): a receipt line of this product needs lots exactly
+ * when the receiving rule does (stocked PRODUCT with lots, no variants).
+ */
+export function lotTrackingOf(
+  products: Iterable<LotTrackingProduct>,
+): Map<string, boolean> {
+  return new Map(
+    [...products].map((product) => [
+      product.id,
+      product.type === 'PRODUCT' &&
+        product.useStock &&
+        product.useLotsAndExpirations &&
+        !product.hasVariants,
+    ]),
+  );
+}
+
+/** Lock-free read for responses that hold no product rows (cancel, receipts). */
+export async function readLotTracking(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  productIds: Iterable<string | null>,
+): Promise<Map<string, boolean>> {
+  const ids = [
+    ...new Set([...productIds].filter((id): id is string => id !== null)),
+  ].sort();
+  if (!ids.length) return new Map();
+  const rows = await tx.$queryRaw<LotTrackingProduct[]>(Prisma.sql`
+    SELECT p."id", p."type", p."hasVariants", p."useStock", p."useLotsAndExpirations"
+    FROM "products" p WHERE p."tenantId" = ${tenantId}
+      AND p."id" IN (${Prisma.join(ids)})`);
+  return lotTrackingOf(rows);
+}
 export type ReferenceVariant = Pick<Variant, 'id' | 'name' | 'productId'>;
 
 /** Pure: shared by the locking command reader and the lock-free query reader. */
@@ -85,10 +132,9 @@ export async function readPurchaseOrderReferences(
   const products =
     productIds.length === 0
       ? []
-      : await tx.$queryRaw<
-          Pick<Product, 'id' | 'name' | 'type' | 'unit' | 'hasVariants'>[]
-        >(Prisma.sql`
-    SELECT p."id", p."name", p."type", p."unit", p."hasVariants"
+      : await tx.$queryRaw<ReferenceProduct[]>(Prisma.sql`
+    SELECT p."id", p."name", p."type", p."unit", p."hasVariants",
+      p."useStock", p."useLotsAndExpirations"
     FROM "products" p WHERE p."tenantId" = ${tenantId}
       AND p."id" IN (${Prisma.join(productIds)})
     ORDER BY p."id" ASC FOR UPDATE OF p
@@ -122,6 +168,7 @@ export async function readPurchaseOrderReferences(
   );
   return {
     facts,
+    lotTracking: lotTrackingOf(products),
     supplierVersion: suppliers[0]?.version ?? null,
     tenantName,
     supplierDisplaySnapshot: suppliers[0]

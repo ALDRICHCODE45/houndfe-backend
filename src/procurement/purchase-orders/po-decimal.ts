@@ -48,12 +48,32 @@ export function multiplyDecimals(left: string, right: string): string {
   return render(a.coefficient * b.coefficient, a.scale + b.scale);
 }
 
-/** Exact unsigned decimal addition; the result is canonical like multiplyDecimals. */
-export function addDecimals(left: string, right: string): string {
+function aligned(
+  left: string,
+  right: string,
+): { a: bigint; b: bigint; scale: number } {
   const a = scaled(left);
   const b = scaled(right);
   const scale = Math.max(a.scale, b.scale);
   const lift = (value: typeof a) =>
     value.coefficient * BigInt(10) ** BigInt(scale - value.scale);
-  return render(lift(a) + lift(b), scale);
+  return { a: lift(a), b: lift(b), scale };
+}
+
+/** Exact unsigned decimal addition; the result is canonical like multiplyDecimals. */
+export function addDecimals(left: string, right: string): string {
+  const { a, b, scale } = aligned(left, right);
+  return render(a + b, scale);
+}
+
+/** po-receiving: exact `max(0, left - right)` (pending never goes negative). */
+export function subtractDecimalsFloor(left: string, right: string): string {
+  const { a, b, scale } = aligned(left, right);
+  return a > b ? render(a - b, scale) : '0';
+}
+
+/** po-receiving: exact comparison, -1 / 0 / 1. */
+export function compareDecimals(left: string, right: string): -1 | 0 | 1 {
+  const { a, b } = aligned(left, right);
+  return a < b ? -1 : a > b ? 1 : 0;
 }

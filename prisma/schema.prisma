@@ -519,6 +519,13 @@ model Tenant {
   procurementSuppliers      ProcurementSupplier[]
   procurementSupplierAudits ProcurementSupplierAudit[]
   procurementSupplierReceipts ProcurementSupplierReceipt[]
+  // po-receiving / T1 — goods receipts, their lines/lots, per-sucursal
+  // receiving settings and the receiving command idempotency records.
+  procurementGoodsReceipts ProcurementGoodsReceipt[]
+  procurementGoodsReceiptLines ProcurementGoodsReceiptLine[]
+  procurementGoodsReceiptLots ProcurementGoodsReceiptLot[]
+  procurementReceivingSettings ProcurementReceivingSettings?
+  procurementReceivingCommands ProcurementReceivingCommand[]
   stockMovements StockMovement[]
   inventoryAdjustmentReceipts InventoryAdjustmentReceipt[]
   memberships               TenantMembership[]
@@ -843,19 +850,29 @@ model PrivateMediaAsset {
   @@map("private_media_assets")
 }
 
-// Intent only: CONFIRMED is not received. Canonical decimal text preserves exact wire values.
+// CONFIRMED is intent only; goods receipts (po-receiving) move it to
+// PARTIALLY_RECEIVED / RECEIVED, and close-short to CLOSED.
+// Canonical decimal text preserves exact wire values.
 enum ProcurementPurchaseOrderStatus {
   DRAFT
   CONFIRMED
   CANCELLED
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CLOSED
 }
 
+// RECEIVE/CLOSE/RECEIPT_REVERSAL (po-receiving) are audit-only operations:
+// their idempotency records live in procurement_receiving_commands.
 enum ProcurementPurchaseOrderOperation {
   CREATE
   REPLACE
   DELETE
   CONFIRM
   CANCEL
+  RECEIVE
+  CLOSE
+  RECEIPT_REVERSAL
 }
 
 enum ProcurementPurchaseOrderTaxBasis {
@@ -878,6 +895,10 @@ model ProcurementPurchaseOrder {
   confirmedByDisplayName String?
   cancelledAt DateTime?
   cancelledByDisplayName String?
+  // po-receiving: set only on CLOSED (closed short); SQL CHECK po_closed_check.
+  closedAt DateTime?
+  closedByDisplayName String?
+  closeReason String?
   // Per-line subtotals frozen at confirm, or at cancel from the last saved
   // DRAFT version (COMPRAS-03); null while DRAFT.
   lineSubtotalsSnapshot Json?
@@ -886,6 +907,7 @@ model ProcurementPurchaseOrder {
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "po_tenant_fk")
   supplier ProcurementSupplier? @relation(fields: [tenantId, supplierId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "po_supplier_fk")
   lines ProcurementPurchaseOrderLine[]
+  goodsReceipts ProcurementGoodsReceipt[]
 
   @@unique([tenantId, id])
   @@index([tenantId, createdAt(sort: Desc), id(sort: Desc)])
@@ -909,6 +931,11 @@ model ProcurementPurchaseOrderLine {
   productName String?
   variantName String?
   unitSnapshot UnitOfMeasure?
+  // po-receiving: canonical decimal text like orderedQuantity. Pending is
+  // derived: max(0, ordered - received - closed).
+  receivedQuantity String @default("0")
+  closedQuantity String @default("0")
+  lineCloseReason String?
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "po_line_tenant_fk")
   order ProcurementPurchaseOrder @relation(fields: [tenantId, orderId], references: [tenantId, id], onDelete: Cascade, onUpdate: Restrict, map: "po_line_order_fk")
 
@@ -977,6 +1004,7 @@ model ProcurementSupplier {
   email       String?
   status      ProcurementSupplierStatus
   purchaseOrders ProcurementPurchaseOrder[]
+  goodsReceipts ProcurementGoodsReceipt[]
   version     Int @default(1)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -1024,6 +1052,177 @@ model ProcurementSupplierReceipt {
   @@id([tenantId, actorId, operation, target, idempotencyKey], map: "supplier_receipt_namespace_pk")
   @@index([tenantId, supplierId])
   @@map("procurement_supplier_receipts")
+}
+
+// ============================================================================
+// PURCHASE RECEIVING (po-receiving / O4 / D27)
+// ============================================================================
+
+enum ProcurementGoodsReceiptStatus {
+  ACTIVE
+  REVERSED
+}
+
+enum ProcurementGoodsReceiptPaymentStatus {
+  PAID
+  OWED
+}
+
+enum ProcurementCostPolicy {
+  LAST_COST
+  WEIGHTED_AVERAGE
+  KEEP
+}
+
+enum ProcurementOverReceiptPolicy {
+  BLOCK
+  ALLOW_WITH_NOTE
+  ALLOW_WITH_TOLERANCE
+}
+
+enum ProcurementReceivingOperation {
+  CREATE_RECEIPT
+  UPDATE_PAYMENT
+  REVERSE_RECEIPT
+  CLOSE_ORDER
+  UPDATE_SETTINGS
+}
+
+// One document per delivery. orderId NULL = direct purchase. The supplier is
+// always required (owner L2). Products/variants/lots are scalars on the lines
+// (no FK) so the history survives catalog deletion, like stock_movements.
+model ProcurementGoodsReceipt {
+  id                      String @id @default(uuid())
+  tenantId                String
+  folio                   String
+  folioPrefix             String
+  folioNumber             Int
+  orderId                 String?
+  supplierId              String
+  supplierDisplaySnapshot Json
+  supplierInvoiceNumber   String?
+  receivedAt              DateTime
+  note                    String?
+  // Header policy as requested (null = sucursal default at receipt time).
+  costPolicy              ProcurementCostPolicy?
+  status                  ProcurementGoodsReceiptStatus @default(ACTIVE)
+  version                 Int @default(1)
+  paymentStatus           ProcurementGoodsReceiptPaymentStatus
+  paymentDueDate          DateTime? @db.Date
+  subtotalCents           Int
+  taxCents                Int
+  totalCents              Int
+  createdByActorId        String
+  createdByDisplayName    String
+  reversedAt              DateTime?
+  reversedByDisplayName   String?
+  reverseReason           String?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "gr_tenant_fk")
+  order    ProcurementPurchaseOrder? @relation(fields: [tenantId, orderId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "gr_order_fk")
+  supplier ProcurementSupplier @relation(fields: [tenantId, supplierId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "gr_supplier_fk")
+  lines    ProcurementGoodsReceiptLine[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, folio], map: "gr_folio_key")
+  @@index([tenantId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([tenantId, orderId])
+  @@index([tenantId, supplierId, createdAt(sort: Desc)])
+  @@index([tenantId, folioPrefix, folioNumber])
+  @@map("procurement_goods_receipts")
+}
+
+model ProcurementGoodsReceiptLine {
+  id                   String @id @default(uuid())
+  tenantId             String
+  receiptId            String
+  position             Int
+  orderLineId          String?
+  outsideOrder         Boolean
+  productId            String
+  variantId            String?
+  productName          String
+  variantName          String?
+  unitSnapshot         UnitOfMeasure
+  quantity             Int
+  unitCostAmount       String
+  unitCostTaxBasis     ProcurementPurchaseOrderTaxBasis
+  unitCostNetCents     Int
+  costPolicyApplied    ProcurementCostPolicy
+  previousCostNetCents Int
+  newCostNetCents      Int
+  subtotalCents        Int
+  taxCents             Int
+  overReceiptQuantity  Int @default(0)
+  overReceiptNote      String?
+  // false for services / useStock=false products: cost only, no stock.
+  stockApplied         Boolean
+  tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "gr_line_tenant_fk")
+  receipt ProcurementGoodsReceipt @relation(fields: [tenantId, receiptId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "gr_line_receipt_fk")
+  lots    ProcurementGoodsReceiptLot[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, receiptId, position], map: "gr_line_position_key")
+  @@index([tenantId, productId])
+  @@map("procurement_goods_receipt_lines")
+}
+
+model ProcurementGoodsReceiptLot {
+  id              String @id @default(uuid())
+  tenantId        String
+  receiptLineId   String
+  position        Int
+  lotId           String
+  lotNumber       String
+  expirationDate  DateTime @db.Date
+  manufactureDate DateTime? @db.Date
+  quantity        Int
+  // true when this receipt created the lot (false = added to an existing lot).
+  lotCreated      Boolean
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "gr_lot_tenant_fk")
+  line   ProcurementGoodsReceiptLine @relation(fields: [tenantId, receiptLineId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "gr_lot_line_fk")
+
+  @@unique([tenantId, receiptLineId, position], map: "gr_lot_position_key")
+  @@index([tenantId, lotId])
+  @@map("procurement_goods_receipt_lots")
+}
+
+// One row per sucursal (tenant), created lazily (defaults below). Receipts
+// take the next folio under this row's lock; they do not bump `version`.
+model ProcurementReceivingSettings {
+  tenantId                    String @id
+  folioPrefix                 String @default("C")
+  nextFolioNumber             Int @default(1)
+  overReceiptPolicy           ProcurementOverReceiptPolicy @default(ALLOW_WITH_NOTE)
+  overReceiptTolerancePercent Int @default(0)
+  defaultCostPolicy           ProcurementCostPolicy @default(LAST_COST)
+  version                     Int @default(1)
+  createdAt                   DateTime @default(now())
+  updatedAt                   DateTime @updatedAt
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "receiving_settings_tenant_fk")
+
+  @@map("procurement_receiving_settings")
+}
+
+// Applied responses only (same replay semantics as the procurement receipts).
+// target = 'collection' (create receipt / settings) or the receipt/order id.
+model ProcurementReceivingCommand {
+  tenantId       String
+  actorId        String
+  operation      ProcurementReceivingOperation
+  target         String
+  idempotencyKey String
+  resourceId     String
+  requestHash    String
+  statusCode     Int
+  responseBody   Json
+  createdAt      DateTime @default(now())
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "receiving_command_tenant_fk")
+
+  @@id([tenantId, actorId, operation, target, idempotencyKey], map: "receiving_command_namespace_pk")
+  @@index([tenantId, resourceId])
+  @@map("procurement_receiving_commands")
 }
 
 // Private descriptive state. B1 exposes read only; no lifecycle writes.
@@ -1426,6 +1625,10 @@ enum StockMovementType {
   // buckets for a RESERVED backorder (groupType BACKORDER, groupId = backorderId).
   BACKORDER_RESERVE
   BACKORDER_RELEASE
+  // po-receiving / T1: goods receipt in (groupType PURCHASE_RECEIPT,
+  // groupId = receiptId) and its reversal (T2).
+  PURCHASE_RECEIPT
+  PURCHASE_RECEIPT_REVERSAL
 }
 
 enum StockAdjustmentReason {
@@ -1449,6 +1652,7 @@ enum StockMovementGroupType {
   ADJUSTMENT
   PRODUCT
   BACKORDER
+  PURCHASE_RECEIPT
 }
 
 // Append-only. productId/variantId/lotId are scalars (no FK) and the label

@@ -54,7 +54,12 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'DriverCashHandover' &&
         String(p.subject) !== 'DriverCashCustody' &&
         // barcode-assignment / T1 (S1): additive update:ProductBarcode.
-        String(p.subject) !== 'ProductBarcode',
+        String(p.subject) !== 'ProductBarcode' &&
+        // po-receiving / T1: additive receiving permissions.
+        String(p.subject) !== 'ProcurementGoodsReceipt' &&
+        String(p.subject) !== 'ProcurementGoodsReceiptReversal' &&
+        String(p.subject) !== 'ProcurementOrderClosure' &&
+        String(p.subject) !== 'ProcurementReceivingSettings',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

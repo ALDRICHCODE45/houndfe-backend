@@ -482,3 +482,31 @@ describe('ProductsService.findAll — pagination', () => {
     expect(findMany.mock.calls[0][0].take).toBe(2);
   });
 });
+
+// po-receiving / T1 (doc 69 §8): the purchase-order / receipt product picker
+// reads GET /products and needs `useLotsAndExpirations` (and `useStock`) to
+// show the lot capture. Pinned so the list response keeps exposing them.
+describe('ProductsService.findAll — receiving picker fields (po-receiving)', () => {
+  it('exposes useLotsAndExpirations and useStock on every list item', async () => {
+    const lotted = {
+      ...makeProductRow({ id: IBUP_ID, name: 'Ibuprofeno 400mg' }),
+      useLotsAndExpirations: true,
+    };
+    const findMany = jest.fn().mockResolvedValue([lotted, PARACETAMOL]);
+    const service = createService(makeMockPrisma(findMany));
+
+    const result = await service.findAll({ type: 'PRODUCT' } as Parameters<
+      typeof service.findAll
+    >[0]);
+
+    expect(
+      result.map((item: Record<string, unknown>) => [
+        item.useLotsAndExpirations,
+        item.useStock,
+      ]),
+    ).toEqual([
+      [true, true],
+      [false, true],
+    ]);
+  });
+});

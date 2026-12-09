@@ -93,7 +93,15 @@ describe('purchase-order draft storage (offline drift checks, not SQL execution)
         .match(/enum ProcurementPurchaseOrderStatus\s*\{([^}]+)\}/)?.[1]
         .trim()
         .split(/\s+/),
-    ).toEqual(['DRAFT', 'CONFIRMED', 'CANCELLED']);
+    ).toEqual([
+      'DRAFT',
+      'CONFIRMED',
+      'CANCELLED',
+      // po-receiving / T1 (20261222000000_po_receiving_enums).
+      'PARTIALLY_RECEIVED',
+      'RECEIVED',
+      'CLOSED',
+    ]);
     const header = model(models[0]);
     expect(header).toMatch(/id\s+String\s+@id @default\(uuid\(\)\)/);
     expect(header).toMatch(/supplierId\s+String\?/);
@@ -142,7 +150,7 @@ describe('purchase-order draft storage (offline drift checks, not SQL execution)
       expect(model(name)).not.toContain('onDelete: Cascade');
     }
     expect(schema).toMatch(
-      /enum ProcurementPurchaseOrderOperation\s*\{\s*CREATE\s+REPLACE\s+DELETE\s+CONFIRM\s+CANCEL\s*\}/,
+      /enum ProcurementPurchaseOrderOperation\s*\{\s*CREATE\s+REPLACE\s+DELETE\s+CONFIRM\s+CANCEL\s+RECEIVE\s+CLOSE\s+RECEIPT_REVERSAL\s*\}/,
     );
     expect(model(models[2])).toMatch(/beforeSnapshot\s+Json\?/);
     expect(model(models[2])).toMatch(/afterSnapshot\s+Json\?/);

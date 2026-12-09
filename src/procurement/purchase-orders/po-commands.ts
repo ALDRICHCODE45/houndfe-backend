@@ -27,7 +27,7 @@ import {
   type PurchaseOrderDelete,
   type PurchaseOrderReplace,
 } from './po-contract';
-import { buildPurchaseOrder } from './po-response';
+import { buildPurchaseOrder, purchaseOrderLineView } from './po-response';
 import { cancelPurchaseOrder, confirmPurchaseOrder } from './po-transitions';
 import { isQuantityAllowedForUnit } from './po-decimal';
 import {
@@ -349,11 +349,24 @@ export class PurchaseOrderCommands {
         ).expectedVersion;
         if (row.version !== expectedVersion || row.version >= 2147483647)
           throw new PurchaseOrderContractError('ORDER_VERSION_CONFLICT');
+        // po-receiving (doc 69 §2, S5): an order with goods received is closed
+        // short, never cancelled. Receipts lock this order row FOR UPDATE
+        // before inserting, so the check is serialized with them.
+        if (
+          operation === 'CANCEL' &&
+          (row.status === 'PARTIALLY_RECEIVED' ||
+            row.status === 'RECEIVED' ||
+            (row.status === 'CONFIRMED' &&
+              (await tx.procurementGoodsReceipt.count({
+                where: { tenantId, orderId: target, status: 'ACTIVE' },
+              })) > 0))
+        )
+          throw new PurchaseOrderContractError('ORDER_HAS_RECEIPTS');
         // S4/S5/S6: only DRAFT orders are edited, deleted or confirmed; cancel
         // accepts DRAFT and CONFIRMED. Always after the version CAS.
         if (
           operation === 'CANCEL'
-            ? row.status === 'CANCELLED'
+            ? row.status !== 'DRAFT' && row.status !== 'CONFIRMED'
             : row.status !== 'DRAFT'
         )
           throw new PurchaseOrderContractError('ORDER_STATE_CONFLICT');
@@ -385,20 +398,25 @@ export class PurchaseOrderCommands {
               // SAFETY: server writes only supplier display objects or SQL NULL.
               supplierDisplaySnapshot:
                 row.supplierDisplaySnapshot as unknown as PurchaseOrder['supplierDisplaySnapshot'],
-              lines: lines.map((line) => ({
-                lineId: line.lineId,
-                productId: line.productId,
-                variantId: line.variantId,
-                orderedQuantity: line.orderedQuantity,
-                informedUnitCost: line.informedUnitCostPresent
-                  ? {
-                      amount: line.costAmount,
-                      currency: line.currency as 'MXN' | null,
-                      unit: line.costUnit,
-                      taxBasis: line.taxBasis,
-                    }
-                  : null,
-              })),
+              lines: lines.map((line) =>
+                purchaseOrderLineView(
+                  {
+                    lineId: line.lineId,
+                    productId: line.productId,
+                    variantId: line.variantId,
+                    orderedQuantity: line.orderedQuantity,
+                    informedUnitCost: line.informedUnitCostPresent
+                      ? {
+                          amount: line.costAmount,
+                          currency: line.currency as 'MXN' | null,
+                          unit: line.costUnit,
+                          taxBasis: line.taxBasis,
+                        }
+                      : null,
+                  },
+                  line,
+                ),
+              ),
               lineDisplaySnapshots: lines.map((line) => ({
                 lineId: line.lineId,
                 productName: line.productName,
@@ -495,13 +513,18 @@ export class PurchaseOrderCommands {
             where: { tenantId, orderId: target },
           });
         }
-        body = buildPurchaseOrder(row!, refs.supplierVersion, {
-          order,
-          facts: refs.facts,
-          tenantName: refs.tenantName,
-          displays: (invalidLines) =>
-            displays(order, refs, baseline, invalidLines),
-        });
+        body = buildPurchaseOrder(
+          row!,
+          refs.supplierVersion,
+          {
+            order,
+            facts: refs.facts,
+            tenantName: refs.tenantName,
+            displays: (invalidLines) =>
+              displays(order, refs, baseline, invalidLines),
+          },
+          refs.lotTracking,
+        );
         if (order.lines.length) {
           const orderId = body.id;
           const displays = new Map(
@@ -524,6 +547,9 @@ export class PurchaseOrderCommands {
               productName: displays.get(line.lineId)?.productName ?? null,
               variantName: displays.get(line.lineId)?.variantName ?? null,
               unitSnapshot: displays.get(line.lineId)?.unit ?? null,
+              receivedQuantity: '0',
+              closedQuantity: '0',
+              lineCloseReason: null,
             }),
           );
           await tx.procurementPurchaseOrderLine.createMany({ data: lines });

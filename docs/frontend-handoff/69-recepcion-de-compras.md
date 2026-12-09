@@ -1,6 +1,6 @@
 # 69 — Recepción de compras (O4 / D27)
 
-**Estado:** contrato acordado y backend en desarrollo en la rama `feat/po-receiving`, sin merge. Si algo cambia al implementar, este documento se actualiza y se avisa al frontend.
+**Estado:** contrato acordado; backend T1 implementado en la rama `feat/po-receiving` (sin merge): crear recepción, lista y detalle, pago, cerrar OC, configuración. La reversa (§3.2) llega en T2. Los cambios hechos al implementar están en la §9.
 **Por qué:** el cliente registra compras a diario. Hoy una orden de compra (OC) nunca suma stock. Con esta feature se recibe mercancía contra una OC, o como compra directa sin OC, y entra al inventario y al costo.
 **Criterio del dueño:** todo configurable y reversible donde se pueda.
 
@@ -12,6 +12,7 @@
   - Las dos usan el mismo recurso y el mismo formulario.
 - **La sucursal que recibe es la de la sesión.** Cada sucursal es un tenant.
 - **Cantidades:** enteras por ahora. Los decimales llegan con la feature de granel. Una línea de OC con cantidad decimal no se puede recibir todavía: la respuesta es `400 RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED`.
+  - En el cuerpo, `quantity` va como número JSON (`6`) o como string entero (`"6"`). En las respuestas de recepción, `receivedQuantity` es un número.
 - **Montos:**
   - El costo unitario va como string decimal (igual que en la OC), con `taxBasis: INCLUDES_TAX | EXCLUDES_TAX`.
   - Los totales de las respuestas y el pago van en centavos enteros.
@@ -26,12 +27,24 @@
 | `CONFIRMED` | Confirmada, sin nada recibido | Sí | Sí |
 | `PARTIALLY_RECEIVED` | Algo recibido, algo pendiente | Sí | **No** (se cierra con faltante) |
 | `RECEIVED` | Todo recibido | Solo líneas extra o sobre-recepción, según la política | No |
-| `CLOSED` | Cerrada con faltante; lo pendiente quedó cancelado | No | No |
+| `CLOSED` | Cerrada con faltante; lo pendiente quedó cancelado | No | No (`409 ORDER_STATE_CONFLICT`) |
 | `CANCELLED` | Cancelada | No | — |
 
-- Una recepción revertida resta lo recibido y la OC recalcula su estado. Puede volver de `RECEIVED` a `PARTIALLY_RECEIVED` o a `CONFIRMED`.
-- **Cerrar con faltante:** `POST /procurement/purchase-orders/:id/close` con `{ expectedVersion, reason }` y el header `Idempotency-Key`. Solo se puede desde `CONFIRMED` o `PARTIALLY_RECEIVED`.
-- **Detalle de la OC:** cada línea suma `receivedQuantity`, `pendingQuantity` y `closedQuantity` (strings decimales, como `orderedQuantity`).
+- Cancelar una OC `PARTIALLY_RECEIVED` o `RECEIVED`, o una `CONFIRMED` que ya tiene recepciones activas, responde `409 ORDER_HAS_RECEIPTS`.
+- Cualquier recepción contra la OC la mueve al menos a `PARTIALLY_RECEIVED`, aunque solo traiga productos fuera de la OC. Pasa a `RECEIVED` cuando en todas las líneas recibido + cerrado ≥ pedido.
+- Cada recepción y cada cierre suben la `version` de la OC. Recargar la OC antes de cerrarla o cancelarla.
+- Una recepción revertida resta lo recibido y la OC recalcula su estado. Puede volver de `RECEIVED` a `PARTIALLY_RECEIVED` o a `CONFIRMED` (T2).
+- **Cerrar con faltante:** `POST /procurement/purchase-orders/:id/close` con `{ expectedVersion, reason, lineIds? }` y el header `Idempotency-Key`.
+  - Solo se puede desde `CONFIRMED` o `PARTIALLY_RECEIVED`. Desde otro estado: `409 ORDER_STATE_CONFLICT`.
+  - `reason` es obligatorio (1 a 500 caracteres).
+  - Sin `lineIds` se cierra toda la OC: lo pendiente de cada línea pasa a `closedQuantity` y la OC queda `CLOSED`, con `closedAt`, `closedBy` y `closeReason`.
+  - Con `lineIds` se cierran solo esas líneas. La OC conserva su estado, salvo que ya no quede nada pendiente: entonces queda `CLOSED`. Un `lineId` que no es de la OC responde `400 ORDER_LINE_NOT_FOUND`.
+  - La respuesta es la OC completa, igual que el detalle.
+- **Detalle de la OC:**
+  - Cada línea suma `receivedQuantity`, `pendingQuantity` y `closedQuantity` (strings decimales, como `orderedQuantity`). `pendingQuantity = max(0, pedido − recibido − cerrado)`; es `null` mientras `orderedQuantity` sea `null` (borrador).
+  - Cada línea trae además `useLotsAndExpirations: boolean`, siempre presente. Es `true` cuando recibir esa línea exige lotes: producto con control de stock y lotes, sin variante. Se lee del producto en vivo.
+  - La OC suma `closedAt`, `closedBy: { displayName }` y `closeReason`, `null` mientras no esté `CLOSED`.
+- **PDF y envío por correo** de la OC siguen disponibles en `PARTIALLY_RECEIVED`, `RECEIVED` y `CLOSED`, no solo en `CONFIRMED`.
 
 ## 3. Endpoints
 
@@ -39,13 +52,22 @@ Todos los comandos llevan el header `Idempotency-Key`. Reenviar el mismo key con
 
 | Método | Ruta | Permiso | Qué hace |
 |---|---|---|---|
-| GET | `/procurement/goods-receipts?supplierId&orderId&paymentStatus&status&from&to&page&limit` | `read:ProcurementGoodsReceipt` | Lista paginada |
+| GET | `/procurement/goods-receipts?supplierId&orderId&paymentStatus&status&from&to&page&limit` | `read:ProcurementGoodsReceipt` | Lista paginada: `{ items, total, page, limit }` |
 | GET | `/procurement/goods-receipts/:id` | `read:ProcurementGoodsReceipt` | Detalle con líneas, lotes y costos |
 | POST | `/procurement/goods-receipts` | `create:ProcurementGoodsReceipt` | Crea la recepción: contra una OC o directa |
 | POST | `/procurement/goods-receipts/:id/reverse` | `create:ProcurementGoodsReceiptReversal` | Revierte la recepción completa |
 | PATCH | `/procurement/goods-receipts/:id/payment` | `update:ProcurementGoodsReceipt` | Cambia el estado de pago |
 | POST | `/procurement/purchase-orders/:id/close` | `create:ProcurementOrderClosure` | Cierra la OC con faltante |
-| GET / PUT | `/procurement/receiving-settings` | `read` / `update:ProcurementReceivingSettings` | Configuración de la sucursal |
+| GET / PUT | `/procurement/receiving-settings` | `read` / `update:ProcurementReceivingSettings` | Configuración de la sucursal (el PUT también lleva `Idempotency-Key`) |
+
+**Lista:**
+
+- Respuesta: `{ items, total, page, limit }`. Cada item es el mismo objeto que el detalle (§3.1).
+- `page` empieza en 1 (por defecto 1). `limit` va de 1 a 100 (por defecto 25).
+- Orden: `receivedAt` descendente; empata por fecha de creación.
+- `from` y `to` son días `YYYY-MM-DD` en la zona horaria de la sucursal, sobre `receivedAt`, inclusive.
+- `status`: `ACTIVE | REVERSED`. `paymentStatus`: `PAID | OWED`.
+- Un filtro inválido responde `400 MALFORMED`.
 
 ### 3.1 Crear una recepción
 
@@ -77,7 +99,11 @@ POST /procurement/goods-receipts
 }
 ```
 
+- **Obligatorios:** `supplierId`, `payment.status` y `lines` (1 a 200). Los demás campos son opcionales: `orderId`, `supplierInvoiceNumber`, `note`, `costPolicy` y `payment.dueDate` pueden omitirse o ir en `null`.
+- `receivedAt` es opcional, ISO 8601 con zona. Si no viene, se usa la hora del servidor.
 - **Proveedor:** `supplierId` es obligatorio siempre (decisión del dueño: cada sucursal crea su «VARIOS»). Si hay OC, tiene que coincidir con el proveedor de la OC.
+  - En una compra directa el proveedor tiene que estar activo (`409 SUPPLIER_ARCHIVED`). Contra una OC se acepta aunque se haya archivado después de confirmarla.
+  - Un proveedor con compras ya no se puede eliminar (`409 SUPPLIER_HAS_PURCHASE_ORDERS`).
 - **Política de costo:** `costPolicy` en la cabecera es opcional; si no viene, se usa la de la sucursal. `lines[].costPolicy` pisa la de la cabecera para esa línea.
 - **Pago:**
   - `payment.status` es obligatorio.
@@ -85,32 +111,113 @@ POST /procurement/goods-receipts
   - El monto adeudado es el total de la recepción.
 - **Líneas:**
   - Con OC, cada línea lleva su `orderLineId`. Las líneas **sin** `orderLineId` dentro de una recepción con OC son productos **fuera de la OC**: se permiten y se marcan `outsideOrder: true`.
-  - El `unitCost` viene precargado de la línea de la OC, pero se puede editar.
+  - Un `orderLineId` no puede repetirse en la misma recepción (`400 MALFORMED`).
+  - El `unitCost` es obligatorio. Viene precargado de la línea de la OC, pero se puede editar.
+  - Un producto con variantes exige `variantId` (`400 RECEIPT_VARIANT_REQUIRED`). Un producto o variante que no existe responde `404 NOT_FOUND`.
 - **Lotes:**
   - Si el producto tiene `useLotsAndExpirations`, `lots` es obligatorio: la suma de sus `quantity` tiene que ser igual a `quantity`, y cada lote lleva `expirationDate`.
+  - Un lote sin `expirationDate`, o con una fecha que no existe, responde `400 MALFORMED`. `manufactureDate` es opcional.
+  - El `lotNumber` se recorta (trim) y no puede repetirse dentro de la misma línea (`400 MALFORMED`).
   - El `lotNumber` es único por producto. Si ya existe, se suma a ese lote; si su caducidad no coincide, la respuesta es `409 LOT_EXPIRATION_MISMATCH`.
   - Los productos sin lotes no deben mandar `lots` (`400 LOTS_NOT_ENABLED`).
   - Las variantes todavía no tienen lotes.
-- **Servicios y productos sin control de stock:** no suman stock, pero sí actualizan el costo según la política.
+- **Servicios y productos sin control de stock:** no suman stock, pero sí actualizan el costo según la política. Su línea trae `stockApplied: false` y no acepta lotes.
 
-**Respuesta `201`:** el detalle de la recepción. Incluye `id`, `folio` (por ejemplo `C3036`), `status: ACTIVE`, `version`, `totals { subtotalCents, taxCents, totalCents }`, `payment` y `lines[]`. Cada línea trae `receivedQuantity`, `unitCostNetCents`, `costPolicyApplied`, `previousCostNetCents`, `newCostNetCents` y `lots[]`.
+**Respuesta `201`:** el detalle de la recepción. Es el mismo objeto que devuelven el GET de detalle, los items de la lista y el PATCH de pago:
+
+```json
+{
+  "id": "uuid",
+  "folio": "C3036",
+  "status": "ACTIVE",
+  "version": 1,
+  "orderId": "uuid | null",
+  "supplierId": "uuid",
+  "supplierDisplaySnapshot": "VARIOS",
+  "supplierInvoiceNumber": "FAC-1234",
+  "receivedAt": "2026-12-09T16:00:00.000Z",
+  "note": null,
+  "costPolicy": "LAST_COST | WEIGHTED_AVERAGE | KEEP | null",
+  "payment": { "status": "OWED", "dueDate": "2026-12-24", "amountCents": 27840 },
+  "totals": { "subtotalCents": 24000, "taxCents": 3840, "totalCents": 27840 },
+  "lines": [
+    {
+      "id": "uuid",
+      "position": 0,
+      "orderLineId": "uuid | null",
+      "outsideOrder": false,
+      "productId": "uuid",
+      "variantId": null,
+      "productName": "Croquetas 20 kg",
+      "variantName": null,
+      "unit": "UNIDAD",
+      "receivedQuantity": 2,
+      "unitCost": { "amount": "120.00", "taxBasis": "EXCLUDES_TAX" },
+      "unitCostNetCents": 12000,
+      "costPolicyApplied": "LAST_COST",
+      "previousCostNetCents": 10000,
+      "newCostNetCents": 12000,
+      "subtotalCents": 24000,
+      "taxCents": 3840,
+      "overReceiptQuantity": 0,
+      "overReceiptNote": null,
+      "stockApplied": true,
+      "lots": [
+        { "lotId": "uuid", "lotNumber": "L-2026-11", "expirationDate": "2027-06-30", "manufactureDate": null, "quantity": 2, "lotCreated": true }
+      ]
+    }
+  ],
+  "createdBy": { "displayName": "Rita" },
+  "createdAt": "…",
+  "updatedAt": "…",
+  "reversedAt": null,
+  "reversedBy": null,
+  "reverseReason": null
+}
+```
+
+- `supplierDisplaySnapshot` es un string: el nombre del proveedor congelado al recibir.
+- `productName` y `variantName` (`null` sin variante) también quedan congelados al recibir.
+- `costPolicy` es la de la cabecera tal como vino (`null` = la de la sucursal). La que se aplicó en cada línea va en `costPolicyApplied`.
+- Con `KEEP`, `newCostNetCents` es igual a `previousCostNetCents`.
+- `lotCreated: true` indica que la recepción creó el lote; `false`, que sumó a uno existente.
+- `payment.amountCents` es siempre `totals.totalCents`.
+- `taxCents` se calcula con el IVA e IEPS del producto. Con `INCLUDES_TAX` es el bruto de la línea menos el neto.
 
 ### 3.2 Revertir
 
 `POST /procurement/goods-receipts/:id/reverse` con `{ "expectedVersion": 3, "reason": "texto" }`.
 
 - Resta todo lo recibido, incluidos sus lotes, y la recepción queda `status: REVERSED`.
-- Si el stock disponible no alcanza porque ya se vendió, la respuesta es `409 RECEIPT_STOCK_CONSUMED`, con el detalle de qué falta. **Nunca deja stock negativo.**
+- Si el stock disponible no alcanza porque ya se vendió, la respuesta es `409 RECEIPT_STOCK_CONSUMED` con el detalle de qué falta. **Nunca deja stock negativo.**
+
+  ```json
+  {
+    "statusCode": 409,
+    "error": "RECEIPT_STOCK_CONSUMED",
+    "details": {
+      "shortages": [
+        { "productId": "uuid", "variantId": null, "lotId": "uuid | null", "required": 4, "available": 1 }
+      ]
+    }
+  }
+  ```
+
+  Las rutas de recepción usan su propio filtro de errores, que ya admite `details`. La reversa en sí llega en T2.
 - **El costo no se revierte** (queda como lo dejó la recepción). La respuesta lo indica con `costReverted: false` y el valor anterior, por si se quiere corregir a mano.
 
 ### 3.3 Pago
 
 `PATCH /procurement/goods-receipts/:id/payment` con `{ "expectedVersion": 3, "status": "PAID | OWED", "dueDate": "..." }`. No hay pagos parciales: eso llega con cuentas por pagar.
 
+- Con `OWED`: `dueDate` omitido conserva la fecha actual; `dueDate: null` la borra; una fecha `YYYY-MM-DD` la reemplaza.
+- Con `PAID`, la fecha de vencimiento se borra siempre (solo aplica a `OWED`).
+- Responde `200` con el detalle (`version` + 1). `expectedVersion` desactualizada: `409 VERSION_CONFLICT`. Recepción inexistente: `404 NOT_FOUND`.
+
 ### 3.4 Configuración de la sucursal
 
 ```json
-GET/PUT /procurement/receiving-settings
+GET /procurement/receiving-settings
 {
   "folioPrefix": "C",
   "nextFolioNumber": 3036,
@@ -119,14 +226,35 @@ GET/PUT /procurement/receiving-settings
   "defaultCostPolicy": "LAST_COST",
   "version": 1
 }
+
+PUT /procurement/receiving-settings   (header Idempotency-Key)
+{
+  "folioPrefix": "C",
+  "nextFolioNumber": 3036,
+  "overReceiptPolicy": "ALLOW_WITH_TOLERANCE",
+  "overReceiptTolerancePercent": 10,
+  "defaultCostPolicy": "LAST_COST",
+  "expectedVersion": 1
+}
 ```
+
+- El PUT lleva `expectedVersion` (la `version` que devolvió el GET), como los demás comandos. Si no coincide: `409 VERSION_CONFLICT`. Responde `200` con la configuración (`version` + 1).
+- Todos los campos del PUT son obligatorios.
+  - `folioPrefix`: de 0 a 10 caracteres, solo letras, números y guiones.
+  - `nextFolioNumber`: entero mayor que 0.
+  - `overReceiptTolerancePercent`: entero de 0 a 1000.
+- Una sucursal sin configuración guardada lee los valores por defecto con `version: 1`.
+- Emitir un folio no cambia `version`: solo avanza `nextFolioNumber`.
 
 - **Valores por defecto:** `folioPrefix: "C"`, `nextFolioNumber: 1`, `overReceiptPolicy: ALLOW_WITH_NOTE`, `defaultCostPolicy: LAST_COST` (decisión del dueño).
 - `nextFolioNumber` no puede bajar por debajo del último folio emitido (`409 FOLIO_NUMBER_IN_USE`).
-- **Sobre-recepción** (recibir más de lo pendiente de una línea de OC):
+  - La regla es por prefijo: con un prefijo nuevo la numeración puede empezar en 1.
+  - El folio es el prefijo seguido del número, sin separador: `C3036`.
+- **Sobre-recepción** (recibir más de lo pendiente de una línea de OC). Ya está implementada con las tres políticas:
   - `BLOCK` → `409 OVER_RECEIPT_BLOCKED`.
   - `ALLOW_WITH_NOTE` → exige `overReceiptNote` (`400 OVER_RECEIPT_NOTE_REQUIRED`).
-  - `ALLOW_WITH_TOLERANCE` → permite hasta el % configurado; por encima, `409 OVER_RECEIPT_TOLERANCE_EXCEEDED`.
+  - `ALLOW_WITH_TOLERANCE` → la tolerancia se aplica sobre la cantidad **pedida** de la línea: el total recibido en la línea, sumando todas las recepciones activas, no puede pasar de `pedido × (1 + % / 100)`. Por encima: `409 OVER_RECEIPT_TOLERANCE_EXCEEDED`. La nota es opcional.
+  - La línea guarda `overReceiptQuantity` (lo recibido por encima de lo pendiente) y `overReceiptNote`.
 
 ## 4. Costo
 
@@ -166,12 +294,17 @@ Ningún rol los tiene por defecto; se asignan como el resto (r2).
 
 | Código | HTTP | Cuándo |
 |---|---|---|
+| `MALFORMED` | 400 | Cuerpo, query o header `Idempotency-Key` inválidos o ausentes |
+| `FORBIDDEN` | 403 | Falta el permiso |
+| `NOT_FOUND` | 404 | Recepción, OC, proveedor, producto o variante inexistente en la sucursal |
 | `ORDER_NOT_RECEIVABLE` | 409 | La OC está en `DRAFT`, `CANCELLED` o `CLOSED` |
 | `ORDER_SUPPLIER_MISMATCH` | 400 | El `supplierId` no coincide con el de la OC |
 | `ORDER_LINE_NOT_FOUND` | 400 | El `orderLineId` no pertenece a la OC |
 | `RECEIPT_LINE_PRODUCT_MISMATCH` | 400 | El producto o la variante no coinciden con la línea de la OC |
 | `RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED` | 400 | Cantidad no entera |
 | `RECEIPT_QUANTITY_INVALID` | 400 | Cantidad ≤ 0 |
+| `RECEIPT_VARIANT_REQUIRED` | 400 | El producto tiene variantes y la línea no trae `variantId` |
+| `SUPPLIER_ARCHIVED` | 409 | Compra directa con un proveedor archivado |
 | `LOTS_REQUIRED` / `LOTS_NOT_ENABLED` / `LOTS_QUANTITY_MISMATCH` | 400 | Reglas de lotes |
 | `LOT_EXPIRATION_MISMATCH` | 409 | El lote existe con otra caducidad |
 | `OVER_RECEIPT_BLOCKED` / `OVER_RECEIPT_TOLERANCE_EXCEEDED` | 409 | Política de sobre-recepción |
@@ -179,11 +312,38 @@ Ningún rol los tiene por defecto; se asignan como el resto (r2).
 | `RECEIPT_STOCK_CONSUMED` | 409 | No se puede revertir porque el stock ya se consumió |
 | `RECEIPT_ALREADY_REVERSED` | 409 | La recepción ya está revertida |
 | `ORDER_HAS_RECEIPTS` | 409 | Se intentó cancelar una OC con recepciones; hay que cerrarla con faltante |
+| `ORDER_STATE_CONFLICT` | 409 | Cerrar una OC que no está `CONFIRMED` ni `PARTIALLY_RECEIVED`, o cancelar una `CLOSED` |
+| `FOLIO_NUMBER_IN_USE` | 409 | `nextFolioNumber` reutilizaría un folio ya emitido con ese prefijo |
 | `VERSION_CONFLICT` | 409 | `expectedVersion` desactualizada |
 | `IDEMPOTENCY_KEY_REUSED` | 409 | Mismo key con otro cuerpo |
+| `IDEMPOTENCY_KEY_IN_FLIGHT` | 409 | El mismo key se está procesando en otra petición; reintentar |
+
+El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_STOCK_CONSUMED`. Cancelar una OC usa el endpoint existente de OC y su sobre de errores; ahí aplica `ORDER_HAS_RECEIPTS`.
 
 ## 8. Notas para el frontend
 
 - **«Recibir mercancía»** es el botón primario en una OC `CONFIRMED` o `PARTIALLY_RECEIVED`. Abre el formulario precargado con las líneas pendientes.
 - **Compra directa:** ruta `/procurement/receipts/nueva`, con el mismo formulario y sin OC.
-- **Lotes:** el picker de productos tiene que exponer `useLotsAndExpirations` para mostrar la captura de lotes. El backend lo agrega en las respuestas de productos que usa la OC.
+- **Lotes:**
+  - Al recibir contra una OC, cada línea del detalle de la OC ya trae `useLotsAndExpirations`.
+  - Para productos que se agregan en el formulario (compra directa o fuera de la OC), `GET /products` ya devuelve `useLotsAndExpirations` y `useStock` en cada item. El mapper actual del picker (`purchase-order-products.api.ts`) los descarta: hay que conservarlos.
+  - Las variantes no llevan lotes.
+
+## 9. Cambios al implementar (T1)
+
+1. **Cerrar con faltante por línea:** el cuerpo admite `lineIds` opcional (§2). Sin `lineIds` se cierra toda la OC, como estaba acordado.
+2. **Errores nuevos:** `RECEIPT_VARIANT_REQUIRED`, `SUPPLIER_ARCHIVED` (solo compra directa), `ORDER_STATE_CONFLICT` (cerrar fuera de estado) e `IDEMPOTENCY_KEY_IN_FLIGHT`. Además se documentan `MALFORMED`, `FORBIDDEN` y `NOT_FOUND` (§7).
+3. **Forma de la respuesta de recepción** detallada en §3.1. `receivedQuantity` es un número, `payment` suma `amountCents` y `supplierDisplaySnapshot` es un string.
+4. **Decisiones de la revisión del frontend:**
+   - `useLotsAndExpirations` en cada línea de la OC.
+   - Nombres congelados en la recepción.
+   - La lista responde `{ items, total, page, limit }`.
+   - El PUT de configuración lleva `expectedVersion`.
+   - La tolerancia se mide sobre lo pedido.
+   - `details.shortages` en `RECEIPT_STOCK_CONSUMED`.
+   - En el PATCH de pago, `dueDate` omitido conserva y `null` borra.
+   - PDF y correo de la OC disponibles en `PARTIALLY_RECEIVED`, `RECEIVED` y `CLOSED`.
+5. **Pago:** al pasar a `PAID` la fecha de vencimiento se borra, porque solo aplica a `OWED` (§3.3).
+6. **`receivedAt` es opcional** (por defecto, la hora del servidor) y las cantidades aceptan número o string entero.
+7. **Cada recepción y cada cierre suben la `version` de la OC.** Hay que recargar la OC antes de cerrarla o cancelarla.
+8. **Pendiente para T2:** `POST /procurement/goods-receipts/:id/reverse` y las etiquetas de kardex «Entrada por compra» y «Reversa de compra». El tipo `PURCHASE_RECEIPT` ya aparece en el kardex.

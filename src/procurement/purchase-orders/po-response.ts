@@ -6,13 +6,15 @@ import type {
 import type {
   LineSubtotal,
   OrderInput,
+  OrderLine,
   PurchaseOrder,
+  PurchaseOrderLineView,
   PurchaseOrderIssue,
   PurchaseOrderStatus,
   PurchaseOrderTotal,
   SupplierDisplaySnapshot,
 } from './po-contract';
-import { addDecimals } from './po-decimal';
+import { addDecimals, subtractDecimalsFloor } from './po-decimal';
 import { computePurchaseOrderReferenceToken } from './po-reference-token';
 import {
   buildPurchaseOrderDiagnostics,
@@ -109,6 +111,36 @@ export function storedOrderInput(
   };
 }
 
+/**
+ * po-receiving (doc 69 §2): line progress. A DRAFT has received/closed "0";
+ * stored lines carry their own columns.
+ */
+export function purchaseOrderLineView(
+  line: OrderLine,
+  progress: Pick<
+    ProcurementPurchaseOrderLine,
+    'receivedQuantity' | 'closedQuantity'
+  > = { receivedQuantity: '0', closedQuantity: '0' },
+  lotTracking: ReadonlyMap<string, boolean> = new Map(),
+): PurchaseOrderLineView {
+  return {
+    ...line,
+    useLotsAndExpirations:
+      line.productId !== null &&
+      line.variantId === null &&
+      lotTracking.get(line.productId) === true,
+    receivedQuantity: progress.receivedQuantity,
+    pendingQuantity:
+      line.orderedQuantity === null
+        ? null
+        : subtractDecimalsFloor(
+            line.orderedQuantity,
+            addDecimals(progress.receivedQuantity, progress.closedQuantity),
+          ),
+    closedQuantity: progress.closedQuantity,
+  };
+}
+
 function invalidLineIndexes(issues: PurchaseOrderIssue[]): Set<number> {
   const indexes = new Set<number>();
   for (const issue of issues) {
@@ -133,6 +165,7 @@ export function buildPurchaseOrder(
   row: ProcurementPurchaseOrder,
   supplierCurrentVersion: number | null,
   source: DraftResponseSource | FrozenResponseSource,
+  lotTracking: ReadonlyMap<string, boolean> = new Map(),
 ): PurchaseOrder {
   const common = {
     id: row.id,
@@ -151,6 +184,12 @@ export function buildPurchaseOrder(
       row.cancelledByDisplayName === null
         ? null
         : { displayName: row.cancelledByDisplayName },
+    closedAt: row.closedAt?.toISOString() ?? null,
+    closedBy:
+      row.closedByDisplayName === null
+        ? null
+        : { displayName: row.closedByDisplayName },
+    closeReason: row.closeReason,
   };
   if (row.status === 'DRAFT') {
     if (!('order' in source)) throw new Error('DRAFT needs live references');
@@ -160,6 +199,9 @@ export function buildPurchaseOrder(
     const displays = source.displays(invalidLineIndexes(diagnostics.issues));
     return {
       ...order,
+      lines: order.lines.map((line) =>
+        purchaseOrderLineView(line, undefined, lotTracking),
+      ),
       ...common,
       supplierDisplaySnapshot:
         order.supplierId === null ? null : displays.supplierDisplaySnapshot,
@@ -194,6 +236,9 @@ export function buildPurchaseOrder(
   const frozenSubtotals = new Map(stored.map((entry) => [entry.lineId, entry]));
   return {
     ...order,
+    lines: order.lines.map((line, index) =>
+      purchaseOrderLineView(line, source.lines[index], lotTracking),
+    ),
     ...common,
     supplierDisplaySnapshot: frozenSupplier,
     lineDisplaySnapshots: source.lines.map((line) => ({
