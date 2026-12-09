@@ -47,6 +47,9 @@ describe('stock snapshot projection', () => {
       quantity: 70,
       untracked: { quantity: 5, version: 4 },
       sellable: 20,
+      // reserved-stock / T1 — nothing reserved: physical = quantity.
+      stockOnHand: 70,
+      reserved: { total: 0, backorders: 0, deferredSales: 0 },
     });
     expect(
       snapshot.lots.map((l) => [l.id, l.expired, l.expirationDate, l.version]),
@@ -74,9 +77,24 @@ describe('stock snapshot projection', () => {
     expect(snapshot.product.quantity).toBe(7);
     expect(snapshot.product.sellable).toBe(7);
     expect(snapshot.product.untracked).toEqual({ quantity: 0, version: 4 });
+    const none = { total: 0, backorders: 0, deferredSales: 0 };
     expect(snapshot.variants).toEqual([
-      { id: 'v1', label: 'Rojo', quantity: 3, version: 1 },
-      { id: 'v2', label: 'Azul', quantity: 4, version: 0 },
+      {
+        id: 'v1',
+        label: 'Rojo',
+        quantity: 3,
+        version: 1,
+        stockOnHand: 3,
+        reserved: none,
+      },
+      {
+        id: 'v2',
+        label: 'Azul',
+        quantity: 4,
+        version: 0,
+        stockOnHand: 4,
+        reserved: none,
+      },
     ]);
   });
 
@@ -93,5 +111,36 @@ describe('stock snapshot projection', () => {
         '2026-11-04',
       ).product.sellable,
     ).toBeNull();
+  });
+
+  it('reserved-stock T1: stockOnHand adds backorder and deferred-sale holds (product and variants)', () => {
+    const reserved = {
+      forProduct: () => 2,
+      forLine: (_p: string, v: string | null) => (v === 'v1' ? 2 : 0),
+      deferredForProduct: () => 5,
+      deferredForLine: (_p: string, v: string | null) => (v === 'v2' ? 5 : 0),
+    };
+    const snapshot = buildStockSnapshot(
+      {
+        ...base,
+        product: { ...base.product, hasVariants: true, quantity: 0 },
+        lots: [],
+        variants: [
+          { id: 'v1', name: 'Rojo', quantity: 3, stockVersion: 1 },
+          { id: 'v2', name: 'Azul', quantity: 4, stockVersion: 0 },
+        ],
+      },
+      '2026-11-04',
+      reserved,
+    );
+    expect(snapshot.product).toMatchObject({
+      quantity: 7,
+      stockOnHand: 14,
+      reserved: { total: 7, backorders: 2, deferredSales: 5 },
+    });
+    expect(snapshot.variants.map((v) => [v.stockOnHand, v.reserved])).toEqual([
+      [5, { total: 2, backorders: 2, deferredSales: 0 }],
+      [9, { total: 5, backorders: 0, deferredSales: 5 }],
+    ]);
   });
 });

@@ -116,6 +116,9 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
     const actor = await user();
     await expect(settings.get(t1)).resolves.toEqual({
       manualPriceManagerApprovalPercent: null,
+      // reserved-stock / T1 — historic behaviour by default.
+      stockDeductionMode: 'AT_SALE',
+      reservedStockPolicy: 'BLOCK',
       updatedAt: null,
     });
     await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 15 });

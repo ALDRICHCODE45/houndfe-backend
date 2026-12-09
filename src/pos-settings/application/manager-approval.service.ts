@@ -12,12 +12,16 @@
  * Self-approval: the actor may name themselves as approver; the same rule
  * applies, so it works only when the actor holds `validate:PriceOverride`
  * (and still types their own PIN). No role names are inferred anywhere.
+ *
+ * reserved-stock / T2 (S6) — `purpose: 'RESERVED_STOCK'` swaps the permission
+ * for `approve:ReservedStockOverride`; everything else (membership, PIN,
+ * lockout) is identical.
  */
 import { Injectable } from '@nestjs/common';
 import { CaslAbilityFactory } from '../../auth/authorization/casl-ability.factory';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { ApprovalNotAllowedError } from '../domain/manager-approval.errors';
-import { canApprovePriceOverride } from '../domain/approver-rule';
+import { canApprove, type ApprovalPurpose } from '../domain/approver-rule';
 import { ApprovalPinService } from './approval-pin.service';
 import type { ManagerApprovalPort } from './manager-approval.port';
 import { PosSettingsService } from './pos-settings.service';
@@ -39,6 +43,7 @@ export class ManagerApprovalService implements ManagerApprovalPort {
     tenantId: string;
     approverUserId: string;
     pin: string;
+    purpose?: ApprovalPurpose;
   }): Promise<void> {
     const membership = await this.prisma.tenantMembership.findFirst({
       where: {
@@ -54,7 +59,7 @@ export class ManagerApprovalService implements ManagerApprovalPort {
       input.approverUserId,
       { tenantId: input.tenantId, isSuperAdmin: false },
     );
-    if (!canApprovePriceOverride(ability)) {
+    if (!canApprove(ability, input.purpose)) {
       throw new ApprovalNotAllowedError();
     }
 

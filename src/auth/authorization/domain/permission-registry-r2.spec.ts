@@ -79,7 +79,9 @@ describe('PERMISSION_REGISTRY — audit-decisions-r2', () => {
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(String(p.subject) === 'Customer' && String(p.action) === 'export') &&
         // audit-decisions-r2 / T1 (S3): additive start:DeliveryRoute row only.
-        !(String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start') &&
+        !(
+          String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start'
+        ) &&
         // audit-decisions-r2 / T7 (S9): additive driver cash permissions.
         String(p.subject) !== 'DriverCashHandover' &&
         String(p.subject) !== 'DriverCashCustody' &&
@@ -89,7 +91,9 @@ describe('PERMISSION_REGISTRY — audit-decisions-r2', () => {
         String(p.subject) !== 'ProcurementGoodsReceipt' &&
         String(p.subject) !== 'ProcurementGoodsReceiptReversal' &&
         String(p.subject) !== 'ProcurementOrderClosure' &&
-        String(p.subject) !== 'ProcurementReceivingSettings',
+        String(p.subject) !== 'ProcurementReceivingSettings' &&
+        // reserved-stock / T2 (S6): additive approve:ReservedStockOverride.
+        String(p.subject) !== 'ReservedStockOverride',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

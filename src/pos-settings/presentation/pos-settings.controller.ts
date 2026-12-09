@@ -62,6 +62,12 @@ export class PosSettingsController {
     this.admitTenant(tenantId, user, req);
     return this.settings.put(tenantId, user.userId, {
       manualPriceManagerApprovalPercent: dto.manualPriceManagerApprovalPercent,
+      ...(dto.stockDeductionMode !== undefined
+        ? { stockDeductionMode: dto.stockDeductionMode }
+        : {}),
+      ...(dto.reservedStockPolicy !== undefined
+        ? { reservedStockPolicy: dto.reservedStockPolicy }
+        : {}),
     });
   }
 

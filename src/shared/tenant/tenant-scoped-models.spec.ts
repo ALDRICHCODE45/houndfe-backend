@@ -195,3 +195,12 @@ describe('TENANT_SCOPED_MODELS — purchase receiving registration (O4)', () => 
     expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — reserved stock registration (T2)', () => {
+  it.each(['SaleStockShortage', 'SaleReservedStockOverride'] as const)(
+    'registers %s so tenant-scoped reads inject where.tenantId',
+    (model) => {
+      expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
+    },
+  );
+});

@@ -44,6 +44,8 @@ function makeMockPrisma(findManyMock: jest.Mock) {
   return {
     product: { findMany: findManyMock },
     backorder: { groupBy: jest.fn().mockResolvedValue([]) },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
   } as any;
 }
 

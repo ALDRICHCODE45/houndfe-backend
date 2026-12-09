@@ -412,6 +412,92 @@ type IdempotencyAcquireOutcome =
   | { kind: 'conflict' }
   | { kind: 'in_flight' };
 
+/**
+ * reserved-stock / T1 (S3) — per-line reader of the units a sale still holds
+ * (`SALE_RESERVE` minus `SALE_RELEASE`). An AT_SALE sale never reserves: no
+ * query, always 0. Lines of the same product/variant share the hold in line
+ * order, each capped at its own quantity.
+ */
+async function loadSaleLineHolds(
+  tenantPrisma: TenantPrismaService,
+  tenantId: string,
+  saleId: string,
+  stockMode: 'AT_SALE' | 'AT_DELIVERY',
+): Promise<
+  (productId: string, variantId: string | null, quantity: number) => number
+> {
+  if (stockMode !== 'AT_DELIVERY') return () => 0;
+  const rows = await tenantPrisma.getClient().stockMovement.groupBy({
+    by: ['productId', 'variantId'],
+    where: {
+      tenantId,
+      groupType: 'SALE',
+      groupId: saleId,
+      type: { in: ['SALE_RESERVE', 'SALE_RELEASE'] },
+    },
+    _sum: { delta: true },
+  });
+  const remaining = new Map<string, number>();
+  for (const row of rows) {
+    remaining.set(
+      `${row.productId}:${row.variantId ?? ''}`,
+      Math.max(-(row._sum.delta ?? 0), 0),
+    );
+  }
+  return (productId, variantId, quantity) => {
+    const key = `${productId}:${variantId ?? ''}`;
+    const held = Math.min(remaining.get(key) ?? 0, quantity);
+    if (held > 0) remaining.set(key, (remaining.get(key) ?? 0) - held);
+    return held;
+  };
+}
+
+/**
+ * reserved-stock / T2 (S7) — per-line shortage of a deferred sale (units it
+ * lost to a manager-approved sale), from `sale_stock_shortages` (one row per
+ * product/variant). Lines of one product/variant share it from the LAST line
+ * backwards (the hold fills them from the first line forwards, see
+ * `loadSaleLineHolds`), each capped at its own quantity. Only AT_DELIVERY
+ * sales can have one: AT_SALE answers zeros without a query.
+ */
+async function loadSaleLineShortages(
+  tenantPrisma: TenantPrismaService,
+  tenantId: string,
+  saleId: string,
+  stockMode: 'AT_SALE' | 'AT_DELIVERY',
+  lines: ReadonlyArray<{
+    productId: string;
+    variantId: string | null;
+    quantity: number;
+  }>,
+): Promise<number[]> {
+  const result = lines.map(() => 0);
+  if (stockMode !== 'AT_DELIVERY') return result;
+  const rows = await tenantPrisma.getClient().saleStockShortage.findMany({
+    where: { tenantId, saleId },
+    select: { productId: true, variantId: true, quantity: true },
+  });
+  if (rows.length === 0) return result;
+  const remaining = new Map<string, number>();
+  for (const row of rows) {
+    remaining.set(`${row.productId}:${row.variantId ?? ''}`, row.quantity);
+  }
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    const key = `${line.productId}:${line.variantId ?? ''}`;
+    const missing = Math.min(remaining.get(key) ?? 0, line.quantity);
+    if (missing <= 0) continue;
+    result[index] = missing;
+    remaining.set(key, (remaining.get(key) ?? 0) - missing);
+  }
+  return result;
+}
+
+/** reserved-stock / T2 (S7) — list row flag (older row doubles lack the key). */
+function rowHasStockShortage(row: { stockShortages?: unknown[] }): boolean {
+  return (row.stockShortages ?? []).length > 0;
+}
+
 @Injectable()
 export class PrismaSaleRepository implements ISaleRepository {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
@@ -1643,6 +1729,7 @@ export class PrismaSaleRepository implements ISaleRepository {
     channel?: 'POS' | 'ONLINE';
     register?: string;
     deliveryStatus?: 'PENDING' | 'DELIVERED' | 'NOT_APPLICABLE' | 'SHIPPED';
+    stockMode?: 'AT_SALE' | 'AT_DELIVERY';
     shippingChargeCents?: number;
     shippingApprovalId?: string;
     shippingQuoteId?: string | null;
@@ -1711,6 +1798,7 @@ export class PrismaSaleRepository implements ISaleRepository {
     if (input.register !== undefined) data.register = input.register;
     if (input.deliveryStatus !== undefined)
       data.deliveryStatus = input.deliveryStatus;
+    if (input.stockMode !== undefined) data.stockMode = input.stockMode;
     if (input.shippingChargeCents !== undefined)
       data.shippingChargeCents = input.shippingChargeCents;
     if (input.shippingApprovalId !== undefined)
@@ -2357,6 +2445,11 @@ export class PrismaSaleRepository implements ISaleRepository {
       andClauses.push({ items: { some: { petId: input.petId } } });
     }
 
+    // reserved-stock / T2 (S7) — deferred sales missing stock («falta stock»).
+    if (input.hasStockShortage) {
+      andClauses.push({ stockShortages: { some: {} } });
+    }
+
     if (input.paymentMethod?.length) {
       const somePaymentMethod = {
         payments: { some: { method: { in: input.paymentMethod } } },
@@ -2405,6 +2498,8 @@ export class PrismaSaleRepository implements ISaleRepository {
         user: { select: { id: true, name: true } },
         seller: { select: { id: true, name: true } },
         payments: { select: { method: true }, orderBy: { createdAt: 'asc' } },
+        // reserved-stock / T2 (S7) — row flag `hasStockShortage`.
+        stockShortages: { select: { id: true }, take: 1 },
         // Live source address, same query, only for `sourceStatus`.
         ...liveShippingAddressSourceSelect,
         // pos-orders-shipping / T4 (§10.3) — the current (newest) shipment
@@ -2446,6 +2541,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       // pay-in-store-pickup / T5 (S7) — real channel + cancel reason per row.
       channel: row.channel,
       cancelReason: row.cancelReason ?? null,
+      // reserved-stock / T2 (S7) — some line misses stock.
+      hasStockShortage: rowHasStockShortage(row),
       paymentStatus: row.paymentStatus,
       deliveryStatus: row.deliveryStatus,
       totalCents: row.totalCents,
@@ -2866,6 +2963,9 @@ export class PrismaSaleRepository implements ISaleRepository {
         ...liveShippingAddressSourceSelect,
         items: {
           select: {
+            // reserved-stock / T1 — keys of the per-line hold.
+            productId: true,
+            variantId: true,
             productName: true,
             variantName: true,
             imageUrl: true,
@@ -2954,6 +3054,23 @@ export class PrismaSaleRepository implements ISaleRepository {
         })
       : null;
 
+    // reserved-stock / T1 (S3) — what an AT_DELIVERY sale still holds, per
+    // line (lines of one product/variant share it in line order).
+    const reservedOf = await loadSaleLineHolds(
+      this.tenantPrisma,
+      tenantId,
+      sale.id,
+      sale.stockMode,
+    );
+    // reserved-stock / T2 (S7) — what a deferred sale is missing, per line.
+    const shortageByLine = await loadSaleLineShortages(
+      this.tenantPrisma,
+      tenantId,
+      sale.id,
+      sale.stockMode,
+      sale.items,
+    );
+
     return {
       id: sale.id,
       folio: sale.folio,
@@ -2973,6 +3090,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       changeDueCents: sale.changeDueCents,
       paymentStatus: sale.paymentStatus,
       deliveryStatus: sale.deliveryStatus,
+      stockMode: sale.stockMode,
+      hasStockShortage: shortageByLine.some((missing) => missing > 0),
       customer: sale.customer
         ? {
             id: sale.customer.id,
@@ -3006,7 +3125,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             deliveryMethod: sale.deliveryMethod,
           })
         : null,
-      items: sale.items.map((item) => {
+      items: sale.items.map((item, lineIndex) => {
         // Column-derived BXGY discriminator (design.md Decision 6). Same
         // predicate the domain SaleItem.isBuyXGetYReward() reads — we
         // re-derive it here from the persisted Prisma row so the wire
@@ -3040,6 +3159,12 @@ export class PrismaSaleRepository implements ISaleRepository {
         const wireRewardKind =
           persistedRewardKind ?? (isBxgy ? 'buy_x_get_y' : null);
         return {
+          reservedQuantity: reservedOf(
+            item.productId,
+            item.variantId,
+            item.quantity,
+          ),
+          stockShortageQuantity: shortageByLine[lineIndex] ?? 0,
           productName: item.productName,
           variantName: item.variantName,
           imageUrl: item.imageUrl,
@@ -3220,8 +3345,12 @@ export class PrismaSaleRepository implements ISaleRepository {
         id: saleId,
         tenantId: this.requireTenantId(),
         status: 'CONFIRMED',
-        deliveryMethod: 'STORE_PICKUP',
         deliveryStatus: 'PENDING',
+        // reserved-stock / T2 — a bot PICKUP sale is handed over too.
+        OR: [
+          { deliveryMethod: 'STORE_PICKUP' },
+          { channel: 'ONLINE', fulfillmentMode: 'PICKUP' },
+        ],
       },
       data: { deliveryStatus: 'DELIVERED' },
     });

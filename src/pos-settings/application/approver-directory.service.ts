@@ -24,7 +24,7 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { CaslAbilityFactory } from '../../auth/authorization/casl-ability.factory';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { isLocked } from '../domain/approval-pin-policy';
-import { canApprovePriceOverride } from '../domain/approver-rule';
+import { canApprove, type ApprovalPurpose } from '../domain/approver-rule';
 import { APPROVAL_PIN_CLOCK } from './approval-pin.service';
 
 export interface PosApprover {
@@ -58,7 +58,14 @@ export class ApproverDirectoryService {
     this.now = clock ?? (() => new Date());
   }
 
-  async list(tenantId: string | null): Promise<PosApprover[]> {
+  /**
+   * reserved-stock / T2 (S6) — `purpose: 'RESERVED_STOCK'` lists who holds
+   * `approve:ReservedStockOverride` instead of `validate:PriceOverride`.
+   */
+  async list(
+    tenantId: string | null,
+    purpose: ApprovalPurpose = 'PRICE_OVERRIDE',
+  ): Promise<PosApprover[]> {
     // No branch context (platform super admin outside a tenant): nobody can
     // approve a sale there, so nobody is listed.
     if (!tenantId) return [];
@@ -101,7 +108,7 @@ export class ApproverDirectoryService {
         tenantId,
         isSuperAdmin: false,
       });
-      if (!canApprovePriceOverride(ability)) continue;
+      if (!canApprove(ability, purpose)) continue;
       const { name, approvalPin } = memberships[0].user;
       const lockedUntil = approvalPin?.lockedUntil ?? null;
       approvers.push({

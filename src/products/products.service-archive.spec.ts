@@ -29,6 +29,8 @@ function makePrisma() {
     priceList: { findFirst: jest.fn().mockResolvedValue({ priceCents: 1000 }) },
     productImage: { findFirst: jest.fn().mockResolvedValue(null) },
     backorder: { groupBy: jest.fn().mockResolvedValue([]) },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
   };
 }
 

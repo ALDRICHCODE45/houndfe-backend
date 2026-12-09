@@ -11,3 +11,25 @@ import type { AppAbility } from '../../auth/authorization/domain/permission';
 export function canApprovePriceOverride(ability: Pick<AppAbility, 'can'>) {
   return ability.can('validate', 'PriceOverride');
 }
+
+/**
+ * reserved-stock / T2 (S6) — who may approve selling units held by deferred
+ * sales (`approve:ReservedStockOverride`; `manage:all` implies it).
+ */
+export function canApproveReservedStockOverride(
+  ability: Pick<AppAbility, 'can'>,
+) {
+  return ability.can('approve', 'ReservedStockOverride');
+}
+
+/** reserved-stock / T2 — what an approval is for (default: manual prices). */
+export type ApprovalPurpose = 'PRICE_OVERRIDE' | 'RESERVED_STOCK';
+
+export function canApprove(
+  ability: Pick<AppAbility, 'can'>,
+  purpose: ApprovalPurpose = 'PRICE_OVERRIDE',
+) {
+  return purpose === 'RESERVED_STOCK'
+    ? canApproveReservedStockOverride(ability)
+    : canApprovePriceOverride(ability);
+}

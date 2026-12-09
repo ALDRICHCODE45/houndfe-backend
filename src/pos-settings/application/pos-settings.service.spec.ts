@@ -33,6 +33,9 @@ describe('PosSettingsService (S1)', () => {
     const h = harness(null);
     await expect(h.service.get('t1')).resolves.toEqual({
       manualPriceManagerApprovalPercent: null,
+      // reserved-stock / T1 — the historic behaviour by default.
+      stockDeductionMode: 'AT_SALE',
+      reservedStockPolicy: 'BLOCK',
       updatedAt: null,
     });
     expect(h.tenantPosSettings.findUnique).toHaveBeenCalledWith({
@@ -51,6 +54,37 @@ describe('PosSettingsService (S1)', () => {
       updatedAt: UPDATED.toISOString(),
     });
     await expect(h.service.thresholdPercent('t1')).resolves.toBe(20);
+  });
+
+  it('reserved-stock T1: stores the stock fields only when sent (omitted = unchanged)', async () => {
+    const h = harness(null);
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      stockDeductionMode: 'AT_DELIVERY',
+      reservedStockPolicy: 'ALLOW_WITH_PIN',
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenLastCalledWith({
+      where: { tenantId: 't1' },
+      create: {
+        tenantId: 't1',
+        manualPriceManagerApprovalPercent: null,
+        stockDeductionMode: 'AT_DELIVERY',
+        reservedStockPolicy: 'ALLOW_WITH_PIN',
+        updatedById: 'actor',
+      },
+      update: {
+        manualPriceManagerApprovalPercent: null,
+        stockDeductionMode: 'AT_DELIVERY',
+        reservedStockPolicy: 'ALLOW_WITH_PIN',
+        updatedById: 'actor',
+      },
+    });
+    await expect(
+      h.service.put('t1', 'actor', {
+        manualPriceManagerApprovalPercent: null,
+        stockDeductionMode: 'LATER' as never,
+      }),
+    ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
   });
 
   it('thresholdPercent is null without a row', async () => {

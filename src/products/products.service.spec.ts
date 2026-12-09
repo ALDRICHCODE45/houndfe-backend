@@ -114,6 +114,10 @@ function createService(
     count: jest.fn().mockResolvedValue(0),
     groupBy: jest.fn().mockResolvedValue([]),
   };
+  // reserved-stock / T1 — no deferred-sale holds by default.
+  (prisma as { stockMovement?: unknown }).stockMovement ??= {
+    groupBy: jest.fn().mockResolvedValue([]),
+  };
   (prisma as any).serviceDetail = {
     upsert: jest.fn().mockResolvedValue(undefined),
     deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
@@ -159,6 +163,9 @@ function createVariantService(
         tx.productAxis ??= { findMany: jest.fn().mockResolvedValue([]) };
         tx.backorder ??= {
           count: jest.fn().mockResolvedValue(0),
+          groupBy: jest.fn().mockResolvedValue([]),
+        };
+        (tx as { stockMovement?: unknown }).stockMovement ??= {
           groupBy: jest.fn().mockResolvedValue([]),
         };
         tenant.getClient.mockReturnValue(tx);

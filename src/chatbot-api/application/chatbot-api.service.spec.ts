@@ -101,6 +101,10 @@ type MockTenantClient = {
     update: jest.Mock<Promise<MockSaleRecord>, [unknown?]>;
     updateMany: jest.Mock<Promise<{ count: number }>, [unknown?]>;
     findMany: jest.Mock<Promise<MockSaleRecord[]>, [unknown?]>;
+    findFirst: jest.Mock<
+      Promise<{ userId: string; stockMode: string } | null>,
+      [unknown?]
+    >;
   };
   receiptEvidence: {
     create: jest.Mock<Promise<{ id: string; status: string }>, [unknown?]>;
@@ -127,6 +131,7 @@ type MockLot = { productId: string; quantity: number; expirationDate: Date };
 type MockTenantPrisma = {
   getClient: jest.Mock<MockTenantClient, []>;
   getTenantId: jest.Mock<string, []>;
+  runInTransaction: jest.Mock<Promise<unknown>, [() => Promise<unknown>]>;
 };
 
 type CreateAddressCall = {
@@ -606,7 +611,13 @@ describe('ChatbotApiService', () => {
   let customerRepository: jest.Mocked<ICustomerRepository>;
   let evaluateCartPromotionsUseCase: jest.Mocked<IEvaluateCartPromotionsUseCase>;
   let salesService: jest.Mocked<
-    Pick<SalesService, 'confirmBotSale' | 'previewBotPricing' | 'cancelSale'>
+    Pick<
+      SalesService,
+      | 'confirmBotSale'
+      | 'previewBotPricing'
+      | 'cancelSale'
+      | 'convertStockReservation'
+    >
   >;
   // Q3 / WU2 — mock the atomic idempotency port so `registerBotSale` can
   // exercise the four outcomes (acquired / replay / conflict / in_flight)
@@ -651,6 +662,7 @@ describe('ChatbotApiService', () => {
       confirmBotSale: jest.fn(),
       previewBotPricing: jest.fn(),
       cancelSale: jest.fn(),
+      convertStockReservation: jest.fn().mockResolvedValue(undefined),
     };
     saleRepository = {
       acquireSaleRegistrationIdempotency: jest.fn<
@@ -688,6 +700,13 @@ describe('ChatbotApiService', () => {
         update: jest.fn<Promise<MockSaleRecord>, [unknown?]>(),
         updateMany: jest.fn<Promise<{ count: number }>, [unknown?]>(),
         findMany: jest.fn<Promise<MockSaleRecord[]>, [unknown?]>(),
+        // reserved-stock / T1 — the stock mode read after the SHIPPED write.
+        findFirst: jest
+          .fn<
+            Promise<{ userId: string; stockMode: string } | null>,
+            [unknown?]
+          >()
+          .mockResolvedValue({ userId: 'cashier-1', stockMode: 'AT_SALE' }),
       },
       receiptEvidence: {
         create: jest.fn<Promise<{ id: string; status: string }>, [unknown?]>(),
@@ -709,6 +728,7 @@ describe('ChatbotApiService', () => {
     tenantPrisma = {
       getClient: jest.fn<MockTenantClient, []>(() => tenantClient),
       getTenantId: jest.fn<string, []>(() => 'tenant-1'),
+      runInTransaction: jest.fn((work: () => Promise<unknown>) => work()),
     };
     shippingConfig = { get: jest.fn().mockReturnValue(undefined) };
     service = new ChatbotApiService(
@@ -2481,6 +2501,32 @@ describe('ChatbotApiService', () => {
       // The stale readiness read is gone — the conditional write is the gate.
       expect(client.sale.findUnique).not.toHaveBeenCalled();
       expect(client.sale.update).not.toHaveBeenCalled();
+    });
+
+    it('reserved-stock T1 (S4): an AT_DELIVERY sale converts its reservation as the Bot, in the same transaction; AT_SALE does not', async () => {
+      const client = tenantPrisma.getClient();
+      client.sale.updateMany.mockImplementation(
+        conditionalSaleUpdate(saleRow()),
+      );
+      client.sale.findFirst.mockResolvedValueOnce({
+        userId: 'cashier-1',
+        stockMode: 'AT_DELIVERY',
+      });
+
+      await service.setDeliveryMetadata(deliveryInput);
+
+      expect(tenantPrisma.runInTransaction).toHaveBeenCalledTimes(1);
+      expect(salesService.convertStockReservation).toHaveBeenCalledWith(
+        'sale-bot-1',
+        { kind: 'bot', userId: 'cashier-1' },
+      );
+
+      salesService.convertStockReservation.mockClear();
+      client.sale.updateMany.mockImplementation(
+        conditionalSaleUpdate(saleRow()),
+      );
+      await service.setDeliveryMetadata(deliveryInput);
+      expect(salesService.convertStockReservation).not.toHaveBeenCalled();
     });
 
     it('updates sale with carrier name, tracking ref, and estimated delivery date', async () => {

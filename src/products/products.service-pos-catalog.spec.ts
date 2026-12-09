@@ -33,6 +33,8 @@ function makeMockPrisma() {
       groupBy: jest.fn().mockResolvedValue([]),
     },
     backorder: { groupBy: jest.fn().mockResolvedValue([]) },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
   };
 }
 
@@ -132,6 +134,7 @@ describe('ProductsService — searchForPOS', () => {
       stockOnHand: 120,
       reservedForBackorders: 0,
       availableToSell: 120,
+      reserved: { total: 0, backorders: 0, deferredSales: 0 },
     });
   });
 
@@ -502,6 +505,7 @@ describe('ProductsService — findOneForPOS', () => {
       stockOnHand: 15,
       reservedForBackorders: 0,
       availableToSell: 15,
+      reserved: { total: 0, backorders: 0, deferredSales: 0 },
     });
     expect(result.price).toEqual({
       priceCents: 40000,
@@ -576,6 +580,7 @@ describe('ProductsService — findOneForPOS', () => {
       stockOnHand: 10,
       reservedForBackorders: 0,
       availableToSell: 10,
+      reserved: { total: 0, backorders: 0, deferredSales: 0 },
     });
   });
 

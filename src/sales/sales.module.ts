@@ -182,6 +182,9 @@ import {
   exports: [
     SalesService,
     SALE_REPOSITORY,
+    // reserved-stock / T1 (S4) — delivery points outside this module (route
+    // check-in, carrier tracking) convert AT_DELIVERY reservations.
+    SaleStockService,
     ReceiptReviewService,
     SaleHoldService,
     CustomerStatementService,

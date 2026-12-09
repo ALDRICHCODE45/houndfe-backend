@@ -9,9 +9,12 @@
  * Always the caller's own PIN (JWT user); nobody can read or set another
  * person's PIN. The permission is checked in the JWT tenant; the PIN itself
  * is per user (see ApprovalPinService). The PIN is never returned.
+ *
+ * reserved-stock / T2 (S6) — `approve:ReservedStockOverride` also opens both
+ * routes (either permission): a reserved-stock approver needs a PIN too.
  */
 import { Body, Controller, Get, Header, Put, UseGuards } from '@nestjs/common';
-import { RequirePermissions } from '../../auth/authorization/decorators/require-permissions.decorator';
+import { RequireAnyPermission } from '../../auth/authorization/decorators/require-any-permission.decorator';
 import { PermissionsGuard } from '../../auth/authorization/guards/permissions.guard';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
@@ -29,13 +32,19 @@ export class ApprovalPinController {
   constructor(private readonly pins: ApprovalPinService) {}
 
   @Get()
-  @RequirePermissions(['validate', 'PriceOverride'])
+  @RequireAnyPermission(
+    ['validate', 'PriceOverride'],
+    ['approve', 'ReservedStockOverride'],
+  )
   status(@CurrentUser() user: AuthenticatedUser): Promise<ApprovalPinStatus> {
     return this.pins.status(user.userId);
   }
 
   @Put()
-  @RequirePermissions(['validate', 'PriceOverride'])
+  @RequireAnyPermission(
+    ['validate', 'PriceOverride'],
+    ['approve', 'ReservedStockOverride'],
+  )
   @Header('Cache-Control', 'no-store')
   setPin(
     @Body() dto: SetApprovalPinDto,

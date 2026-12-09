@@ -17,6 +17,8 @@ function makeService(product: Product, findByKey: jest.Mock) {
     productImage: { findMany: jest.fn().mockResolvedValue([]) },
     lot: { findMany: jest.fn().mockResolvedValue([]) },
     backorder: { groupBy: jest.fn().mockResolvedValue([]) },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
   };
   return new ProductsService(
     { findById: jest.fn().mockResolvedValue(product) } as never,

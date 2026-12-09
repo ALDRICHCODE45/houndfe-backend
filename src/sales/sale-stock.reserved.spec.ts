@@ -15,6 +15,7 @@ import type { TenantPrismaService } from '../shared/prisma/tenant-prisma.service
 import type { IStockAlertStateRepository } from '../stock-alerts/domain/stock-alert-state.repository';
 import { SaleStockService } from './sale-stock.service';
 import { StockReservedForBackorderError } from './stock-reserved-for-backorder.error';
+import { StockReservedForDeferredSaleError } from './stock-reserved-for-deferred-sale.error';
 
 const CASHIER = '30000000-0000-4000-8000-000000000001';
 const P1 = '40000000-0000-4000-8000-000000000001';
@@ -27,10 +28,19 @@ type ReservedRow = {
   _sum: { quantity: number | null };
 };
 
+type HoldRow = {
+  productId: string;
+  variantId: string | null;
+  _sum: { delta: number | null };
+};
+
 function makeService(options: {
   chargeError: unknown;
   sellable?: Record<string, number | null>;
   reserved?: ReservedRow[];
+  /** reserved-stock / T2 — open deferred-sale holds (negative = held). */
+  holds?: HoldRow[];
+  policy?: 'BLOCK' | 'ALLOW_WITH_PIN';
 }) {
   const journal = {
     charge: jest.fn().mockRejectedValue(options.chargeError),
@@ -42,10 +52,19 @@ function makeService(options: {
     ),
   };
   const groupBy = jest.fn().mockResolvedValue(options.reserved ?? []);
+  const holdGroupBy = jest.fn().mockResolvedValue(options.holds ?? []);
   const tenantPrisma = {
     getClient: () => ({
       user: { findUnique: jest.fn().mockResolvedValue({ name: 'Cajera' }) },
       backorder: { groupBy },
+      stockMovement: { groupBy: holdGroupBy },
+      tenantPosSettings: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue(
+            options.policy ? { reservedStockPolicy: options.policy } : null,
+          ),
+      },
     }),
     getTenantId: () => 'tenant-1',
   };
@@ -172,6 +191,57 @@ describe('SaleStockService.charge — STOCK_RESERVED_FOR_BACKORDER (counter)', (
         { productId: P2, quantity: 5 },
       ]),
     ).rejects.toMatchObject({ code: 'STOCK_INSUFFICIENT_AT_CONFIRM' });
+  });
+
+  // reserved-stock / T2 (S6) — deferred-sale holds are judged first.
+  it('answers STOCK_RESERVED_FOR_DEFERRED_SALE when deferred-sale holds cover the line (BLOCK: no override offered)', async () => {
+    const { service } = makeService({
+      chargeError: shortage(),
+      sellable: { [`${P1}:`]: 2 },
+      reserved: [{ productId: P1, variantId: null, _sum: { quantity: 9 } }],
+      holds: [{ productId: P1, variantId: null, _sum: { delta: -3 } }],
+    });
+
+    const result = counterCharge(service);
+
+    await expect(result).rejects.toBeInstanceOf(
+      StockReservedForDeferredSaleError,
+    );
+    await expect(result).rejects.toMatchObject({
+      code: 'STOCK_RESERVED_FOR_DEFERRED_SALE',
+      details: {
+        available: 2,
+        reservedForDeferredSales: 3,
+        pinOverrideAllowed: false,
+      },
+    });
+  });
+
+  it('offers the override (pinOverrideAllowed) under ALLOW_WITH_PIN', async () => {
+    const { service } = makeService({
+      chargeError: shortage(),
+      sellable: { [`${P1}:`]: 2 },
+      holds: [{ productId: P1, variantId: null, _sum: { delta: -3 } }],
+      policy: 'ALLOW_WITH_PIN',
+    });
+
+    await expect(counterCharge(service)).rejects.toMatchObject({
+      details: { pinOverrideAllowed: true },
+    });
+  });
+
+  it('falls back to the backorder explanation when deferred holds alone do not cover the line', async () => {
+    const { service } = makeService({
+      chargeError: shortage(),
+      sellable: { [`${P1}:`]: 2 },
+      reserved: [{ productId: P1, variantId: null, _sum: { quantity: 3 } }],
+      holds: [{ productId: P1, variantId: null, _sum: { delta: -1 } }],
+    });
+
+    await expect(counterCharge(service)).rejects.toMatchObject({
+      code: 'STOCK_RESERVED_FOR_BACKORDER',
+      details: { available: 2, reserved: 3 },
+    });
   });
 
   it('a missing bucket is never explained by reservations', async () => {

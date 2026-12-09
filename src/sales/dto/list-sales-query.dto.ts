@@ -219,6 +219,15 @@ export class ListSalesQueryDto {
   @IsBoolean()
   dueDateIncludeNull: boolean = false;
 
+  /**
+   * reserved-stock / T2 (S7) — `true` lists only deferred sales with a stock
+   * shortage («falta stock»). A page filter, like `overdue`.
+   */
+  @IsOptional()
+  @Transform(({ value }) => toBoolean(value))
+  @IsBoolean()
+  hasStockShortage: boolean = false;
+
   @IsOptional()
   @NumericRange({ peer: 'totalMax', role: 'min', field: 'total' })
   totalMin?: number;

@@ -47,6 +47,11 @@ export interface SalesListExtendedFilter extends SalesListBaseFilter {
   deliveryMethod?: ListSalesDeliveryMethod[];
   /** STORE_PICKUP, PENDING, `pickupBy` before this instant (service cut-off). */
   pickupOverdueBefore?: Date;
+  /**
+   * reserved-stock / T2 (S7) — `hasStockShortage=true`: only sales with a
+   * stock shortage. Page filter only.
+   */
+  hasStockShortage?: boolean;
   /** Slice 3: only `NONE` (= CARRIER orders; no shipments exist yet). */
   shipmentStatus?: ListSalesShipmentStatus[];
 }

@@ -125,7 +125,13 @@ import type {
   PersistedSaleRefundRecord,
   PersistedSalePaymentRecord,
 } from './domain/sale.repository';
-import { SaleStockService, type SaleStockActor } from './sale-stock.service';
+import type { AppliedStockMovement } from '../inventory/domain/stock-journal.types';
+import {
+  SaleStockService,
+  stockModeOf,
+  type ReservedStockOverride,
+  type SaleStockActor,
+} from './sale-stock.service';
 import { reservedStockWarning, withStockWarning } from './stock-warning';
 import {
   publishSaleFullyPaidEvent,
@@ -3615,6 +3621,7 @@ export class SalesService {
       petId: query.petId?.toLowerCase(),
       deliveryMethod: query.deliveryMethod,
       shipmentStatus: query.shipmentStatus,
+      ...(query.hasStockShortage === true ? { hasStockShortage: true } : {}),
     };
   }
 
@@ -3664,6 +3671,10 @@ export class SalesService {
       changeDueCents: sale.changeDueCents,
       paymentStatus: sale.paymentStatus,
       deliveryStatus: sale.deliveryStatus,
+      // reserved-stock / T1 (S8) — the stock mode captured at the charge.
+      stockMode: sale.stockMode ?? 'AT_SALE',
+      // reserved-stock / T2 (S7) — «falta stock» on some line.
+      hasStockShortage: sale.hasStockShortage ?? false,
       customer: sale.customer,
       cashier: sale.cashier,
       seller: sale.seller,
@@ -5456,6 +5467,16 @@ export class SalesService {
         tenantId,
       );
 
+      // reserved-stock / T2 (S6) — a manager approval to sell reserved stock
+      // (ALLOW_WITH_PIN): the candidate donor sales are locked here, after
+      // this sale's row and BEFORE the stock (sale rows → products → lots →
+      // variants → backorders). The PIN is checked only if the charge needs it.
+      const reservedStockOverride = await this.prepareReservedStockOverride(
+        sale,
+        actorId,
+        dto,
+      );
+
       // restock-backorder / T6 — stock first, then promotion capacity: the
       // order of the bot confirmation and of the cancellation (reverse stock →
       // restore capacity), so a POS charge cannot deadlock with either.
@@ -5470,10 +5491,15 @@ export class SalesService {
         promotionCapacityDemands,
       );
 
+      // reserved-stock / T1 (S2, S8) — a sale delivered later (an order, or
+      // the legacy delivery flag) under an AT_DELIVERY branch reserves its
+      // units; the mode is captured on the sale below.
+      const deferred = (order ? 'PENDING' : sale.deliveryStatus) === 'PENDING';
+
       // O1 / T4 — FEFO charge through the stock journal, in this same
       // transaction. The low-stock `stock.low.detected` outbox rows are
       // written by `SaleStockService` with the same edge gate as before.
-      await this.requireSaleStock().charge({
+      const chargeMovements = await this.requireSaleStock().charge({
         saleId: sale.id,
         items: sale.items.map((item) => ({
           productId: item.productId,
@@ -5484,7 +5510,10 @@ export class SalesService {
         // restock-backorder / T5b — the counter charge explains a shortage
         // covered by backorder reservations (STOCK_RESERVED_FOR_BACKORDER).
         reservedAware: true,
+        ...(deferred ? { deferred: true } : {}),
+        ...(reservedStockOverride ? { override: reservedStockOverride } : {}),
       });
+      const stockMode = stockModeOf(chargeMovements);
 
       const confirmedAt = new Date();
       const folio = await this.saleRepo.allocateNextFolio(confirmedAt);
@@ -5522,6 +5551,8 @@ export class SalesService {
         // explicitly-provided fields`) never silently inherits a
         // stale `'DELIVERED'` on a flagged charge.
         deliveryStatus: order ? 'PENDING' : sale.deliveryStatus,
+        // Only an AT_DELIVERY charge writes it (the column defaults AT_SALE).
+        ...(stockMode === 'AT_DELIVERY' ? { stockMode } : {}),
         // pos-orders-shipping / T3 — the order's shipping charge, backed by
         // its POS quote record (the sales CHECKs), and its fulfillment mode.
         ...(order
@@ -5814,6 +5845,41 @@ export class SalesService {
   }
 
   /** zero-price-lines / T2 — fail closed when the approval port is absent. */
+  /**
+   * reserved-stock / T2 (S6) — the override handle of a counter charge that
+   * carries `reservedStockApproval` under an ALLOW_WITH_PIN branch: locks the
+   * candidate donors (deferred sales holding units of the cart) and defers
+   * the PIN check to the moment the charge really takes their units. null =
+   * no approval sent, or the branch BLOCKs (the approval is ignored).
+   */
+  private async prepareReservedStockOverride(
+    sale: Sale,
+    actorId: string,
+    dto: ChargeSaleDto,
+  ): Promise<ReservedStockOverride | null> {
+    const approval = dto.reservedStockApproval;
+    if (!approval) return null;
+    const stock = this.requireSaleStock();
+    if ((await stock.reservedStockPolicy()) !== 'ALLOW_WITH_PIN') return null;
+    const tenantId = this.tenantPrisma.getTenantId();
+    const donorSaleIds = await stock.lockOverrideDonors(
+      sale.id,
+      sale.items.map((item) => item.productId),
+    );
+    return {
+      donorSaleIds,
+      actorUserId: actorId,
+      approverUserId: approval.approverUserId,
+      verify: () =>
+        this.requireManagerApproval().verify({
+          tenantId,
+          approverUserId: approval.approverUserId,
+          pin: approval.pin,
+          purpose: 'RESERVED_STOCK',
+        }),
+    };
+  }
+
   private requireManagerApproval(): ManagerApprovalPort {
     if (!this.managerApproval) {
       throw new BusinessRuleViolationError(
@@ -6755,6 +6821,10 @@ export class SalesService {
       const paidCents = 0 as const;
       const debtCents = totalCents;
 
+      // reserved-stock / T1 (S9) — a bot sale is always delivered later
+      // (deliveryStatus PENDING): it follows the branch stock mode.
+      let chargeMovements: AppliedStockMovement[];
+
       if (backorderIds.length > 0) {
         // restock-backorder / T3 — stock locks first (every product of the
         // cart), then the backorder rows, after the promotion-capacity claim
@@ -6762,20 +6832,24 @@ export class SalesService {
         // release WITHOUT allocation plus the normal charge of the whole cart.
         const lockedAt = new Date();
         await input.backorders!.lockAndVerify(lockedAt);
-        await this.requireSaleStock().chargeConsumingBackorders({
-          saleId: sale.id,
-          items: chargeItems,
-          actor: { kind: 'bot', userId: input.cashierUserId },
-          backorderIds,
-          now: lockedAt,
-        });
+        chargeMovements =
+          await this.requireSaleStock().chargeConsumingBackorders({
+            saleId: sale.id,
+            items: chargeItems,
+            actor: { kind: 'bot', userId: input.cashierUserId },
+            backorderIds,
+            now: lockedAt,
+            deferred: true,
+          });
       } else {
-        await this.requireSaleStock().charge({
+        chargeMovements = await this.requireSaleStock().charge({
           saleId: sale.id,
           items: chargeItems,
           actor: { kind: 'bot', userId: input.cashierUserId },
+          deferred: true,
         });
       }
+      const stockMode = stockModeOf(chargeMovements);
 
       const confirmedAt = new Date();
       const folio = await this.saleRepo.allocateNextFolio(confirmedAt);
@@ -6816,6 +6890,7 @@ export class SalesService {
         paymentStatus: 'CREDIT',
         channel: 'ONLINE',
         deliveryStatus: 'PENDING',
+        ...(stockMode === 'AT_DELIVERY' ? { stockMode } : {}),
         customerId: input.customerId,
         shippingAddressSnapshot: sale.shippingAddressSnapshot,
         sellerUserId: input.cashierUserId,
@@ -7207,9 +7282,64 @@ export class SalesService {
   }
 
   /**
+   * reserved-stock / T1 (S4) — a delivery point outside this service (the
+   * bot dispatch) turns the sale's AT_DELIVERY reservation into a SALE. Must
+   * run in the caller's transaction after the sale row was written/locked.
+   * No-op for a sale that holds nothing.
+   */
+  async convertStockReservation(
+    saleId: string,
+    actor: SaleStockActor,
+  ): Promise<void> {
+    await this.requireSaleStock().convertReservation({ saleId, actor });
+  }
+
+  /**
+   * reserved-stock / T2 (S7) — `POST /sales/:id/stock/re-reserve`: re-reserves
+   * from the available stock (FEFO) every unit a deferred sale lost to a
+   * manager-approved sale and clears its shortage. All or nothing: when the
+   * available stock does not cover every line, 409 `SALE_STOCK_SHORTAGE`
+   * `{details}` and nothing changes. No shortage → 200 with `reReserved: []`.
+   * A sale that already left (carrier SHIPPED / DELIVERED with a kept
+   * shortage) converts the re-reserved units at once (`SALE_RELEASE` +
+   * `SALE`). Any staff member with `update:Sale`. Lock order: sale row →
+   * products → lots → variants.
+   */
+  async reReserveSaleStock(
+    saleId: string,
+    actorId: string,
+  ): Promise<{
+    saleId: string;
+    hasStockShortage: false;
+    reReserved: Array<{
+      productId: string;
+      variantId: string | null;
+      quantity: number;
+    }>;
+  }> {
+    return this.tenantPrisma.runInTransaction(async () => {
+      const sale = await this.saleRepo.findByIdForUpdate(saleId);
+      if (!sale) {
+        throw new BusinessRuleViolationError(
+          'SALE_NOT_FOUND',
+          'SALE_NOT_FOUND',
+        );
+      }
+      const stock = this.requireSaleStock();
+      const actor: SaleStockActor = { kind: 'user', userId: actorId };
+      const reReserved = await stock.reReserveShortage({ saleId, actor });
+      if (reReserved.length > 0 && sale.deliveryStatus !== 'PENDING') {
+        await stock.convertReservation({ saleId, actor });
+      }
+      return { saleId, hasStockShortage: false, reReserved };
+    });
+  }
+
+  /**
    * pos-orders-shipping / T3 (contract §3.4, owner Q2) — `POST
    * /sales/:id/handover`: a STORE_PICKUP order (CONFIRMED, PENDING) is handed
-   * over at the counter. Optional `payments[]` (the `POST /sales/:id/payments`
+   * over at the counter (reserved-stock / T2: also a bot PICKUP sale — ONLINE,
+   * `fulfillmentMode` PICKUP). Optional `payments[]` (the `POST /sales/:id/payments`
    * tenders and cash-session rules, through the same collection core) are
    * applied in the SAME transaction; a balance still due afterwards is `422
    * ORDER_BALANCE_DUE {openDebtCents}` and rolls everything back. Already
@@ -7291,8 +7421,14 @@ export class SalesService {
             'SALE_NOT_FOUND',
           );
         }
+        // reserved-stock / T2 (gap) — a bot PICKUP sale (ONLINE,
+        // `fulfillmentMode` PICKUP, pay in store or prepaid) is collected by
+        // the customer at the counter too: same handover, same rules.
         const isPickup =
-          sale.status === 'CONFIRMED' && sale.deliveryMethod === 'STORE_PICKUP';
+          sale.status === 'CONFIRMED' &&
+          (sale.deliveryMethod === 'STORE_PICKUP' ||
+            (sale.channel === 'ONLINE' &&
+              (await this.fulfillmentModeOf(saleId)) === 'PICKUP'));
         let payload: HandoverOrderResult;
         if (isPickup && sale.deliveryStatus === 'DELIVERED') {
           payload = {
@@ -7351,6 +7487,13 @@ export class SalesService {
               },
             );
           }
+          // reserved-stock / T1 (S4) — the handover delivers: an AT_DELIVERY
+          // reservation becomes a SALE (no-op for an AT_SALE sale). Sale row
+          // locked above, then the stock (journal lock order).
+          await this.requireSaleStock().convertReservation({
+            saleId,
+            actor: { kind: 'user', userId: actorId },
+          });
           payload = { saleId, deliveryStatus: 'DELIVERED', ...balance };
         }
         await this.saleRepo.markHandoverIdempotencySucceeded(
@@ -7361,6 +7504,17 @@ export class SalesService {
         return payload;
       });
     });
+  }
+
+  /** reserved-stock / T2 — `fulfillmentMode` of a (locked) sale row. */
+  private async fulfillmentModeOf(
+    saleId: string,
+  ): Promise<'DELIVERY' | 'PICKUP' | null> {
+    const row = await this.tenantPrisma.getClient().sale.findFirst({
+      where: { id: saleId, tenantId: this.tenantPrisma.getTenantId() },
+      select: { fulfillmentMode: true },
+    });
+    return row?.fulfillmentMode ?? null;
   }
 
   /**

@@ -12,6 +12,7 @@
  */
 import { NotFoundException } from '@nestjs/common';
 import { GUARDS_METADATA, HEADERS_METADATA } from '@nestjs/common/constants';
+import { ANY_PERMISSIONS_KEY } from '../../auth/authorization/decorators/require-any-permission.decorator';
 import { PERMISSIONS_KEY } from '../../auth/authorization/decorators/require-permissions.decorator';
 import { PermissionsGuard } from '../../auth/authorization/guards/permissions.guard';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
@@ -115,14 +116,17 @@ describe('ApprovalPinController (S3)', () => {
     pins as unknown as ApprovalPinService,
   );
 
-  it('requires validate:PriceOverride on both routes, no-store on PUT', () => {
+  // reserved-stock / T2 (S6) — either approver permission opens the PIN routes.
+  it('requires validate:PriceOverride or approve:ReservedStockOverride on both routes, no-store on PUT', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, ApprovalPinController)).toEqual(
       [JwtAuthGuard, TenantContextGuard, PermissionsGuard],
     );
     const proto = ApprovalPinController.prototype;
     for (const handler of [proto.status, proto.setPin]) {
-      expect(Reflect.getMetadata(PERMISSIONS_KEY, handler)).toEqual([
+      expect(Reflect.getMetadata(PERMISSIONS_KEY, handler)).toBeUndefined();
+      expect(Reflect.getMetadata(ANY_PERMISSIONS_KEY, handler)).toEqual([
         ['validate', 'PriceOverride'],
+        ['approve', 'ReservedStockOverride'],
       ]);
     }
     expect(Reflect.getMetadata(HEADERS_METADATA, proto.setPin)).toEqual([

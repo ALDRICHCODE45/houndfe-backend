@@ -620,6 +620,7 @@ describe('F2.WU8 Slice 2 — documented guide contract evidence', () => {
         getClient: () => ({
           // restock-backorder / T5b: product reads batch-load reserved units.
           backorder: { groupBy: () => Promise.resolve([]) },
+          stockMovement: { groupBy: () => Promise.resolve([]) },
           variant: {
             findMany: () =>
               Promise.resolve([

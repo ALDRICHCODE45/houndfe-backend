@@ -39,6 +39,8 @@ function fixture() {
       count: jest.fn(() => Promise.resolve(0)),
       groupBy: jest.fn(() => Promise.resolve([])),
     },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
     // multi-axis-variants — a product without axes (name-only variants).
     productAxis: { findMany: jest.fn(() => Promise.resolve([])) },
     variant: {

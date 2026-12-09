@@ -50,6 +50,18 @@ export type SaleDetailTimelineEventDto =
     };
 
 export interface SaleDetailItemDto {
+  /**
+   * reserved-stock / T1 (S3) — units of this line an AT_DELIVERY sale still
+   * holds (apartado) until delivery; 0 once delivered / cancelled and for
+   * every AT_SALE sale. Optional only so older fixtures type-check.
+   */
+  reservedQuantity?: number;
+  /**
+   * reserved-stock / T2 (S7) — units of this line the deferred sale lost to a
+   * manager-approved sale («falta stock»); it cannot be delivered until they
+   * are re-reserved. 0 otherwise. Optional only so older fixtures type-check.
+   */
+  stockShortageQuantity?: number;
   productName: string;
   variantName: string | null;
   imageUrl: string | null;
@@ -166,6 +178,17 @@ export interface SaleDetailResponseDto {
   changeDueCents: number;
   paymentStatus: string | null;
   deliveryStatus: 'PENDING' | 'DELIVERED' | 'NOT_APPLICABLE' | 'SHIPPED';
+  /**
+   * reserved-stock / T1 (S8) — the stock mode captured at the charge:
+   * `AT_DELIVERY` = the charge reserved and the delivery deducts; `AT_SALE`
+   * = deducted at the charge. Optional only so older fixtures type-check.
+   */
+  stockMode?: 'AT_SALE' | 'AT_DELIVERY';
+  /**
+   * reserved-stock / T2 (S7) — some line has `stockShortageQuantity > 0`.
+   * Optional only so older fixtures type-check.
+   */
+  hasStockShortage?: boolean;
   customer: { id: string; name: string } | null;
   cashier: { id: string; name: string };
   seller: { id: string; name: string } | null;

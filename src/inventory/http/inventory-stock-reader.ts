@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { businessToday } from '../domain/fefo-allocator';
+import { loadReservedStock } from '../infrastructure/backorder-reserved-stock';
 import type { StockSnapshot } from './inventory-contract';
 import { buildStockSnapshot } from './inventory-views';
 
@@ -45,7 +46,7 @@ export class InventoryStockReader {
       },
     });
     if (!product) return null;
-    const [lots, variants] = await Promise.all([
+    const [lots, variants, reserved] = await Promise.all([
       db.lot.findMany({
         where: { productId, tenantId },
         select: {
@@ -61,10 +62,13 @@ export class InventoryStockReader {
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         select: { id: true, name: true, quantity: true, stockVersion: true },
       }),
+      // reserved-stock / T1 (S10) — backorder + deferred-sale holds.
+      loadReservedStock(this.db, [productId]),
     ]);
     return buildStockSnapshot(
       { product, lots, variants },
       businessToday(now, this.businessTimezone),
+      reserved,
     );
   }
 }

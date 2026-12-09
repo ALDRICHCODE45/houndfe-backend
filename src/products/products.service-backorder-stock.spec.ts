@@ -47,6 +47,10 @@ function makeService(
   (prisma as { $executeRaw?: jest.Mock }).$executeRaw ??= jest
     .fn()
     .mockResolvedValue(0);
+  // reserved-stock / T1 — no deferred-sale holds unless a test says so.
+  (prisma as { stockMovement?: unknown }).stockMovement ??= {
+    groupBy: jest.fn().mockResolvedValue([]),
+  };
   const tenantPrisma = {
     getTenantId: jest.fn().mockReturnValue(TENANT),
     getClient: jest.fn().mockReturnValue(prisma),
@@ -383,6 +387,8 @@ describe('ProductsService POS catalog — stock fields (GET /sales/pos-catalog)'
       stockOnHand: 7,
       reservedForBackorders: 2,
       availableToSell: 5,
+      // reserved-stock / T1 — breakdown (no deferred-sale holds here).
+      reserved: { total: 2, backorders: 2, deferredSales: 0 },
     });
     // Product level of a variant product keeps `stock: null`; the variants carry it.
     expect(variants.stock).toBeNull();
@@ -465,6 +471,8 @@ describe('ProductsService.checkStockAvailability — reserved units (add-item wa
       available: false,
       currentStock: 2,
       reservedForBackorders: 4,
+      // reserved-stock / T2 — deferred-sale holds ride along.
+      reservedForDeferredSales: 0,
     });
     expect(groupBy).toHaveBeenCalledTimes(1);
   });
@@ -507,6 +515,8 @@ describe('ProductsService.checkStockAvailability — reserved units (add-item wa
       available: false,
       currentStock: 1,
       reservedForBackorders: 3,
+      // reserved-stock / T2 — deferred-sale holds ride along.
+      reservedForDeferredSales: 0,
     });
   });
 

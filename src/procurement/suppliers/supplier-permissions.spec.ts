@@ -59,7 +59,8 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'ProcurementGoodsReceipt' &&
         String(p.subject) !== 'ProcurementGoodsReceiptReversal' &&
         String(p.subject) !== 'ProcurementOrderClosure' &&
-        String(p.subject) !== 'ProcurementReceivingSettings',
+        String(p.subject) !== 'ProcurementReceivingSettings' &&
+        String(p.subject) !== 'ReservedStockOverride',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

@@ -18,7 +18,7 @@
  * requires the transaction orchestration to be visible end-to-end
  * without depending on the outbox table writes.
  */
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { subject as caslSubject } from '@casl/ability';
 import { ClsService } from 'nestjs-cls';
 import { randomUUID } from 'node:crypto';
@@ -55,6 +55,7 @@ import {
   type ISaleRepository,
 } from '../../sales/domain/sale.repository';
 import { SaleNotDeliverableError } from '../../sales/domain/sale.errors';
+import { SaleStockService } from '../../sales/sale-stock.service';
 import { OutboxWriterService } from '../../shared/outbox/outbox-writer.service';
 import {
   DELIVERY_NEXT_STOP_NOTIFY_EVENT_TYPE,
@@ -154,6 +155,10 @@ export class DeliveryRoutesService {
     private readonly tenantPrisma: TenantPrismaService,
     private readonly cls: ClsService<TenantClsStore>,
     private readonly outboxWriter: OutboxWriterService,
+    // reserved-stock / T1 (S4) — the check-in delivers: an AT_DELIVERY
+    // reservation becomes a SALE. Exported by SalesModule; optional only so
+    // narrow unit doubles keep constructing the service.
+    @Optional() private readonly saleStock?: SaleStockService,
   ) {}
 
   // ── Use cases ────────────────────────────────────────────────────────
@@ -546,6 +551,14 @@ export class DeliveryRoutesService {
           // the race: 422 with the existing contract, stop not completed.
           throw new SaleNotDeliverableError();
         }
+
+        // reserved-stock / T1 (S4) — same transaction, after the sale row
+        // write (lock order sale → products → lots → variants). Idempotent:
+        // a replayed check-in finds nothing held.
+        await this.saleStock?.convertReservation({
+          saleId: checkIn.completedStop.saleId,
+          actor: { kind: 'user', userId: ctx.userId },
+        });
 
         // Emit the next-stop outbox row ONLY when:
         //   (a) a next stop exists (route is still ACTIVE), AND

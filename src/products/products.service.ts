@@ -41,6 +41,8 @@ import { ProductStockJournal } from './infrastructure/product-stock-journal';
 import {
   backorderStockFields,
   loadReservedStock,
+  reservedBreakdown,
+  type ReservedBreakdown,
   type ReservedStockIndex,
 } from '../inventory/infrastructure/backorder-reserved-stock';
 import { ProductHasActiveBackordersError } from './domain/product-has-active-backorders.error';
@@ -1087,7 +1089,7 @@ export class ProductsService {
           ...responseWithPublicPrice,
           ...backorderStockFields(
             product.quantity,
-            reserved.forProduct(product.id),
+            reservedBreakdown(reserved, product.id),
           ),
         };
       }
@@ -1105,7 +1107,7 @@ export class ProductsService {
         // variants (the same figure as `variantStockTotal`).
         ...backorderStockFields(
           variantStockTotal,
-          reserved.forProduct(product.id),
+          reservedBreakdown(reserved, product.id),
         ),
       };
     });
@@ -1741,7 +1743,7 @@ export class ProductsService {
       this.enrichVariantResponse(
         variant,
         product,
-        reserved.forLine(productId, variant.id),
+        reservedBreakdown(reserved, productId, variant.id),
       ),
     );
   }
@@ -3163,7 +3165,8 @@ export class ProductsService {
       onlineStockPresentationCustomQty?: number | null;
     },
     product: Product,
-    reservedForBackorders = 0,
+    // reserved-stock / T1 — backorder count alone, or the full breakdown.
+    reservedForBackorders: number | ReservedBreakdown = 0,
   ) {
     return {
       // multi-axis-variants (S6) — adds `options` in axis order.
@@ -3415,7 +3418,11 @@ export class ProductsService {
         this.enrichVariantResponse(
           variant,
           product,
-          reserved.forLine(productId, (variant as { id: string }).id),
+          reservedBreakdown(
+            reserved,
+            productId,
+            (variant as { id: string }).id,
+          ),
         ),
       ),
       images,
@@ -3430,7 +3437,7 @@ export class ProductsService {
       // holds no stock) the aggregate of its variants like `variantStockTotal`.
       ...backorderStockFields(
         product.hasVariants ? variantStockTotal : product.quantity,
-        reserved.forProduct(productId),
+        reservedBreakdown(reserved, productId),
       ),
     };
   }
@@ -3707,7 +3714,7 @@ export class ProductsService {
             location: product.location ?? null,
             ...backorderStockFields(
               product.quantity ?? 0,
-              reserved.forLine(product.id, null),
+              reservedBreakdown(reserved, product.id, null),
             ),
           }
         : null;
@@ -3734,7 +3741,7 @@ export class ProductsService {
                 location: product.location ?? null,
                 ...backorderStockFields(
                   variant.quantity ?? 0,
-                  reserved.forLine(product.id, variant.id),
+                  reservedBreakdown(reserved, product.id, variant.id),
                 ),
               }
             : null,
@@ -4365,6 +4372,11 @@ export class ProductsService {
      * path stays one query lighter); absent otherwise.
      */
     reservedForBackorders?: number;
+    /**
+     * reserved-stock / T2 (S6) — units deferred (AT_DELIVERY) sales hold on
+     * this line. Same rule: read only when the quantity is not available.
+     */
+    reservedForDeferredSales?: number;
   }> {
     // Fetch product
     const tenantClient = this.tenantPrisma.getClient();
@@ -4419,7 +4431,10 @@ export class ProductsService {
     );
   }
 
-  /** Adds `reservedForBackorders` to an unavailable stock check (one read). */
+  /**
+   * Adds `reservedForBackorders` and (reserved-stock T2) `reservedForDeferredSales`
+   * to an unavailable stock check (one batched read).
+   */
   private async withReservedUnits(
     availability: { available: boolean; currentStock: number | null },
     productId: string,
@@ -4430,6 +4445,7 @@ export class ProductsService {
     return {
       ...availability,
       reservedForBackorders: reserved.forLine(productId, variantId),
+      reservedForDeferredSales: reserved.deferredForLine(productId, variantId),
     };
   }
 

@@ -1,6 +1,26 @@
 import type { StockMovement } from '@prisma/client';
 import { isLotExpired } from '../domain/fefo-allocator';
+import {
+  reservedBreakdown,
+  type ReservedBreakdown,
+  type ReservedStockIndex,
+} from '../infrastructure/backorder-reserved-stock';
 import type { MovementView, StockSnapshot } from './inventory-contract';
+
+const NO_RESERVATION: ReservedBreakdown = { backorders: 0, deferredSales: 0 };
+
+/** reserved-stock / T1 (S10) — physical (`stockOnHand`) and the breakdown. */
+function physical(quantity: number, breakdown: ReservedBreakdown) {
+  const total = breakdown.backorders + breakdown.deferredSales;
+  return {
+    stockOnHand: quantity + total,
+    reserved: {
+      total,
+      backorders: breakdown.backorders,
+      deferredSales: breakdown.deferredSales,
+    },
+  };
+}
 
 export interface StockRows {
   product: {
@@ -34,6 +54,7 @@ export interface StockRows {
 export function buildStockSnapshot(
   rows: StockRows,
   today: string,
+  reserved?: ReservedStockIndex,
 ): StockSnapshot {
   const { product } = rows;
   const lots = [...rows.lots]
@@ -55,6 +76,12 @@ export function buildStockSnapshot(
     label: variant.name,
     quantity: variant.quantity,
     version: variant.stockVersion,
+    ...physical(
+      variant.quantity,
+      reserved
+        ? reservedBreakdown(reserved, rows.product.id, variant.id)
+        : NO_RESERVATION,
+    ),
   }));
   const tracked = product.useStock && product.type !== 'SERVICE';
   let quantity = product.quantity;
@@ -74,6 +101,10 @@ export function buildStockSnapshot(
       quantity,
       untracked: { quantity: untracked, version: product.stockVersion },
       sellable: tracked ? sellable : null,
+      ...physical(
+        quantity,
+        reserved ? reservedBreakdown(reserved, product.id) : NO_RESERVATION,
+      ),
     },
     lots,
     variants,
