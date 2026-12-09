@@ -139,6 +139,12 @@ export interface MovementView {
    * that unit. A `UNIT_CONVERSION` row carries the NEW scale.
    */
   quantityScale: number;
+  /**
+   * bulk-read-gaps — `balanceAfter` / `productBalanceAfter` as text at the
+   * row's `quantityScale` snapshot ("4.600" at 1000, "9" at 1).
+   */
+  balanceAfterDisplay: string;
+  productBalanceAfterDisplay: string;
   createdAt: string;
 }
 export interface AdjustmentResult {

@@ -128,6 +128,23 @@ export async function loadPresentationViews(
   });
 }
 
+/**
+ * Price of one pack: `fixedPriceCents` (FIXED), else the price per kg / l ×
+ * base quantity, half-up (COMPUTED).
+ */
+export function presentationPrice(
+  fixedPriceCents: number | null,
+  pricePerUnit: number,
+  baseQuantity: number,
+): { priceCents: number; priceSource: 'FIXED' | 'COMPUTED' } {
+  return fixedPriceCents === null
+    ? {
+        priceCents: lineTotal(Math.max(pricePerUnit, 0), baseQuantity),
+        priceSource: 'COMPUTED',
+      }
+    : { priceCents: fixedPriceCents, priceSource: 'FIXED' };
+}
+
 export function toPresentationView(
   row: PresentationRow,
   context: {
@@ -137,6 +154,11 @@ export function toPresentationView(
   },
 ): PresentationView {
   const fixed = row.fixedPriceCents;
+  const price = presentationPrice(
+    fixed,
+    context.pricePerUnit,
+    row.baseQuantity,
+  );
   return {
     id: row.id,
     productId: row.productId,
@@ -149,9 +171,8 @@ export function toPresentationView(
     ),
     displayUnit: context.displayUnit,
     fixedPriceCents: fixed,
-    priceCents:
-      fixed ?? lineTotal(Math.max(context.pricePerUnit, 0), row.baseQuantity),
-    priceSource: fixed === null ? 'COMPUTED' : 'FIXED',
+    priceCents: price.priceCents,
+    priceSource: price.priceSource,
     sku: row.sku,
     barcode: row.barcode,
     position: row.position,

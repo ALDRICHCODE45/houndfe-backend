@@ -1,7 +1,10 @@
 import {
+  TRANSFER_DIFFERENCES_NOTICE,
   TRANSFER_NOTICE_GRANTS,
+  TRANSFER_SENT_NOTICE,
   asTransferNotice,
   transferNoticeDedupKey,
+  transferNoticeText,
 } from './transfer-notice';
 
 describe('transfer notices (branch-transfers T2, S10)', () => {
@@ -42,5 +45,17 @@ describe('transfer notices (branch-transfers T2, S10)', () => {
     expect(
       transferNoticeDedupKey('TRANSFER_RECEIVED_WITH_DIFFERENCES', 't-1'),
     ).toBe('transfer-differences:t-1');
+  });
+});
+
+describe('transferNoticeText quantity agreement', () => {
+  it.each([
+    [TRANSFER_SENT_NOTICE, 1, '1 unidad'],
+    [TRANSFER_SENT_NOTICE, 3, '3 unidades'],
+    [TRANSFER_DIFFERENCES_NOTICE, 1, 'Falta 1 unidad'],
+    [TRANSFER_DIFFERENCES_NOTICE, 4, 'Faltan 4 unidades'],
+  ] as const)('%s with %d reads %s', (type, quantity, expected) => {
+    const { body } = transferNoticeText(type, { quantity });
+    expect(body).toBe(expected);
   });
 });

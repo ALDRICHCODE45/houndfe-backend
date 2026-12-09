@@ -208,6 +208,120 @@ describe('ProductsService — searchForPOS', () => {
     expect(where.OR).toBeUndefined();
   });
 
+  // bulk-read-gaps (FE report 1, 3) — presentations in the POS catalog.
+  it('searches active presentation SKU / barcode (UPC-A ↔ EAN-13 twins) per word', async () => {
+    prisma.product.findMany.mockResolvedValue([]);
+    prisma.product.count.mockResolvedValue(0);
+
+    await service.searchForPOS({ q: '012345678912', limit: 25, offset: 0 });
+
+    const call = (
+      prisma.product.findMany.mock.calls[0] as [
+        {
+          where: { OR: unknown[] };
+          include: { bulkPresentations: unknown };
+        },
+      ]
+    )[0];
+    expect(call.where.OR).toContainEqual({
+      bulkPresentations: {
+        some: {
+          archivedAt: null,
+          OR: [
+            { sku: { contains: '012345678912', mode: 'insensitive' } },
+            { barcode: { contains: '012345678912', mode: 'insensitive' } },
+            { barcode: { in: ['012345678912', '0012345678912'] } },
+          ],
+        },
+      },
+    });
+    expect(call.include.bulkPresentations).toMatchObject({
+      where: { archivedAt: null },
+    });
+  });
+
+  it('maps active presentations (pack price) and the presentation the query hit', async () => {
+    const presentationRow = (over: Record<string, unknown>) => ({
+      productId: 'prod-b',
+      variantId: null,
+      fixedPriceCents: null,
+      sku: null,
+      barcode: null,
+      position: 0,
+      archivedAt: null,
+      createdAt: new Date('2026-12-08T18:00:00.000Z'),
+      updatedAt: new Date('2026-12-08T18:00:00.000Z'),
+      ...over,
+    });
+    prisma.product.findMany.mockResolvedValue([
+      {
+        id: 'prod-b',
+        name: 'Croqueta granel',
+        sku: null,
+        barcode: null,
+        unit: 'KILOGRAMO',
+        soldInBulk: true,
+        quantityScale: 1000,
+        hasVariants: false,
+        useStock: true,
+        quantity: 5000,
+        minQuantity: 0,
+        sellInPos: true,
+        category: null,
+        brand: null,
+        images: [],
+        priceLists: [
+          {
+            priceCents: 10000,
+            globalPriceList: { name: 'PUBLICO', isDefault: true },
+          },
+        ],
+        variants: [],
+        bulkPresentations: [
+          presentationRow({
+            id: 'bp-sack',
+            name: 'Costal 1 kg',
+            baseQuantity: 1000,
+            fixedPriceCents: 9000,
+          }),
+          presentationRow({
+            id: 'bp-bag',
+            name: 'Bolsa 400 g',
+            baseQuantity: 400,
+            sku: 'CROQ-400',
+            barcode: '0012345678912',
+            position: 1,
+          }),
+        ],
+      },
+    ]);
+    prisma.product.count.mockResolvedValue(1);
+
+    const scanned = await service.searchForPOS({
+      q: ' 012345678912 ',
+      limit: 25,
+      offset: 0,
+    });
+    const item = scanned.items[0];
+    expect(
+      item.presentations.map((p) => [p.id, p.priceCents, p.priceSource]),
+    ).toEqual([
+      ['bp-sack', 9000, 'FIXED'],
+      ['bp-bag', 4000, 'COMPUTED'],
+    ]);
+    expect(item.presentations[1]).toMatchObject({
+      baseQuantity: 400,
+      baseQuantityDisplay: '0.400',
+      displayUnit: 'kg',
+    });
+    expect(item.matchedPresentation).toMatchObject({ id: 'bp-bag' });
+
+    const bySku = await service.searchForPOS({ q: 'croq-400' });
+    expect(bySku.items[0].matchedPresentation?.id).toBe('bp-bag');
+    const byName = await service.searchForPOS({ q: 'croqueta' });
+    expect(byName.items[0].matchedPresentation).toBeNull();
+  });
+
   it('should filter by categoryId when provided', async () => {
     // Arrange
     prisma.product.findMany.mockResolvedValue([]);

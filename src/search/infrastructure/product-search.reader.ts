@@ -17,12 +17,26 @@
  *    does not (so «croquetas» lists the product once, «croquetas 1kg» the
  *    variant).
  *
+ *  - a presentation row (bulk-read-gaps, `meta.kind: 'PRESENTATION'`) when
+ *    an ACTIVE presentation of a bulk product hits by its SKU / barcode, or
+ *    by «product name + presentation name» while the product name alone does
+ *    not. Archived presentations are never searched. Its stock is the parent
+ *    bucket's (variant's when the presentation draws from one) in base
+ *    units, its price the pack price (fixed, or PUBLICO per kg × base), and
+ *    it is addable only when a whole pack fits.
+ *
  * Stock = `quantity` like the POS catalog (`availableToSell`; RESERVED
  * backorder units are already journaled out). `null` for services and
- * `useStock = false`. Price = PUBLICO (the default global list).
+ * `useStock = false`. Price = PUBLICO (the default global list). Every row
+ * carries `kind`, `soldInBulk`, `quantityScale`, `displayUnit` and
+ * `stockDisplay` (bulk-read-gaps) so the POS knows whether to open the
+ * weight / amount / presentation dialog without reading the product.
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { presentationPrice } from '../../products/bulk/bulk-presentation-reads';
+import { bulkFields } from '../../products/bulk/bulk-display';
+import { quantityDisplay } from '../../products/domain/bulk-quantity';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import {
   barcodeCandidates,
@@ -80,12 +94,30 @@ export function buildProductHitsSql(
     ],
     sorts: [['s0', Prisma.sql`p."name" || ' ' || v."name"`]],
   });
-  return rankedHitsSql([product, variant], `h."s0" ASC`, limit);
+  const packName = foldSql(Prisma.sql`p."name" || ' ' || bp."name"`);
+  const presentation = rankedBranch({
+    id: Prisma.sql`p."id"`,
+    subId: Prisma.sql`bp."id"`,
+    from: Prisma.sql`FROM "bulk_presentations" bp
+      JOIN "products" p ON p."id" = bp."productId" AND p."tenantId" = ${tenantId}
+      WHERE bp."tenantId" = ${tenantId} AND bp."archivedAt" IS NULL AND p."sellInPos" = true AND p."archivedAt" IS NULL AND p."soldInBulk" = true`,
+    fields: [
+      [
+        'presentationName',
+        Prisma.sql`(CASE WHEN ${rankSql(productName, term, { words: true })} < 9 THEN ${MISS} ELSE ${rankSql(packName, term, { words: true })} END)`,
+      ],
+      ['presentationSku', rankSql(foldCol('bp."sku"'), term)],
+      ['presentationBarcode', rankSql(foldCol('bp."barcode"'), term)],
+    ],
+    sorts: [['s0', Prisma.sql`p."name" || ' ' || bp."name"`]],
+  });
+  return rankedHitsSql([product, variant, presentation], `h."s0" ASC`, limit);
 }
 
 /**
  * Exact SKU (trimmed, case-insensitive) or barcode (trimmed, UPC-A ↔ EAN-13
- * twin) on products and variants of the POS catalog. At most 2 rows: the
+ * twin) on products, variants and active presentations (bulk-read-gaps) of
+ * the POS catalog. At most 2 rows: the
  * caller only accepts a unique hit.
  */
 export function buildProductExactSql(
@@ -106,6 +138,13 @@ export function buildProductExactSql(
       JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = ${tenantId}
       WHERE v."tenantId" = ${tenantId} AND p."sellInPos" = true AND p."archivedAt" IS NULL AND p."hasVariants" = true
         AND (v."barcode" = ANY(${codes}::text[]) OR lower(btrim(v."sku")) = ${lower})
+    UNION ALL
+    SELECT p."id", bp."id" AS "subId",
+        CASE WHEN bp."barcode" = ANY(${codes}::text[]) THEN 'presentationBarcode' ELSE 'presentationSku' END AS "hitField"
+      FROM "bulk_presentations" bp
+      JOIN "products" p ON p."id" = bp."productId" AND p."tenantId" = ${tenantId}
+      WHERE bp."tenantId" = ${tenantId} AND bp."archivedAt" IS NULL AND p."sellInPos" = true AND p."archivedAt" IS NULL AND p."soldInBulk" = true
+        AND (bp."barcode" = ANY(${codes}::text[]) OR lower(btrim(bp."sku")) = ${lower})
     LIMIT 2`;
 }
 
@@ -119,6 +158,9 @@ const PRODUCT_META_SELECT = {
   useStock: true,
   quantity: true,
   hasVariants: true,
+  unit: true,
+  soldInBulk: true,
+  quantityScale: true,
   brand: { select: { name: true } },
   priceLists: {
     where: { globalPriceList: { isDefault: true } },
@@ -139,11 +181,100 @@ const PRODUCT_META_SELECT = {
       },
     },
   },
+  bulkPresentations: {
+    where: { archivedAt: null },
+    select: {
+      id: true,
+      variantId: true,
+      name: true,
+      baseQuantity: true,
+      fixedPriceCents: true,
+      sku: true,
+      barcode: true,
+    },
+  },
 } satisfies Prisma.ProductSelect;
 
 export type ProductMetaRow = Prisma.ProductGetPayload<{
   select: typeof PRODUCT_META_SELECT;
 }>;
+
+const PRESENTATION_FIELDS: Record<string, 'sku' | 'barcode' | undefined> = {
+  presentationSku: 'sku',
+  presentationBarcode: 'barcode',
+};
+
+const isPresentationHit = (hit: RankedHit) =>
+  typeof hit.hitField === 'string' && hit.hitField.startsWith('presentation');
+
+/** bulk-read-gaps — a presentation hit → its PRESENTATION row. */
+function toPresentationItem(
+  hit: RankedHit,
+  product: ProductMetaRow,
+): SearchItem<ProductMeta> | null {
+  const row = product.bulkPresentations.find((p) => p.id === hit.subId);
+  if (!row) return null;
+  const bulk = bulkFields(product);
+  const isService = product.type === 'SERVICE';
+  const tracked = product.useStock && !isService;
+  const brand = product.brand?.name ?? null;
+  const variant = row.variantId
+    ? product.variants.find((v) => v.id === row.variantId)
+    : undefined;
+  const productPrice = product.priceLists[0]?.priceCents ?? 0;
+  const own = variant?.variantPrices[0]?.priceCents;
+  // D15 — a variant without a positive own PUBLICO price uses the product's.
+  const pricePerUnit = own !== undefined && own > 0 ? own : productPrice;
+  const price = presentationPrice(
+    row.fixedPriceCents,
+    pricePerUnit,
+    row.baseQuantity,
+  );
+  const stock = tracked
+    ? row.variantId
+      ? (variant?.quantity ?? 0)
+      : product.quantity
+    : null;
+  const field = PRESENTATION_FIELDS[hit.hitField ?? ''];
+  const value = field ? row[field] : null;
+  const subtitle = [brand, row.sku].filter(Boolean).join(' · ');
+  return {
+    id: row.id,
+    title: [product.name, variant?.name, row.name].filter(Boolean).join(' — '),
+    ...(subtitle ? { subtitle } : {}),
+    ...(field && value ? { match: { field, value } } : {}),
+    meta: {
+      kind: 'PRESENTATION',
+      productId: product.id,
+      variantId: row.variantId,
+      presentationId: row.id,
+      sellInPos: product.sellInPos,
+      stock,
+      stockDisplay:
+        stock === null ? null : quantityDisplay(stock, bulk.quantityScale),
+      addable:
+        product.sellInPos && (stock === null || stock >= row.baseQuantity),
+      priceCents: price.priceCents,
+      sku: row.sku,
+      barcode: row.barcode,
+      brand,
+      isService,
+      hasVariants: false,
+      ...bulk,
+      presentation: {
+        id: row.id,
+        name: row.name,
+        baseQuantity: row.baseQuantity,
+        baseQuantityDisplay: quantityDisplay(
+          row.baseQuantity,
+          bulk.quantityScale,
+        ),
+        displayUnit: bulk.displayUnit,
+        ...price,
+      },
+    },
+  };
+}
 
 /** One hit + its loaded product → the wire item (null if it vanished). */
 export function toProductItem(
@@ -151,9 +282,11 @@ export function toProductItem(
   product: ProductMetaRow | undefined,
 ): SearchItem<ProductMeta> | null {
   if (!product) return null;
+  if (isPresentationHit(hit)) return toPresentationItem(hit, product);
   const isService = product.type === 'SERVICE';
   const tracked = product.useStock && !isService;
   const brand = product.brand?.name ?? null;
+  const bulk = bulkFields(product);
   const variant = hit.subId
     ? product.variants.find((v) => v.id === hit.subId)
     : undefined;
@@ -209,10 +342,14 @@ export function toProductItem(
     ...(subtitle ? { subtitle } : {}),
     ...(match ? { match } : {}),
     meta: {
+      kind: variant ? 'VARIANT' : 'PRODUCT',
       productId: product.id,
       variantId: variant?.id ?? null,
+      presentationId: null,
       sellInPos: product.sellInPos,
       stock,
+      stockDisplay:
+        stock === null ? null : quantityDisplay(stock, bulk.quantityScale),
       addable,
       priceCents,
       sku,
@@ -220,6 +357,8 @@ export function toProductItem(
       brand,
       isService,
       hasVariants: parent,
+      ...bulk,
+      presentation: null,
     },
   };
 }

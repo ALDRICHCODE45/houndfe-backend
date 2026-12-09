@@ -75,10 +75,26 @@ describe('search SQL builders', () => {
 
   it('products: archived products (archivedAt set) are excluded from every branch', () => {
     const hits = flat(buildProductHitsSql(TENANT, term, 3));
-    // product branch + variant branch
-    expect(hits.match(/p\."archivedAt" IS NULL/g)?.length).toBe(2);
+    // product branch + variant branch + presentation branch
+    expect(hits.match(/\bp\."archivedAt" IS NULL/g)?.length).toBe(3);
     const exact = flat(buildProductExactSql(TENANT, 'SKU-1'));
-    expect(exact.match(/p\."archivedAt" IS NULL/g)?.length).toBe(2);
+    expect(exact.match(/\bp\."archivedAt" IS NULL/g)?.length).toBe(3);
+  });
+
+  it('products: active presentations of bulk POS products are searched by SKU / barcode (archived excluded)', () => {
+    const hits = flat(buildProductHitsSql(TENANT, term, 3));
+    expect(hits).toContain('FROM "bulk_presentations" bp');
+    expect(hits).toContain('bp."archivedAt" IS NULL');
+    expect(hits).toContain('p."soldInBulk" = true');
+    expect(hits).toContain("'presentationSku'");
+    expect(hits).toContain("'presentationBarcode'");
+    const exact = buildProductExactSql(TENANT, ' 012345678905 ');
+    const sql = flat(exact);
+    expect(sql).toContain('FROM "bulk_presentations" bp');
+    expect(sql).toContain('bp."archivedAt" IS NULL');
+    expect(sql).toContain('bp."barcode" = ANY(');
+    expect(sql).toContain('lower(btrim(bp."sku"))');
+    expect(sql).toContain('LIMIT 2');
   });
 
   it('product exact: barcode twins + lowercased trimmed SKU, max 2', () => {
@@ -174,6 +190,10 @@ describe('search item mappers', () => {
     brand: { name: 'Marca' },
     priceLists: [{ priceCents: 1000 }],
     variants: [],
+    unit: 'PIEZA',
+    soldInBulk: false,
+    quantityScale: 1,
+    bulkPresentations: [],
     ...over,
   });
 
@@ -236,6 +256,192 @@ describe('search item mappers', () => {
     });
     expect(toProductItem({ id: 'p1', subId: 'gone' }, p)).toBeNull();
     expect(toProductItem({ id: 'p1' }, undefined)).toBeNull();
+  });
+
+  it('every product / variant row carries kind + bulk flags (scale 1 for integer products)', () => {
+    expect(
+      toProductItem({ id: 'p1' }, product({ quantity: 7 }))?.meta,
+    ).toMatchObject({
+      kind: 'PRODUCT',
+      presentationId: null,
+      presentation: null,
+      soldInBulk: false,
+      quantityScale: 1,
+      displayUnit: null,
+      stock: 7,
+      stockDisplay: '7',
+    });
+    expect(
+      toProductItem({ id: 'p1' }, product({ useStock: false }))?.meta,
+    ).toMatchObject({ stock: null, stockDisplay: null });
+    const bulk = product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 2500,
+    });
+    expect(toProductItem({ id: 'p1' }, bulk)?.meta).toMatchObject({
+      kind: 'PRODUCT',
+      soldInBulk: true,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      stockDisplay: '2.500',
+    });
+  });
+
+  it('presentation row: pack price (fixed or PUBLICO × base), parent stock, addable only when a whole pack fits', () => {
+    const bulk = product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 300,
+      priceLists: [{ priceCents: 12345 }],
+      bulkPresentations: [
+        {
+          id: 'bp1',
+          variantId: null,
+          name: 'Bolsa 400 g',
+          baseQuantity: 400,
+          fixedPriceCents: null,
+          sku: 'CROQ-400',
+          barcode: '0012345678912',
+        },
+        {
+          id: 'bp2',
+          variantId: null,
+          name: 'Muestra 200 g',
+          baseQuantity: 200,
+          fixedPriceCents: 3000,
+          sku: null,
+          barcode: null,
+        },
+      ],
+    });
+    const bag = toProductItem(
+      { id: 'p1', subId: 'bp1', hitField: 'presentationBarcode' },
+      bulk,
+    );
+    expect(bag).toEqual({
+      id: 'bp1',
+      title: 'Croquetas — Bolsa 400 g',
+      subtitle: 'Marca · CROQ-400',
+      match: { field: 'barcode', value: '0012345678912' },
+      meta: {
+        kind: 'PRESENTATION',
+        productId: 'p1',
+        variantId: null,
+        presentationId: 'bp1',
+        sellInPos: true,
+        stock: 300,
+        stockDisplay: '0.300',
+        addable: false,
+        priceCents: 4938,
+        sku: 'CROQ-400',
+        barcode: '0012345678912',
+        brand: 'Marca',
+        isService: false,
+        hasVariants: false,
+        soldInBulk: true,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        presentation: {
+          id: 'bp1',
+          name: 'Bolsa 400 g',
+          baseQuantity: 400,
+          baseQuantityDisplay: '0.400',
+          displayUnit: 'kg',
+          priceCents: 4938,
+          priceSource: 'COMPUTED',
+        },
+      },
+    });
+    const sample = toProductItem(
+      { id: 'p1', subId: 'bp2', hitField: 'presentationName' },
+      bulk,
+    );
+    expect(sample?.match).toBeUndefined();
+    expect(sample?.meta).toMatchObject({
+      addable: true,
+      priceCents: 3000,
+      presentation: { priceSource: 'FIXED', priceCents: 3000 },
+    });
+    // archived / vanished presentation → no item
+    expect(
+      toProductItem(
+        { id: 'p1', subId: 'gone', hitField: 'presentationSku' },
+        bulk,
+      ),
+    ).toBeNull();
+  });
+
+  it('variant presentation: variant stock and variant PUBLICO price (product price when the variant has none)', () => {
+    const p = product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      hasVariants: true,
+      priceLists: [{ priceCents: 8000 }],
+      variants: [
+        {
+          id: 'v1',
+          name: 'Pollo',
+          sku: null,
+          barcode: null,
+          quantity: 2000,
+          variantPrices: [{ priceCents: 10000 }],
+        },
+        {
+          id: 'v2',
+          name: 'Res',
+          sku: null,
+          barcode: null,
+          quantity: 0,
+          variantPrices: [{ priceCents: 0 }],
+        },
+      ],
+      bulkPresentations: [
+        {
+          id: 'bp1',
+          variantId: 'v1',
+          name: 'Bolsa 1 kg',
+          baseQuantity: 1000,
+          fixedPriceCents: null,
+          sku: 'P-1',
+          barcode: null,
+        },
+        {
+          id: 'bp2',
+          variantId: 'v2',
+          name: 'Bolsa 1 kg',
+          baseQuantity: 1000,
+          fixedPriceCents: null,
+          sku: 'R-1',
+          barcode: null,
+        },
+      ],
+    });
+    expect(
+      toProductItem({ id: 'p1', subId: 'bp1', hitField: 'presentationSku' }, p),
+    ).toMatchObject({
+      title: 'Croquetas — Pollo — Bolsa 1 kg',
+      match: { field: 'sku', value: 'P-1' },
+      meta: {
+        variantId: 'v1',
+        stock: 2000,
+        addable: true,
+        priceCents: 10000,
+        hasVariants: false,
+      },
+    });
+    expect(
+      toProductItem({ id: 'p1', subId: 'bp2', hitField: 'presentationSku' }, p)
+        ?.meta,
+    ).toMatchObject({
+      variantId: 'v2',
+      stock: 0,
+      addable: false,
+      priceCents: 8000,
+    });
   });
 
   const customer: CustomerMetaRow = {

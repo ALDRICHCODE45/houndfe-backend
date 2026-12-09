@@ -102,3 +102,31 @@ describe('toMovementView sale reference (PRODUCTOS-10)', () => {
     });
   });
 });
+
+describe('toMovementView balance display texts (bulk-read-gaps)', () => {
+  it('scale 1: the plain integers as text', () => {
+    expect(toMovementView(row({}))).toMatchObject({
+      balanceAfter: 9,
+      balanceAfterDisplay: '9',
+      productBalanceAfter: 9,
+      productBalanceAfterDisplay: '9',
+    });
+  });
+
+  it('scale 1000 (row snapshot): 3 decimals, also on a UNIT_CONVERSION row', () => {
+    expect(
+      toMovementView(
+        row({
+          delta: -400,
+          balanceAfter: 4600,
+          productBalanceAfter: 12400,
+          quantityScale: 1000,
+        } as Partial<StockMovement>),
+      ),
+    ).toMatchObject({
+      quantityScale: 1000,
+      balanceAfterDisplay: '4.600',
+      productBalanceAfterDisplay: '12.400',
+    });
+  });
+});

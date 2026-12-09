@@ -74,6 +74,13 @@ export function asTransferNotice(payload: unknown): TransferNotice | null {
   return notice as TransferNotice;
 }
 
+/** Spanish number agreement: «1 unidad» / «Falta 1 unidad», plural otherwise. */
+function quantityText(type: TransferNoticeType, quantity: number): string {
+  const units = quantity === 1 ? '1 unidad' : `${quantity} unidades`;
+  if (type === TRANSFER_SENT_NOTICE) return units;
+  return `${quantity === 1 ? 'Falta' : 'Faltan'} ${units}`;
+}
+
 /** `title` / `body` of the in-app notice; an odd payload reads as empty parts. */
 export function transferNoticeText(
   type: TransferNoticeType,
@@ -89,9 +96,7 @@ export function transferNoticeText(
       : null;
   const quantity =
     typeof payload.quantity === 'number'
-      ? type === TRANSFER_SENT_NOTICE
-        ? `${payload.quantity} unidades`
-        : `Faltan ${payload.quantity} unidades`
+      ? quantityText(type, payload.quantity)
       : null;
   return {
     title:

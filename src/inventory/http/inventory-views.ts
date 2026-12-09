@@ -150,6 +150,7 @@ export function toMovementView(
   saleFolios: ReadonlyMap<string, string | null> = new Map(),
 ): MovementView {
   const saleId = row.groupType === 'SALE' ? row.groupId : null;
+  const scale = row.quantityScale ?? 1;
   return {
     id: row.id,
     type: row.type,
@@ -172,7 +173,9 @@ export function toMovementView(
     saleId,
     saleFolio: saleId === null ? null : (saleFolios.get(saleId) ?? null),
     actor: { displayName: row.actorDisplayName },
-    quantityScale: row.quantityScale ?? 1,
+    quantityScale: scale,
+    balanceAfterDisplay: quantityDisplay(row.balanceAfter, scale),
+    productBalanceAfterDisplay: quantityDisplay(row.productBalanceAfter, scale),
     createdAt: row.createdAt.toISOString(),
   };
 }
