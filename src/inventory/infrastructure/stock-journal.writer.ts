@@ -430,8 +430,13 @@ export class StockJournalWriter {
     );
   }
 
-  /** Products of the sale's hold rows (no lock; callers re-read under locks). */
-  private async saleHeldProductIds(saleId: string): Promise<string[]> {
+  /**
+   * Products of the sale's hold rows (no lock; callers re-read under locks).
+   * reserved-stock / T3 (S7) — public so a caller that writes more than the
+   * hold (a shortage re-reserve before the conversion) can take one
+   * `lockStock` over the union first (journal lock order).
+   */
+  async saleHeldProductIds(saleId: string): Promise<string[]> {
     const tenantId = this.requireTx();
     const rows = await this.tenantPrisma.getClient().stockMovement.findMany({
       where: {

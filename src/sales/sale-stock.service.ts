@@ -495,6 +495,14 @@ export class SaleStockService {
   > {
     const shortage = await this.shortageOf(input.saleId);
     if (shortage.length === 0) return [];
+    // reserved-stock / T3 (S7) — the re-reserve locks the shortage products
+    // and the conversion that usually follows locks the held ones: take both
+    // in ONE ascending pass now (products → lots → variants), so a held
+    // product with a lower id is never locked after a shortage product.
+    const held = await this.journal.saleHeldProductIds(input.saleId);
+    await this.journal.lockStock(
+      [...new Set([...held, ...shortage.map((line) => line.productId)])].sort(),
+    );
     const actor = await this.resolveActor(input.actor);
     let movements: AppliedStockMovement[];
     try {
