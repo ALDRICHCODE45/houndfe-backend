@@ -1,4 +1,8 @@
-import { toBotBaseItems, type BotBulkProduct } from './bot-bulk-quantity';
+import {
+  toBotBaseItems,
+  toBotBaseQuantity,
+  type BotBulkProduct,
+} from './bot-bulk-quantity';
 
 const products = new Map<string, BotBulkProduct>([
   [
@@ -56,6 +60,40 @@ describe('bulk-selling / T3 — bot quantities in base units', () => {
         products,
       )[0],
     ).toMatchObject({ quantity: 400, requestedQuantity: 400 });
+  });
+
+  it('bulk-selling / T4 — quantityUnit BASE: internal callers send base units, grams are never rescaled', () => {
+    expect(
+      toBotBaseItems([{ productId: 'bulk', quantity: 2_500_000 }], products, {
+        quantityUnit: 'BASE',
+      }),
+    ).toEqual([
+      {
+        productId: 'bulk',
+        quantity: 2_500_000,
+        requestedQuantity: 2_500_000,
+        bulk: { quantityScale: 1000, quantityUnit: 'l' },
+      },
+    ]);
+    expect(
+      code(() =>
+        toBotBaseItems([{ productId: 'bulk', quantity: 0.5 }], products, {
+          quantityUnit: 'BASE',
+        }),
+      ),
+    ).toBe('QUANTITY_INVALID');
+  });
+
+  it('bulk-selling / T4 — toBotBaseQuantity: one bot quantity → base units', () => {
+    expect(toBotBaseQuantity(5.5, products.get('bulk'))).toBe(5500);
+    expect(toBotBaseQuantity(3, products.get('plain'))).toBe(3);
+    expect(toBotBaseQuantity(3, undefined)).toBe(3);
+    expect(code(() => toBotBaseQuantity(1.5, products.get('plain')))).toBe(
+      'QUANTITY_INVALID',
+    );
+    expect(code(() => toBotBaseQuantity(0.0001, products.get('bulk')))).toBe(
+      'BULK_QUANTITY_INVALID',
+    );
   });
 
   it('refuses fractions of ordinary products and malformed bulk amounts', () => {

@@ -575,6 +575,84 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
         await db.quotation.count({ where: { tenantId: b.tenantId } }),
       ).toBe(0);
     });
+
+    it('bulk-selling / T4 — a dropped per-kg promotion on a by-weight line reports the scaled line saving (0.400 kg × $5.00/kg = $2.00)', async () => {
+      const f = await fixture();
+      const bulk = await db.product.create({
+        data: {
+          tenantId: f.tenantId,
+          name: 'Croqueta granel',
+          unit: 'KILOGRAMO',
+          soldInBulk: true,
+          quantityScale: 1000,
+          useStock: true,
+          quantity: 10_000,
+          ivaRate: 'IVA_16',
+          chargeProductTaxes: true,
+        },
+      });
+      await db.priceList.create({
+        data: {
+          tenantId: f.tenantId,
+          productId: bulk.id,
+          globalPriceListId: f.priceListId,
+          priceCents: 10_000,
+        },
+      });
+      // The engine does not apply the promotion to this product, so the
+      // quotation drops it.
+      const saleId = randomUUID();
+      await db.sale.create({
+        data: {
+          id: saleId,
+          tenantId: f.tenantId,
+          userId: f.cashierId,
+          sellerUserId: f.sellerId,
+          customerId: f.customerId,
+          globalPriceListId: f.priceListId,
+          priceListExplicitlySet: true,
+          status: 'DRAFT',
+          items: {
+            create: [
+              {
+                tenantId: f.tenantId,
+                productId: bulk.id,
+                productName: 'Croqueta granel',
+                quantity: 400,
+                quantityScale: 1000,
+                quantityUnit: 'kg',
+                unitPriceCents: 10_000 - PROMO_DISCOUNT_CENTS,
+                prePriceCentsBeforeDiscount: 10_000,
+                priceSource: 'PRICE_LIST',
+                discountType: 'amount',
+                discountValue: PROMO_DISCOUNT_CENTS,
+                discountAmountCents: PROMO_DISCOUNT_CENTS,
+                discountTitle: 'Promo test',
+                promotionId: promoId,
+              },
+            ],
+          },
+        },
+      });
+
+      const result = await f.run(() =>
+        conversion.createFromSaleDraft(saleId, f.cashierId, {}, 'key-bulk'),
+      );
+
+      expect(result.droppedAdjustments).toEqual([
+        expect.objectContaining({
+          kind: 'LINE_PROMOTION',
+          productId: bulk.id,
+          promotionId: promoId,
+          // round(10000 × 400 / 1000) − round(9500 × 400 / 1000) = 4000 − 3800
+          discountCents: 200,
+        }),
+      ]);
+      expect(result.quotation.items[0]).toMatchObject({
+        quantity: 400,
+        quantityScale: 1000,
+      });
+    });
   });
 
   // ── Quotation → sale DRAFT (S4, S5, S6) ───────────────────────────

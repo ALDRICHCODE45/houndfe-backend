@@ -1,6 +1,6 @@
 # 73 — Venta a granel: productos por kg / l y presentaciones
 
-**Estado:** backend T1, T2 y T3 implementados en la rama `feat/bulk-selling` (sin merge). T1: marcar un producto como granel y regresarlo a unidades (conversión del stock), precio por kg / l, presentaciones («armar presentaciones») y campos de visualización en las lecturas de producto, POS e inventario. T2: venta en el POS y cotizaciones por kg o por monto, líneas de presentación, tickets y PDF, guardia de «lleva X paga Y» y reporte del vendedor (§9). T3: recepción de compras y traspasos con kg decimales, ajuste de inventario con `deltaKg`, catálogo público y chatbot en kg, envíos y resumen de entrega con el redondeo por kg (§10). Migraciones: `20261227000000_bulk_selling_enums`, `20261227000100_bulk_selling_storage`, `20261228000000_bulk_selling_lines` (T2) y `20261229000000_bulk_selling_receiving_transfers` (T3).
+**Estado:** backend T1, T2, T3 y los arreglos de T4 implementados en la rama `feat/bulk-selling` (sin merge). T1: marcar un producto como granel y regresarlo a unidades (conversión del stock), precio por kg / l, presentaciones («armar presentaciones») y campos de visualización en las lecturas de producto, POS e inventario. T2: venta en el POS y cotizaciones por kg o por monto, líneas de presentación, tickets y PDF, guardia de «lleva X paga Y» y reporte del vendedor (§9). T3: recepción de compras y traspasos con kg decimales, ajuste de inventario con `deltaKg`, catálogo público y chatbot en kg, envíos y resumen de entrega con el redondeo por kg (§10). Migraciones: `20261227000000_bulk_selling_enums`, `20261227000100_bulk_selling_storage`, `20261228000000_bulk_selling_lines` (T2) y `20261229000000_bulk_selling_receiving_transfers` (T3).
 **Por qué:** IKAAN PETS vende croqueta a granel por kg fraccionado. En Pulpos se vende por peso.
 **Criterio del dueño:** muy configurable: «quiero que se puedan "armar" presentaciones y dejar también la opción de poner cuántos gramos se va a llevar el cliente porque hay clientes que llegan por 20 pesos o 400 gramos». Las decisiones marcadas *(agente)* en la §12 las tomó el agente y el dueño las confirma.
 
@@ -343,6 +343,7 @@ La validación del cuerpo (campos desconocidos, `amountCents` no entero, `quanti
 - **«Lleva X paga Y» (`BUY_X_GET_Y`)**: crearla o editarla con un objetivo `PRODUCTS` / `VARIANTS` de un producto a granel → `400` con `error: "PROMOTION_BULK_NOT_SUPPORTED"` (formato de errores de promociones). Si llega por categoría o marca, no se aplica a las líneas por peso. *(agente)* `ADVANCED` («compra X lleva Y») tampoco cuenta ni premia líneas por peso.
 - **Porcentaje y monto** sí funcionan. Un descuento por **monto** es por unidad como siempre; en una línea por peso la unidad es el kg / l («$5 menos por kg»). Igual el descuento manual y el global por monto. *(agente)*
 - Para el cupo de una promoción (`maxProductUnits`) una línea por peso cuenta como **1 unidad** y nunca se aplica parcial. *(agente)*
+- El ahorro de una promoción por monto en una línea por peso (el que se compara al cobrar para detectar un cupo que cambió, y el `discountCents` de `droppedAdjustments` al pasar una venta a cotización, §9.6) es la diferencia de los dos importes redondeados por kg, nunca descuento × gramos: $5.00/kg menos en 0.400 kg = $2.00 (T4).
 - El mínimo de compra y el descuento al total usan los importes ya redondeados por kg.
 
 ### 9.6 Cotizaciones
@@ -402,6 +403,7 @@ Regla común: para un producto a granel la cantidad **que se envía** en estas r
 ### 10.4 Catálogo público
 
 - Tarjetas y detalle de un producto a granel traen `soldInBulk: true`, `quantityScale: 1000` y `displayUnit`. Su `stockPresentation` (y la de cada variante) agrega `quantityScale`, `displayUnit`, `customQuantityDisplay` y, cuando existe `exactQuantity`, `exactQuantityDisplay` (`"2.400"`). Los productos normales **no cambian** (estos campos no aparecen).
+- **Cantidad personalizada heredada (T4)** *(agente)*: la cantidad por defecto de la sucursal (`catalogStockPresentationDefaultCustomQty`, modo `CUSTOM_QUANTITY`) es un solo número para todo el catálogo; un producto a granel que la **hereda** la lee en **kg / l**: un `5` de la sucursal se muestra como `customQuantity: 5000`, `customQuantityDisplay: "5.000"` (5 kg). La cantidad propia del producto o de la variante (`onlineStockPresentationCustomQty`) ya está en gramos (§3.1) y no se toca. Los productos normales siguen mostrando el número tal cual.
 - `POST /public/catalog/:slug/cart/validate`: `items[].quantity` acepta hasta 3 decimales (mínimo `0.001`; más decimales o `0` → `400`). Para granel es kg / l y el total de la línea es redondeo (precio por kg × gramos ÷ 1000) (0.75 kg a $80.00/kg = $60.00); la línea agrega `soldInBulk`, `baseQuantity` (gramos), `quantityDisplay` y `displayUnit`. Una fracción en un producto normal deja la línea `BLOCKED` con el código nuevo **`QUANTITY_INVALID`** (también en `warnings`).
 - Las presentaciones no se venden por el catálogo en esta versión.
 
@@ -411,7 +413,7 @@ Regla común: para un producto a granel la cantidad **que se envía** en estas r
 - `POST /chatbot-api/pricing/evaluate-cart`, `POST /chatbot-api/sales`, `POST /chatbot-api/checkouts` y `POST /chatbot-api/shipping/quotes`: `quantity` de un producto a granel va en kg / l (hasta 3 decimales); `unitPriceCents` es **por kg / l**. El precio de la línea usa el redondeo por kg (nunca cantidad × precio). En evaluate-cart cada línea a granel regresa `quantity` como se mandó más `soldInBulk`, `baseQuantity` (gramos), `quantityDisplay` y `displayUnit`.
 - Errores: fracción en un producto normal → `400 QUANTITY_INVALID`; cantidad a granel inválida (por ejemplo `0.0001`) → `400` (pipe) o `400 BULK_QUANTITY_INVALID`.
 - La venta guarda la línea igual que el POS: gramos con `quantityScale: 1000` (§9.2), descuenta gramos del stock y sus totales usan el redondeo por kg. El historial de pedidos (`GET …/customers/by-phone/:phone/orders`) agrega a las líneas a granel `quantityScale`, `displayUnit`, `quantityDisplay` y `presentation`.
-- Una línea que confirma un pedido por reposición (`backorderId`) manda la cantidad del pedido tal como está guardada (unidad base).
+- Una línea que confirma un pedido por reposición (`backorderId`) manda la cantidad del pedido tal como está guardada (unidad base, gramos en granel; §10.7).
 - Las presentaciones no se venden por el chatbot en esta versión.
 - La cotización de envío guarda las líneas como se mandaron (kg) y la venta debe traer las mismas.
 
@@ -420,6 +422,19 @@ Regla común: para un producto a granel la cantidad **que se envía** en estas r
 - **Paquete** *(agente)*: el empaque de un producto a granel describe **1 kg / l**; una línea a granel viaja como kg completos redondeados hacia arriba (0.750 kg = 1 paquete). Aplica al POS (cotizar / cobrar pedidos) y al bot.
 - **Apoyo de envío por pieza** *(agente)*: una línea por peso cuenta como **1 pieza** (precedente §9.5) en el POS y en el bot; los paquetes de una presentación cuentan como piezas.
 - **Resumen de entrega** (correo de agradecimiento): `lineTotalCents` de una línea por peso usa el redondeo por kg. Cada línea agrega `quantityScale` y `quantityDisplay` («0.750 kg»).
+
+### 10.7 Pedidos por reposición del chatbot (T4)
+
+**Cambio de contrato del bot:** `POST /chatbot-api/backorders` de un producto a granel recibe `quantity` en **kg / l** (número JSON, hasta 3 decimales, `3` = 3 kg, `5.5` = 5.500 kg), igual que la venta del bot (§10.5). El backend la guarda en **gramos / mililitros** y todo lo demás trabaja en unidad base:
+
+- La revisión de stock compara gramos: `409 STOCK_AVAILABLE_NOW` trae `availableToSell` en **gramos** (`4000` = 4 kg).
+- `referencePriceCents` (y luego `currentPriceCents` / `finalPriceCents`) es **por kg / l**, con el escalonado que toque a los gramos guardados (5.5 kg alcanza un escalonado «desde 5 kg»). `expectedReferencePriceCents` también es por kg / l.
+- Al llegar stock, el pedido se aparta por sus gramos al precio por kg de ese día: `finalPriceCents` = piso(total de la línea × 1000 ÷ gramos), así el total nunca pasa de lo que pagaría en mostrador.
+- Para cobrarlo, la línea del checkout con `backorderId` manda la `quantity` **tal como viene en el pedido (gramos)** y `unitPriceCents` = `finalPriceCents` (por kg); la venta guarda la línea por peso (`quantityScale: 1000`) y su total usa el redondeo por kg (3000 g a $80.00/kg = $240.00).
+- **Lecturas** (`POST` / `GET /chatbot-api/backorders/:id` / lista / cancelar): en un pedido de producto a granel, `quantity` va en gramos y se agregan `quantityScale: 1000`, `displayUnit` (`"kg"` / `"l"`) y `quantityDisplay` (`"3.000"`). Los productos normales **no cambian** (estos campos no aparecen). La escala es la del producto hoy (la conversión se bloquea mientras haya pedidos activos, §3.4).
+- **Errores nuevos** (formato de pedidos por reposición, `{ statusCode, error, message }`): `400 QUANTITY_INVALID` = fracción para un producto normal (**cambio forzado:** antes era `400 INVALID_BACKORDER_REQUEST`); `400 BULK_QUANTITY_INVALID` = cantidad a granel con más de 3 decimales, `0` o demasiado grande. Un `0`, negativo o texto sigue siendo `400 INVALID_BACKORDER_REQUEST`.
+- El idempotency hash usa la cantidad tal como se mandó (kg): repetir el mismo cuerpo responde el mismo pedido.
+- Pendiente: los avisos del feed del bot (`backorder.reserved`, etc.) y las notificaciones siguen mandando `quantity` en unidad base, sin campos de visualización. La vista del POS (doc 26) tampoco trae los textos todavía.
 
 ## 11. Notas para el frontend
 
@@ -447,3 +462,5 @@ Regla común: para un producto a granel la cantidad **que se envía** en estas r
 14. (T3) Cancelar una recepción hecha antes de un cambio de unidad convierte si da exacto y si no responde `409 RECEIPT_SCALE_MISMATCH` (§10.1).
 15. (T3) En totales de traspaso, avisos y apoyo de envío por pieza una línea a granel cuenta como 1; el paquete de envío de un granel es por kg completo redondeado hacia arriba (§10.2, §10.6).
 16. (T3) Presentaciones fuera del catálogo público y del chatbot en esta versión.
+17. (T4) El bot pide los pedidos por reposición de un producto a granel en kg / l y se guardan en gramos; precios por kg; lecturas con `quantityDisplay` (§10.7).
+18. (T4) La cantidad personalizada por defecto de la sucursal se lee en kg / l para un producto a granel que la hereda (§10.4).

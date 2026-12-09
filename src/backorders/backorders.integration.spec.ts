@@ -605,6 +605,151 @@ d('restock backorders — bot routes + constraints (PostgreSQL)', () => {
       ).toBe('PRODUCT_NOT_FOUND');
     });
 
+    describe('bulk-selling / T4 — a bulk product: the bot sends kg / l', () => {
+      /** The world product as bulk KILOGRAMO: $80.00/kg, $70.00/kg from 5 kg (tier stored in grams). */
+      async function bulk(w: World, grams = 0) {
+        await prisma.product.update({
+          where: { id: w.productId },
+          data: {
+            unit: 'KILOGRAMO',
+            soldInBulk: true,
+            quantityScale: 1000,
+            quantity: grams,
+          },
+        });
+        const list = await prisma.priceList.findFirstOrThrow({
+          where: { tenantId: w.tenantId, productId: w.productId },
+        });
+        await prisma.priceList.update({
+          where: { id: list.id },
+          data: { priceCents: 8000 },
+        });
+        await prisma.tierPrice.create({
+          data: {
+            tenantId: w.tenantId,
+            priceListId: list.id,
+            minQuantity: 5000,
+            priceCents: 7000,
+          },
+        });
+      }
+
+      it('stores grams, prices per kg with the tier of the grams and reads back with the display fields', async () => {
+        const w = await world();
+        await bulk(w);
+        const res = await post(w.token, body(w, { quantity: 3 })).expect(201);
+        expect(res.body.backorder).toMatchObject({
+          quantity: 3000,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          quantityDisplay: '3.000',
+          // 3 kg is below the 5 kg tier: the per-kg PUBLICO price.
+          referencePriceCents: 8000,
+        });
+        const row = await prisma.backorder.findUniqueOrThrow({
+          where: { id: res.body.backorder.id },
+        });
+        expect(row).toMatchObject({
+          quantity: 3000,
+          referencePriceCents: 8000,
+        });
+
+        const one = await get(w.token, `/${row.id}`).expect(200);
+        expect(one.body.backorder).toMatchObject({
+          quantity: 3000,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          quantityDisplay: '3.000',
+        });
+        const list = await get(
+          w.token,
+          `?phoneCountryCode=${w.phone.phoneCountryCode}&phone=${w.phone.phone}`,
+        ).expect(200);
+        expect(list.body.items[0]).toMatchObject({
+          quantity: 3000,
+          quantityDisplay: '3.000',
+          displayUnit: 'kg',
+          quantityScale: 1000,
+        });
+      });
+
+      it('a decimal kg reaches the tier (5.5 kg → 5500 g at $70.00/kg); a quantity above 2,147 kg is not rescaled again', async () => {
+        const w = await world();
+        await bulk(w);
+        const res = await post(w.token, body(w, { quantity: 5.5 })).expect(201);
+        expect(res.body.backorder).toMatchObject({
+          quantity: 5500,
+          quantityDisplay: '5.500',
+          referencePriceCents: 7000,
+        });
+
+        const big = await world();
+        await bulk(big);
+        const large = await post(
+          big.token,
+          body(big, { quantity: 2500 }),
+        ).expect(201);
+        expect(large.body.backorder).toMatchObject({
+          quantity: 2_500_000,
+          quantityDisplay: '2500.000',
+          referencePriceCents: 7000,
+        });
+      });
+
+      it('compares the stock in grams (409 STOCK_AVAILABLE_NOW availableToSell in grams) and replays the same kg body', async () => {
+        const w = await world();
+        await bulk(w, 4000);
+        const res = await post(w.token, body(w, { quantity: 3.5 })).expect(409);
+        expect(res.body).toMatchObject({
+          error: 'STOCK_AVAILABLE_NOW',
+          availableToSell: 4000,
+        });
+        const key = randomUUID();
+        const first = await post(
+          w.token,
+          body(w, { quantity: 4.25 }),
+          key,
+        ).expect(201);
+        const replay = await post(
+          w.token,
+          body(w, { quantity: 4.25 }),
+          key,
+        ).expect(200);
+        expect(replay.body.backorder.id).toBe(first.body.backorder.id);
+        expect(replay.body.backorder.quantity).toBe(4250);
+      });
+
+      it('400 BULK_QUANTITY_INVALID for more than 3 decimals; 400 QUANTITY_INVALID for a fraction of an ordinary product', async () => {
+        const w = await world();
+        await bulk(w);
+        const tooFine = await post(
+          w.token,
+          body(w, { quantity: 0.0001 }),
+        ).expect(400);
+        expect(tooFine.body.error).toBe('BULK_QUANTITY_INVALID');
+
+        const plain = await world();
+        const fraction = await post(
+          plain.token,
+          body(plain, { quantity: 1.5 }),
+        ).expect(400);
+        expect(fraction.body.error).toBe('QUANTITY_INVALID');
+        expect(
+          await prisma.backorder.count({
+            where: { tenantId: { in: [w.tenantId, plain.tenantId] } },
+          }),
+        ).toBe(0);
+      });
+
+      it('an ordinary product keeps the response without the bulk fields', async () => {
+        const w = await world();
+        const res = await post(w.token, body(w)).expect(201);
+        expect(res.body.backorder).not.toHaveProperty('quantityScale');
+        expect(res.body.backorder).not.toHaveProperty('quantityDisplay');
+        expect(res.body.backorder).not.toHaveProperty('displayUnit');
+      });
+    });
+
     describe('variants', () => {
       async function withVariants(w: World) {
         await prisma.product.update({

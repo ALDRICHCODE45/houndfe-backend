@@ -12,6 +12,7 @@ import {
   type BulkDisplayUnit,
 } from '../../../products/domain/bulk-quantity';
 import type { PublicStockPresentationDto } from '../dto/public-stock-presentation.dto';
+import type { StockPresentationDefaults } from '../../domain/value-objects/stock-presentation.vo';
 
 /** Product columns the public mappers read (optional on partial rows). */
 export interface PublicBulkSource {
@@ -62,5 +63,25 @@ export function withPublicBulkStock(
     ...(stock.exactQuantity !== undefined
       ? { exactQuantityDisplay: show(stock.exactQuantity) }
       : {}),
+  };
+}
+
+/**
+ * bulk-selling / T4 — the tenant default custom quantity
+ * (`catalogStockPresentationDefaultCustomQty`) is one number for the whole
+ * catalog; a bulk product that inherits it reads it in kg / l, i.e. × 1000
+ * in base units. The product's / variant's own custom quantity is already in
+ * base units (converted with the stock, doc 73 §3.1) and is not touched.
+ * Ordinary products get the defaults unchanged.
+ */
+export function publicBulkStockDefaults(
+  defaults: StockPresentationDefaults,
+  product: PublicBulkSource,
+): StockPresentationDefaults {
+  const qty = defaults.catalogStockPresentationDefaultCustomQty;
+  if (!isPublicBulk(product) || qty === null) return defaults;
+  return {
+    ...defaults,
+    catalogStockPresentationDefaultCustomQty: qty * BULK_SCALE,
   };
 }

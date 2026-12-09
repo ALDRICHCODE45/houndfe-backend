@@ -1,8 +1,10 @@
 import { Type } from 'class-transformer';
 import {
   IsInt,
+  IsNumber,
   IsObject,
   IsOptional,
+  IsPositive,
   IsString,
   IsUUID,
   Matches,
@@ -55,8 +57,13 @@ export class CreateBackorderRequestDto {
   @IsUUID()
   variantId?: string | null;
 
-  @IsInt()
-  @Min(1)
+  /**
+   * Whole units, or kg / l (up to 3 decimals) for a bulk product (bulk-selling
+   * / T4). The service checks it against the product: QUANTITY_INVALID /
+   * BULK_QUANTITY_INVALID.
+   */
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @IsPositive()
   @Max(INT32_MAX)
   quantity!: number;
 

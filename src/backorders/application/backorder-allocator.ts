@@ -136,11 +136,18 @@ export class BackorderAllocator implements StockIncreaseListener {
     if (sellable === null || sellable <= 0) return { ...NOTHING };
 
     const queue = await this.lockQueue(tx, tenantId, productId, variantId);
+    // bulk-selling / T4 — a bulk product's backorders hold grams and its
+    // prices are per kg / l (scale 1000); every other product is scale 1.
+    const product = await tx.product.findFirst({
+      where: { id: productId, tenantId },
+      select: { quantityScale: true },
+    });
+    const quantityScale = product?.quantityScale ?? 1;
     const walk = await walkQueue({
       queue,
       sellable,
       priceOf: (backorder) =>
-        this.currentPrice(backorder, productId, variantId),
+        this.currentPrice(backorder, productId, variantId, quantityScale),
     });
 
     const movements: AppliedStockMovement[] = [];
@@ -237,6 +244,7 @@ export class BackorderAllocator implements StockIncreaseListener {
     backorder: QueuedBackorder,
     productId: string,
     variantId: string | null,
+    quantityScale: number,
   ): Promise<number | null> {
     try {
       const preview = await this.sales.previewBotPricing({
@@ -249,10 +257,13 @@ export class BackorderAllocator implements StockIncreaseListener {
             unitPriceCents: 0,
           },
         ],
+        // bulk-selling / T4 — the stored quantity is already base units.
+        quantityUnit: 'BASE',
       });
       return unitPriceFromLine(
         preview.items[0].finalPriceCents,
         backorder.quantity,
+        quantityScale,
       );
     } catch (error) {
       if (error instanceof DomainError) {

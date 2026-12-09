@@ -36,6 +36,7 @@
 import type { SaleItemProps } from '../../sales/domain/sale-item.entity';
 import {
   bulkLineSnapshot,
+  scaledLineDiscountCents,
   type BulkLineColumns,
   type BulkLineSnapshot,
 } from '../../products/domain/bulk-line';
@@ -261,7 +262,13 @@ export function computeDroppedSaleAdjustments(input: {
       dropped.push({
         kind: 'LINE_PROMOTION',
         ...base,
-        discountCents: (line.discountAmountCents ?? 0) * line.quantity,
+        // bulk-selling / T4 — per kg / l on a by-weight line: scaled saving.
+        discountCents: scaledLineDiscountCents(
+          line.unitPriceCents,
+          line.discountAmountCents ?? 0,
+          line.quantity,
+          line.bulkColumns?.quantityScale,
+        ),
       });
     }
   }

@@ -115,7 +115,6 @@ describe('parseCreateBackorderRequest (§6.1 body)', () => {
     ['a non-UUID variant', valid({ variantId: 'nope' })],
     ['a zero quantity', valid({ quantity: 0 })],
     ['a negative quantity', valid({ quantity: -1 })],
-    ['a fractional quantity', valid({ quantity: 1.5 })],
     ['a string quantity', valid({ quantity: '2' })],
     ['a quantity above int32', valid({ quantity: 2_147_483_648 })],
     ['a negative expected price', valid({ expectedReferencePriceCents: -1 })],
@@ -134,6 +133,12 @@ describe('parseCreateBackorderRequest (§6.1 body)', () => {
   ])('400 INVALID_BACKORDER_REQUEST for %s', (_label, body) => {
     expect(invalidCode(() => parseCreateBackorderRequest(body))).toBe(
       'INVALID_BACKORDER_REQUEST',
+    );
+  });
+
+  it('bulk-selling / T4 — a decimal quantity (kg / l of a bulk product) passes; the service checks it against the product', () => {
+    expect(parseCreateBackorderRequest(valid({ quantity: 1.5 })).quantity).toBe(
+      1.5,
     );
   });
 });

@@ -880,5 +880,63 @@ describeIfDb('public catalog v0 over HTTP (PostgreSQL)', () => {
       await post([{ productId: ids['Granel'], quantity: 0.0005 }]).expect(400);
       await post([{ productId: ids['Granel'], quantity: 0 }]).expect(400);
     });
+
+    it('bulk-selling / T4 — an inherited tenant custom quantity means kg / l for a bulk product (5 → 5000 g, "5.000"); its own override stays in grams; ordinary products unchanged', async () => {
+      await prisma.tenant.update({
+        where: { id: tenantId },
+        data: {
+          catalogStockPresentationDefault: 'CUSTOM_QUANTITY',
+          catalogStockPresentationDefaultCustomQty: 5,
+        },
+      });
+      try {
+        const list = await get(
+          `/public/catalog/${slug}/products?limit=50`,
+        ).expect(200);
+        const items = list.body.items as Array<Record<string, unknown>>;
+        expect(items.find((i) => i.id === ids['Granel'])).toMatchObject({
+          stockPresentation: {
+            mode: 'CUSTOM_QUANTITY',
+            customQuantity: 5000,
+            customQuantityDisplay: '5.000',
+          },
+        });
+        expect(
+          items.find((i) => i.id === ids['Pocas'])?.stockPresentation,
+        ).toEqual({
+          mode: 'CUSTOM_QUANTITY',
+          status: null,
+          customQuantity: 5,
+        });
+        const detail = await get(
+          `/public/catalog/${slug}/products/${ids['Granel']}`,
+        ).expect(200);
+        expect(detail.body.stockPresentation).toMatchObject({
+          customQuantity: 5000,
+          customQuantityDisplay: '5.000',
+        });
+
+        await prisma.product.update({
+          where: { id: ids['Granel'] },
+          data: { onlineStockPresentationCustomQty: 2500 },
+        });
+        const own = await get(
+          `/public/catalog/${slug}/products/${ids['Granel']}`,
+        ).expect(200);
+        expect(own.body.stockPresentation).toMatchObject({
+          customQuantity: 2500,
+          customQuantityDisplay: '2.500',
+        });
+      } finally {
+        await prisma.product.update({
+          where: { id: ids['Granel'] },
+          data: { onlineStockPresentationCustomQty: null },
+        });
+        await prisma.tenant.update({
+          where: { id: tenantId },
+          data: { catalogStockPresentationDefaultCustomQty: null },
+        });
+      }
+    });
   });
 });

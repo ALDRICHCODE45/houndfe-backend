@@ -70,6 +70,28 @@ export function scaledLineCents(
   return lineTotal(Math.max(0, unitPriceCents), Math.max(0, quantity));
 }
 
+/**
+ * bulk-selling / T4 — whole-line saving of a PER-UNIT discount: `discount ×
+ * qty` at scale 1 (ordinary lines, unchanged); on a by-weight line the
+ * discount is per kg / l, so the saving is the difference of the two rounded
+ * line amounts (gross − net), never discount × grams.
+ */
+export function scaledLineDiscountCents(
+  netUnitPriceCents: number,
+  perUnitDiscountCents: number,
+  quantity: number,
+  quantityScale: number | null | undefined,
+): number {
+  if ((quantityScale ?? 1) === 1) return perUnitDiscountCents * quantity;
+  return (
+    scaledLineCents(
+      netUnitPriceCents + perUnitDiscountCents,
+      quantity,
+      quantityScale,
+    ) - scaledLineCents(netUnitPriceCents, quantity, quantityScale)
+  );
+}
+
 /** Base units a line draws from stock (packs × base on presentation lines). */
 export function stockQuantityOf(
   quantity: number,

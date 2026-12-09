@@ -64,8 +64,12 @@ export function reservationWindow(now: Date): ReservationWindow {
 export function unitPriceFromLine(
   lineFinalCents: number,
   quantity: number,
+  quantityScale = 1,
 ): number {
-  return Math.max(Math.floor(lineFinalCents / quantity), 0);
+  // bulk-selling / T4 — a bulk backorder holds grams (scale 1000) and its
+  // prices are per kg / l: floor(total × 1000 / g) keeps
+  // round(unit × g / 1000) <= the line total.
+  return Math.max(Math.floor((lineFinalCents * quantityScale) / quantity), 0);
 }
 
 /**

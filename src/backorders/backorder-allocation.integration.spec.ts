@@ -1179,4 +1179,68 @@ d('restock backorders — reserve, release, allocate (PostgreSQL)', () => {
       });
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // bulk-selling / T4 (S8): a bulk backorder is allocated and priced in grams
+  // ---------------------------------------------------------------------------
+
+  describe('bulk-selling / T4 — bulk product (grams, price per kg)', () => {
+    /** The world product as bulk KILOGRAMO: $80.00/kg, $70.00/kg from 5 kg. */
+    async function bulk(w: World) {
+      await prisma.product.update({
+        where: { id: w.productId },
+        data: { unit: 'KILOGRAMO', soldInBulk: true, quantityScale: 1000 },
+      });
+      const list = await prisma.priceList.findFirstOrThrow({
+        where: { tenantId: w.tenantId, productId: w.productId },
+      });
+      await prisma.priceList.update({
+        where: { id: list.id },
+        data: { priceCents: 8000 },
+      });
+      await prisma.tierPrice.create({
+        data: {
+          tenantId: w.tenantId,
+          priceListId: list.id,
+          minQuantity: 5000,
+          priceCents: 7000,
+        },
+      });
+    }
+
+    it('reserves the grams at the per-kg price of the stored grams (3 kg below the tier → $80.00/kg)', async () => {
+      const w = await world();
+      await bulk(w);
+      const [a] = await waiting(w, [
+        { quantity: 3000, referencePriceCents: 9000 },
+      ]);
+
+      const result = await adjust(w, 3000);
+
+      expect(result.statusCode).toBe(201);
+      expect(await backorder(a.id)).toMatchObject({
+        status: 'RESERVED',
+        quantity: 3000,
+        currentPriceCents: 8000,
+        finalPriceCents: 8000, // min(9000, 8000)
+      });
+      expect(await quantityOf(w.productId)).toBe(0);
+    });
+
+    it('a quantity above 2,147 kg is priced at the tier and reserved (grams are never rescaled)', async () => {
+      const w = await world();
+      await bulk(w);
+      const [a] = await waiting(w, [
+        { quantity: 2_500_000, referencePriceCents: 7500 },
+      ]);
+
+      await adjust(w, 2_500_000);
+
+      expect(await backorder(a.id)).toMatchObject({
+        status: 'RESERVED',
+        currentPriceCents: 7000,
+        finalPriceCents: 7000,
+      });
+    });
+  });
 });

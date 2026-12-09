@@ -101,11 +101,14 @@ import {
 import { unprocessable } from '../products/bulk/bulk-http-errors';
 import { scaledLineCents } from '../products/domain/bulk-line';
 import { quantityDisplay } from '../products/domain/bulk-quantity';
+import { promotionLineSavings } from './domain/promotion-line-savings';
 import {
   toBotBaseItems,
   type BotBaseItem,
+  type BotBaseItemsOptions,
   type BotBulkColumns,
   type BotBulkProduct,
+  type BotQuantityUnit,
 } from './bot-bulk-quantity';
 import type { UpdateItemQuantityDto } from './dto/update-item-quantity.dto';
 import type { OverrideItemPriceDto } from './dto/override-item-price.dto';
@@ -506,23 +509,6 @@ function sortUniquePromotionIds(ids: string[]): string[] {
     if (a === b) return 0;
     return a < b ? -1 : 1;
   });
-}
-
-/**
- * audit-fixes D18 — whole-line saving of each promotion applied to the
- * draft lines (per-unit discounts × quantity; reward / capped lines carry
- * the whole-line cents already).
- */
-function promotionLineSavings(sale: Sale): Map<string, number> {
-  const savings = new Map<string, number>();
-  for (const item of sale.items) {
-    if (!item.promotionId) continue;
-    const cents = item.isBuyXGetYReward()
-      ? (item.discountAmountCents ?? 0)
-      : (item.discountAmountCents ?? 0) * item.quantity;
-    savings.set(item.promotionId, (savings.get(item.promotionId) ?? 0) + cents);
-  }
-  return savings;
 }
 
 function chargeValidationError(
@@ -6613,6 +6599,12 @@ export class SalesService {
   async previewBotPricing(input: {
     customerId: string | null;
     items: CartItemForEvaluation[];
+    /**
+     * bulk-selling / T4 — `BASE`: the quantities are already base units
+     * (grams of a stored bulk backorder) and are never rescaled; the default
+     * `REQUESTED` reads a bulk quantity as the bot's kg / l.
+     */
+    quantityUnit?: BotQuantityUnit;
   }): Promise<BotPricingPreview> {
     let customerList: string | null = null;
     if (input.customerId !== null) {
@@ -6632,7 +6624,9 @@ export class SalesService {
     }
     // bulk-selling / T3 (S8) — kg / l of a bulk product → grams (by-weight
     // lines priced per kg); the response echoes the quantity as sent.
-    const baseItems = await this.botBaseItems(input.items);
+    const baseItems = await this.botBaseItems(input.items, {
+      quantityUnit: input.quantityUnit,
+    });
     const { sale } = await this.buildBotPricingSale(
       {
         customerId: input.customerId,
@@ -6845,7 +6839,10 @@ export class SalesService {
       quantity: number;
       backorderId?: string | null;
     },
-  >(items: readonly T[]): Promise<Array<BotBaseItem<T>>> {
+  >(
+    items: readonly T[],
+    options: BotBaseItemsOptions = {},
+  ): Promise<Array<BotBaseItem<T>>> {
     // Explicit tenant predicate: the confirmation runs on the raw
     // transaction client (see O1 in confirmBotSale). A product missing here
     // is left to the existing membership checks.
@@ -6865,7 +6862,7 @@ export class SalesService {
           unit: row.unit ?? '',
         });
     }
-    return toBotBaseItems(items, products);
+    return toBotBaseItems(items, products, options);
   }
 
   private async seedBotPreviewPrices(sale: Sale): Promise<void> {

@@ -9,6 +9,10 @@
 export const BACKORDER_ERROR_STATUS = {
   // 400
   INVALID_BACKORDER_REQUEST: 400,
+  // bulk-selling / T4: a fraction of an ordinary product; a bulk kg / l
+  // amount with more than 3 decimals, 0 or too large.
+  QUANTITY_INVALID: 400,
+  BULK_QUANTITY_INVALID: 400,
   // 404
   PRODUCT_NOT_FOUND: 404,
   VARIANT_NOT_FOUND: 404,

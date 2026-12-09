@@ -23,6 +23,7 @@ import {
 import { isEffectivelyPriceHidden } from '../../domain/value-objects/effective-price-hidden.vo';
 import {
   publicBulkProductFields,
+  publicBulkStockDefaults,
   withPublicBulkStock,
   type PublicBulkSource,
 } from './public-bulk';
@@ -397,6 +398,8 @@ export function toPublicProductDetailForContext(
   tenant: { id: string; slug: string; name: string },
   stockDefaults: StockPresentationDefaults,
 ): PublicCatalogContextualProductBody {
+  // bulk-selling / T4 — an inherited tenant custom quantity is kg / l.
+  const bulkDefaults = publicBulkStockDefaults(stockDefaults, product);
   const text = publicText(product);
   const priceHidden = isEffectivelyPriceHidden(product);
   const publicVariants = visibleVariants(product.variants);
@@ -417,7 +420,7 @@ export function toPublicProductDetailForContext(
               ...productPresentationSource,
               useStock: product.useStock,
             },
-            tenant: stockDefaults,
+            tenant: bulkDefaults,
             variantParticipants: product.stockPresentationParticipants,
           })
         : mapPublicProductStockPresentation({
@@ -427,7 +430,7 @@ export function toPublicProductDetailForContext(
               quantity: product.quantity,
               minQuantity: product.minQuantity,
             },
-            tenant: stockDefaults,
+            tenant: bulkDefaults,
           }),
     ),
     product,
@@ -447,7 +450,7 @@ export function toPublicProductDetailForContext(
             quantity: v.quantity,
             minQuantity: v.minQuantity,
           },
-          tenant: stockDefaults,
+          tenant: bulkDefaults,
         }),
       ),
       product,
@@ -530,6 +533,8 @@ export function toPublicProductCardForContext(
   product: PublicContextualListProjection,
   stockDefaults: StockPresentationDefaults,
 ): PublicCatalogContextualProductCard {
+  // bulk-selling / T4 — an inherited tenant custom quantity is kg / l.
+  const bulkDefaults = publicBulkStockDefaults(stockDefaults, product);
   const text = publicText(product);
   const priceHidden = isEffectivelyPriceHidden(product);
 
@@ -549,7 +554,7 @@ export function toPublicProductCardForContext(
               ...productPresentationSource,
               useStock: product.useStock,
             },
-            tenant: stockDefaults,
+            tenant: bulkDefaults,
             variantParticipants: product.stockPresentationParticipants,
           })
         : mapPublicProductStockPresentation({
@@ -559,7 +564,7 @@ export function toPublicProductCardForContext(
               quantity: product.quantity,
               minQuantity: product.minQuantity,
             },
-            tenant: stockDefaults,
+            tenant: bulkDefaults,
           }),
     ),
     product,

@@ -11,6 +11,10 @@
  *
  * A backorder line (`backorderId`) keeps its quantity as sent: it confirms a
  * reservation whose quantity is already in base units.
+ *
+ * bulk-selling / T4 — internal callers that already hold base units (the
+ * backorder reference price and the allocator price a stored backorder in
+ * grams) pass `{ quantityUnit: 'BASE' }`, so grams are never rescaled.
  */
 import { InvalidArgumentError } from '../shared/domain/domain-error';
 import {
@@ -43,6 +47,16 @@ export type BotBaseItem<T> = T & {
 };
 
 /**
+ * `REQUESTED` (default): the bot's own quantity (kg / l on a bulk line).
+ * `BASE`: the caller already sends base units (grams / millilitres).
+ */
+export type BotQuantityUnit = 'REQUESTED' | 'BASE';
+
+export interface BotBaseItemsOptions {
+  quantityUnit?: BotQuantityUnit;
+}
+
+/**
  * Bot quantities → base units. 400 QUANTITY_INVALID: a fraction for a
  * product that is not bulk; 400 BULK_QUANTITY_INVALID: a bulk quantity that
  * is not a positive kg / l amount with at most 3 decimals.
@@ -56,45 +70,70 @@ export function toBotBaseItems<
 >(
   items: readonly T[],
   products: ReadonlyMap<string, BotBulkProduct>,
+  options: BotBaseItemsOptions = {},
 ): Array<BotBaseItem<T>> {
+  const base = options.quantityUnit === 'BASE';
   return items.map((item) => {
     const product = products.get(item.productId);
-    const bulk =
-      product !== undefined &&
-      product.soldInBulk &&
-      product.quantityScale === BULK_SCALE;
-    if (!bulk || item.backorderId) {
-      if (!Number.isSafeInteger(item.quantity) || item.quantity < 1)
-        throw new InvalidArgumentError(
-          'quantity must be a whole number of at least 1 for this product',
-          'QUANTITY_INVALID',
-        );
-      return {
-        ...item,
-        requestedQuantity: item.quantity,
-        ...(bulk ? { bulk: columnsOf(product) } : {}),
-      };
-    }
-    let grams: number;
-    try {
-      grams = parseKg(String(item.quantity));
-    } catch (error) {
-      if (error instanceof BulkQuantityError)
-        throw new InvalidArgumentError(error.message, 'BULK_QUANTITY_INVALID');
-      throw error;
-    }
-    if (grams < 1)
-      throw new InvalidArgumentError(
-        'quantity must be greater than 0',
-        'BULK_QUANTITY_INVALID',
-      );
+    const bulk = isBotBulk(product);
     return {
       ...item,
-      quantity: grams,
+      quantity:
+        bulk && !base && !item.backorderId
+          ? kgToBase(item.quantity)
+          : wholeQuantity(item.quantity),
       requestedQuantity: item.quantity,
-      bulk: columnsOf(product),
+      ...(bulk ? { bulk: columnsOf(product) } : {}),
     };
   });
+}
+
+/**
+ * One quantity as the bot sends it → base units (bulk-selling / T4: a
+ * backorder of a bulk product is scheduled in kg / l and stored in grams).
+ * Same codes as `toBotBaseItems`.
+ */
+export function toBotBaseQuantity(
+  quantity: number,
+  product: BotBulkProduct | undefined,
+): number {
+  return isBotBulk(product) ? kgToBase(quantity) : wholeQuantity(quantity);
+}
+
+function isBotBulk(
+  product: BotBulkProduct | undefined,
+): product is BotBulkProduct {
+  return (
+    product !== undefined &&
+    product.soldInBulk &&
+    product.quantityScale === BULK_SCALE
+  );
+}
+
+function wholeQuantity(quantity: number): number {
+  if (!Number.isSafeInteger(quantity) || quantity < 1)
+    throw new InvalidArgumentError(
+      'quantity must be a whole number of at least 1 for this product',
+      'QUANTITY_INVALID',
+    );
+  return quantity;
+}
+
+function kgToBase(quantity: number): number {
+  let grams: number;
+  try {
+    grams = parseKg(String(quantity));
+  } catch (error) {
+    if (error instanceof BulkQuantityError)
+      throw new InvalidArgumentError(error.message, 'BULK_QUANTITY_INVALID');
+    throw error;
+  }
+  if (grams < 1)
+    throw new InvalidArgumentError(
+      'quantity must be greater than 0',
+      'BULK_QUANTITY_INVALID',
+    );
+  return grams;
 }
 
 function columnsOf(product: BotBulkProduct): BotBulkColumns {

@@ -14,6 +14,7 @@ import { Prisma } from '@prisma/client';
 import { formatCursor } from '../../chatbot-requests/domain/chatbot-feed';
 import { backorderResumeAfterQuery } from '../../chatbot-requests/infrastructure/prisma-chatbot-recovery.store';
 import { StockJournalWriter } from '../../inventory/infrastructure/stock-journal.writer';
+import { toBotBaseQuantity } from '../../sales/bot-bulk-quantity';
 import { SalesService } from '../../sales/sales.service';
 import { BOT_STOCK_ACTOR_NAME } from '../../sales/sale-stock.service';
 import { DomainError } from '../../shared/domain/domain-error';
@@ -52,7 +53,10 @@ type TenantClient = ReturnType<TenantPrismaService['getClient']>;
 export const BACKORDER_LIST_LIMIT = 50;
 
 const BOT_INCLUDE = {
-  product: { select: { name: true } },
+  // bulk-selling / T4: the scale drives the display fields of a bulk line.
+  product: {
+    select: { name: true, soldInBulk: true, quantityScale: true, unit: true },
+  },
   variant: { select: { name: true } },
   customer: {
     select: { firstName: true, phoneCountryCode: true, phone: true },
@@ -313,6 +317,9 @@ export class BackordersBotService {
         hasVariants: true,
         useStock: true,
         quantity: true,
+        soldInBulk: true,
+        quantityScale: true,
+        unit: true,
       },
     });
     if (!product) throw new BackorderError('PRODUCT_NOT_FOUND');
@@ -350,6 +357,8 @@ export class BackordersBotService {
       variantId,
     );
     const product = provisional.product;
+    // bulk-selling / T4 — input validation: kg / l of a bulk product → grams.
+    baseQuantityOf(intent.quantity, product);
     const decision = await tx.humanDecision.findFirst({
       where: { id: intent.sourceDecisionId, tenantId, type: 'RESTOCK' },
       select: {
@@ -408,9 +417,13 @@ export class BackordersBotService {
       variantId,
     );
 
+    // The quantity in base units from the authoritative (locked) product: a
+    // bulk product's kg / l become grams; everything below works in grams.
+    const quantity = baseQuantityOf(intent.quantity, locked);
+
     assertStockShortfall({
       sellable: await this.stock.sellable(locked, variant),
-      quantity: intent.quantity,
+      quantity,
     });
 
     if (resolved.kind === 'existing') {
@@ -443,7 +456,7 @@ export class BackordersBotService {
 
     const referencePriceCents = await this.referencePrice(
       resolved.kind === 'existing' ? resolved.customer.id : null,
-      { productId: product.id, variantId, quantity: intent.quantity },
+      { productId: product.id, variantId, quantity },
     );
     assertExpectedReferencePrice(
       intent.expectedReferencePriceCents,
@@ -465,7 +478,7 @@ export class BackordersBotService {
         customerId,
         productId: product.id,
         variantId,
-        quantity: intent.quantity,
+        quantity,
         referencePriceCents,
         // Null when the price came from the PUBLICO fallback (T1b).
         referencePriceListId:
@@ -475,7 +488,7 @@ export class BackordersBotService {
                 {
                   productId: product.id,
                   variantId,
-                  quantity: intent.quantity,
+                  quantity,
                 },
               )
             : null,
@@ -493,7 +506,7 @@ export class BackordersBotService {
   }
 
   /**
-   * The unit price this customer pays for `quantity` today through the bot,
+   * The unit price this customer pays for `quantity` (base units) today through the bot,
    * before promotions (the list price of the customer's price list, tier for
    * the quantity). Same resolution the bot checkout and `evaluate-cart` use
    * (`SalesService.previewBotPricing`). A customer that does not exist yet is
@@ -507,6 +520,8 @@ export class BackordersBotService {
       const preview = await this.sales.previewBotPricing({
         customerId,
         items: [{ ...line, unitPriceCents: 0 }],
+        // bulk-selling / T4 — `line.quantity` is already base units (grams).
+        quantityUnit: 'BASE',
       });
       return preview.items[0].unitPriceCents;
     } catch (error) {
@@ -527,5 +542,38 @@ export class BackordersBotService {
     if (!row) throw new BackorderError('BACKORDER_NOT_FOUND');
     const positions = await readWaitingPositions(tx, tenantId, [row]);
     return toBackorderBot(row, positions.get(row.id) ?? null);
+  }
+}
+
+/**
+ * bulk-selling / T4 — the bot schedules a bulk product in kg / l (same as a
+ * bot sale, ≤ 3 decimals) and the backorder stores grams; every other
+ * product takes whole units. 400 QUANTITY_INVALID / BULK_QUANTITY_INVALID.
+ */
+function baseQuantityOf(
+  quantity: number,
+  product: {
+    id: string;
+    soldInBulk: boolean;
+    quantityScale: number;
+    unit: string | null;
+  },
+): number {
+  try {
+    return toBotBaseQuantity(quantity, {
+      id: product.id,
+      soldInBulk: product.soldInBulk,
+      quantityScale: product.quantityScale,
+      unit: product.unit ?? '',
+    });
+  } catch (error) {
+    if (
+      error instanceof DomainError &&
+      (error.code === 'QUANTITY_INVALID' ||
+        error.code === 'BULK_QUANTITY_INVALID')
+    ) {
+      throw new BackorderError(error.code);
+    }
+    throw error;
   }
 }
