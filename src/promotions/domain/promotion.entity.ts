@@ -38,6 +38,12 @@ export interface PromotionTargetItemData {
   side: TargetSide;
   targetType: PromotionTargetType;
   targetId: string;
+  /**
+   * bulk-selling L4 (9b-b) — a pack target (PRODUCTS only, BUY_X_GET_Y /
+   * ADVANCED): matches only lines of this presentation. Present only on pack
+   * targets (omitted otherwise, so older payloads keep their exact shape).
+   */
+  presentationId?: string;
 }
 
 export interface PromotionCustomerData {

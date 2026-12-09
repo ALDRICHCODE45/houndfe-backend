@@ -7,6 +7,12 @@
  * the product, or of the presentation's variant with the D15 fallback to the
  * product price when the variant has no positive own price.
  *
+ * bulk-selling L4 (owner 2026-12-09, 9b-a) — with a `globalPriceListId` (the
+ * sale's / quotation's list) the price per kg / l is that list's BASE price
+ * (no tiers: a pack's price never depends on how many packs are bought),
+ * resolved like an ordinary line (`pricePerUnitInList`); fixed packs stay
+ * fixed for every list.
+ *
  * Plain functions over TenantPrismaService (no Nest provider), so the product
  * detail can use them without a dependency cycle. Every query carries an
  * explicit `tenantId`.
@@ -68,10 +74,16 @@ const archivedWhere = (filter: PresentationArchivedFilter) =>
 export async function loadPresentationViews(
   tenantPrisma: TenantPrismaService,
   productId: string,
-  options: { archived?: PresentationArchivedFilter; ids?: string[] } = {},
+  options: {
+    archived?: PresentationArchivedFilter;
+    ids?: string[];
+    /** L4 — the sale / quotation list (GlobalPriceList id); null = PUBLICO. */
+    globalPriceListId?: string | null;
+  } = {},
 ): Promise<PresentationView[]> {
   const db = tenantPrisma.getClient();
   const tenantId = tenantPrisma.getTenantId();
+  const listId = options.globalPriceListId ?? null;
   const [product, rows] = await Promise.all([
     db.product.findFirst({
       where: { id: productId, tenantId },
@@ -80,9 +92,17 @@ export async function loadPresentationViews(
         soldInBulk: true,
         quantityScale: true,
         priceLists: {
-          where: { globalPriceList: { isDefault: true } },
-          select: { priceCents: true },
-          take: 1,
+          where: {
+            OR: [
+              { globalPriceList: { isDefault: true } },
+              ...(listId ? [{ globalPriceListId: listId }] : []),
+            ],
+          },
+          select: {
+            priceCents: true,
+            globalPriceListId: true,
+            globalPriceList: { select: { isDefault: true } },
+          },
         },
       },
     }),
@@ -98,34 +118,93 @@ export async function loadPresentationViews(
   ]);
   if (!product || rows.length === 0) return [];
 
-  const productPrice = product.priceLists[0]?.priceCents ?? 0;
+  const productPublic = product.priceLists.find(
+    (row) => row.globalPriceList?.isDefault === true,
+  )?.priceCents;
+  const productInList = listId
+    ? product.priceLists.find((row) => row.globalPriceListId === listId)
+        ?.priceCents
+    : undefined;
   const variantIds = [
     ...new Set(rows.map((row) => row.variantId).filter(isString)),
   ];
-  const variantPrices = new Map<string, number>();
+  const variantPublic = new Map<string, number>();
+  const variantInList = new Map<string, number>();
   if (variantIds.length > 0) {
     const prices = await db.variantPrice.findMany({
       where: {
         tenantId,
         variantId: { in: variantIds },
-        priceList: { globalPriceList: { isDefault: true } },
+        priceList: {
+          OR: [
+            { globalPriceList: { isDefault: true } },
+            ...(listId ? [{ globalPriceListId: listId }] : []),
+          ],
+        },
       },
-      select: { variantId: true, priceCents: true },
+      select: {
+        variantId: true,
+        priceCents: true,
+        priceList: {
+          select: {
+            globalPriceListId: true,
+            globalPriceList: { select: { isDefault: true } },
+          },
+        },
+      },
     });
     for (const price of prices) {
-      variantPrices.set(price.variantId, price.priceCents);
+      if (price.priceList?.globalPriceList?.isDefault === true) {
+        variantPublic.set(price.variantId, price.priceCents);
+      }
+      if (listId && price.priceList?.globalPriceListId === listId) {
+        variantInList.set(price.variantId, price.priceCents);
+      }
     }
   }
   const displayUnit = displayUnitFor(product.unit, product.soldInBulk);
   return rows.map((row) => {
-    const own = row.variantId ? variantPrices.get(row.variantId) : undefined;
-    const pricePerUnit = own !== undefined && own > 0 ? own : productPrice;
+    const pricePerUnit = pricePerUnitInList({
+      productPublic,
+      productInList,
+      variantPublic: row.variantId
+        ? variantPublic.get(row.variantId)
+        : undefined,
+      variantInList: row.variantId
+        ? variantInList.get(row.variantId)
+        : undefined,
+    });
     return toPresentationView(row, {
       displayUnit,
       quantityScale: product.quantityScale,
       pricePerUnit,
     });
   });
+}
+
+/**
+ * bulk-selling L4 (9b-a) — price per kg / l a computed pack uses, mirroring
+ * an ordinary line in that list (`batchResolvePriceMap`, base price only):
+ *  1. the variant's own row in the list, when positive;
+ *  2. else a variant with a positive own PUBLICO price uses it (default-list
+ *     fallback);
+ *  3. else (D15 variant without own price, or a product pack) the product
+ *     row in the list, when positive;
+ *  4. else the product PUBLICO price.
+ * Without a list (`*InList` undefined) this is the PUBLICO rule of T1.
+ */
+export function pricePerUnitInList(prices: {
+  productPublic: number | undefined;
+  productInList: number | undefined;
+  variantPublic: number | undefined;
+  variantInList: number | undefined;
+}): number {
+  const positive = (cents: number | undefined): cents is number =>
+    cents !== undefined && cents > 0;
+  if (positive(prices.variantInList)) return prices.variantInList;
+  if (positive(prices.variantPublic)) return prices.variantPublic;
+  if (positive(prices.productInList)) return prices.productInList;
+  return prices.productPublic ?? 0;
 }
 
 /**

@@ -1553,6 +1553,9 @@ export class SalesService {
    * bulk-selling / T2 (S5) — non-sticky presentation lines take the current
    * price per pack of their presentation (`presentationPrices`). A line whose
    * presentation row is gone keeps its price. No query without such lines.
+   * L4 (owner 2026-12-09, 9b-a) — computed packs follow the sale's list
+   * (`globalPriceListId`: the customer's or the cashier's), so a list or
+   * customer change reprices them; fixed packs stay fixed.
    */
   private async repricePresentationLines(sale: Sale): Promise<void> {
     const lines = sale.items.filter(
@@ -1569,6 +1572,7 @@ export class SalesService {
         productId: item.productId,
         presentationId: item.presentationId!,
       })),
+      sale.globalPriceListId,
     );
     for (const item of lines) {
       item.clearPriceFallback();
@@ -1586,11 +1590,15 @@ export class SalesService {
    * bulk-selling / T2 (S5) — the price per pack a presentation line is
    * validated / measured against; null when its presentation row is gone.
    */
-  private async presentationLinePrice(item: SaleItem): Promise<number | null> {
+  private async presentationLinePrice(
+    item: SaleItem,
+    sale: Sale,
+  ): Promise<number | null> {
     if (item.presentationId === null) return null;
-    const prices = await this.productsService.presentationPrices([
-      { productId: item.productId, presentationId: item.presentationId },
-    ]);
+    const prices = await this.productsService.presentationPrices(
+      [{ productId: item.productId, presentationId: item.presentationId }],
+      sale.globalPriceListId,
+    );
     return prices.get(item.presentationId) ?? null;
   }
 
@@ -1915,7 +1923,7 @@ export class SalesService {
     // per pack.
     for (const item of sale.items) {
       if (!item.isPresentationLine() || !itemIds.includes(item.id)) continue;
-      const cents = await this.presentationLinePrice(item);
+      const cents = await this.presentationLinePrice(item, sale);
       if (cents !== null && cents > 0) references.set(item.id, cents);
     }
     const items = sale.items.filter(
@@ -2110,6 +2118,8 @@ export class SalesService {
           // bulk-selling / T2 (S8) — by-weight lines: grams with a per-kg
           // price (the engine scales line amounts and skips BXGY / ADVANCED).
           quantityScale: item.quantityScale,
+          // bulk-selling L4 — pack lines match pack (presentation) targets.
+          presentationId: item.presentationId,
           effectiveUnitPriceCents,
           appliedPriceListId: item.appliedPriceListId,
           appliedGlobalPriceListId:
@@ -2271,6 +2281,7 @@ export class SalesService {
           dto.productId,
           dto.variantId,
           dto.presentationId,
+          sale.globalPriceListId,
         )
       : null;
     const variantId = presentation
@@ -5596,7 +5607,7 @@ export class SalesService {
         // its current price per pack (a removed presentation keeps its price).
         if (item.isPresentationLine() && item.presentationId === null) continue;
         const currentCents = item.isPresentationLine()
-          ? await this.presentationLinePrice(item)
+          ? await this.presentationLinePrice(item, sale)
           : await this.resolveChargeValidationPrice(item, sale);
         if (currentCents === null) {
           unpricedLines.push(item);

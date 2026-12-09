@@ -345,6 +345,7 @@ export class QuotationsService {
           input.productId,
           input.variantId,
           input.presentationId,
+          draft.globalPriceListId,
         )
       : null;
     const productInfo = await this.productsService.getProductInfoForSale(
@@ -1661,9 +1662,10 @@ export class QuotationsService {
     // bulk-selling / T2 (S5) — a presentation line: its price per pack.
     if (item.isPresentationLine()) {
       if (item.presentationId === null) return null;
-      const prices = await this.productsService.presentationPrices([
-        { productId: item.productId, presentationId: item.presentationId },
-      ]);
+      const prices = await this.productsService.presentationPrices(
+        [{ productId: item.productId, presentationId: item.presentationId }],
+        draft.globalPriceListId,
+      );
       const cents = prices.get(item.presentationId);
       return cents !== undefined && cents > 0 ? cents : null;
     }
@@ -1783,6 +1785,7 @@ export class QuotationsService {
   /**
    * bulk-selling / T2 (S5) — non-CUSTOM presentation lines take the current
    * price per pack of their presentation; no query without such lines.
+   * L4 (9b-a) — computed packs follow the quotation's list; fixed stay fixed.
    */
   private async repricePresentationLines(
     draft: Quotation,
@@ -1799,6 +1802,7 @@ export class QuotationsService {
         productId: item.productId,
         presentationId: item.presentationId!,
       })),
+      draft.globalPriceListId,
     );
     const repriced: QuotationItem[] = [];
     for (const item of lines) {
@@ -1996,6 +2000,8 @@ export class QuotationsService {
           quantity: item.quantity,
           // bulk-selling / T2 (S8) — grams priced per kg on by-weight lines.
           quantityScale: item.quantityScale,
+          // bulk-selling L4 — pack lines match pack (presentation) targets.
+          presentationId: item.presentationId,
           effectiveUnitPriceCents: item.unitPriceCents,
           appliedPriceListId: item.appliedPriceListId,
           appliedGlobalPriceListId:

@@ -52,6 +52,16 @@ import {
   ValidationResult,
 } from '../shared/batch-delete/batch-delete.types';
 
+/**
+ * bulk-selling L4 — spreads `{ presentationId }` only for a pack target, so a
+ * whole-product / entity target keeps its exact previous shape.
+ */
+function presentationKey(presentationId: string | null | undefined): {
+  presentationId?: string;
+} {
+  return presentationId ? { presentationId } : {};
+}
+
 @Injectable()
 export class PromotionsService extends BatchDeletableService {
   /**
@@ -139,6 +149,7 @@ export class PromotionsService extends BatchDeletableService {
       promotion.appliesTo,
       promotion.targetItems,
     );
+    await this.assertPresentationTargets(promotion.type, promotion.targetItems);
     await this.assertNoBulkBuyXGetYTargets(
       promotion.type,
       promotion.targetItems,
@@ -159,6 +170,7 @@ export class PromotionsService extends BatchDeletableService {
     const saved = await this.repo.save(promotion);
     const response = saved.toResponse();
     await this.enrichVariantTargetItems([response]);
+    await this.enrichPresentationTargetItems([response]);
     return response;
   }
 
@@ -185,6 +197,7 @@ export class PromotionsService extends BatchDeletableService {
 
     const responses = data.map((p) => p.toResponse(now));
     await this.enrichVariantTargetItems(responses);
+    await this.enrichPresentationTargetItems(responses);
 
     return {
       data: responses,
@@ -204,6 +217,7 @@ export class PromotionsService extends BatchDeletableService {
     if (!promotion) throw new EntityNotFoundError('Promotion', id);
     const response = promotion.toResponse();
     await this.enrichVariantTargetItems([response]);
+    await this.enrichPresentationTargetItems([response]);
     return response;
   }
 
@@ -231,6 +245,16 @@ export class PromotionsService extends BatchDeletableService {
       existing.type,
       mergedForValidation.appliesTo ?? null,
       targetItems,
+    );
+    // bulk-selling L4 — a pack already targeted may stay after archiving.
+    await this.assertPresentationTargets(
+      existing.type,
+      targetItems,
+      new Set(
+        existing.targetItems
+          .map((item) => item.presentationId)
+          .filter((id): id is string => id !== undefined),
+      ),
     );
     await this.assertNoBulkBuyXGetYTargets(existing.type, targetItems);
 
@@ -287,7 +311,9 @@ export class PromotionsService extends BatchDeletableService {
 
     existing.updatedAt = new Date();
     const saved = await this.repo.save(existing);
-    return saved.toResponse();
+    const response = saved.toResponse();
+    await this.enrichPresentationTargetItems([response]);
+    return response;
   }
 
   // ==================== Remove ====================
@@ -616,7 +642,9 @@ export class PromotionsService extends BatchDeletableService {
     const uniqueKeys = new Set<string>();
 
     const pushUnique = (item: PromotionTargetItemData): void => {
-      const key = `${item.side}:${item.targetType}:${item.targetId}`;
+      const key = `${item.side}:${item.targetType}:${item.targetId}:${
+        item.presentationId ?? ''
+      }`;
       if (uniqueKeys.has(key)) {
         throw new InvalidArgumentError(
           `Duplicate target mapping for ${item.side}/${item.targetType}/${item.targetId}`,
@@ -636,6 +664,7 @@ export class PromotionsService extends BatchDeletableService {
           side: 'DEFAULT' as TargetSide,
           targetType: item.targetType as PromotionTargetType,
           targetId: item.targetId,
+          ...presentationKey(item.presentationId),
         });
       }
     }
@@ -655,6 +684,7 @@ export class PromotionsService extends BatchDeletableService {
             side: 'BUY' as TargetSide,
             targetType: buyType,
             targetId: item.targetId,
+            ...presentationKey(item.presentationId),
           });
         }
       }
@@ -675,6 +705,7 @@ export class PromotionsService extends BatchDeletableService {
             side: 'GET' as TargetSide,
             targetType: getType,
             targetId: item.targetId,
+            ...presentationKey(item.presentationId),
           });
         }
       }
@@ -809,19 +840,26 @@ export class PromotionsService extends BatchDeletableService {
               .map((item) => ({
                 targetType: item.targetType as PromotionTargetTypeEnum,
                 targetId: item.targetId,
+                ...presentationKey(item.presentationId),
               })),
       buyTargetItems:
         dto.buyTargetItems !== undefined
           ? dto.buyTargetItems
           : existing.targetItems
               .filter((item) => item.side === 'BUY')
-              .map((item) => ({ targetId: item.targetId })),
+              .map((item) => ({
+                targetId: item.targetId,
+                ...presentationKey(item.presentationId),
+              })),
       getTargetItems:
         dto.getTargetItems !== undefined
           ? dto.getTargetItems
           : existing.targetItems
               .filter((item) => item.side === 'GET')
-              .map((item) => ({ targetId: item.targetId })),
+              .map((item) => ({
+                targetId: item.targetId,
+                ...presentationKey(item.presentationId),
+              })),
       customerScope: existing.customerScope as CustomerScopeEnum,
       discountType: existing.discountType as DiscountTypeEnum | undefined,
       daysOfWeek: existing.daysOfWeek.map(
@@ -853,6 +891,9 @@ export class PromotionsService extends BatchDeletableService {
    * (its quantities are grams): a PRODUCTS / VARIANTS target of a product
    * sold in bulk → 400 PROMOTION_BULK_NOT_SUPPORTED. Category / brand
    * targets stay valid; the engine skips by-weight lines for BUY_X_GET_Y.
+   * L4 (owner 2026-12-09, 9b-b) — a PRODUCTS target WITH a `presentationId`
+   * (a pack, counted as pieces) is allowed: only the targets that could be
+   * met by weight / amount are refused.
    */
   private async assertNoBulkBuyXGetYTargets(
     type: Promotion['type'],
@@ -860,7 +901,10 @@ export class PromotionsService extends BatchDeletableService {
   ): Promise<void> {
     if (type !== 'BUY_X_GET_Y') return;
     const productIds = targetItems
-      .filter((item) => item.targetType === 'PRODUCTS')
+      .filter(
+        (item) =>
+          item.targetType === 'PRODUCTS' && item.presentationId === undefined,
+      )
       .map((item) => item.targetId);
     const variantIds = targetItems
       .filter((item) => item.targetType === 'VARIANTS')
@@ -890,6 +934,100 @@ export class PromotionsService extends BatchDeletableService {
         'BUY_X_GET_Y promotions cannot target products sold in bulk',
         'PROMOTION_BULK_NOT_SUPPORTED',
       );
+    }
+  }
+
+  /**
+   * bulk-selling L4 (owner 2026-12-09, 9b-b) — a pack target
+   * (`presentationId`) is valid only on a BUY_X_GET_Y / ADVANCED promotion,
+   * with target type PRODUCTS and `targetId` = the presentation's product,
+   * for an active presentation of this branch (one already on the promotion
+   * may stay after being archived). Anything else → 400
+   * PROMOTION_PRESENTATION_TARGET_INVALID.
+   */
+  private async assertPresentationTargets(
+    type: Promotion['type'],
+    targetItems: PromotionTargetItemData[],
+    keptPresentationIds: ReadonlySet<string> = new Set(),
+  ): Promise<void> {
+    const packs = targetItems.filter(
+      (item): item is PromotionTargetItemData & { presentationId: string } =>
+        item.presentationId !== undefined,
+    );
+    if (packs.length === 0) return;
+    const invalid = (message: string): never => {
+      throw new InvalidArgumentError(
+        message,
+        'PROMOTION_PRESENTATION_TARGET_INVALID',
+      );
+    };
+    if (type !== 'BUY_X_GET_Y' && type !== 'ADVANCED') {
+      invalid(
+        'Only BUY_X_GET_Y and ADVANCED promotions can target a presentation',
+      );
+    }
+    if (packs.some((item) => item.targetType !== 'PRODUCTS')) {
+      invalid('A presentation target needs target type PRODUCTS');
+    }
+    // Tenant-scoped client (same as `validateTargetIds`).
+    const rows = await this.tenantPrisma.getClient().bulkPresentation.findMany({
+      where: { id: { in: [...new Set(packs.map((p) => p.presentationId))] } },
+      select: { id: true, productId: true, archivedAt: true },
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    for (const item of packs) {
+      const row = byId.get(item.presentationId);
+      if (!row || row.productId !== item.targetId) {
+        invalid(
+          `Presentation '${item.presentationId}' is not a presentation of product '${item.targetId}'`,
+        );
+      }
+      if (
+        row!.archivedAt !== null &&
+        !keptPresentationIds.has(item.presentationId)
+      ) {
+        invalid(`Presentation '${item.presentationId}' is archived`);
+      }
+    }
+  }
+
+  /**
+   * bulk-selling L4 — read-model enrichment of pack targets: stamps
+   * `presentationName`, `baseQuantity` and `productName` (response only, one
+   * batch query). A missing row is skipped silently.
+   */
+  private async enrichPresentationTargetItems(
+    responses: Array<Record<string, unknown>>,
+  ): Promise<void> {
+    type MutableTargetItem = PromotionTargetItemData & {
+      presentationName?: string;
+      baseQuantity?: number;
+      productName?: string;
+    };
+    const items: MutableTargetItem[] = [];
+    for (const response of responses) {
+      const targets = response.targetItems as MutableTargetItem[] | undefined;
+      for (const item of targets ?? []) {
+        if (item.presentationId) items.push(item);
+      }
+    }
+    if (items.length === 0) return;
+    const rows = await this.tenantPrisma.getClient().bulkPresentation.findMany({
+      where: { id: { in: [...new Set(items.map((i) => i.presentationId!))] } },
+      select: {
+        id: true,
+        name: true,
+        baseQuantity: true,
+        product: { select: { name: true } },
+      },
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    for (const item of items) {
+      const row = byId.get(item.presentationId!);
+      if (!row) continue;
+      item.presentationName = row.name;
+      item.baseQuantity = row.baseQuantity;
+      item.productName = row.product?.name ?? '';
     }
   }
 
@@ -937,16 +1075,21 @@ export class PromotionsService extends BatchDeletableService {
     // construction. Disjoint is per-(targetType, targetId): the same
     // id on different targetTypes (PRODUCTS vs BRANDS) is fine; the
     // same id on the same targetType on both sides is not.
-    const buyKeys = new Set<string>();
-    for (const item of params.targetItems) {
-      if (item.side === 'BUY') {
-        buyKeys.add(`${item.targetType}:${item.targetId}`);
-      }
-    }
+    //
+    // bulk-selling L4 — two DIFFERENT packs of one product are disjoint; a
+    // whole-product target overlaps every pack of that product.
+    const buyItems = params.targetItems.filter((item) => item.side === 'BUY');
     for (const item of params.targetItems) {
       if (item.side === 'GET') {
-        const key = `${item.targetType}:${item.targetId}`;
-        if (buyKeys.has(key)) {
+        const overlaps = buyItems.some(
+          (buy) =>
+            buy.targetType === item.targetType &&
+            buy.targetId === item.targetId &&
+            (buy.presentationId === undefined ||
+              item.presentationId === undefined ||
+              buy.presentationId === item.presentationId),
+        );
+        if (overlaps) {
           throw new InvalidArgumentError(
             `ADVANCED promotions require disjoint BUY/GET target entities (${item.targetType} '${item.targetId}' appears on both sides)`,
             'advanced_overlapping_targets',

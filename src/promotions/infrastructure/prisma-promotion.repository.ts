@@ -136,6 +136,7 @@ export class PrismaPromotionRepository implements IPromotionRepository {
               side: item.side,
               targetType: item.targetType,
               targetId: item.targetId,
+              presentationId: item.presentationId ?? null,
               tenantId,
             })) as Prisma.PromotionTargetItemCreateManyInput[],
           });
@@ -417,6 +418,8 @@ export class PrismaPromotionRepository implements IPromotionRepository {
         side: ti.side,
         targetType: ti.targetType,
         targetId: ti.targetId,
+        // bulk-selling L4 — only pack targets carry the key.
+        ...(ti.presentationId ? { presentationId: ti.presentationId } : {}),
       })),
       customers: (data.customers ?? []).map((c) => ({
         id: c.id,

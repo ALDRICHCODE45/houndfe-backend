@@ -2148,8 +2148,9 @@ model BulkPresentation {
   product Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
   variant Variant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
 
-  saleItems      SaleItem[]
-  quotationItems QuotationItem[]
+  saleItems        SaleItem[]
+  quotationItems   QuotationItem[]
+  promotionTargets PromotionTargetItem[]
 
   @@unique([tenantId, barcode])
   @@index([tenantId, productId, position])
@@ -3314,14 +3315,25 @@ model PromotionTargetItem {
   side        TargetSide          @default(DEFAULT)
   targetType  PromotionTargetType
   targetId    String
+  // bulk-selling L4 (owner 2026-12-09, 9b-b) — a pack target: only with
+  // targetType PRODUCTS (targetId = the presentation's product) on a
+  // BUY_X_GET_Y / ADVANCED promotion. It matches only POS lines of that
+  // presentation (packs count as pieces). Null = the whole product / entity.
+  presentationId String?
   tenantId    String
 
-  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  tenant       Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  promotion    Promotion         @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  presentation BulkPresentation? @relation(fields: [presentationId], references: [id], onDelete: Cascade)
 
-  @@unique([promotionId, side, targetType, targetId])
+  // Migration-only (20270103000000): unique index `promotion_target_items_target_key`
+  // ("promotionId", "side", "targetType", "targetId", COALESCE("presentationId", ''))
+  // replaces the old Prisma unique on (promotionId, side, targetType,
+  // targetId) so two packs
+  // of the same product can be targeted.
   @@index([tenantId])
   @@index([targetType, targetId])
+  @@index([presentationId])
   @@map("promotion_target_items")
 }
 

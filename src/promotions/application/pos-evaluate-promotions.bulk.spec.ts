@@ -174,4 +174,114 @@ describe('PosEvaluatePromotionsUseCase — by-weight lines (bulk-selling T2)', (
     ]);
     expect(result.lines[0]).toMatchObject({ discountValue: 10 });
   });
+  /** 2 packs «Bolsa 400 g» at $40.00 each (quantity = packs, scale 1). */
+  function packLine(overrides: Partial<PosEvalLine> = {}): PosEvalLine {
+    return bulkLine({
+      itemId: 'item-pack',
+      quantity: 2,
+      quantityScale: 1,
+      presentationId: 'pres-bolsa',
+      effectiveUnitPriceCents: 4000,
+      ...overrides,
+    });
+  }
+
+  const packBxgy = (presentationId = 'pres-bolsa') =>
+    makePromotion({
+      id: 'promo-pack',
+      type: 'BUY_X_GET_Y',
+      appliesTo: 'PRODUCTS',
+      discountType: null,
+      discountValue: null,
+      buyQuantity: 1,
+      getQuantity: 1,
+      getDiscountPercent: 100,
+      targetItems: [
+        {
+          id: 't-p',
+          side: 'DEFAULT',
+          targetType: 'PRODUCTS',
+          targetId: 'prod-1',
+          presentationId,
+        },
+      ],
+    });
+
+  it('L4 — BUY_X_GET_Y with a presentation target rewards that pack line, counting packs as pieces', async () => {
+    const result = await useCaseWith([packBxgy()]).evaluate(
+      input([packLine()]),
+    );
+
+    expect(result.lines).toHaveLength(1);
+    expect(result.lines[0]).toMatchObject({
+      kind: 'buy-x-get-y',
+      itemId: 'item-pack',
+      promotionId: 'promo-pack',
+      lineDiscountCents: 4000,
+      discountedUnitCount: 1,
+    });
+    expect(result.promotionCapacityDemands).toEqual([
+      { promotionId: 'promo-pack', units: 1 },
+    ]);
+  });
+
+  it('L4 — a presentation target never matches a by-weight line, another pack or a plain line of the product', async () => {
+    const result = await useCaseWith([packBxgy()]).evaluate(
+      input([
+        bulkLine({ quantity: 2000 }),
+        packLine({ itemId: 'item-costal', presentationId: 'pres-costal' }),
+        bulkLine({ itemId: 'item-plain', quantity: 2, quantityScale: 1 }),
+      ]),
+    );
+
+    expect(result.lines).toEqual([]);
+  });
+
+  it('L4 — ADVANCED: packs of the BUY presentation unlock the GET reward; grams never count', async () => {
+    const advanced = makePromotion({
+      id: 'promo-adv',
+      type: 'ADVANCED',
+      appliesTo: null,
+      discountType: null,
+      discountValue: null,
+      buyQuantity: 2,
+      getQuantity: 1,
+      getDiscountPercent: 100,
+      buyTargetType: 'PRODUCTS',
+      getTargetType: 'PRODUCTS',
+      targetItems: [
+        {
+          id: 't-b',
+          side: 'BUY',
+          targetType: 'PRODUCTS',
+          targetId: 'prod-1',
+          presentationId: 'pres-bolsa',
+        },
+        { id: 't-g', side: 'GET', targetType: 'PRODUCTS', targetId: 'prod-2' },
+      ],
+    });
+    const collar = bulkLine({
+      itemId: 'item-collar',
+      productId: 'prod-2',
+      quantity: 1,
+      quantityScale: 1,
+      effectiveUnitPriceCents: 1000,
+    });
+
+    const grams = await useCaseWith([advanced]).evaluate(
+      input([bulkLine({ quantity: 5000 }), collar]),
+    );
+    expect(grams.lines).toEqual([]);
+
+    const packs = await useCaseWith([advanced]).evaluate(
+      input([packLine(), { ...collar, quantity: 2 }]),
+    );
+    expect(packs.lines).toEqual([
+      expect.objectContaining({
+        itemId: 'item-collar',
+        promotionId: 'promo-adv',
+        lineDiscountCents: 1000,
+      }),
+    ]);
+  });
 });
