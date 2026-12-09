@@ -10,6 +10,14 @@ export const TENANT_SCOPED_MODELS = new Set([
   'ProcurementGoodsReceiptLot',
   'ProcurementReceivingSettings',
   'ProcurementReceivingCommand',
+  // branch-transfers / T1 — per-sucursal transfer settings (folio, stale
+  // days, copy/cost policies) and transfer command idempotency records.
+  // `BranchTransfer` / `BranchTransferLine` are deliberately NOT here: one row
+  // belongs to two tenants (source and destination), so every access goes
+  // through src/transfers/transfer-scope.ts (`source = active OR dest =
+  // active`), never through this injection.
+  'BranchTransferSettings',
+  'BranchTransferCommand',
   // Reserved stock: per-sale shortages and PIN override audit rows.
   'SaleStockShortage',
   'SaleReservedStockOverride',

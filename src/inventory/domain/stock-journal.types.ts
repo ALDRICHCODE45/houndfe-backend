@@ -25,7 +25,14 @@ export type StockMovementType =
   // reserved-stock / T1: units an AT_DELIVERY sale holds until delivery and
   // their hand-back (groupType SALE, groupId = saleId).
   | 'SALE_RESERVE'
-  | 'SALE_RELEASE';
+  | 'SALE_RELEASE'
+  // branch-transfers / T1 (S12): groupType TRANSFER, groupId = transferId.
+  // Out of the source on send, into the destination on receipt (T2), the
+  // source recall of a SENT transfer and a shortage returned to the source.
+  | 'TRANSFER_OUT'
+  | 'TRANSFER_IN'
+  | 'TRANSFER_OUT_REVERSAL'
+  | 'TRANSFER_SHORTAGE_RETURN';
 
 export type StockAdjustmentReason =
   | 'PHYSICAL_COUNT'
@@ -47,7 +54,9 @@ export type StockMovementGroupType =
   | 'PRODUCT'
   | 'BACKORDER'
   // po-receiving / T1: groupId = goods receipt id.
-  | 'PURCHASE_RECEIPT';
+  | 'PURCHASE_RECEIPT'
+  // branch-transfers / T1: groupId = transfer id.
+  | 'TRANSFER';
 
 export type StockBucketRef =
   | { kind: 'PRODUCT_UNTRACKED'; productId: string }

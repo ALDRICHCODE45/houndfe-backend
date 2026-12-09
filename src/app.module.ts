@@ -126,6 +126,7 @@ import { SuppliersModule } from './procurement/suppliers/suppliers.module';
 import { InventoryModule } from './inventory/inventory.module';
 import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-orders.module';
 import { ReceivingModule } from './procurement/receiving/receiving.module';
+import { TransfersModule } from './transfers/transfers.module';
 
 @Module({
   imports: [
@@ -260,6 +261,8 @@ import { ReceivingModule } from './procurement/receiving/receiving.module';
     PurchaseOrdersModule,
     // po-receiving / T1 — goods receipts, close-short, receiving settings.
     ReceivingModule,
+    // branch-transfers (doc 71) — transfers between sucursales.
+    TransfersModule,
     InventoryModule,
     // shipping-zones / T1 (S3) — dedicated poller/dispatcher for the
     // delivery_zone.validation.requested outbox rows. The generic poller

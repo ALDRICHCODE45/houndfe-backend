@@ -62,7 +62,10 @@ describe('purchase-order permission registry', () => {
         String(p.subject) !== 'ProcurementGoodsReceiptReversal' &&
         String(p.subject) !== 'ProcurementOrderClosure' &&
         String(p.subject) !== 'ProcurementReceivingSettings' &&
-        String(p.subject) !== 'ReservedStockOverride',
+        String(p.subject) !== 'ReservedStockOverride' &&
+        // branch-transfers / T1 (S11): additive transfer permissions.
+        String(p.subject) !== 'BranchTransfer' &&
+        String(p.subject) !== 'BranchTransferSettings',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

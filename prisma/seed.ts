@@ -1458,6 +1458,15 @@ async function main() {
       permissionKey('ProcurementOrderClosure', 'create'),
       permissionKey('ProcurementReceivingSettings', 'read'),
       permissionKey('ProcurementReceivingSettings', 'update'),
+      // branch-transfers (S11) — every transfer permission, Manager only.
+      permissionKey('BranchTransfer', 'read'),
+      permissionKey('BranchTransfer', 'create'),
+      permissionKey('BranchTransfer', 'send'),
+      permissionKey('BranchTransfer', 'receive'),
+      permissionKey('BranchTransfer', 'cancel'),
+      permissionKey('BranchTransfer', 'resolve'),
+      permissionKey('BranchTransferSettings', 'read'),
+      permissionKey('BranchTransferSettings', 'update'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

@@ -204,3 +204,19 @@ describe('TENANT_SCOPED_MODELS — reserved stock registration (T2)', () => {
     },
   );
 });
+
+describe('TENANT_SCOPED_MODELS — branch transfers registration (branch-transfers T1)', () => {
+  it.each(['BranchTransferSettings', 'BranchTransferCommand'] as const)(
+    'registers per-sucursal %s so tenant-scoped reads inject where.tenantId',
+    (model) => {
+      expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
+    },
+  );
+
+  it.each(['BranchTransfer', 'BranchTransferLine'] as const)(
+    'leaves the cross-tenant %s out (transfer-scope.ts filters source OR destination)',
+    (model) => {
+      expect(TENANT_SCOPED_MODELS.has(model)).toBe(false);
+    },
+  );
+});

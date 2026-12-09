@@ -516,6 +516,11 @@ describe('restock-backorder journal enum migration drift guard (T2a)', () => {
       // Added later by 20261223000000_reserved_stock_enums (reserved-stock T1).
       'SALE_RESERVE',
       'SALE_RELEASE',
+      // Added later by 20261224000000_branch_transfer_enums (branch-transfers T1).
+      'TRANSFER_OUT',
+      'TRANSFER_IN',
+      'TRANSFER_OUT_REVERSAL',
+      'TRANSFER_SHORTAGE_RETURN',
     ]);
     expect(enumMembers('StockMovementGroupType')).toEqual([
       'SALE',
@@ -523,6 +528,8 @@ describe('restock-backorder journal enum migration drift guard (T2a)', () => {
       'PRODUCT',
       'BACKORDER',
       'PURCHASE_RECEIPT',
+      // Added later by 20261224000000_branch_transfer_enums (branch-transfers T1).
+      'TRANSFER',
     ]);
   });
 });
