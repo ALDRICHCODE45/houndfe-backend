@@ -227,10 +227,16 @@ After `201`: open the POS with `sale.id` (it is already one of the cashier's dra
 | --- | --- | --- |
 | `DRAFT` | POS draft: open the POS on `saleId`; the data comes from `GET /sales/drafts` (find it by `id`) and the `/sales/drafts/:id/...` mutations | Only the cashier who converted (`sale.userId`) has it. For anyone else show "En curso con otro cajero" instead of a link. |
 | `CONFIRMED` / `CANCELED` | `GET /sales/:id` (`read:Sale`) | Sale detail. |
-| `null` | — | No sale (if `status = CONVERTED_TO_SALE`: "Venta descartada", see below). |
+| `null` | — | No sale. |
 - Sale reads carry `quotationId` **only when the sale came from a quotation** (the key is absent otherwise): every POS draft response (`GET /sales/drafts`, item/customer/price mutations) and `GET /sales/:id` once charged or cancelled. The sales list is unchanged.
 - A converted quotation is read-only: edits and send → `QUOTATION_NOT_DRAFT`, cancel → `QUOTATION_ALREADY_CONVERTED` (cancel the sale instead), delete → `QUOTATION_CANNOT_DELETE`. The PDF still renders. The lazy expiry never turns it into `EXPIRED`. Races are resolved in favour of the conversion: an edit, send or delete that was already in flight when another user converted the quotation fails with `QUOTATION_NOT_DRAFT` (edit/send; no email is sent) or `QUOTATION_ALREADY_CONVERTED` (delete; nothing is deleted). Reload and show the converted quotation.
-- If the draft sale created from a quotation is later **deleted** from the POS, the quotation stays `CONVERTED_TO_SALE` with `saleId: null`. In that state it can be converted again (same rules: not expired) or cancelled. Show "Venta descartada" and offer "Convertir de nuevo".
+- **Discarding the converted draft reverts the quotation to `SENT`** (owner decision 2026-12-09: «Borrar un borrador que vino de una cotización (`DELETE /sales/drafts/:id` con `quotationId`): la cotización vuelve a SENT (`convertedSaleId` null y estado SENT) para poder convertirla otra vez. Aplica también a cerrar pestaña «Cerrar y descartar».»).
+  - Triggers: every discard of a POS draft that came from a quotation — `DELETE /sales/drafts/:id` (the POS «Cerrar y descartar» tab action calls it) and `POST /quotations/from-sale/:saleId` on that draft (the draft is discarded into a new quotation; the source quotation also goes back to `SENT`).
+  - Effect, in the same transaction as the delete: `status: "SENT"`, `saleId: null`, `convertedAt: null`, `saleStatus: null`; `sentAt` is kept; `updatedAt` changes. No email is sent. The delete response is unchanged (`204`); refetch the quotation (or the list) to show it.
+  - It can then be converted again with `POST /quotations/:id/convert-to-sale` (new `Idempotency-Key`), with the usual rules.
+  - **Expired meanwhile:** it still goes back to `SENT`. Its own expiry applies as for any `SENT` quotation: reads show `effectiveStatus: "EXPIRED"` and converting answers `422 QUOTATION_EXPIRED` (extend `expiresAt` first if allowed).
+  - A refused delete (not the owner, not a draft) changes nothing.
+  - Old rows: the data-fix migration `20270102090000_quotation_discarded_sale_revert` turns every quotation left as `CONVERTED_TO_SALE` with `saleId: null` (the state the old rule produced) into `SENT` the same way (idempotent). The FE no longer needs a "Venta descartada" state: a `CONVERTED_TO_SALE` quotation always has its `saleId`.
 
 ## 4. Test recipe
 
@@ -240,3 +246,4 @@ After `201`: open the POS with `sale.id` (it is already one of the cashier's dra
    - With an automatic promotion active today on a quoted product that had no quoted discount: the sale total still equals the quotation total and the promotion is in `suppressedPromotions`; `POST /sales/drafts/:saleId/manual-promotions/:promotionId` → lower total; `PATCH /sales/drafts/:saleId/items/:itemId/price` with a higher `customPriceCents` → higher total.
 4. Convert again with a new key → `422 QUOTATION_ALREADY_CONVERTED` with `saleId`.
 5. Set `expiresAt` in the past on a DRAFT quotation and convert → `422 QUOTATION_EXPIRED`.
+6. Convert a `SENT` quotation, then `DELETE /sales/drafts/:saleId` (or «Cerrar y descartar») → `204`; `GET /quotations/:id` → `status: "SENT"`, `saleId: null`; convert again with a new key → `201` with a new `saleId`.

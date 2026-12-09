@@ -160,7 +160,9 @@ export async function listTransfers(
 /**
  * Read gaps (doc 71 §3.4) — the viewer's tabs, independent of the page
  * filters: `sent` = everything it sends (drafts included, `role=sent`),
- * `incoming` = everything sent to it (`role=incoming`), `stale` = transfers
+ * `incoming` = only what is SENT to it and pending receipt (owner L3: the
+ * total of `role=incoming&status=SENT`; received, received with differences
+ * and cancelled transfers do not count), `stale` = transfers
  * it sees in either role that are SENT since before `staleBefore` (the
  * viewer's own `staleDays`), i.e. the total of `role=all&stale=true`.
  */
@@ -171,7 +173,9 @@ export async function countTransfers(
 ): Promise<{ sent: number; incoming: number; stale: number }> {
   const [sent, incoming, stale] = await Promise.all([
     tx.branchTransfer.count({ where: listedTo(tenantId, 'sent') }),
-    tx.branchTransfer.count({ where: listedTo(tenantId, 'incoming') }),
+    tx.branchTransfer.count({
+      where: { AND: [listedTo(tenantId, 'incoming'), { status: 'SENT' }] },
+    }),
     tx.branchTransfer.count({
       where: {
         AND: [

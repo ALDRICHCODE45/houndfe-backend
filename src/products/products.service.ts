@@ -4561,6 +4561,11 @@ export class ProductsService {
     productId: string,
     variantId: string | null | undefined,
     presentationId: string,
+    /**
+     * bulk-selling L4 (9b-a) — the sale / quotation list (GlobalPriceList
+     * id) a computed pack is priced with; null / omitted = PUBLICO.
+     */
+    globalPriceListId: string | null = null,
   ): Promise<{
     id: string;
     name: string;
@@ -4571,6 +4576,7 @@ export class ProductsService {
     const [view] = await loadPresentationViews(this.tenantPrisma, productId, {
       archived: 'include',
       ids: [presentationId],
+      globalPriceListId,
     });
     if (
       !view ||
@@ -4599,9 +4605,16 @@ export class ProductsService {
    * bulk-selling / T2 (S5) — current price per pack of each presentation
    * (archived included: a line already in a draft keeps being priced).
    * Missing ids are omitted.
+   *
+   * bulk-selling L4 (owner 2026-12-09, 9b-a) — a computed pack is priced
+   * with the BASE price per kg / l of `globalPriceListId` (the sale's /
+   * quotation's list: the customer's or the one chosen on the draft; no
+   * tiers), falling back to PUBLICO where the list has no positive price;
+   * null / omitted = PUBLICO. Fixed packs stay fixed for every list.
    */
   async presentationPrices(
     presentations: ReadonlyArray<{ productId: string; presentationId: string }>,
+    globalPriceListId: string | null = null,
   ): Promise<Map<string, number>> {
     const byProduct = new Map<string, Set<string>>();
     for (const entry of presentations) {
@@ -4614,6 +4627,7 @@ export class ProductsService {
       const views = await loadPresentationViews(this.tenantPrisma, productId, {
         archived: 'include',
         ids: [...ids],
+        globalPriceListId,
       });
       for (const view of views) prices.set(view.id, view.priceCents);
     }

@@ -10,6 +10,7 @@ import {
   IsArray,
   ValidateNested,
   IsDateString,
+  IsUUID,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { MAX_PRODUCT_UNITS } from '../domain/promotion.entity';
@@ -66,16 +67,43 @@ export class TargetItemDto {
 
   @IsString()
   targetId: string;
+
+  /**
+   * bulk-selling L4 (9b-b) — optional pack target: a bulk presentation of
+   * the product `targetId` (target type PRODUCTS; BUY_X_GET_Y / ADVANCED
+   * only). The promotion then counts / rewards only lines of that pack.
+   */
+  @IsOptional()
+  @IsUUID()
+  presentationId?: string;
 }
 
 export class BuyTargetItemDto {
   @IsString()
   targetId: string;
+
+  /**
+   * bulk-selling L4 (9b-b) — optional pack target: a bulk presentation of
+   * the product `targetId` (target type PRODUCTS; BUY_X_GET_Y / ADVANCED
+   * only). The promotion then counts / rewards only lines of that pack.
+   */
+  @IsOptional()
+  @IsUUID()
+  presentationId?: string;
 }
 
 export class GetTargetItemDto {
   @IsString()
   targetId: string;
+
+  /**
+   * bulk-selling L4 (9b-b) — optional pack target: a bulk presentation of
+   * the product `targetId` (target type PRODUCTS; BUY_X_GET_Y / ADVANCED
+   * only). The promotion then counts / rewards only lines of that pack.
+   */
+  @IsOptional()
+  @IsUUID()
+  presentationId?: string;
 }
 
 // ============================================================

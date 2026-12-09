@@ -12,6 +12,8 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { ClsService } from 'nestjs-cls';
 
@@ -923,21 +925,187 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
       expect((await statusInList()).get(quotationId)).toBeNull();
     });
 
-    it('allows converting again once the linked draft sale was discarded (FK SET NULL)', async () => {
+    // owner decision 2026-12-09 (#3) — «Borrar un borrador que vino de una
+    // cotización … la cotización vuelve a SENT». DELETE /sales/drafts/:id
+    // (also the POS «Cerrar y descartar») reverts it in the same transaction.
+    it('deleting the converted draft (DELETE /sales/drafts/:id) reverts the quotation to SENT, convertible again', async () => {
       const f = await fixture();
-      const quotationId = await quotation(f);
+      const quotationId = await quotation(f, {
+        expiresAt: new Date(Date.now() + 86_400_000),
+      });
       const first = await f.run(() =>
         conversion.convertToSale(quotationId, f.cashierId, 'key-1'),
       );
-      await f.run(() => saleRepo.delete(first.sale.id));
+      const converted = await db.quotation.findUniqueOrThrow({
+        where: { id: quotationId },
+      });
+
+      await f.run(() => sales.deleteDraft(first.sale.id, f.cashierId));
+
+      expect(await db.sale.count({ where: { id: first.sale.id } })).toBe(0);
+      const row = await db.quotation.findUniqueOrThrow({
+        where: { id: quotationId },
+      });
+      expect(row).toMatchObject({
+        status: 'SENT',
+        convertedSaleId: null,
+        convertedAt: null,
+        // sentAt is kept (it was really sent / stamped at conversion).
+        sentAt: converted.sentAt,
+      });
+      expect(row.updatedAt.getTime()).toBeGreaterThanOrEqual(
+        converted.updatedAt.getTime(),
+      );
       const read = await f.run(() => quotations.findOne(quotationId));
-      expect(read).toMatchObject({ status: 'CONVERTED_TO_SALE', saleId: null });
+      expect(read).toMatchObject({
+        status: 'SENT',
+        effectiveStatus: 'SENT',
+        saleId: null,
+        saleStatus: null,
+      });
 
       const second = await f.run(() =>
         conversion.convertToSale(quotationId, f.cashierId, 'key-2'),
       );
       expect(second.sale.id).not.toBe(first.sale.id);
-      expect(second.quotation.saleId).toBe(second.sale.id);
+      expect(second.quotation).toMatchObject({
+        status: 'CONVERTED_TO_SALE',
+        saleId: second.sale.id,
+      });
+      expect(
+        await db.quotation.findUniqueOrThrow({ where: { id: quotationId } }),
+      ).toMatchObject({
+        status: 'CONVERTED_TO_SALE',
+        convertedSaleId: second.sale.id,
+      });
+    });
+
+    it('a quotation that expired while converted goes back to SENT; its own expiry rule then refuses the conversion', async () => {
+      const f = await fixture();
+      const quotationId = await quotation(f, {
+        expiresAt: new Date(Date.now() + 86_400_000),
+      });
+      const first = await f.run(() =>
+        conversion.convertToSale(quotationId, f.cashierId, 'key-1'),
+      );
+      await db.quotation.update({
+        where: { id: quotationId },
+        data: { expiresAt: new Date(Date.now() - 60_000) },
+      });
+
+      await f.run(() => sales.deleteDraft(first.sale.id, f.cashierId));
+
+      expect(
+        await db.quotation.findUniqueOrThrow({ where: { id: quotationId } }),
+      ).toMatchObject({ status: 'SENT', convertedSaleId: null });
+      expect(
+        (await f.run(() => quotations.findOne(quotationId))).effectiveStatus,
+      ).toBe('EXPIRED');
+      expect(
+        await codeOf(
+          f.run(() =>
+            conversion.convertToSale(quotationId, f.cashierId, 'key-2'),
+          ),
+        ),
+      ).toMatchObject({ code: 'QUOTATION_EXPIRED' });
+    });
+
+    it('saving the converted draft as a new quotation (from-sale discard) also reverts the source quotation to SENT', async () => {
+      const f = await fixture();
+      const quotationId = await quotation(f);
+      const first = await f.run(() =>
+        conversion.convertToSale(quotationId, f.cashierId, 'key-1'),
+      );
+
+      const fromSale = await f.run(() =>
+        conversion.createFromSaleDraft(first.sale.id, f.cashierId, {}, 'k-fs'),
+      );
+
+      expect(fromSale.discardedSaleId).toBe(first.sale.id);
+      expect(
+        await db.quotation.findUniqueOrThrow({ where: { id: quotationId } }),
+      ).toMatchObject({ status: 'SENT', convertedSaleId: null });
+    });
+
+    it('the 20270102090000 data-fix reverts orphan conversions (NULL link) to SENT, idempotently, and leaves live conversions alone', async () => {
+      const f = await fixture();
+      const orphan = await quotation(f, {
+        status: 'CONVERTED_TO_SALE',
+        convertedSaleId: null,
+        convertedAt: new Date(),
+        sentAt: new Date('2026-11-01T00:00:00Z'),
+      });
+      const live = await quotation(f);
+      const { sale } = await f.run(() =>
+        conversion.convertToSale(live, f.cashierId, 'k-live'),
+      );
+      const untouched = await quotation(f, { status: 'DRAFT' });
+
+      const sql = readFileSync(
+        join(
+          process.cwd(),
+          'prisma',
+          'migrations',
+          '20270102090000_quotation_discarded_sale_revert',
+          'migration.sql',
+        ),
+        'utf8',
+      );
+      const statements = sql
+        .replace(/^\s*--.*$/gm, '')
+        .split(';')
+        .map((statement) => statement.trim())
+        .filter((statement) => statement.length > 0);
+      const runMigration = () =>
+        db.$transaction(async (tx) => {
+          for (const statement of statements) {
+            await tx.$executeRawUnsafe(statement);
+          }
+        });
+      await runMigration();
+      await runMigration();
+
+      expect(
+        await db.quotation.findUniqueOrThrow({ where: { id: orphan } }),
+      ).toMatchObject({
+        status: 'SENT',
+        convertedSaleId: null,
+        convertedAt: null,
+        sentAt: new Date('2026-11-01T00:00:00Z'),
+      });
+      expect(
+        await db.quotation.findUniqueOrThrow({ where: { id: live } }),
+      ).toMatchObject({
+        status: 'CONVERTED_TO_SALE',
+        convertedSaleId: sale.id,
+      });
+      expect(
+        (await db.quotation.findUniqueOrThrow({ where: { id: untouched } }))
+          .status,
+      ).toBe('DRAFT');
+      const again = await f.run(() =>
+        conversion.convertToSale(orphan, f.cashierId, 'k-orphan'),
+      );
+      expect(again.quotation.status).toBe('CONVERTED_TO_SALE');
+    });
+
+    it('a refused draft delete (not the owner) leaves the quotation converted', async () => {
+      const f = await fixture();
+      const quotationId = await quotation(f);
+      const first = await f.run(() =>
+        conversion.convertToSale(quotationId, f.cashierId, 'key-1'),
+      );
+
+      await expect(
+        f.run(() => sales.deleteDraft(first.sale.id, f.otherCashierId)),
+      ).rejects.toBeDefined();
+
+      expect(
+        await db.quotation.findUniqueOrThrow({ where: { id: quotationId } }),
+      ).toMatchObject({
+        status: 'CONVERTED_TO_SALE',
+        convertedSaleId: first.sale.id,
+      });
     });
   });
 

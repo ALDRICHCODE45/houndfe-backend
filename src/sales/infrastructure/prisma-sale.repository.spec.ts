@@ -84,6 +84,10 @@ function makeMockPrisma() {
       deleteMany: jest.fn(),
       createMany: jest.fn(),
     },
+    // owner decision 2026-12-09 (#3) — draft delete reverts its quotation.
+    quotation: {
+      updateMany: jest.fn(),
+    },
   } as any;
 }
 
@@ -4845,6 +4849,11 @@ describe('PrismaSaleRepository', () => {
     it('deletes a DRAFT sale once after the transactional tenant-qualified row lock and status read', async () => {
       const saleId = 'sale-7';
       prisma.sale.findFirst.mockResolvedValue({ id: saleId, status: 'DRAFT' });
+      // sale row lock → locked; source-quotation lock → none.
+      const locks: unknown[][] = [[{ id: saleId }], []];
+      prisma.$queryRaw.mockImplementation(() =>
+        Promise.resolve(locks.shift() ?? []),
+      );
 
       const events: string[] = [];
       const tag = (mock: jest.Mock, label: string) => {
@@ -4862,7 +4871,8 @@ describe('PrismaSaleRepository', () => {
       await repo.delete(saleId);
 
       expect(tenantPrisma.runInTransaction).toHaveBeenCalledTimes(1);
-      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(prisma.quotation.updateMany).not.toHaveBeenCalled();
       const [strings, ...values] = prisma.$queryRaw.mock.calls[0] as [
         string[],
         ...unknown[],
@@ -4880,7 +4890,57 @@ describe('PrismaSaleRepository', () => {
       expect(prisma.sale.delete).toHaveBeenCalledWith({
         where: { id: saleId, tenantId: 'tenant-1' },
       });
-      expect(events).toEqual(['tx-entry', 'row-lock', 'status-read', 'delete']);
+      expect(events).toEqual([
+        'tx-entry',
+        'row-lock',
+        'status-read',
+        'row-lock',
+        'delete',
+      ]);
+    });
+
+    // owner decision 2026-12-09 (#3) — «la cotización vuelve a SENT».
+    it('locks the source quotation after the sale row and reverts it to SENT before deleting the draft', async () => {
+      const saleId = 'sale-from-quote';
+      prisma.sale.findFirst.mockResolvedValue({ id: saleId, status: 'DRAFT' });
+      prisma.$queryRaw
+        .mockResolvedValueOnce([{ id: saleId }])
+        .mockResolvedValueOnce([{ id: 'quote-1' }]);
+      const events: string[] = [];
+      prisma.quotation.updateMany.mockImplementation(() => {
+        events.push('quotation-revert');
+        return Promise.resolve({ count: 1 });
+      });
+      prisma.sale.delete.mockImplementation(() => {
+        events.push('delete');
+        return Promise.resolve(undefined);
+      });
+
+      await repo.delete(saleId);
+
+      const [strings, ...values] = prisma.$queryRaw.mock.calls[1] as [
+        string[],
+        ...unknown[],
+      ];
+      const sql = strings.join('?');
+      expect(sql).toContain('FROM quotations');
+      expect(sql).toContain('"convertedSaleId"');
+      expect(sql).toContain('FOR UPDATE');
+      expect(values).toEqual([saleId, 'tenant-1']);
+      expect(prisma.quotation.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: { in: ['quote-1'] },
+          tenantId: 'tenant-1',
+          convertedSaleId: saleId,
+        },
+        data: {
+          status: 'SENT',
+          convertedSaleId: null,
+          convertedAt: null,
+          updatedAt: expect.any(Date),
+        },
+      });
+      expect(events).toEqual(['quotation-revert', 'delete']);
     });
 
     it.each(['CONFIRMED', 'CANCELED'] as const)(
@@ -4901,6 +4961,7 @@ describe('PrismaSaleRepository', () => {
           code: 'SALE_NOT_DRAFT',
         });
         expect(prisma.sale.delete).not.toHaveBeenCalled();
+        expect(prisma.quotation.updateMany).not.toHaveBeenCalled();
       },
     );
 

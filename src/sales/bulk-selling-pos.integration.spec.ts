@@ -1038,6 +1038,521 @@ describeIfDb(
     });
 
     // ---------------------------------------------------------------------------
+    // L4 (owner 2026-12-09, 9b-a) — packs priced with the sale's price list
+    // ---------------------------------------------------------------------------
+
+    /** A non-default global list; `productPricePerKg` = the product's row. */
+    async function priceList(
+      c: Ctx,
+      productId: string,
+      productPricePerKg: number | null,
+    ): Promise<string> {
+      const list = await prisma.globalPriceList.create({
+        data: { name: `MAYOREO-bulk-${randomUUID()}` },
+      });
+      createdPriceListIds.push(list.id);
+      if (productPricePerKg !== null) {
+        await prisma.priceList.create({
+          data: {
+            tenantId: c.tenantId,
+            productId,
+            globalPriceListId: list.id,
+            priceCents: productPricePerKg,
+          },
+        });
+      }
+      return list.id;
+    }
+
+    async function customerWithList(c: Ctx, listId: string): Promise<string> {
+      const row = await prisma.customer.create({
+        data: {
+          tenantId: c.tenantId,
+          firstName: 'Cliente Mayoreo',
+          globalPriceListId: listId,
+        },
+      });
+      return row.id;
+    }
+
+    const packPrices = (body: any) =>
+      Object.fromEntries(
+        (body.items as any[])
+          .filter((i) => i.presentation)
+          .map((i) => [i.presentation.id as string, i.unitPriceCents]),
+      );
+
+    describe('L4: packs priced with the price list of the sale / customer', () => {
+      it('a computed pack takes the customer list price per kg × base quantity; a fixed pack stays fixed; clearing the customer goes back to PUBLICO', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c); // PUBLICO $100.00/kg
+        const computed = await presentation(c, productId); // 400 g
+        const fixed = await presentation(c, productId, {
+          fixedPriceCents: 3500,
+        });
+        const listId = await priceList(c, productId, 8000); // $80.00/kg
+        const customerId = await customerWithList(c, listId);
+        const saleId = await openDraft(c);
+
+        await addItem(c, saleId, {
+          productId,
+          presentationId: computed,
+          quantity: 2,
+        });
+        const before = await addItem(c, saleId, {
+          productId,
+          presentationId: fixed,
+          quantity: 1,
+        });
+        expect(packPrices(before.body)).toEqual({
+          [computed]: 4000,
+          [fixed]: 3500,
+        });
+
+        const assigned = await request(server())
+          .put(`/sales/drafts/${saleId}/customer`)
+          .set('Authorization', auth(c))
+          .send({ customerId });
+        expect(assigned.status).toBe(200);
+        expect(packPrices(assigned.body)).toEqual({
+          [computed]: 3200,
+          [fixed]: 3500,
+        });
+        expect(assigned.body.totalCents).toBe(2 * 3200 + 3500);
+
+        const cleared = await request(server())
+          .delete(`/sales/drafts/${saleId}/customer`)
+          .set('Authorization', auth(c));
+        expect(cleared.status).toBe(204);
+        const draft = await request(server())
+          .get(`/sales/drafts/${saleId}`)
+          .set('Authorization', auth(c));
+        expect(packPrices(draft.body)).toEqual({
+          [computed]: 4000,
+          [fixed]: 3500,
+        });
+      });
+
+      it('a list selected on the draft prices new and existing packs; the charge validates against the list price; a list without a price for the product falls back to PUBLICO', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const computed = await presentation(c, productId);
+        const listId = await priceList(c, productId, 8000);
+        const emptyListId = await priceList(c, productId, null);
+        const saleId = await openDraft(c);
+        const setList = (globalPriceListId: string | null) =>
+          request(server())
+            .put(`/sales/drafts/${saleId}/price-list`)
+            .set('Authorization', auth(c))
+            .send({ globalPriceListId });
+
+        expect((await setList(listId)).status).toBe(200);
+        const added = await addItem(c, saleId, {
+          productId,
+          presentationId: computed,
+          quantity: 2,
+        });
+        expect(added.status).toBe(200);
+        expect(added.body.items[0]).toMatchObject({
+          unitPriceCents: 3200,
+          subtotalCents: 6400,
+        });
+
+        const empty = await setList(emptyListId);
+        expect(packPrices(empty.body)).toEqual({ [computed]: 4000 });
+
+        const back = await setList(listId);
+        expect(packPrices(back.body)).toEqual({ [computed]: 3200 });
+
+        const charged = await charge(c, saleId, 6400);
+        expect(charged.status).toBe(201);
+        expect(await quantityOf(productId)).toBe(5000 - 800);
+      });
+
+      it('a variant pack takes the variant price in the list (or the product row when the variant has no own price)', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        await prisma.product.update({
+          where: { id: productId },
+          data: { hasVariants: true },
+        });
+        const own = await prisma.variant.create({
+          data: {
+            tenantId: c.tenantId,
+            productId,
+            name: 'Pollo',
+            quantity: 5000,
+          },
+        });
+        const inherited = await prisma.variant.create({
+          data: {
+            tenantId: c.tenantId,
+            productId,
+            name: 'Res',
+            quantity: 5000,
+          },
+        });
+        const listId = await priceList(c, productId, 8000);
+        const rows = await prisma.priceList.findMany({
+          where: { productId },
+        });
+        const publicRow = rows.find(
+          (r) => r.globalPriceListId === publicListId,
+        )!;
+        const listRow = rows.find((r) => r.globalPriceListId === listId)!;
+        await prisma.variantPrice.createMany({
+          data: [
+            {
+              tenantId: c.tenantId,
+              variantId: own.id,
+              priceListId: publicRow.id,
+              priceCents: 12000,
+            },
+            {
+              tenantId: c.tenantId,
+              variantId: own.id,
+              priceListId: listRow.id,
+              priceCents: 9000,
+            },
+          ],
+        });
+        const ownPack = (
+          await prisma.bulkPresentation.create({
+            data: {
+              tenantId: c.tenantId,
+              productId,
+              variantId: own.id,
+              name: 'Bolsa 400 g Pollo',
+              baseQuantity: 400,
+            },
+          })
+        ).id;
+        const inheritedPack = (
+          await prisma.bulkPresentation.create({
+            data: {
+              tenantId: c.tenantId,
+              productId,
+              variantId: inherited.id,
+              name: 'Bolsa 400 g Res',
+              baseQuantity: 400,
+            },
+          })
+        ).id;
+        const saleId = await openDraft(c);
+        await request(server())
+          .put(`/sales/drafts/${saleId}/price-list`)
+          .set('Authorization', auth(c))
+          .send({ globalPriceListId: listId });
+
+        await addItem(c, saleId, {
+          productId,
+          presentationId: ownPack,
+          quantity: 1,
+        });
+        const res = await addItem(c, saleId, {
+          productId,
+          presentationId: inheritedPack,
+          quantity: 1,
+        });
+
+        expect(packPrices(res.body)).toEqual({
+          [ownPack]: 3600, // $90.00/kg × 0.4
+          [inheritedPack]: 3200, // product row $80.00/kg × 0.4
+        });
+      });
+
+      it('quotations price packs with their list and convert to a sale at the same price', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const computed = await presentation(c, productId);
+        const fixed = await presentation(c, productId, {
+          fixedPriceCents: 3500,
+        });
+        const listId = await priceList(c, productId, 8000);
+        const created = await request(server())
+          .post('/quotations/drafts')
+          .set('Authorization', auth(c));
+        const quotationId = created.body.id as string;
+        const add = (body: Record<string, unknown>) =>
+          request(server())
+            .post(`/quotations/drafts/${quotationId}/items`)
+            .set('Authorization', auth(c))
+            .send(body);
+
+        await add({ productId, presentationId: computed, quantity: 2 });
+        const publicQuote = await add({
+          productId,
+          presentationId: fixed,
+          quantity: 1,
+        });
+        expect(packPrices(publicQuote.body)).toEqual({
+          [computed]: 4000,
+          [fixed]: 3500,
+        });
+
+        const listed = await request(server())
+          .put(`/quotations/drafts/${quotationId}/price-list`)
+          .set('Authorization', auth(c))
+          .send({ globalPriceListId: listId });
+        expect(listed.status).toBe(200);
+        expect(packPrices(listed.body)).toEqual({
+          [computed]: 3200,
+          [fixed]: 3500,
+        });
+        expect(listed.body.totalCents).toBe(2 * 3200 + 3500);
+
+        const converted = await request(server())
+          .post(`/quotations/${quotationId}/convert-to-sale`)
+          .set('Authorization', auth(c))
+          .set('Idempotency-Key', randomUUID())
+          .send({});
+        expect(converted.status).toBe(201);
+        const saleId = (converted.body.saleId ??
+          converted.body.sale?.id ??
+          converted.body.id) as string;
+        const lines = await prisma.saleItem.findMany({ where: { saleId } });
+        expect(
+          Object.fromEntries(
+            lines.map((l) => [l.presentationId, l.unitPriceCents]),
+          ),
+        ).toEqual({ [computed]: 3200, [fixed]: 3500 });
+        const charged = await charge(c, saleId, 2 * 3200 + 3500);
+        expect(charged.status).toBe(201);
+      });
+    });
+
+    // ---------------------------------------------------------------------------
+    // L4 (owner 2026-12-09, 9b-b) — BUY_X_GET_Y / ADVANCED on packs
+    // ---------------------------------------------------------------------------
+
+    describe('L4: promotions on packs (presentationId targets)', () => {
+      const promo = (c: Ctx, body: Record<string, unknown>) =>
+        request(server())
+          .post('/promotions')
+          .set('Authorization', auth(c))
+          .send({ method: 'AUTOMATIC', ...body });
+
+      it('2×1 on «Bolsa 400 g»: packs count as pieces; by-weight lines and other packs of the product are ignored', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c, { grams: 10000 });
+        const bolsa = await presentation(c, productId); // $40.00
+        const costal = await presentation(c, productId, {
+          baseQuantity: 1000,
+        }); // $100.00
+        const created = await promo(c, {
+          title: '2×1 Bolsa 400 g',
+          type: 'BUY_X_GET_Y',
+          buyQuantity: 1,
+          getQuantity: 1,
+          getDiscountPercent: 100,
+          appliesTo: 'PRODUCTS',
+          targetItems: [
+            {
+              targetType: 'PRODUCTS',
+              targetId: productId,
+              presentationId: bolsa,
+            },
+          ],
+        });
+        expect(created.status).toBe(201);
+        expect(created.body.targetItems).toEqual([
+          expect.objectContaining({
+            targetType: 'PRODUCTS',
+            targetId: productId,
+            presentationId: bolsa,
+            presentationName: 'Bolsa 400 g',
+          }),
+        ]);
+        const read = await request(server())
+          .get(`/promotions/${created.body.id}`)
+          .set('Authorization', auth(c));
+        expect(read.body.targetItems[0].presentationId).toBe(bolsa);
+
+        const saleId = await openDraft(c);
+        const weight = await addItem(c, saleId, {
+          productId,
+          quantityKg: '0.8',
+        });
+        expect(weight.body.discountCents).toBe(0);
+        const other = await addItem(c, saleId, {
+          productId,
+          presentationId: costal,
+          quantity: 2,
+        });
+        expect(other.body.discountCents).toBe(0);
+        const packs = await addItem(c, saleId, {
+          productId,
+          presentationId: bolsa,
+          quantity: 2,
+        });
+
+        expect(packs.status).toBe(200);
+        // 0.8 kg $80 + 2 costales $200 + 2 bolsas $80, one bolsa free.
+        expect(packs.body.subtotalCents).toBe(8000 + 20000 + 8000);
+        expect(packs.body.discountCents).toBe(4000);
+        expect(packs.body.totalCents).toBe(32000);
+        const bolsaLine = (packs.body.items as any[]).find(
+          (i) => i.presentation?.id === bolsa,
+        );
+        expect(bolsaLine.promotionId).toBe(created.body.id);
+
+        const charged = await charge(c, saleId, 32000);
+        expect(charged.status).toBe(201);
+      });
+
+      it('BXGY on a bulk product without presentationId stays 400 PROMOTION_BULK_NOT_SUPPORTED; presentationId on the wrong product / type / promotion type is 400 PROMOTION_PRESENTATION_TARGET_INVALID', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const other = await bulkProduct(c);
+        const bolsa = await presentation(c, productId);
+        const archived = await presentation(c, productId, { archived: true });
+        const bxgy = (targetItems: unknown[]) => ({
+          title: '2×1',
+          type: 'BUY_X_GET_Y',
+          buyQuantity: 1,
+          getQuantity: 1,
+          getDiscountPercent: 100,
+          appliesTo: 'PRODUCTS',
+          targetItems,
+        });
+
+        const plain = await promo(
+          c,
+          bxgy([{ targetType: 'PRODUCTS', targetId: productId }]),
+        );
+        expect(plain.status).toBe(400);
+        expect(plain.body.error).toBe('PROMOTION_BULK_NOT_SUPPORTED');
+
+        // A pack target next to a by-weight (no presentationId) target is
+        // still refused: the by-weight one is ambiguous.
+        const mixed = await promo(
+          c,
+          bxgy([
+            {
+              targetType: 'PRODUCTS',
+              targetId: productId,
+              presentationId: bolsa,
+            },
+            { targetType: 'PRODUCTS', targetId: other },
+          ]),
+        );
+        expect(mixed.status).toBe(400);
+        expect(mixed.body.error).toBe('PROMOTION_BULK_NOT_SUPPORTED');
+
+        for (const targetItems of [
+          [{ targetType: 'PRODUCTS', targetId: other, presentationId: bolsa }],
+          [
+            {
+              targetType: 'PRODUCTS',
+              targetId: productId,
+              presentationId: archived,
+            },
+          ],
+          [
+            {
+              targetType: 'PRODUCTS',
+              targetId: productId,
+              presentationId: randomUUID(),
+            },
+          ],
+        ]) {
+          const res = await promo(c, bxgy(targetItems));
+          expect(res.status).toBe(400);
+          expect(res.body.error).toBe('PROMOTION_PRESENTATION_TARGET_INVALID');
+        }
+
+        const discount = await promo(c, {
+          title: '10% bolsa',
+          type: 'PRODUCT_DISCOUNT',
+          discountType: 'PERCENTAGE',
+          discountValue: 10,
+          appliesTo: 'PRODUCTS',
+          targetItems: [
+            {
+              targetType: 'PRODUCTS',
+              targetId: productId,
+              presentationId: bolsa,
+            },
+          ],
+        });
+        expect(discount.status).toBe(400);
+        expect(discount.body.error).toBe(
+          'PROMOTION_PRESENTATION_TARGET_INVALID',
+        );
+
+        // PATCH keeps the stored pack target when targetItems is omitted.
+        const ok = await promo(
+          c,
+          bxgy([
+            {
+              targetType: 'PRODUCTS',
+              targetId: productId,
+              presentationId: bolsa,
+            },
+          ]),
+        );
+        expect(ok.status).toBe(201);
+        const renamed = await request(server())
+          .patch(`/promotions/${ok.body.id}`)
+          .set('Authorization', auth(c))
+          .send({ title: '2×1 bolsa' });
+        expect(renamed.status).toBe(200);
+        expect(renamed.body.targetItems[0].presentationId).toBe(bolsa);
+        const dropped = await request(server())
+          .patch(`/promotions/${ok.body.id}`)
+          .set('Authorization', auth(c))
+          .send({
+            targetItems: [{ targetType: 'PRODUCTS', targetId: productId }],
+          });
+        expect(dropped.status).toBe(400);
+        expect(dropped.body.error).toBe('PROMOTION_BULK_NOT_SUPPORTED');
+      });
+
+      it('ADVANCED: buy 2 «Bolsa 400 g», get a collar free; grams of the same product never count', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c, { grams: 10000 });
+        const bolsa = await presentation(c, productId);
+        const collar = await unitProduct(c); // $10.00
+        const created = await promo(c, {
+          title: 'Compra 2 bolsas, collar gratis',
+          type: 'ADVANCED',
+          buyQuantity: 2,
+          getQuantity: 1,
+          getDiscountPercent: 100,
+          buyTargetType: 'PRODUCTS',
+          getTargetType: 'PRODUCTS',
+          buyTargetItems: [{ targetId: productId, presentationId: bolsa }],
+          getTargetItems: [{ targetId: collar }],
+        });
+        expect(created.status).toBe(201);
+        expect(
+          (created.body.targetItems as any[]).find((t) => t.side === 'BUY'),
+        ).toMatchObject({ targetId: productId, presentationId: bolsa });
+
+        const saleId = await openDraft(c);
+        await addItem(c, saleId, { productId: collar, quantity: 1 });
+        const grams = await addItem(c, saleId, {
+          productId,
+          quantityKg: '2',
+        });
+        expect(grams.body.discountCents).toBe(0);
+        const one = await addItem(c, saleId, {
+          productId,
+          presentationId: bolsa,
+          quantity: 1,
+        });
+        expect(one.body.discountCents).toBe(0);
+        const two = await addItem(c, saleId, {
+          productId,
+          presentationId: bolsa,
+          quantity: 1,
+        });
+        expect(two.body.discountCents).toBe(1000);
+        expect(two.body.totalCents).toBe(20000 + 8000);
+      });
+    });
+
+    // ---------------------------------------------------------------------------
     // Promotions guard (S8)
     // ---------------------------------------------------------------------------
 

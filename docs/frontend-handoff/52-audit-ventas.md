@@ -49,8 +49,9 @@ When the charged total (after promotions, plus shipping on orders) is **$0.00**:
 
 - Approvers = active members holding `validate:PriceOverride` (list: `GET /pos-settings/approvers`, handoff 44a). The sucursal threshold does **not** apply: $0.00 is always gated.
 - Totals above $0.00 ignore `reason` / `approval` (no PIN check).
+- Owner decision 2026-12-09: a $0.00 total where **every** line is a $0.00 line already approved on its own — a gift (approved with a PIN) or an unpriced line approved in the same charge (`unpricedLineApprovals`) — is **not** gated either; `reason` / `approval` are ignored there too (no PIN check, no `ZERO_TOTAL` row, no `sale.zero_total_approved` event). Any other cause (100% discount / promotion, manual price $0.00, list price $0.00 — also mixed with gifts) is still gated. Details: handoff 67 §S5.
 - `reason` / `approval` are not part of the idempotency hash. After a `422`, retry with a **new** `Idempotency-Key` (as for every charge validation error).
-- UI: before confirming a $0.00 charge, open the manager PIN dialog; on `422 ZERO_TOTAL_APPROVAL_REQUIRED` open it as well.
+- UI: before confirming a $0.00 charge, open the manager PIN dialog unless every line carries a `zeroPriceApproval`; on `422 ZERO_TOTAL_APPROVAL_REQUIRED` open it as well.
 
 ## 3 · VENTAS-04 — deuda con anticipo en tarjeta o transferencia
 

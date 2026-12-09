@@ -3877,6 +3877,42 @@ export class PrismaSaleRepository implements ISaleRepository {
           'SALE_NOT_DRAFT',
         );
       }
+      // owner decision 2026-12-09 (#3) — «Borrar un borrador que vino de
+      // una cotización: la cotización vuelve a SENT». Every discard of a
+      // DRAFT goes through here (DELETE /sales/drafts/:id — the POS «Cerrar
+      // y descartar» — and the from-sale quotation discard), so the source
+      // quotation is reverted in THIS transaction: locked after the sale
+      // row (sale → quotation; a conversion only locks the quotation and
+      // inserts a new sale, so the order cannot invert), flipped back to
+      // SENT with no link and no conversion stamp, then the sale goes. A
+      // quotation that expired meanwhile still goes back to SENT: its own
+      // lazy expiry refuses the next conversion (QUOTATION_EXPIRED). The
+      // quotation module has no status audit / event nor a version column;
+      // `updatedAt` is bumped. `sentAt` is kept (it was sent, or stamped at
+      // conversion — audit COT-16).
+      if (row) {
+        const sources = await prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT id
+          FROM quotations
+          WHERE "convertedSaleId" = ${id} AND "tenantId" = ${tenantId}
+          FOR UPDATE
+        `;
+        if (sources.length > 0) {
+          await prisma.quotation.updateMany({
+            where: {
+              id: { in: sources.map((source) => source.id) },
+              tenantId,
+              convertedSaleId: id,
+            },
+            data: {
+              status: 'SENT',
+              convertedSaleId: null,
+              convertedAt: null,
+              updatedAt: new Date(),
+            },
+          });
+        }
+      }
       await prisma.sale.delete({
         where: { id, tenantId },
       });

@@ -1,6 +1,6 @@
 # 67 · Líneas en $0.00: precio del producto principal y error `LINE_PRICE_MISSING` (backend, 2026-12-08)
 
-Branch `fix/zero-price-lines` (solo local: sin push, sin deploy). Specs de `odd/tasks/zero-price-lines.md` (mensaje FE 3f973ab1). **Parte 1** (T1: S1, S2, S6) y **parte 2** (T2: aprobación por línea S3, «Regalar» S4, S5 sin cambios), más abajo.
+Branch `fix/zero-price-lines` (solo local: sin push, sin deploy). Specs de `odd/tasks/zero-price-lines.md` (mensaje FE 3f973ab1). **Parte 1** (T1: S1, S2, S6) y **parte 2** (T2: aprobación por línea S3, «Regalar» S4, S5 — actualizado por la decisión del dueño del 2026-12-09), más abajo.
 
 ## El problema (S1)
 
@@ -85,7 +85,7 @@ HTTP 422
 Lo que **no** cambia:
 
 - Las líneas con precio manual (incluido $0.00 manual) no pasan por esta revisión.
-- La aprobación de total en $0.00 (S5, `ZERO_TOTAL_APPROVAL_REQUIRED`, `approval` + `reason`) funciona igual.
+- La aprobación de total en $0.00 (S5, `ZERO_TOTAL_APPROVAL_REQUIRED`, `approval` + `reason`) funciona igual, salvo la excepción de la decisión del dueño del 2026-12-09 (ver S5).
 - `PRICE_OUT_OF_DATE` sigue siendo **409** y tiene el mismo significado: el precio cambió, hay que recargar.
 
 ### Sugerencia de UI
@@ -195,7 +195,7 @@ Ningún PIN se valida mientras el cobro no pueda pasar esta revisión, así que 
    `LINE_HAS_PRICE` también aplica a líneas con precio manual o con regalo.
 3. **422 `LINE_PRICE_MISSING`**: quedan líneas sin precio y sin aprobación. `items` trae **solo esas** (la aprobación parcial no basta).
 4. Se valida cada aprobación. Si falla, se devuelven los errores de aprobación de siempre, con `approvalTarget: "LINE"`, `lineId` (la línea cuya aprobación falló) y `lineIds` (todas las líneas con el mismo aprobador + PIN, que se valida una sola vez). Ver abajo.
-5. **422 `ZERO_TOTAL_APPROVAL_REQUIRED`** si el total queda en $0.00 (S5, ver abajo); su PIN falla con `approvalTarget: "ZERO_TOTAL"`.
+5. **422 `ZERO_TOTAL_APPROVAL_REQUIRED`** si el total queda en $0.00 por otra causa además de las líneas aprobadas (S5, ver abajo); su PIN falla con `approvalTarget: "ZERO_TOTAL"`. Si **todas** las líneas son regalos o líneas sin precio aprobadas, no se pide.
 
 Después siguen los pagos, el crédito (doc 72) y el stock (doc 70). Orden completo del cobro: doc 72 §13.
 
@@ -281,16 +281,28 @@ Deshace el regalo. **No pide PIN**, porque deshacerlo sube el precio. La línea 
   - Subir la cantidad de una línea regalada → **422 `GIFT_QUANTITY_LOCKED` `{itemId}`**. Para dar más piezas: deshacer, cambiar la cantidad y volver a regalar.
   - Bajar la cantidad sí se puede.
   - Volver a agregar el mismo producto abre **otra línea con su precio normal**; no se suma al regalo.
-- **Cobro:** la línea regalada **no pasa por la revisión de precios del cobro**, porque ya está aprobada en $0.00. Si después de regalarla cambia la lista de precios de la venta (por ejemplo, el cliente pasa a MAYOREO) o cambia el catálogo, el cobro **no** responde `409 PRICE_OUT_OF_DATE` por esa línea. Tampoco responde `LINE_PRICE_MISSING` si el producto se queda sin precio. Si el total queda en $0.00, sigue haciendo falta la aprobación de total en $0.00 (S5).
+- **Cobro:** la línea regalada **no pasa por la revisión de precios del cobro**, porque ya está aprobada en $0.00. Si después de regalarla cambia la lista de precios de la venta (por ejemplo, el cliente pasa a MAYOREO) o cambia el catálogo, el cobro **no** responde `409 PRICE_OUT_OF_DATE` por esa línea. Tampoco responde `LINE_PRICE_MISSING` si el producto se queda sin precio. Si el total queda en $0.00 solo por regalos (y líneas sin precio aprobadas), **no** se pide la aprobación de total en $0.00; si hay otra causa, sí (S5).
   - **Precio de referencia:** se **conserva** el precio con el que se regaló (`prePriceCentsBeforeDiscount`, `discountAmountCents`). No se actualiza al cambiar la lista o el catálogo. Es el valor que muestran el ticket («Regalo -$389.00») y el reporte (`listUnitPriceCents`).
   - Esto cambia lo que decía la versión anterior de este documento, que prometía un 409 si cambiaba el precio de catálogo de un regalo.
   - Las líneas con **descuento manual** (que no son regalo) siguen igual: si el precio de catálogo cambió, el cobro responde `409 PRICE_OUT_OF_DATE`.
 
-## S5 · Total en $0.00: sin cambios
+## S5 · Total en $0.00: no se pide si cada línea en $0.00 ya está aprobada (decisión del dueño, 2026-12-09)
 
-La aprobación de total en $0.00 (`ZERO_TOTAL_APPROVAL_REQUIRED`, `approval` + `reason` en el cuerpo del cobro) **sigue siendo obligatoria siempre que el total sea $0.00**, aunque el total llegue a cero solo por regalos o por líneas sin precio aprobadas. Por ejemplo, un borrador con una sola línea regalada necesita, al cobrar, `approval` + `reason` del total en $0.00. Un borrador con una sola línea sin precio necesita las dos cosas en el mismo cobro: `unpricedLineApprovals` y `approval` + `reason`.
+Decisión del dueño (2026-12-09): «NO pedir la aprobación de total cero (`ZERO_TOTAL_APPROVAL_REQUIRED`) cuando el total es $0 solo porque todas las líneas en $0 ya tienen su aprobación (regalo con PIN o `unpricedLineApprovals`). Se sigue pidiendo si el $0 viene de otra causa (ej. descuento 100 %, precio manual en 0).»
 
-Implementamos la opción conservadora que pidió el dueño («zero-total approval unchanged»). La alternativa sería dar por cubierto el total en $0.00 cuando todas las líneas en $0.00 ya tienen su aprobación. Tiene sentido, porque el gerente ya autorizó cada línea, pero se pierde la confirmación explícita de «esta venta no cobra nada». Si el dueño la prefiere, es un cambio chico en el backend.
+Regla del cobro cuando el total es $0.00:
+
+| Líneas del borrador | ¿Se pide `approval` + `reason` del total? |
+| --- | --- |
+| Todas regaladas (cada una ya aprobada con PIN al regalarla) | **No.** `201` sin `approval`. |
+| Todas sin precio, aprobadas en el mismo cobro con `unpricedLineApprovals` | **No.** Basta `unpricedLineApprovals`. |
+| Mezcla de regalos y líneas sin precio aprobadas | **No.** |
+| Cualquier línea que no sea regalo ni línea sin precio aprobada y que quede en $0.00 (descuento o promoción del 100 %, precio manual en $0.00, precio de lista en $0.00) | **Sí**, igual que antes: `422 ZERO_TOTAL_APPROVAL_REQUIRED`. |
+| Regalo + otra línea con descuento del 100 % | **Sí.** |
+
+- Cuando no se pide, `approval` y `reason` del cuerpo se **ignoran** (igual que con un total mayor a $0.00): no se valida ningún PIN y no se escribe la fila de auditoría `ZERO_TOTAL` ni el evento `sale.zero_total_approved`. Las filas `GIFT` / `UNPRICED_LINE_ZERO` siguen siendo el registro de quién aprobó cada línea.
+- FE: antes de cobrar en $0.00, abrir el diálogo de PIN del total solo si alguna línea del borrador **no** tiene `zeroPriceApproval` (o si el backend responde `422 ZERO_TOTAL_APPROVAL_REQUIRED`). Para las líneas sin precio, el FE ya sabe cuáles van en `unpricedLineApprovals`. Si el FE manda `approval` + `reason` de todos modos, no pasa nada.
+- Antes de esta decisión, el backend pedía siempre la aprobación del total en $0.00, aunque cada línea ya estuviera aprobada.
 
 ## Ticket y reportes
 

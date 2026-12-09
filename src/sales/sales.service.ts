@@ -913,6 +913,29 @@ function grossLinesCents(sale: Sale): number {
   );
 }
 
+/**
+ * owner decision 2026-12-09 (#1) — «NO pedir la aprobación de total cero
+ * cuando el total es $0 solo porque todas las líneas en $0 ya tienen su
+ * aprobación (regalo con PIN o unpricedLineApprovals)». True when the sale
+ * has lines and EVERY line is a $0.00 line approved on its own: a gift
+ * (approved with a PIN when it was gifted) or an unpriced line approved in
+ * this charge (`gateUnpricedLines` flags it before this check). Any other
+ * line — a priced line brought to $0 by a 100% discount / promotion, a
+ * manual price of $0, a list price of $0 — keeps the zero-total gate. With
+ * every line at $0 there is no order discount or shipping left to explain
+ * the total either.
+ */
+function zeroTotalCoveredByLineApprovals(sale: Sale): boolean {
+  return (
+    sale.items.length > 0 &&
+    sale.items.every(
+      (item) =>
+        (item.isGift() || item.isUnpricedApproved()) &&
+        item.unitPriceCents === 0,
+    )
+  );
+}
+
 @Injectable()
 export class SalesService {
   private readonly logger = new Logger(SalesService.name);
@@ -1530,6 +1553,9 @@ export class SalesService {
    * bulk-selling / T2 (S5) — non-sticky presentation lines take the current
    * price per pack of their presentation (`presentationPrices`). A line whose
    * presentation row is gone keeps its price. No query without such lines.
+   * L4 (owner 2026-12-09, 9b-a) — computed packs follow the sale's list
+   * (`globalPriceListId`: the customer's or the cashier's), so a list or
+   * customer change reprices them; fixed packs stay fixed.
    */
   private async repricePresentationLines(sale: Sale): Promise<void> {
     const lines = sale.items.filter(
@@ -1546,6 +1572,7 @@ export class SalesService {
         productId: item.productId,
         presentationId: item.presentationId!,
       })),
+      sale.globalPriceListId,
     );
     for (const item of lines) {
       item.clearPriceFallback();
@@ -1563,11 +1590,15 @@ export class SalesService {
    * bulk-selling / T2 (S5) — the price per pack a presentation line is
    * validated / measured against; null when its presentation row is gone.
    */
-  private async presentationLinePrice(item: SaleItem): Promise<number | null> {
+  private async presentationLinePrice(
+    item: SaleItem,
+    sale: Sale,
+  ): Promise<number | null> {
     if (item.presentationId === null) return null;
-    const prices = await this.productsService.presentationPrices([
-      { productId: item.productId, presentationId: item.presentationId },
-    ]);
+    const prices = await this.productsService.presentationPrices(
+      [{ productId: item.productId, presentationId: item.presentationId }],
+      sale.globalPriceListId,
+    );
     return prices.get(item.presentationId) ?? null;
   }
 
@@ -1892,7 +1923,7 @@ export class SalesService {
     // per pack.
     for (const item of sale.items) {
       if (!item.isPresentationLine() || !itemIds.includes(item.id)) continue;
-      const cents = await this.presentationLinePrice(item);
+      const cents = await this.presentationLinePrice(item, sale);
       if (cents !== null && cents > 0) references.set(item.id, cents);
     }
     const items = sale.items.filter(
@@ -2087,6 +2118,8 @@ export class SalesService {
           // bulk-selling / T2 (S8) — by-weight lines: grams with a per-kg
           // price (the engine scales line amounts and skips BXGY / ADVANCED).
           quantityScale: item.quantityScale,
+          // bulk-selling L4 — pack lines match pack (presentation) targets.
+          presentationId: item.presentationId,
           effectiveUnitPriceCents,
           appliedPriceListId: item.appliedPriceListId,
           appliedGlobalPriceListId:
@@ -2248,6 +2281,7 @@ export class SalesService {
           dto.productId,
           dto.variantId,
           dto.presentationId,
+          sale.globalPriceListId,
         )
       : null;
     const variantId = presentation
@@ -5573,7 +5607,7 @@ export class SalesService {
         // its current price per pack (a removed presentation keeps its price).
         if (item.isPresentationLine() && item.presentationId === null) continue;
         const currentCents = item.isPresentationLine()
-          ? await this.presentationLinePrice(item)
+          ? await this.presentationLinePrice(item, sale)
           : await this.resolveChargeValidationPrice(item, sale);
         if (currentCents === null) {
           unpricedLines.push(item);
@@ -5686,8 +5720,14 @@ export class SalesService {
       // audit-fixes D9 / VENTAS-06 — «Bloquearlo, salvo con autorización de
       // gerente». Before the stock lock, capacity claim, folio and every
       // money write, so a refusal leaves the draft untouched.
+      // owner decision 2026-12-09 (#1) — a $0.00 total made ONLY of $0 lines
+      // that already carry their own approval (gifts approved with a PIN,
+      // unpriced lines approved above in `unpricedLineApprovals`) needs no
+      // second, sale-level approval; any other cause still does.
       const zeroTotalApproval =
-        totalCents === 0 ? await this.gateZeroTotalCharge(dto) : null;
+        totalCents === 0 && !zeroTotalCoveredByLineApprovals(sale)
+          ? await this.gateZeroTotalCharge(dto)
+          : null;
 
       const tenderedCents = normalizedPayments.reduce(
         (acc, payment) => acc + payment.amountCents,
@@ -6099,7 +6139,8 @@ export class SalesService {
    *      audit rows (before = the line's unit price before the approval,
    *      after = 0) after the confirmation.
    * Gifts never reach this gate (the charge loop skips them).
-   * The zero-total gate still runs afterwards (S5 unchanged).
+   * The zero-total gate runs afterwards, except when every line is a gift
+   * or an approved unpriced line (owner decision 2026-12-09).
    */
   private async gateUnpricedLines(
     sale: Sale,
@@ -6324,6 +6365,11 @@ export class SalesService {
    * the MANAGER_APPROVAL port verifies the approver (active member holding
    * `validate:PriceOverride`, PIN with lockout). The sucursal threshold does
    * not apply: $0.00 is always gated. Fails closed when the port is absent.
+   *
+   * owner decision 2026-12-09 (#1) — NOT called when every line is a $0
+   * line already approved on its own (gift / approved unpriced line, see
+   * `zeroTotalCoveredByLineApprovals`); `approval` / `reason` are then
+   * ignored exactly like on a total > 0 (no PIN check, no ZERO_TOTAL row).
    */
   private async gateZeroTotalCharge(
     dto: ChargeSaleDto,

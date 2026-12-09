@@ -125,7 +125,9 @@ export class ChargeSaleDto {
   // with 422 ZERO_TOTAL_APPROVAL_REQUIRED unless it carries a manager
   // `approval { approverUserId, pin }` (same shape and verification as the
   // manual price approval) plus a `reason` (3–200 chars, trimmed;
-  // APPROVAL_REASON_REQUIRED when missing). Ignored when the total is > 0.
+  // APPROVAL_REASON_REQUIRED when missing). Ignored when the total is > 0,
+  // and (owner decision 2026-12-09) when every line is a $0 line already
+  // approved on its own — a gift or an approved `unpricedLineApprovals` line.
   // Neither field participates in the idempotency hash.
   @IsOptional()
   @Transform(trimReason)

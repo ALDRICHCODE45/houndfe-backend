@@ -312,12 +312,16 @@ export function matchTargetTier(
     side: string;
     targetType: string;
     targetId: string;
+    /** bulk-selling L4 — a pack target matches only that presentation. */
+    presentationId?: string | null;
   }>,
   line: {
     productId: string;
     variantId: string | null;
     categoryId?: string | null;
     brandId?: string | null;
+    /** bulk-selling L4 — set on presentation (pack) lines only. */
+    presentationId?: string | null;
   },
   side: TargetSide = 'DEFAULT',
 ): LineMatchTier {
@@ -334,12 +338,17 @@ export function matchTargetTier(
   ) {
     return 'VARIANT';
   }
+  // bulk-selling L4 (9b-b) — a PRODUCTS target with a `presentationId` (a
+  // pack) matches ONLY lines of that presentation: never a by-weight / amount
+  // line, another pack or a plain line of the product. Same PRODUCT tier.
   if (
     targetItems.some(
       (ti) =>
         ti.side === side &&
         ti.targetType === 'PRODUCTS' &&
-        ti.targetId === line.productId,
+        ti.targetId === line.productId &&
+        (ti.presentationId == null ||
+          ti.presentationId === (line.presentationId ?? null)),
     )
   ) {
     return 'PRODUCT';

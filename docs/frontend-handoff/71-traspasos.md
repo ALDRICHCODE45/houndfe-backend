@@ -153,7 +153,7 @@ POST /inventory/transfers/:id/cancel
 - **`staleDays`**: los `staleDays` de la sucursal de la sesión (por defecto 3). Viene con `read:BranchTransfer`; **no** hace falta `read:BranchTransferSettings`. Sirve para el texto «atorado: más de N días».
 - **`counts`** `{ sent, incoming, stale }`: los totales de las pestañas para la sucursal de la sesión, **sin** aplicar `role`, `status`, `stale`, `page` ni `limit`:
   - `sent`: todo lo que envía, borradores incluidos (= `total` de `role=sent`).
-  - `incoming`: todo lo que le enviaron (= `total` de `role=incoming`).
+  - `incoming`: solo los `SENT` que le enviaron y siguen **pendientes de recibir** (= `total` de `role=incoming&status=SENT`). Los `RECEIVED`, `RECEIVED_WITH_DIFFERENCES` y `CANCELLED` siguen apareciendo en `role=incoming`, pero no cuentan.
   - `stale`: los `SENT` desde hace más de `staleDays` días que ve en **cualquiera** de los dos roles (los suyos atorados y los que le llegan atorados) (= `total` de `stale=true`).
   - Una sucursal sin traspasos recibe `{ "sent": 0, "incoming": 0, "stale": 0 }`.
 
@@ -494,7 +494,7 @@ Avisos en la bandeja (doc de notificaciones), solo en la app, sin correo:
 
 - **Menú:** «Traspasos» dentro de Inventario, con dos pestañas: «Enviados» (`role=sent`) y «Por recibir» (`role=incoming`).
 - **Atorados:** resaltar las filas con `stale: true` (o filtrar con `stale=true`), por ejemplo «Enviado hace 5 días». La franja usa `staleDays` de la lista o del detalle («más de 3 días»).
-- **Pestañas:** `counts.sent`, `counts.incoming` y `counts.stale` dan el total de cada pestaña en una sola petición.
+- **Pestañas:** `counts.sent`, `counts.incoming` y `counts.stale` dan el total de cada pestaña en una sola petición (`counts.incoming` = solo los pendientes de recibir, ver §3.4).
 - **Borrador:** mostrar «Disponible en CEDIS» con `availableAtSource.quantityDisplay` por línea; avisar antes de enviar si `quantity` > `availableAtSource.quantity`.
 - **Recibido:** «Se guardó en {destinationProductName}{ / destinationVariantName}». Con `NOT_RECEIVED` (`destinationProductName: null`): «No llegó».
 - **Recibir 0:** en una línea con cantidad recibida 0 no hace falta elegir destino (se puede ocultar o deshabilitar el selector); si se manda, se ignora.
@@ -525,6 +525,7 @@ Avisos en la bandeja (doc de notificaciones), solo en la app, sin correo:
 15. **(T2) Vínculos:** cada recepción guarda el vínculo de la variante y, para productos con variantes, también el del producto, para que otra variante del mismo producto encuentre la copia la próxima vez. Un vínculo que ya no sirve (producto borrado o archivado) se ignora y se reemplaza al recibir.
 16. **(T2) `TRANSFER_DESTINATION_REQUIRED` y `TRANSFER_COPY_FAILED`** son códigos nuevos que el borrador del contrato no tenía; `reason` vacío al resolver es `MALFORMED` (sin código propio).
 17. **(Huecos de lectura) `counts.stale`** cuenta los `SENT` atorados que la sucursal ve en los dos roles (enviados por ella y por recibir), con sus propios `staleDays`; es el `total` de `stale=true`. `counts` ignora los filtros de la petición.
+   - **Confirmado por el dueño (L3, 2026-12-09):** `counts.incoming` cuenta solo los `SENT` pendientes de recibir (antes contaba todo lo enviado a la sucursal). `counts.sent` y `counts.stale` no cambian.
 18. **(Huecos de lectura) `availableAtSource`** solo existe para el origen en `DRAFT` y se lee en vivo; es la disponibilidad del producto / variante para FEFO (lotes vigentes + sin lote), aunque la línea tenga lotes elegidos a mano. El destino nunca la recibe.
 19. **(Huecos de lectura) `linkedFromFolio`** es el último traspaso que guardó o actualizó el vínculo; los vínculos anteriores a la migración dan `null`. Los nombres del destino en la línea se congelan al recibir.
 20. **(Recibir 0) Línea que no llegó:** con `receivedQuantity: 0` no se pide destino (ni con `ASK`) y el que se mande se ignora: no se crea un producto vacío en el destino ni se guarda vínculo. La línea lleva `NOT_RECEIVED` y destino `null`; las líneas recibidas en 0 antes de este cambio conservan el producto que se eligió entonces.

@@ -13,8 +13,10 @@
  *   - S4: «Regalar» — POST/DELETE /sales/drafts/:id/items/:itemId/gift. A
  *     100% manual line discount plus the GIFT flag; survives repricing and
  *     global discounts; audit row `GIFT`.
- *   - S5: a total of $0.00 (gifts or approved unpriced lines) still needs
- *     the zero-total approval.
+ *   - S5: a total of $0.00 made ONLY of approved $0 lines (gifts and
+ *     approved unpriced lines) needs no zero-total approval (owner decision
+ *     2026-12-09); any other cause ($0 manual price, 100% discount on a
+ *     non-gift line) still needs it.
  */
 import type { INestApplication } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
@@ -356,6 +358,27 @@ describeIfDb(
       });
     }
 
+    /**
+     * A 100% discount on a priced line that is NOT a gift (e.g. a 100%
+     * promotion or a legacy row): the API clamps manual discounts to 99%,
+     * so the line is written directly. Sticky (manual, promotionId null).
+     */
+    async function fullDiscount(itemId: string, baselineCents: number) {
+      await prisma.saleItem.update({
+        where: { id: itemId },
+        data: {
+          prePriceCentsBeforeDiscount: baselineCents,
+          discountType: 'percentage',
+          discountValue: 100,
+          discountAmountCents: baselineCents,
+          discountTitle: 'Promo 100%',
+          discountedAt: new Date(),
+          unitPriceCents: 0,
+          promotionId: null,
+        },
+      });
+    }
+
     async function expectUntouchedDraft(saleId: string) {
       const sale = await prisma.sale.findUniqueOrThrow({
         where: { id: saleId },
@@ -574,11 +597,68 @@ describeIfDb(
         await expectUntouchedDraft(saleId);
       });
 
-      it('S5 — a sale made only of approved unpriced lines still needs the zero-total approval', async () => {
+      // owner decision 2026-12-09 (#1) — «NO pedir la aprobación de total
+      // cero cuando el total es $0 solo porque todas las líneas en $0 ya
+      // tienen su aprobación». An approval sent anyway is ignored (like a
+      // total > 0): no PIN check, no ZERO_TOTAL row.
+      it('S5 — a sale made only of approved unpriced lines needs NO zero-total approval', async () => {
+        const s = await shop();
+        const unpriced = await unpricedProduct(s);
+        const other = await unpricedProduct(s, 'Collar sin precio');
+        const saleId = await draft(s);
+        const itemId = await addItem(s, saleId, unpriced);
+        const otherId = await addItem(s, saleId, other);
+
+        const res = await charge(s, saleId, {
+          ...cash(0),
+          unpricedLineApprovals: [
+            { itemId, approval: managerApproval(s) },
+            { itemId: otherId, approval: managerApproval(s) },
+          ],
+        });
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(0);
+        expect((await audits(s, saleId)).map((r) => r.kind)).toEqual([
+          'UNPRICED_LINE_ZERO',
+          'UNPRICED_LINE_ZERO',
+        ]);
+        expect(
+          await prisma.outboxEvent.count({
+            where: {
+              aggregateId: saleId,
+              eventType: 'sale.zero_total_approved',
+            },
+          }),
+        ).toBe(0);
+      });
+
+      it('S5 — a zero-total approval sent anyway on a fully approved $0 sale is ignored (no PIN check, no ZERO_TOTAL row)', async () => {
         const s = await shop();
         const unpriced = await unpricedProduct(s);
         const saleId = await draft(s);
         const itemId = await addItem(s, saleId, unpriced);
+
+        const res = await charge(s, saleId, {
+          ...cash(0),
+          unpricedLineApprovals: [{ itemId, approval: managerApproval(s) }],
+          approval: managerApproval(s, WRONG_PIN),
+          reason: 'Cortesía',
+        });
+        expect(res.status).toBe(201);
+        expect((await pinRow(s.manager.userId)).failedAttempts).toBe(0);
+        expect((await audits(s, saleId)).map((r) => r.kind)).toEqual([
+          'UNPRICED_LINE_ZERO',
+        ]);
+      });
+
+      it('S5 — approved unpriced line + a 100%-discounted priced line still needs the zero-total approval', async () => {
+        const s = await shop();
+        const unpriced = await unpricedProduct(s);
+        const food = await plainProduct(s, 1_000);
+        const saleId = await draft(s);
+        const itemId = await addItem(s, saleId, unpriced);
+        const foodId = await addItem(s, saleId, { productId: food });
+        await fullDiscount(foodId, 1_000);
         const lineApprovals = [{ itemId, approval: managerApproval(s) }];
 
         const refused = await charge(s, saleId, {
@@ -1026,12 +1106,70 @@ describeIfDb(
         });
       });
 
-      it('S5 — a total of $0.00 only because of gifts still needs the zero-total approval', async () => {
+      // owner decision 2026-12-09 (#1) — a $0.00 total made only of gifts
+      // (each already approved with a PIN) needs no zero-total approval.
+      it('S5 — a total of $0.00 only because of gifts needs NO zero-total approval', async () => {
         const s = await shop();
         const harness = await plainProduct(s, 38_900, 'Arnés');
+        const collar = await plainProduct(s, 5_000, 'Collar');
         const saleId = await draft(s);
         const giftId = await addItem(s, saleId, { productId: harness });
+        const collarId = await addItem(s, saleId, { productId: collar });
         await gift(s, saleId, giftId, { approval: managerApproval(s) });
+        await gift(s, saleId, collarId, { approval: managerApproval(s) });
+
+        const res = await charge(s, saleId, cash(0));
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(0);
+        expect((await audits(s, saleId)).map((r) => r.kind)).toEqual([
+          'GIFT',
+          'GIFT',
+        ]);
+      });
+
+      it('S5 — gifts + an approved unpriced line (every $0 line approved) need NO zero-total approval', async () => {
+        const s = await shop();
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const unpriced = await unpricedProduct(s);
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        const itemId = await addItem(s, saleId, unpriced);
+        await gift(s, saleId, giftId, { approval: managerApproval(s) });
+
+        const res = await charge(s, saleId, {
+          ...cash(0),
+          unpricedLineApprovals: [{ itemId, approval: managerApproval(s) }],
+        });
+        expect(res.status).toBe(201);
+        expect(res.body.totalCents).toBe(0);
+        expect((await audits(s, saleId)).map((r) => r.kind).sort()).toEqual([
+          'GIFT',
+          'UNPRICED_LINE_ZERO',
+        ]);
+      });
+
+      it('S5 — a 100%-discounted line (no gift) still needs the zero-total approval', async () => {
+        const s = await shop();
+        const food = await plainProduct(s, 1_000);
+        const saleId = await draft(s);
+        const foodId = await addItem(s, saleId, { productId: food });
+        await fullDiscount(foodId, 1_000);
+
+        const refused = await charge(s, saleId, cash(0));
+        expect(refused.status).toBe(422);
+        expect(refused.body.error).toBe('ZERO_TOTAL_APPROVAL_REQUIRED');
+        await expectUntouchedDraft(saleId);
+      });
+
+      it('S5 — a gift + a 100%-discounted line still needs the zero-total approval', async () => {
+        const s = await shop();
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const food = await plainProduct(s, 1_000);
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        const foodId = await addItem(s, saleId, { productId: food });
+        await gift(s, saleId, giftId, { approval: managerApproval(s) });
+        await fullDiscount(foodId, 1_000);
 
         const refused = await charge(s, saleId, cash(0));
         expect(refused.status).toBe(422);
@@ -1049,6 +1187,32 @@ describeIfDb(
           'GIFT',
           'ZERO_TOTAL',
         ]);
+      });
+
+      it('S5 — a gift + a manual price of $0.00 still needs the zero-total approval', async () => {
+        const s = await shop();
+        const harness = await plainProduct(s, 38_900, 'Arnés');
+        const food = await plainProduct(s, 1_000);
+        const saleId = await draft(s);
+        const giftId = await addItem(s, saleId, { productId: harness });
+        await gift(s, saleId, giftId, { approval: managerApproval(s) });
+        await prisma.saleItem.create({
+          data: {
+            tenantId: s.tenantId,
+            saleId,
+            productId: food,
+            productName: 'Croquetas',
+            quantity: 1,
+            unitPriceCents: 0,
+            priceSource: 'CUSTOM',
+            customPriceCents: 0,
+          },
+        });
+
+        const refused = await charge(s, saleId, cash(0));
+        expect(refused.status).toBe(422);
+        expect(refused.body.error).toBe('ZERO_TOTAL_APPROVAL_REQUIRED');
+        await expectUntouchedDraft(saleId);
       });
 
       // review R3-003 — ALREADY_GIFTED, refused before the PIN.
@@ -1176,7 +1340,7 @@ describeIfDb(
 
       // verify M2 — a gift skips the charge-time price comparison: a later
       // price-list change never answers an endless 409 PRICE_OUT_OF_DATE.
-      it('gift → the sale switches to MAYOREO → the charge succeeds (S5 approval when the total is $0.00)', async () => {
+      it('gift → the sale switches to MAYOREO → the charge succeeds (no S5 approval for a gift-only $0.00 total)', async () => {
         const s = await shop();
         const mayoreo = await mayoreoList();
         const harness = await plainProduct(s, 38_900, 'Arnés', [
@@ -1209,7 +1373,8 @@ describeIfDb(
         expect(res.status).toBe(201);
         expect(res.body.totalCents).toBe(800);
 
-        // Gift only, total $0.00: still S5, then 201.
+        // Gift only, total $0.00: the gift is already approved, so no
+        // zero-total approval (owner decision 2026-12-09) — 201.
         const saleId2 = await draft(s);
         const giftId2 = await addItem(s, saleId2, { productId: harness });
         await gift(s, saleId2, giftId2, { approval: managerApproval(s) });
@@ -1217,16 +1382,9 @@ describeIfDb(
           .put(`/sales/drafts/${saleId2}/price-list`)
           .set('Authorization', `Bearer ${s.cashier.token}`)
           .send({ globalPriceListId: mayoreo });
-        const refused = await charge(s, saleId2, cash(0));
-        expect(refused.status).toBe(422);
-        expect(refused.body.error).toBe('ZERO_TOTAL_APPROVAL_REQUIRED');
-        const approved = await charge(s, saleId2, {
-          ...cash(0),
-          approval: managerApproval(s),
-          reason: 'Regalo total',
-        });
-        expect(approved.status).toBe(201);
-        expect(approved.body.totalCents).toBe(0);
+        const charged = await charge(s, saleId2, cash(0));
+        expect(charged.status).toBe(201);
+        expect(charged.body.totalCents).toBe(0);
       });
 
       // verify M1 — a gift is already approved at $0.00: losing its catalog

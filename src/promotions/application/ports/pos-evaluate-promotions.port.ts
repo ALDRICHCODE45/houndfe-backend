@@ -38,6 +38,13 @@ export interface PosEvalLine {
    * capped) and never applies BUY_X_GET_Y / ADVANCED to it. Omitted = 1.
    */
   quantityScale?: number;
+  /**
+   * bulk-selling L4 (9b-b) — the presentation of a pack line (quantity =
+   * packs, scale 1: packs count as pieces for BUY_X_GET_Y / ADVANCED and
+   * capacity). A PRODUCTS target with a `presentationId` matches only lines
+   * carrying the same id. Omitted / null on every other line.
+   */
+  presentationId?: string | null;
   /** Pre-promo per-unit price in cents (post price-list, pre discount). */
   effectiveUnitPriceCents: number;
   /** `PriceList.id` (per-product row) — raw, NOT used for membership. */
