@@ -24,12 +24,12 @@ describe('PERMISSION_REGISTRY — ReservedStockOverride (reserved-stock T2)', ()
     expect(rows[0].description.length).toBeGreaterThan(10);
   });
 
-  it('the approve verb is used by no other subject', () => {
+  it('the approve verb is used only by the PIN approvals (customer-credit adds CreditLimitOverride)', () => {
     expect(
       PERMISSION_REGISTRY.filter((p) => p.action === 'approve').map(
         (p) => p.subject,
       ),
-    ).toEqual(['ReservedStockOverride']);
+    ).toEqual(['ReservedStockOverride', 'CreditLimitOverride']);
   });
 
   it('is granted by no factory role', () => {

@@ -16,6 +16,7 @@ import { ManagerApprovalService } from '../pos-settings/application/manager-appr
 import { DatabaseModule } from '../shared/prisma/prisma.module';
 import { SalesModule } from './sales.module';
 import { SalesService } from './sales.service';
+import { SaleCreditService } from './credit/sale-credit.service';
 
 const SKIP =
   process.env.SKIP_DB_INTEGRATION === '1' || !process.env.DATABASE_URL;
@@ -63,5 +64,10 @@ d('SalesModule DI graph — manager approval port (L8)', () => {
     expect(
       (sales as unknown as { managerApproval?: unknown }).managerApproval,
     ).toBe(port);
+    // customer-credit / T1 (S4) — the optional credit collaborator must be
+    // wired in the real graph, or the charge credit check silently disappears.
+    expect(
+      (sales as unknown as { saleCredit?: unknown }).saleCredit,
+    ).toBeInstanceOf(SaleCreditService);
   });
 });

@@ -36,6 +36,11 @@ describe('PosSettingsService (S1)', () => {
       // reserved-stock / T1 — the historic behaviour by default.
       stockDeductionMode: 'AT_SALE',
       reservedStockPolicy: 'BLOCK',
+      // customer-credit / T1 (S1) — nothing changes until configured.
+      defaultCreditDays: 15,
+      defaultCreditLimitCents: null,
+      creditOverLimitPolicy: 'WARN',
+      creditOverduePolicy: 'OFF',
       updatedAt: null,
     });
     expect(h.tenantPosSettings.findUnique).toHaveBeenCalledWith({
@@ -85,6 +90,43 @@ describe('PosSettingsService (S1)', () => {
         stockDeductionMode: 'LATER' as never,
       }),
     ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
+  });
+
+  it('customer-credit T1: stores the credit fields only when sent; null clears the limit; the domain guard refuses bad values', async () => {
+    const h = harness(null);
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      defaultCreditDays: 30,
+      defaultCreditLimitCents: null,
+      creditOverLimitPolicy: 'BLOCK',
+      creditOverduePolicy: 'WARN',
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: {
+          manualPriceManagerApprovalPercent: null,
+          defaultCreditDays: 30,
+          defaultCreditLimitCents: null,
+          creditOverLimitPolicy: 'BLOCK',
+          creditOverduePolicy: 'WARN',
+          updatedById: 'actor',
+        },
+      }),
+    );
+    for (const bad of [
+      { defaultCreditDays: 0 },
+      { defaultCreditDays: 366 },
+      { defaultCreditLimitCents: -1 },
+      { creditOverLimitPolicy: 'NEVER' as never },
+      { creditOverduePolicy: 'ALLOW' as never },
+    ]) {
+      await expect(
+        h.service.put('t1', 'actor', {
+          manualPriceManagerApprovalPercent: null,
+          ...bad,
+        }),
+      ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
+    }
   });
 
   it('thresholdPercent is null without a row', async () => {

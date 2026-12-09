@@ -51,6 +51,10 @@ export class CustomersListingService {
       canReadSale,
     );
 
+    // customer-credit / T1 (S3): the credit block (debt included) needs
+    // read:Sale or read:CustomerCredit; the latter never unlocks the metrics.
+    const canReadCredit = canReadSale || ability.can('read', 'CustomerCredit');
+
     const page = query.page ?? 1;
     const limit = query.limit ?? 50;
     const input: CustomersListingReadInput = {
@@ -66,6 +70,13 @@ export class CustomersListingService {
             timeZone: this.timeZone(),
           }
         : null,
+      ...(canReadCredit
+        ? {
+            credit: {
+              overdueBefore: overdueCutoff(this.now(), this.timeZone()),
+            },
+          }
+        : {}),
     };
 
     // §12.2: the page and the totals are two statements, run in parallel.

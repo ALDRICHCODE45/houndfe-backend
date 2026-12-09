@@ -68,6 +68,19 @@ export class PosSettingsController {
       ...(dto.reservedStockPolicy !== undefined
         ? { reservedStockPolicy: dto.reservedStockPolicy }
         : {}),
+      // customer-credit / T1 (S1) — omitted = unchanged.
+      ...(dto.defaultCreditDays !== undefined
+        ? { defaultCreditDays: dto.defaultCreditDays }
+        : {}),
+      ...(dto.defaultCreditLimitCents !== undefined
+        ? { defaultCreditLimitCents: dto.defaultCreditLimitCents }
+        : {}),
+      ...(dto.creditOverLimitPolicy !== undefined
+        ? { creditOverLimitPolicy: dto.creditOverLimitPolicy }
+        : {}),
+      ...(dto.creditOverduePolicy !== undefined
+        ? { creditOverduePolicy: dto.creditOverduePolicy }
+        : {}),
     });
   }
 

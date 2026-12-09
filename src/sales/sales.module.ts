@@ -21,6 +21,7 @@ import { ProductsModule } from '../products/products.module';
 import { InventoryModule } from '../inventory/inventory.module';
 import { StockAlertsModule } from '../stock-alerts/stock-alerts.module';
 import { SaleStockService } from './sale-stock.service';
+import { SaleCreditService } from './credit/sale-credit.service';
 import { AuthModule } from '../auth/auth.module';
 import { SaleEventListener } from './listeners/sale-event.listener';
 import { SalesQueryController } from './sales-query.controller';
@@ -161,6 +162,8 @@ import {
     PaymentReminderSweepStore,
     SaleHoldExpireService,
     SaleStockService,
+    // customer-credit / T1 (S4-S6) — charge credit check + effective term.
+    SaleCreditService,
     {
       provide: SALE_REPOSITORY,
       useClass: PrismaSaleRepository,

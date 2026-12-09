@@ -137,6 +137,11 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
     'resolve',
   ),
   ...g('BranchTransferSettings', 'read', 'update'),
+  // customer-credit (S9) — read / edit customer credit and approve a charge
+  // over the limit or with overdue debt. Manager only; removable from
+  // Admin → Roles.
+  ...g('CustomerCredit', 'read', 'update'),
+  ...g('CreditLimitOverride', 'approve'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -338,6 +343,23 @@ export const BRANCH_TRANSFER_GRANTS: Readonly<
       'resolve',
     ),
     ...g('BranchTransferSettings', 'read', 'update'),
+  ],
+};
+
+/**
+ * customer-credit delta for EXISTING databases (S9: «the factory Manager gets
+ * them, with a grant script») = new defaults − transfer defaults (pinned by
+ * default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-customer-credit-permissions.cjs AFTER the transfer
+ * script; same role matching. The Manager is the top factory role, so
+ * nothing propagates (custom roles above it are reported).
+ */
+export const CUSTOMER_CREDIT_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g('CustomerCredit', 'read', 'update'),
+    ...g('CreditLimitOverride', 'approve'),
   ],
 };
 

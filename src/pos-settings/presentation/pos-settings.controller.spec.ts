@@ -116,8 +116,9 @@ describe('ApprovalPinController (S3)', () => {
     pins as unknown as ApprovalPinService,
   );
 
-  // reserved-stock / T2 (S6) — either approver permission opens the PIN routes.
-  it('requires validate:PriceOverride or approve:ReservedStockOverride on both routes, no-store on PUT', () => {
+  // reserved-stock / T2 (S6) — any approver permission opens the PIN routes
+  // (customer-credit / T1 adds approve:CreditLimitOverride).
+  it('requires validate:PriceOverride, approve:ReservedStockOverride or approve:CreditLimitOverride on both routes, no-store on PUT', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, ApprovalPinController)).toEqual(
       [JwtAuthGuard, TenantContextGuard, PermissionsGuard],
     );
@@ -127,6 +128,7 @@ describe('ApprovalPinController (S3)', () => {
       expect(Reflect.getMetadata(ANY_PERMISSIONS_KEY, handler)).toEqual([
         ['validate', 'PriceOverride'],
         ['approve', 'ReservedStockOverride'],
+        ['approve', 'CreditLimitOverride'],
       ]);
     }
     expect(Reflect.getMetadata(HEADERS_METADATA, proto.setPin)).toEqual([

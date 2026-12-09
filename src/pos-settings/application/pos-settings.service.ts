@@ -24,6 +24,10 @@ const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
           row.manualPriceManagerApprovalPercent,
         stockDeductionMode: row.stockDeductionMode,
         reservedStockPolicy: row.reservedStockPolicy,
+        defaultCreditDays: row.defaultCreditDays,
+        defaultCreditLimitCents: row.defaultCreditLimitCents,
+        creditOverLimitPolicy: row.creditOverLimitPolicy,
+        creditOverduePolicy: row.creditOverduePolicy,
         updatedAt: row.updatedAt.toISOString(),
       }
     : { ...DEFAULT_POS_SETTINGS };
@@ -50,6 +54,19 @@ export class PosSettingsService {
         : {}),
       ...(input.reservedStockPolicy !== undefined
         ? { reservedStockPolicy: input.reservedStockPolicy }
+        : {}),
+      // customer-credit / T1 (S1) — omitted = unchanged.
+      ...(input.defaultCreditDays !== undefined
+        ? { defaultCreditDays: input.defaultCreditDays }
+        : {}),
+      ...(input.defaultCreditLimitCents !== undefined
+        ? { defaultCreditLimitCents: input.defaultCreditLimitCents }
+        : {}),
+      ...(input.creditOverLimitPolicy !== undefined
+        ? { creditOverLimitPolicy: input.creditOverLimitPolicy }
+        : {}),
+      ...(input.creditOverduePolicy !== undefined
+        ? { creditOverduePolicy: input.creditOverduePolicy }
         : {}),
       updatedById: actorUserId,
     };

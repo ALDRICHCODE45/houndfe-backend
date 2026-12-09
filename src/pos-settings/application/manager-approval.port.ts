@@ -22,7 +22,8 @@ export interface ManagerApprovalPort {
     /**
      * reserved-stock / T2 (S6) — the permission the approver needs:
      * `PRICE_OVERRIDE` (default, `validate:PriceOverride`) or
-     * `RESERVED_STOCK` (`approve:ReservedStockOverride`).
+     * `RESERVED_STOCK` (`approve:ReservedStockOverride`) or, customer-credit
+     * / T1 (S4), `CREDIT_LIMIT` (`approve:CreditLimitOverride`).
      */
     purpose?: ApprovalPurpose;
   }): Promise<void>;

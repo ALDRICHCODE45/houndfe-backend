@@ -613,6 +613,8 @@ model Tenant {
   // the manager-approved sales that caused them.
   saleStockShortages         SaleStockShortage[]
   saleReservedStockOverrides SaleReservedStockOverride[]
+  // customer-credit / T1 (S4) — manager-approved credit overrides.
+  saleCreditOverrides        SaleCreditOverride[]
   // audit-fixes D17 — quotation manual price audit.
   quotationManualPriceAudits QuotationManualPriceAudit[]
   // pos-manager-approval / T2 — audit of removed / re-applied promotions.
@@ -1909,6 +1911,25 @@ enum ReservedStockPolicy {
   ALLOW_WITH_PIN
 }
 
+// customer-credit / T1 (S1, S4) — what a charge does when it pushes the
+// customer's open debt past the effective credit limit. WARN (default) lets
+// it through with `creditWarning` in the response.
+enum CreditOverLimitPolicy {
+  ALLOW
+  WARN
+  ALLOW_WITH_PIN
+  BLOCK
+}
+
+// customer-credit / T1 (S1, S4) — what a charge with debt does when the
+// customer already has overdue debt. OFF (default) = not checked.
+enum CreditOverduePolicy {
+  OFF
+  WARN
+  ALLOW_WITH_PIN
+  BLOCK
+}
+
 enum StockAdjustmentReason {
   PHYSICAL_COUNT
   DAMAGE
@@ -2265,6 +2286,8 @@ model Sale {
       stockShortages             SaleStockShortage[]
       reservedStockOverridesSold SaleReservedStockOverride[] @relation("ReservedStockOverrideSale")
       reservedStockOverridesLost SaleReservedStockOverride[] @relation("ReservedStockOverrideDonor")
+      // customer-credit / T1 (S4) — manager approvals of this charge's credit.
+      creditOverrides            SaleCreditOverride[]
 
       @@index([tenantId])
   @@index([tenantId, createdAt])
@@ -2904,6 +2927,13 @@ model Customer {
   // the acting user's id (plain text, no FK).
   archivedAt DateTime?
   archivedBy String?
+
+  // customer-credit / T1 (S2) — per-customer credit override; null = follow
+  // the branch (TenantPosSettings). `creditEnabled` false = never leave debt.
+  creditEnabled    Boolean?
+  creditLimitCents Int?
+  creditDays       Int?
+  creditNote       String?
 
   tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   sales      Sale[]
@@ -6138,6 +6168,11 @@ model TenantPosSettings {
   // stock. Defaults keep the historic behaviour.
   stockDeductionMode                StockDeductionMode  @default(AT_SALE)
   reservedStockPolicy               ReservedStockPolicy @default(BLOCK)
+  // customer-credit / T1 (S1) — branch credit defaults. Null limit = no limit.
+  defaultCreditDays                 Int                   @default(15)
+  defaultCreditLimitCents           Int?
+  creditOverLimitPolicy             CreditOverLimitPolicy @default(WARN)
+  creditOverduePolicy               CreditOverduePolicy   @default(OFF)
   updatedById                       String?
   createdAt                         DateTime @default(now())
   updatedAt                         DateTime @updatedAt
@@ -6274,6 +6309,35 @@ model SaleReservedStockOverride {
   @@index([tenantId, saleId])
   @@index([tenantId, donorSaleId])
   @@map("sale_reserved_stock_overrides")
+}
+
+// customer-credit / T1 (S4) — audit of one manager-approved credit override
+// (ALLOW_WITH_PIN): the charge of `saleId` left `requestedCents` of debt to
+// `customerId` over the limit and/or with overdue debt. Append-only; the
+// numbers are the ones checked under the customer lock. Customer / user ids
+// carry no FK so the history survives deletes. Registered in
+// TENANT_SCOPED_MODELS; queries still pass `tenantId` explicitly.
+model SaleCreditOverride {
+  id               String   @id @default(uuid())
+  tenantId         String
+  saleId           String
+  customerId       String
+  overLimit        Boolean
+  overdue          Boolean
+  limitCents       Int?
+  openDebtCents    Int
+  requestedCents   Int
+  overdueDebtCents Int
+  actorUserId      String
+  approverUserId   String
+  createdAt        DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale   Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, saleId])
+  @@index([tenantId, customerId, createdAt])
+  @@map("sale_credit_overrides")
 }
 
 // audit-fixes D17 — one row per manual price change of a quotation line

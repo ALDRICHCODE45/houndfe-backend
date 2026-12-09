@@ -12,6 +12,7 @@ import {
   BARCODE_ASSIGNMENT_GRANTS,
   BRANCH_TRANSFER_GRANTS,
   CASHIER_DEFAULT_GRANTS,
+  CUSTOMER_CREDIT_GRANTS,
   DEFAULT_TENANT_ROLES,
   DRIVER_DEFAULT_GRANTS,
   MANAGER_DEFAULT_GRANTS,
@@ -188,9 +189,10 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
   // roleless sucursal; grant-audit-r2-permissions.cjs then adds the r2 delta
   // grant-barcode-permissions.cjs the barcode-assignment delta and
   // grant-procurement-receiving-permissions.cjs the receiving delta (run
-  // order: wave 1, r2, barcode, receiving, branch transfers). New sucursales
-  // get the current defaults from TenantsService.create.
-  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2, barcode, receiving and transfer deltas (roleless sucursales)', () => {
+  // order: wave 1, r2, barcode, receiving, branch transfers, customer
+  // credit). New sucursales get the current defaults from
+  // TenantsService.create.
+  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2, barcode, receiving, transfer and credit deltas (roleless sucursales)', () => {
     expect(script.DEFAULT_ROLES).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
         const r2 = new Set([
@@ -198,6 +200,7 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
           ...keys(BARCODE_ASSIGNMENT_GRANTS[r.name] ?? []),
           ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
+          ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -328,7 +331,7 @@ describe('D-1 rank — Manager ⊋ every other factory role in DEFAULT_TENANT_RO
   });
 });
 
-describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta + receiving delta + transfer delta = new defaults', () => {
+describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta + receiving delta + transfer delta + credit delta = new defaults', () => {
   const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
   it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(
     '%s',
@@ -340,6 +343,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode de
         ...keys(BARCODE_ASSIGNMENT_GRANTS[name] ?? []),
         ...keys(PROCUREMENT_RECEIVING_GRANTS[name] ?? []),
         ...keys(BRANCH_TRANSFER_GRANTS[name] ?? []),
+        ...keys(CUSTOMER_CREDIT_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -590,7 +594,7 @@ describe('po-receiving — procurement receiving grants', () => {
     );
   });
 
-  it('the script pre-receiving baseline = DEFAULT_TENANT_ROLES minus the receiving and later transfer deltas (run order wave 1, r2, barcode, receiving, transfers)', () => {
+  it('the script pre-receiving baseline = DEFAULT_TENANT_ROLES minus the receiving and later transfer / credit deltas (run order wave 1, r2, barcode, receiving, transfers, credit)', () => {
     const toSorted = (list: string[]) => [...new Set(list)].sort();
     expect(
       receivingScript.FACTORY_PRE_RECEIVING_ROLES.map((r) => ({
@@ -602,6 +606,7 @@ describe('po-receiving — procurement receiving grants', () => {
         const delta = new Set([
           ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
+          ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -682,7 +687,7 @@ describe('branch-transfers — transfer grants', () => {
     );
   });
 
-  it('the script pre-transfer baseline = DEFAULT_TENANT_ROLES minus the transfer delta (run order wave 1, r2, barcode, receiving, transfers)', () => {
+  it('the script pre-transfer baseline = DEFAULT_TENANT_ROLES minus the transfer and later credit deltas (run order wave 1, r2, barcode, receiving, transfers, credit)', () => {
     const toSorted = (list: string[]) => [...new Set(list)].sort();
     expect(
       transferScript.FACTORY_PRE_TRANSFER_ROLES.map((r) => ({
@@ -691,7 +696,93 @@ describe('branch-transfers — transfer grants', () => {
       })),
     ).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
-        const delta = new Set(keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []));
+        const delta = new Set([
+          ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
+          ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
+        ]);
+        return {
+          name: r.name,
+          grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
+        };
+      }),
+    );
+  });
+});
+/**
+ * customer-credit / T1 (S9) — read/update:CustomerCredit and
+ * approve:CreditLimitOverride go to the factory Manager only (it stays the top
+ * role: no rank propagation). Existing databases:
+ * scripts/ops/grant-customer-credit-permissions.cjs, run after the transfer
+ * script.
+ */
+describe('customer-credit — credit grants', () => {
+  const creditScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-customer-credit-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+      FACTORY_PRE_CREDIT_ROLES: Array<{
+        name: string;
+        grants: Array<{ subject: string; action: string }>;
+      }>;
+    };
+  const CREDIT_KEYS = [
+    'CustomerCredit:read',
+    'CustomerCredit:update',
+    'CreditLimitOverride:approve',
+  ];
+
+  it('the credit delta is exactly the three credit permissions, Manager only', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(CUSTOMER_CREDIT_GRANTS).map(([k, v]) => [k, keys(v)]),
+      ),
+    ).toEqual({ Manager: CREDIT_KEYS });
+  });
+
+  it('they are every registered credit permission', () => {
+    expect(
+      PERMISSION_REGISTRY.filter((p) =>
+        ['CustomerCredit', 'CreditLimitOverride'].includes(String(p.subject)),
+      )
+        .map(grantKey)
+        .sort(),
+    ).toEqual([...CREDIT_KEYS].sort());
+  });
+
+  it('only the factory Manager holds them; Cashier, Vendedor and Repartidor do not', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of CREDIT_KEYS)
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+    }
+  });
+
+  it('prisma/seed.ts gives the Manager every credit permission', () => {
+    const manager = seedArray('managerPermissionKeys');
+    for (const key of CREDIT_KEYS) expect(manager).toContain(key);
+  });
+
+  it('the credit ops script mirrors CUSTOMER_CREDIT_GRANTS', () => {
+    expect(creditScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(CUSTOMER_CREDIT_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+
+  it('the script pre-credit baseline = DEFAULT_TENANT_ROLES minus the credit delta (run order wave 1, r2, barcode, receiving, transfers, credit)', () => {
+    const toSorted = (list: string[]) => [...new Set(list)].sort();
+    expect(
+      creditScript.FACTORY_PRE_CREDIT_ROLES.map((r) => ({
+        name: r.name,
+        grants: toSorted(r.grants.map((gr) => `${gr.subject}:${gr.action}`)),
+      })),
+    ).toEqual(
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const delta = new Set(keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []));
         return {
           name: r.name,
           grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),

@@ -14,6 +14,7 @@ import type {
   CustomersListingSummary,
 } from './customer-listing.types';
 import { buildListingOptionsSql } from './customers-listing-options.sql';
+import { readCustomerCreditBlocks } from '../credit/customer-credit.reader';
 import {
   buildListingPageSql,
   buildListingSummarySql,
@@ -78,7 +79,25 @@ export class PrismaCustomersListingReader implements CustomersListingReader {
         PageRecord[]
       >(buildListingPageSql(this.requireTenantId(), input));
     const location = hasLocationFilters(input.filters);
-    return rows.map((row) => toRow(row, input.metrics !== null, location));
+    const page = rows.map((row) =>
+      toRow(row, input.metrics !== null, location),
+    );
+    // customer-credit / T1 (S3) — the credit block of the page rows, one
+    // extra statement (same debt fragment as the metrics).
+    const creditCutoff = input.credit?.overdueBefore;
+    if (!creditCutoff || page.length === 0) return page;
+    const credit = await readCustomerCreditBlocks(
+      this.tenantPrisma.getClient(),
+      {
+        tenantId: this.requireTenantId(),
+        customerIds: page.map((row) => row.id),
+        overdueBefore: creditCutoff,
+      },
+    );
+    return page.map((row) => {
+      const block = credit.get(row.id);
+      return block ? { ...row, credit: block } : row;
+    });
   }
 
   async listOptions(

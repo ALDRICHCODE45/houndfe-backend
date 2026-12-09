@@ -1467,6 +1467,11 @@ async function main() {
       permissionKey('BranchTransfer', 'resolve'),
       permissionKey('BranchTransferSettings', 'read'),
       permissionKey('BranchTransferSettings', 'update'),
+      // customer-credit (S9) — read / edit customer credit and approve a
+      // charge over the limit or with overdue debt, Manager only.
+      permissionKey('CustomerCredit', 'read'),
+      permissionKey('CustomerCredit', 'update'),
+      permissionKey('CreditLimitOverride', 'approve'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

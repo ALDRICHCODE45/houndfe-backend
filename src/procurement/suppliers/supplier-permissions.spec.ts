@@ -63,7 +63,10 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'ReservedStockOverride' &&
         // branch-transfers / T1 (S11): additive transfer permissions.
         String(p.subject) !== 'BranchTransfer' &&
-        String(p.subject) !== 'BranchTransferSettings',
+        String(p.subject) !== 'BranchTransferSettings' &&
+        // customer-credit / T1 (S9): additive credit permissions.
+        String(p.subject) !== 'CustomerCredit' &&
+        String(p.subject) !== 'CreditLimitOverride',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

@@ -155,6 +155,17 @@ export class ChargeSaleDto {
   @Type(() => ManagerApprovalDto)
   reservedStockApproval?: ManagerApprovalDto;
 
+  // customer-credit / T1 (S4) — manager approval `{ approverUserId, pin }`
+  // (`approve:CreditLimitOverride` + PIN with lockout) for a charge that leaves
+  // debt over the customer's credit limit or with overdue debt when the branch
+  // policy is ALLOW_WITH_PIN. Read only then; ignored otherwise (and always
+  // under BLOCK). Not part of the idempotency hash.
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ManagerApprovalDto)
+  creditApproval?: ManagerApprovalDto;
+
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(MAX_UNPRICED_LINE_APPROVALS)

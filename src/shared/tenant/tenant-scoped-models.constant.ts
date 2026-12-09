@@ -24,6 +24,8 @@ export const TENANT_SCOPED_MODELS = new Set([
   // Reserved stock: per-sale shortages and PIN override audit rows.
   'SaleStockShortage',
   'SaleReservedStockOverride',
+  // customer-credit / T1 (S4) — manager-approved credit override audit rows.
+  'SaleCreditOverride',
   // Supplier state and durable evidence must all receive tenant injection.
   'ProcurementSupplier',
   'ProcurementSupplierAudit',
