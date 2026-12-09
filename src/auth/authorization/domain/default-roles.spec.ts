@@ -10,6 +10,7 @@ import {
   AUDIT_R2_GRANTS,
   AUDIT_WAVE1_GRANTS,
   BARCODE_ASSIGNMENT_GRANTS,
+  BRANCH_TRANSFER_GRANTS,
   CASHIER_DEFAULT_GRANTS,
   DEFAULT_TENANT_ROLES,
   DRIVER_DEFAULT_GRANTS,
@@ -187,15 +188,16 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
   // roleless sucursal; grant-audit-r2-permissions.cjs then adds the r2 delta
   // grant-barcode-permissions.cjs the barcode-assignment delta and
   // grant-procurement-receiving-permissions.cjs the receiving delta (run
-  // order: wave 1, r2, barcode, receiving). New sucursales get the current
-  // defaults from TenantsService.create.
-  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2, barcode and receiving deltas (roleless sucursales)', () => {
+  // order: wave 1, r2, barcode, receiving, branch transfers). New sucursales
+  // get the current defaults from TenantsService.create.
+  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2, barcode, receiving and transfer deltas (roleless sucursales)', () => {
     expect(script.DEFAULT_ROLES).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
         const r2 = new Set([
           ...keys(AUDIT_R2_GRANTS[r.name] ?? []),
           ...keys(BARCODE_ASSIGNMENT_GRANTS[r.name] ?? []),
           ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
+          ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -326,7 +328,7 @@ describe('D-1 rank — Manager ⊋ every other factory role in DEFAULT_TENANT_RO
   });
 });
 
-describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta + receiving delta = new defaults', () => {
+describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta + receiving delta + transfer delta = new defaults', () => {
   const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
   it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(
     '%s',
@@ -337,6 +339,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode de
         ...keys(AUDIT_R2_GRANTS[name] ?? []),
         ...keys(BARCODE_ASSIGNMENT_GRANTS[name] ?? []),
         ...keys(PROCUREMENT_RECEIVING_GRANTS[name] ?? []),
+        ...keys(BRANCH_TRANSFER_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -587,7 +590,7 @@ describe('po-receiving — procurement receiving grants', () => {
     );
   });
 
-  it('the script pre-receiving baseline = DEFAULT_TENANT_ROLES minus the receiving delta (run order wave 1, r2, barcode, receiving)', () => {
+  it('the script pre-receiving baseline = DEFAULT_TENANT_ROLES minus the receiving and later transfer deltas (run order wave 1, r2, barcode, receiving, transfers)', () => {
     const toSorted = (list: string[]) => [...new Set(list)].sort();
     expect(
       receivingScript.FACTORY_PRE_RECEIVING_ROLES.map((r) => ({
@@ -596,7 +599,99 @@ describe('po-receiving — procurement receiving grants', () => {
       })),
     ).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
-        const delta = new Set(keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []));
+        const delta = new Set([
+          ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
+          ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
+        ]);
+        return {
+          name: r.name,
+          grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
+        };
+      }),
+    );
+  });
+});
+/**
+ * branch-transfers / T1 (S11) — the transfer permissions go to the factory
+ * Manager only (it stays the top role: no rank propagation). Existing
+ * databases: scripts/ops/grant-branch-transfer-permissions.cjs, run after the
+ * receiving script.
+ */
+describe('branch-transfers — transfer grants', () => {
+  const transferScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-branch-transfer-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+      FACTORY_PRE_TRANSFER_ROLES: Array<{
+        name: string;
+        grants: Array<{ subject: string; action: string }>;
+      }>;
+    };
+  const TRANSFER_KEYS = [
+    'BranchTransfer:read',
+    'BranchTransfer:create',
+    'BranchTransfer:send',
+    'BranchTransfer:receive',
+    'BranchTransfer:cancel',
+    'BranchTransfer:resolve',
+    'BranchTransferSettings:read',
+    'BranchTransferSettings:update',
+  ];
+
+  it('the transfer delta is exactly the eight transfer permissions, Manager only', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(BRANCH_TRANSFER_GRANTS).map(([k, v]) => [k, keys(v)]),
+      ),
+    ).toEqual({ Manager: TRANSFER_KEYS });
+  });
+
+  it('they are every registered transfer permission', () => {
+    expect(
+      PERMISSION_REGISTRY.filter((p) =>
+        ['BranchTransfer', 'BranchTransferSettings'].includes(
+          String(p.subject),
+        ),
+      )
+        .map(grantKey)
+        .sort(),
+    ).toEqual([...TRANSFER_KEYS].sort());
+  });
+
+  it('only the factory Manager holds them; Cashier, Vendedor and Repartidor do not', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of TRANSFER_KEYS)
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+    }
+  });
+
+  it('prisma/seed.ts gives the Manager every transfer permission', () => {
+    const manager = seedArray('managerPermissionKeys');
+    for (const key of TRANSFER_KEYS) expect(manager).toContain(key);
+  });
+
+  it('the transfer ops script mirrors BRANCH_TRANSFER_GRANTS', () => {
+    expect(transferScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(BRANCH_TRANSFER_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+
+  it('the script pre-transfer baseline = DEFAULT_TENANT_ROLES minus the transfer delta (run order wave 1, r2, barcode, receiving, transfers)', () => {
+    const toSorted = (list: string[]) => [...new Set(list)].sort();
+    expect(
+      transferScript.FACTORY_PRE_TRANSFER_ROLES.map((r) => ({
+        name: r.name,
+        grants: toSorted(r.grants.map((gr) => `${gr.subject}:${gr.action}`)),
+      })),
+    ).toEqual(
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const delta = new Set(keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []));
         return {
           name: r.name,
           grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),

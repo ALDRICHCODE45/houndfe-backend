@@ -34,6 +34,13 @@ export type AppActions =
   // reserved-stock / T2 (S6) — `approve:ReservedStockOverride`: approve, with
   // a personal PIN, selling units deferred sales hold. An explicit row only.
   | 'approve'
+  // branch-transfers / T1 (S11) — transfer lifecycle verbs on BranchTransfer
+  // (send the draft, receive in the destination, cancel / recall, resolve a
+  // shortage). Explicit rows only.
+  | 'send'
+  | 'receive'
+  | 'cancel'
+  | 'resolve'
   | 'manage';
 
 /** All possible subjects (resources) in the application. */
@@ -140,6 +147,10 @@ export type AppSubjects =
   | 'SalePromotion'
   // reserved-stock / T2 (S6) — manager approval to sell reserved stock.
   | 'ReservedStockOverride'
+  // branch-transfers / T1 (S11) — transfers between sucursales and the
+  // per-sucursal transfer settings.
+  | 'BranchTransfer'
+  | 'BranchTransferSettings'
   | 'all';
 
 /**
@@ -1238,5 +1249,50 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'approve',
     description:
       'Approve with a personal PIN selling stock reserved for deferred sales',
+  },
+
+  // Branch transfers (branch-transfers / T1, S11, doc 71). Granular rows, no
+  // manage row. Default role: factory Manager only (default-roles.ts
+  // BRANCH_TRANSFER_GRANTS); existing databases:
+  // scripts/ops/grant-branch-transfer-permissions.cjs.
+  {
+    subject: 'BranchTransfer',
+    action: 'read',
+    description: 'Ver traspasos enviados y por recibir de la sucursal',
+  },
+  {
+    subject: 'BranchTransfer',
+    action: 'create',
+    description: 'Crear y editar borradores de traspaso',
+  },
+  {
+    subject: 'BranchTransfer',
+    action: 'send',
+    description: 'Enviar un traspaso (descuenta el stock de la sucursal)',
+  },
+  {
+    subject: 'BranchTransfer',
+    action: 'receive',
+    description: 'Recibir un traspaso en la sucursal destino',
+  },
+  {
+    subject: 'BranchTransfer',
+    action: 'cancel',
+    description: 'Cancelar un borrador o recuperar un traspaso enviado',
+  },
+  {
+    subject: 'BranchTransfer',
+    action: 'resolve',
+    description: 'Resolver el faltante de un traspaso recibido con diferencias',
+  },
+  {
+    subject: 'BranchTransferSettings',
+    action: 'read',
+    description: 'Ver la configuración de traspasos de la sucursal',
+  },
+  {
+    subject: 'BranchTransferSettings',
+    action: 'update',
+    description: 'Cambiar la configuración de traspasos de la sucursal',
   },
 ];

@@ -691,6 +691,17 @@ model Tenant {
   chatbotAttentionSettingsEvents  ChatbotAttentionSettingsEvent[]
   // global-search T3 (S9) — Ctrl K recents per person and sucursal.
   searchRecents                   SearchRecent[]
+  // branch-transfers / T1 — transfers this sucursal sends / receives (one
+  // row, two tenants: NOT tenant-scoped, see src/transfers/transfer-scope.ts),
+  // its transfer settings and its transfer command idempotency records.
+  branchTransfersSent             BranchTransfer[] @relation("BranchTransferSource")
+  branchTransfersIncoming         BranchTransfer[] @relation("BranchTransferDestination")
+  branchTransferSettings          BranchTransferSettings?
+  branchTransferCommands          BranchTransferCommand[]
+  // branch-transfers / T2 (S3) — saved source → destination product links
+  // owned by this sucursal as destination, and the links naming it as source.
+  branchTransferProductLinks      BranchTransferProductLink[] @relation("BranchTransferLinkDestination")
+  branchTransferProductLinksFrom  BranchTransferProductLink[] @relation("BranchTransferLinkSource")
 
   @@index([isActive, catalogPublished, name])
       @@map("tenants")
@@ -1233,6 +1244,182 @@ model ProcurementReceivingCommand {
   @@map("procurement_receiving_commands")
 }
 
+// ============================================================================
+// BRANCH TRANSFERS (branch-transfers / T1, doc 71)
+// ============================================================================
+
+// DRAFT (editable, no stock) → SENT (TRANSFER_OUT in the source) → RECEIVED /
+// RECEIVED_WITH_DIFFERENCES (TRANSFER_IN in the destination, T2) or
+// CANCELLED (from DRAFT, or from SENT with TRANSFER_OUT_REVERSAL).
+enum BranchTransferStatus {
+  DRAFT
+  SENT
+  RECEIVED
+  RECEIVED_WITH_DIFFERENCES
+  CANCELLED
+}
+
+// S4: ASK proposes the destination match / copy and the receiver confirms;
+// AUTO applies it.
+enum BranchTransferCopyPolicy {
+  ASK
+  AUTO
+}
+
+// Idempotency namespaces; RECEIVE / RESOLVE_SHORTAGE are used from T2.
+enum BranchTransferOperation {
+  CREATE_DRAFT
+  UPDATE_DRAFT
+  DELETE_DRAFT
+  SEND
+  CANCEL
+  RECEIVE
+  RESOLVE_SHORTAGE
+  UPDATE_SETTINGS
+}
+
+// ONE row shared by two tenants (S1): it is deliberately NOT in
+// TENANT_SCOPED_MODELS. Every read and write goes through
+// src/transfers/transfer-scope.ts, which filters `sourceTenantId = active OR
+// destTenantId = active` (the destination never sees a DRAFT). The folio is
+// the source's (S8). Products/variants/lots are scalars of the SOURCE.
+model BranchTransfer {
+  id                     String @id @default(uuid())
+  sourceTenantId         String
+  destTenantId           String
+  folio                  String
+  folioPrefix            String
+  folioNumber            Int
+  status                 BranchTransferStatus @default(DRAFT)
+  version                Int @default(1)
+  notes                  String?
+  createdByActorId       String
+  createdByDisplayName   String
+  sentAt                 DateTime?
+  sentByActorId          String?
+  sentByDisplayName      String?
+  cancelledAt            DateTime?
+  cancelledByActorId     String?
+  cancelledByDisplayName String?
+  cancelReason           String?
+  receivedAt             DateTime?
+  receivedByActorId      String?
+  receivedByDisplayName  String?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+  sourceTenant Tenant @relation("BranchTransferSource", fields: [sourceTenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_source_tenant_fk")
+  destTenant   Tenant @relation("BranchTransferDestination", fields: [destTenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_dest_tenant_fk")
+  lines        BranchTransferLine[]
+
+  @@unique([sourceTenantId, folio], map: "bt_folio_key")
+  @@index([sourceTenantId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([destTenantId, status, createdAt(sort: Desc)])
+  @@map("branch_transfers")
+}
+
+// Lines of a transfer (same cross-tenant access rule as the header).
+// `requestedLots` = explicit source lots chosen in the draft
+// ([{ lotId, quantity }] or null = FEFO at send). `snapshot` is frozen at send
+// (product data for the T2 match / copy plus the lots actually sent).
+model BranchTransferLine {
+  id              String @id @default(uuid())
+  transferId      String
+  position        Int
+  sourceProductId String
+  sourceVariantId String?
+  productName     String
+  variantName     String?
+  sku             String?
+  unitSnapshot    UnitOfMeasure
+  quantity        Int
+  requestedLots   Json?
+  snapshot        Json?
+  // T2 receipt (written by the destination): where the units went (ids of
+  // the DESTINATION), how many arrived, the surplus note and the warnings
+  // shown to the receiver (e.g. DESTINATION_WITHOUT_LOTS).
+  destinationProductId String?
+  destinationVariantId String?
+  receivedQuantity     Int?
+  surplusNote          String?
+  receiveWarnings      String[] @default([])
+  // T2 shortage resolution (written by the source).
+  shortageResolution            BranchTransferShortageResolution?
+  shortageReason                String?
+  shortageResolvedAt            DateTime?
+  shortageResolvedByActorId     String?
+  shortageResolvedByDisplayName String?
+  transfer BranchTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "bt_line_transfer_fk")
+
+  @@unique([transferId, position], map: "bt_line_position_key")
+  @@index([sourceProductId])
+  @@map("branch_transfer_lines")
+}
+
+// One row per sucursal, created lazily. Drafts take the next folio under this
+// row's lock (receiving settings precedent); they do not bump `version`.
+model BranchTransferSettings {
+  tenantId        String @id
+  folioPrefix     String @default("T")
+  nextFolioNumber Int @default(1)
+  staleDays       Int @default(3)
+  copyPolicy      BranchTransferCopyPolicy @default(ASK)
+  copyPrices      Boolean @default(true)
+  costPolicy      ProcurementCostPolicy @default(LAST_COST)
+  version         Int @default(1)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_settings_tenant_fk")
+
+  @@map("branch_transfer_settings")
+}
+
+// T2 (S6): how the source settled a line received short.
+enum BranchTransferShortageResolution {
+  RETURN_TO_SOURCE
+  WRITE_OFF
+}
+
+// T2 (S3): the destination's saved choice for a source product / variant
+// (`sourceVariantKey` = source variant id, or '' for the product itself).
+// Tenant-scoped on `tenantId` = the DESTINATION. Destination ids are scalars
+// (re-validated on every use; a stale link is ignored and overwritten).
+model BranchTransferProductLink {
+  tenantId         String
+  sourceTenantId   String
+  sourceProductId  String
+  sourceVariantKey String
+  destProductId    String
+  destVariantId    String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  tenant       Tenant @relation("BranchTransferLinkDestination", fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_link_tenant_fk")
+  sourceTenant Tenant @relation("BranchTransferLinkSource", fields: [sourceTenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_link_source_tenant_fk")
+
+  @@id([tenantId, sourceTenantId, sourceProductId, sourceVariantKey], map: "bt_link_pk")
+  @@index([tenantId, destProductId])
+  @@map("branch_transfer_product_links")
+}
+
+// Applied responses only, per acting sucursal (receiving command precedent).
+// target = 'collection' (create draft / settings) or the transfer id.
+model BranchTransferCommand {
+  tenantId       String
+  actorId        String
+  operation      BranchTransferOperation
+  target         String
+  idempotencyKey String
+  resourceId     String
+  requestHash    String
+  statusCode     Int
+  responseBody   Json
+  createdAt      DateTime @default(now())
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_command_tenant_fk")
+
+  @@id([tenantId, actorId, operation, target, idempotencyKey], map: "bt_command_namespace_pk")
+  @@index([tenantId, resourceId])
+  @@map("branch_transfer_commands")
+}
+
 // Private descriptive state. B1 exposes read only; no lifecycle writes.
 model CatalogEditorialState {
   tenantId String
@@ -1695,6 +1882,14 @@ enum StockMovementType {
   // (delivery conversion or cancellation). groupType SALE, groupId = saleId.
   SALE_RESERVE
   SALE_RELEASE
+  // branch-transfers / T1 (S12): stock leaving the source on send, entering
+  // the destination on receipt (T2), the source recall of a SENT transfer and
+  // a shortage returned to the source (T2). groupType TRANSFER, groupId =
+  // transferId.
+  TRANSFER_OUT
+  TRANSFER_IN
+  TRANSFER_OUT_REVERSAL
+  TRANSFER_SHORTAGE_RETURN
 }
 
 // reserved-stock / T1 (S2, S8) — when a sale takes its units out of stock.
@@ -1736,6 +1931,8 @@ enum StockMovementGroupType {
   PRODUCT
   BACKORDER
   PURCHASE_RECEIPT
+  // branch-transfers / T1: groupId = transfer id.
+  TRANSFER
 }
 
 // Append-only. productId/variantId/lotId are scalars (no FK) and the label

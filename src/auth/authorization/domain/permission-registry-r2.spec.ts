@@ -93,7 +93,10 @@ describe('PERMISSION_REGISTRY — audit-decisions-r2', () => {
         String(p.subject) !== 'ProcurementOrderClosure' &&
         String(p.subject) !== 'ProcurementReceivingSettings' &&
         // reserved-stock / T2 (S6): additive approve:ReservedStockOverride.
-        String(p.subject) !== 'ReservedStockOverride',
+        String(p.subject) !== 'ReservedStockOverride' &&
+        // branch-transfers / T1 (S11): additive transfer permissions.
+        String(p.subject) !== 'BranchTransfer' &&
+        String(p.subject) !== 'BranchTransferSettings',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

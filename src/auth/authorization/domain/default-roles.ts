@@ -125,6 +125,18 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('ProcurementGoodsReceiptReversal', 'create'),
   ...g('ProcurementOrderClosure', 'create'),
   ...g('ProcurementReceivingSettings', 'read', 'update'),
+  // branch-transfers (S11) — every transfer permission and the transfer
+  // settings. Manager only; removable from Admin → Roles.
+  ...g(
+    'BranchTransfer',
+    'read',
+    'create',
+    'send',
+    'receive',
+    'cancel',
+    'resolve',
+  ),
+  ...g('BranchTransferSettings', 'read', 'update'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -301,6 +313,31 @@ export const PROCUREMENT_RECEIVING_GRANTS: Readonly<
     ...g('ProcurementGoodsReceiptReversal', 'create'),
     ...g('ProcurementOrderClosure', 'create'),
     ...g('ProcurementReceivingSettings', 'read', 'update'),
+  ],
+};
+
+/**
+ * branch-transfers delta for EXISTING databases (S11: «The factory Manager
+ * gets them and a grant script covers existing tenants, as with receiving») =
+ * new defaults − receiving defaults (pinned by default-roles.spec.ts).
+ * Additive only. Applied by scripts/ops/grant-branch-transfer-permissions.cjs
+ * AFTER the receiving script; same role matching. The Manager is the top
+ * factory role, so nothing propagates (custom roles above it are reported).
+ */
+export const BRANCH_TRANSFER_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g(
+      'BranchTransfer',
+      'read',
+      'create',
+      'send',
+      'receive',
+      'cancel',
+      'resolve',
+    ),
+    ...g('BranchTransferSettings', 'read', 'update'),
   ],
 };
 

@@ -48,6 +48,12 @@ import {
   type SaleHoldReviewPayload,
 } from '../domain/sale-hold-notice';
 import {
+  TRANSFER_NOTICE_GRANTS,
+  asTransferNotice,
+  type TransferNotice,
+  type TransferNoticePayload,
+} from '../domain/transfer-notice';
+import {
   emailDisabledAmong,
   resolveRecipients,
   usersWithGrants,
@@ -145,6 +151,11 @@ export class ChatbotRequestNotifyConsumer {
     const backorderNotice = asBackorderNotice(row.payload);
     if (backorderNotice) {
       await this.applyBackorderNotice(tx, row, backorderNotice);
+      return;
+    }
+    const transferNotice = asTransferNotice(row.payload);
+    if (transferNotice) {
+      await this.applyTransferNotice(tx, row, transferNotice);
       return;
     }
     const notice = parseNotice(row.payload);
@@ -265,6 +276,32 @@ export class ChatbotRequestNotifyConsumer {
     await this.deliverStaffNotice(tx, row, {
       type: notice.type,
       grants: BACKORDER_NOTICE_GRANTS,
+      // SAFETY: the payload holds only strings and a number.
+      payload: payload as unknown as Prisma.InputJsonObject,
+      dedupKey: notice.dedupKey,
+    });
+  }
+
+  /**
+   * branch-transfers / T2 (S10): a transfer notice (sent, or received with
+   * differences). Same delivery as the backorder notice: no request
+   * (`requestId` null), recipients from the type's grant in the row's
+   * sucursal (`receive` / `send:BranchTransfer`), no email.
+   */
+  private async applyTransferNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: TransferNotice,
+  ): Promise<void> {
+    const payload: TransferNoticePayload = {
+      transferId: notice.transferId,
+      folio: notice.folio,
+      branchName: notice.branchName,
+      quantity: notice.quantity,
+    };
+    await this.deliverStaffNotice(tx, row, {
+      type: notice.type,
+      grants: TRANSFER_NOTICE_GRANTS[notice.type],
       // SAFETY: the payload holds only strings and a number.
       payload: payload as unknown as Prisma.InputJsonObject,
       dedupKey: notice.dedupKey,
