@@ -20,8 +20,15 @@ export const OVER_RECEIPT_POLICIES = [
   'ALLOW_WITH_TOLERANCE',
 ] as const;
 export type OverReceiptPolicy = (typeof OVER_RECEIPT_POLICIES)[number];
+/** Values a command (POST receipt, PATCH payment) may set. */
 export const PAYMENT_STATUSES = ['PAID', 'OWED'] as const;
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
+/**
+ * Stored / wire values: VOID is set only by reversing an OWED receipt (doc 69
+ * §3.2) — not supplier debt, the amount is kept for history.
+ */
+export const STORED_PAYMENT_STATUSES = [...PAYMENT_STATUSES, 'VOID'] as const;
+export type StoredPaymentStatus = (typeof STORED_PAYMENT_STATUSES)[number];
 export type ReceiptTaxBasis = 'INCLUDES_TAX' | 'EXCLUDES_TAX';
 
 export const MAX_RECEIPT_INT = 2147483647;
@@ -85,7 +92,7 @@ export type ReceivingSettingsInput = Omit<ReceivingSettings, 'version'> & {
 export interface GoodsReceiptListQuery {
   supplierId?: string;
   orderId?: string;
-  paymentStatus?: PaymentStatus;
+  paymentStatus?: StoredPaymentStatus;
   status?: 'ACTIVE' | 'REVERSED';
   /** Business-day range on `receivedAt`, inclusive (YYYY-MM-DD). */
   from?: string;
@@ -153,10 +160,15 @@ export interface GoodsReceipt {
   note: string | null;
   costPolicy: CostPolicy | null;
   payment: {
-    status: PaymentStatus;
+    status: StoredPaymentStatus;
     dueDate: string | null;
     amountCents: number;
   };
+  /**
+   * True only for a REVERSED receipt that stays PAID: the money already left
+   * and the supplier owes it back (refunds arrive with accounts payable).
+   */
+  refundDue: boolean;
   totals: { subtotalCents: number; taxCents: number; totalCents: number };
   lines: GoodsReceiptLine[];
   createdBy: { displayName: string };
@@ -596,7 +608,7 @@ export function parseGoodsReceiptListQuery(
     if (data.supplierId !== undefined) query.supplierId = id(data.supplierId);
     if (data.orderId !== undefined) query.orderId = id(data.orderId);
     if (data.paymentStatus !== undefined)
-      query.paymentStatus = choice(data.paymentStatus, PAYMENT_STATUSES);
+      query.paymentStatus = choice(data.paymentStatus, STORED_PAYMENT_STATUSES);
     if (data.status !== undefined)
       query.status = choice(data.status, ['ACTIVE', 'REVERSED'] as const);
     if (data.from !== undefined) query.from = calendarDate(data.from);

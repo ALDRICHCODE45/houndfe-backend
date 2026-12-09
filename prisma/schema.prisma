@@ -1099,9 +1099,11 @@ enum ProcurementGoodsReceiptStatus {
   REVERSED
 }
 
+/// VOID: a reversed OWED receipt; not supplier debt, the amount is kept for history.
 enum ProcurementGoodsReceiptPaymentStatus {
   PAID
   OWED
+  VOID
 }
 
 enum ProcurementCostPolicy {

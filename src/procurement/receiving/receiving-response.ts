@@ -45,6 +45,7 @@ export function buildGoodsReceipt(row: StoredReceipt): GoodsReceipt {
       dueDate: row.paymentDueDate ? day(row.paymentDueDate) : null,
       amountCents: row.totalCents,
     },
+    refundDue: row.status === 'REVERSED' && row.paymentStatus === 'PAID',
     totals: {
       subtotalCents: row.subtotalCents,
       taxCents: row.taxCents,

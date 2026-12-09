@@ -2096,6 +2096,121 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
     expect(await evidence(f.tenantId)).toEqual(before);
   });
 
+  it('S8/S9 — reversing voids an OWED payment (no due date, amount kept); a PAID one stays PAID with refundDue', async () => {
+    const f = await seed();
+    const p = await f.product();
+    const owed = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 2)], {
+        payment: { status: 'OWED', dueDate: '2026-12-31' },
+      }),
+    );
+    const paid = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 3)]),
+    );
+    expect([owed.status, paid.status]).toEqual([201, 201]);
+    expect([owed.body.refundDue, paid.body.refundDue]).toEqual([false, false]);
+
+    const voided = await reverse(f, owed.body.id, {
+      expectedVersion: 1,
+      reason: 'Captura duplicada',
+    });
+    expect(voided.status).toBe(200);
+    expect(voided.body).toMatchObject({
+      status: 'REVERSED',
+      version: 2,
+      payment: {
+        status: 'VOID',
+        dueDate: null,
+        amountCents: owed.body.totals.totalCents,
+      },
+      refundDue: false,
+      costReverted: false,
+    });
+    const kept = await reverse(f, paid.body.id, {
+      expectedVersion: 1,
+      reason: 'Devolución al proveedor',
+    });
+    expect(kept.status).toBe(200);
+    expect(kept.body).toMatchObject({
+      status: 'REVERSED',
+      payment: { status: 'PAID', dueDate: null },
+      refundDue: true,
+    });
+
+    // Detail and list carry the same payment and refundDue.
+    const detail = async (id: string) =>
+      (await f.call('get', `/procurement/goods-receipts/${id}`)).body as Json;
+    expect(await detail(owed.body.id)).toEqual({
+      ...voided.body,
+      costReverted: undefined,
+    });
+    expect((await detail(paid.body.id)).refundDue).toBe(true);
+    const listed = async (status: string) =>
+      (
+        await f.call(
+          'get',
+          `/procurement/goods-receipts?paymentStatus=${status}`,
+        )
+      ).body.items.map((item: Json) => item.id);
+    expect(await listed('VOID')).toEqual([owed.body.id]);
+    expect(await listed('OWED')).toEqual([]);
+    expect(await listed('PAID')).toEqual([paid.body.id]);
+
+    // The payment of a reversed receipt is frozen: 409, nothing changes,
+    // even with a stale version; VOID is never a PATCH/POST value.
+    const before = await evidence(f.tenantId);
+    for (const [id, body] of [
+      [owed.body.id, { expectedVersion: 2, status: 'OWED' }],
+      [owed.body.id, { expectedVersion: 2, status: 'PAID' }],
+      [paid.body.id, { expectedVersion: 2, status: 'OWED' }],
+      [paid.body.id, { expectedVersion: 1, status: 'OWED' }],
+    ] as const) {
+      const res = await f.call(
+        'patch',
+        `/procurement/goods-receipts/${id}/payment`,
+        body,
+      );
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual({
+        statusCode: 409,
+        error: 'RECEIPT_ALREADY_REVERSED',
+      });
+    }
+    const voidPatch = await f.call(
+      'patch',
+      `/procurement/goods-receipts/${paid.body.id}/payment`,
+      { expectedVersion: 2, status: 'VOID' },
+    );
+    expect([voidPatch.status, voidPatch.body.error]).toEqual([
+      400,
+      'MALFORMED',
+    ]);
+    const voidPost = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 1)], { payment: { status: 'VOID' } }),
+    );
+    expect([voidPost.status, voidPost.body.error]).toEqual([400, 'MALFORMED']);
+    expect(await evidence(f.tenantId)).toEqual(before);
+
+    // Storage invariant: a reversed receipt is never OWED, VOID is reversed only.
+    await expect(
+      db.$executeRaw`UPDATE "procurement_goods_receipts" SET "paymentStatus" = 'OWED' WHERE "id" = ${owed.body.id}`,
+    ).rejects.toThrow(/gr_payment_check/);
+    const active = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 1)]),
+    );
+    await expect(
+      db.$executeRaw`UPDATE "procurement_goods_receipts" SET "paymentStatus" = 'VOID' WHERE "id" = ${active.body.id}`,
+    ).rejects.toThrow(/gr_payment_check/);
+  });
+
   it('S11 — reversing needs create:ProcurementGoodsReceiptReversal (403, nothing changes)', async () => {
     const f = await seed(
       ALL_GRANTS.filter(
