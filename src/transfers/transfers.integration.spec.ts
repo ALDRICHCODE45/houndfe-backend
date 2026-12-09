@@ -2912,6 +2912,7 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
       total: 4,
       staleDays: 3,
       // stale (staleDays 3): `old` (incoming) and `back` (sent).
+      // incoming = `old` + `recent`, both SENT pending receipt (L3).
       counts: { sent: 2, incoming: 2, stale: 2 },
     });
     // Counts ignore the page filters.
@@ -2952,5 +2953,59 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
       const res = await third.call('get', `/inventory/transfers/${id}`);
       expect([res.status, res.body.error]).toEqual([404, 'NOT_FOUND']);
     }
+  });
+
+  it('S10 (L3) — counts.incoming counts only SENT pending receipt: RECEIVED, RECEIVED_WITH_DIFFERENCES and CANCELLED to the viewer do not count', async () => {
+    const source = await branch('CEDIS');
+    const dest = await branch('IKAAN PETS');
+    const p = await source.product({ quantity: 10, sku: `L3-${code()}` });
+    await dest.product({ sku: p.sku });
+    const receive = async (t: Json, quantity: number) => {
+      const res = await dest.call(
+        'post',
+        `/inventory/transfers/${t.id}/receive`,
+        {
+          expectedVersion: 2,
+          lines: [receiveLine(t.lines[0].id, quantity, { mode: 'MATCH' })],
+        },
+      );
+      expect(res.status).toBe(200);
+      return res.body.status as string;
+    };
+
+    const pending = await sendTransfer(source, dest, [line(p.id, 1)]);
+    const full = await sendTransfer(source, dest, [line(p.id, 2)]);
+    const short = await sendTransfer(source, dest, [line(p.id, 2)]);
+    const recalled = await sendTransfer(source, dest, [line(p.id, 1)]);
+    expect(await receive(full, 2)).toBe('RECEIVED');
+    expect(await receive(short, 1)).toBe('RECEIVED_WITH_DIFFERENCES');
+    const cancelled = await source.call(
+      'post',
+      `/inventory/transfers/${recalled.id}/cancel`,
+      { expectedVersion: 2, reason: 'ya no' },
+    );
+    expect([cancelled.status, cancelled.body.status]).toEqual([
+      200,
+      'CANCELLED',
+    ]);
+
+    const destList = await dest.call('get', '/inventory/transfers');
+    expect(destList.status).toBe(200);
+    // The four still appear under role=incoming; only `pending` is counted.
+    const incomingTab = await dest.call(
+      'get',
+      '/inventory/transfers?role=incoming',
+    );
+    expect(incomingTab.body.total).toBe(4);
+    expect(destList.body.counts).toEqual({ sent: 0, incoming: 1, stale: 0 });
+    const pendingTab = await dest.call(
+      'get',
+      '/inventory/transfers?role=incoming&status=SENT',
+    );
+    expect(pendingTab.body.items.map((t: Json) => t.id)).toEqual([pending.id]);
+    expect(pendingTab.body.total).toBe(destList.body.counts.incoming);
+    // The source side is unchanged: `sent` still counts every state.
+    const sourceList = await source.call('get', '/inventory/transfers');
+    expect(sourceList.body.counts).toEqual({ sent: 4, incoming: 0, stale: 0 });
   });
 });
