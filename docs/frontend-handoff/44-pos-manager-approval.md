@@ -236,6 +236,8 @@ Validation (`400`, standard shape): `reason` shorter than 3 or longer than 200 c
 
 Existing errors of these routes (`SALE_NOT_FOUND`, `SALE_UPDATE_FORBIDDEN`, `INVALID_PRICE_OVERRIDE_INPUT`, `INVALID_DISCOUNT_INPUT`, …) are unchanged.
 
+**`approvalTarget` on the charge (added on branch `fix/charge-approval-target`).** The routes of this document carry one approval per request, so their errors are unchanged and have **no** `approvalTarget`. The charge (`POST /sales/drafts/:id/charge`) can carry up to four approvals that reuse these same errors; there, `APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID` and `APPROVAL_PIN_LOCKED` get an extra root key `approvalTarget`: `ZERO_TOTAL` (`approval` + `reason`), `RESERVED_STOCK` (`reservedStockApproval`, doc 70), `CREDIT_LIMIT` (`creditApproval`, doc 72) or `LINE` (an `unpricedLineApprovals` entry, doc 67) plus `lineId` and `lineIds`. Status (`422`), code, `remainingAttempts` and `unlockAt` are unchanged. Full contract and the order of the charge checks: doc 72 §13–§14.
+
 The successful responses are the same draft DTOs as before. The audit is not exposed in the draft.
 
 ### 4.1 Quantity changes on a manual line — `PATCH /sales/drafts/:id/items/:itemId`

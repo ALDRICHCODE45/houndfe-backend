@@ -1110,12 +1110,16 @@ describeIfDb('reserved stock: AT_DELIVERY reservations (PostgreSQL)', () => {
       });
       expect(wrongPin.status).toBe(422);
       expect(wrongPin.body.error).toBe('APPROVAL_PIN_INVALID');
+      // fix/charge-approval-target — which approval of the charge failed.
+      expect(wrongPin.body.approvalTarget).toBe('RESERVED_STOCK');
+      expect(wrongPin.body).not.toHaveProperty('lineId');
 
       const notAllowed = await charge(b, saleId, 4000, {
         reservedStockApproval: { approverUserId: helperId, pin: PIN },
       });
       expect(notAllowed.status).toBe(422);
       expect(notAllowed.body.error).toBe('APPROVAL_NOT_ALLOWED');
+      expect(notAllowed.body.approvalTarget).toBe('RESERVED_STOCK');
 
       expect(await kardex(saleId)).toEqual([]);
       expect(await kardex(donor)).toEqual([
@@ -1128,6 +1132,84 @@ describeIfDb('reserved stock: AT_DELIVERY reservations (PostgreSQL)', () => {
       expect((await get(b, `/sales/${donor}`)).body.hasStockShortage).toBe(
         false,
       );
+    });
+
+    // fix/charge-approval-target — pins the documented order (doc 72 §13):
+    // the credit check (422 CREDIT_*, then its PIN) runs BEFORE the stock
+    // charge (409 STOCK_RESERVED_FOR_DEFERRED_SALE, then its PIN), and each
+    // PIN failure names its approval.
+    it('credit vs reserved stock: 422 CREDIT_LIMIT_EXCEEDED first, then 409 STOCK_RESERVED_FOR_DEFERRED_SALE; PIN failures carry approvalTarget', async () => {
+      const b = await branch('AT_DELIVERY');
+      expect(
+        (
+          await putSettings(b, {
+            reservedStockPolicy: 'ALLOW_WITH_PIN',
+            defaultCreditLimitCents: 0,
+            creditOverLimitPolicy: 'ALLOW_WITH_PIN',
+          })
+        ).status,
+      ).toBe(200);
+      const p = await product(b, { quantity: 5 });
+      const donor = await deferredSale(b, p.id, 3); // fully paid: no debt
+      const manager = await world.member(b.tenantId, 'Gerente Doble', [
+        'ReservedStockOverride:approve',
+        'CreditLimitOverride:approve',
+      ]);
+      await prisma.userApprovalPin.create({
+        data: {
+          userId: manager.userId,
+          pinHash: (await HashedPin.fromPlain(PIN)).value,
+        },
+      });
+      const good = { approverUserId: manager.userId, pin: PIN };
+      const bad = { approverUserId: manager.userId, pin: '9999' };
+      // 4 units ($40.00) with 2 available; $10.00 paid leaves $30.00 debt.
+      const saleId = await draft(b, p.id, 4);
+
+      const first = await charge(b, saleId, 1000);
+      expect(first.status).toBe(422);
+      expect(first.body).toMatchObject({
+        error: 'CREDIT_LIMIT_EXCEEDED',
+        pinOverrideAllowed: true,
+      });
+
+      const creditPinBad = await charge(b, saleId, 1000, {
+        creditApproval: bad,
+        reservedStockApproval: good,
+      });
+      expect(creditPinBad.status).toBe(422);
+      expect(creditPinBad.body).toMatchObject({
+        error: 'APPROVAL_PIN_INVALID',
+        approvalTarget: 'CREDIT_LIMIT',
+      });
+
+      const second = await charge(b, saleId, 1000, { creditApproval: good });
+      expect(second.status).toBe(409);
+      expect(second.body).toMatchObject({
+        error: 'STOCK_RESERVED_FOR_DEFERRED_SALE',
+        pinOverrideAllowed: true,
+      });
+
+      const stockPinBad = await charge(b, saleId, 1000, {
+        creditApproval: good,
+        reservedStockApproval: bad,
+      });
+      expect(stockPinBad.status).toBe(422);
+      expect(stockPinBad.body).toMatchObject({
+        error: 'APPROVAL_PIN_INVALID',
+        approvalTarget: 'RESERVED_STOCK',
+      });
+      expect(await kardex(saleId)).toEqual([]);
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+      ]);
+
+      const ok = await charge(b, saleId, 1000, {
+        creditApproval: good,
+        reservedStockApproval: good,
+      });
+      expect(ok.status).toBe(201);
+      expect(ok.body).toMatchObject({ debtCents: 3000 });
     });
 
     it('never takes units held for backorders', async () => {

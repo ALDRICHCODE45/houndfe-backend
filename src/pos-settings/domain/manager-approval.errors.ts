@@ -59,6 +59,60 @@ export class ApprovalPinLockedError extends BusinessRuleViolationError {
   }
 }
 
+/**
+ * fix/charge-approval-target — which approval of a charge a PIN failure
+ * belongs to. A charge can carry up to four approvals (zero total, reserved
+ * stock, credit limit, unpriced lines); the four verification errors are the
+ * same codes for all of them, so the charge tags them with this target.
+ */
+export type ApprovalTarget =
+  | 'ZERO_TOTAL'
+  | 'RESERVED_STOCK'
+  | 'CREDIT_LIMIT'
+  | 'LINE';
+
+export interface ApprovalTargetDetails {
+  approvalTarget: ApprovalTarget;
+  /** LINE only: the line (`items[].id`) whose approval was being verified. */
+  lineId?: string;
+  /** LINE only: every line sharing that approver + PIN (verified once). */
+  lineIds?: string[];
+}
+
+/** The approver / PIN verification errors of `ManagerApprovalPort.verify`. */
+export function isApprovalVerificationError(
+  error: unknown,
+): error is BusinessRuleViolationError {
+  return (
+    error instanceof ApprovalNotAllowedError ||
+    error instanceof ApprovalPinNotSetError ||
+    error instanceof ApprovalPinInvalidError ||
+    error instanceof ApprovalPinLockedError
+  );
+}
+
+/**
+ * fix/charge-approval-target — runs one approval verification and, when it
+ * fails with a verification error, adds `target` to the error details (the
+ * filter flattens them at the root). Code, status, message and the existing
+ * details (`remainingAttempts`, `unlockAt`) are unchanged; any other error
+ * passes through untouched.
+ */
+export async function withApprovalTarget<T>(
+  target: ApprovalTargetDetails,
+  work: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (isApprovalVerificationError(error)) {
+      // `details` is readonly for callers; the tag is added once, here.
+      Object.assign(error, { details: { ...error.details, ...target } });
+    }
+    throw error;
+  }
+}
+
 export class CurrentPasswordInvalidError extends BusinessRuleViolationError {
   constructor() {
     super('CURRENT_PASSWORD_INVALID', 'CURRENT_PASSWORD_INVALID');

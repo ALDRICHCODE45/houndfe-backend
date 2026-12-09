@@ -194,8 +194,30 @@ Ningún PIN se valida mientras el cobro no pueda pasar esta revisión, así que 
 
    `LINE_HAS_PRICE` también aplica a líneas con precio manual o con regalo.
 3. **422 `LINE_PRICE_MISSING`**: quedan líneas sin precio y sin aprobación. `items` trae **solo esas** (la aprobación parcial no basta).
-4. Se valida cada aprobación. Si falla, se devuelven los errores de aprobación de siempre.
-5. **422 `ZERO_TOTAL_APPROVAL_REQUIRED`** si el total queda en $0.00 (S5, ver abajo).
+4. Se valida cada aprobación. Si falla, se devuelven los errores de aprobación de siempre, con `approvalTarget: "LINE"`, `lineId` (la línea cuya aprobación falló) y `lineIds` (todas las líneas con el mismo aprobador + PIN, que se valida una sola vez). Ver abajo.
+5. **422 `ZERO_TOTAL_APPROVAL_REQUIRED`** si el total queda en $0.00 (S5, ver abajo); su PIN falla con `approvalTarget: "ZERO_TOTAL"`.
+
+Después siguen los pagos, el crédito (doc 72) y el stock (doc 70). Orden completo del cobro: doc 72 §13.
+
+### ¿Qué PIN falló? `approvalTarget`
+
+Un cobro puede llevar varias aprobaciones (líneas sin precio, total en $0.00, stock apartado, crédito). Los errores `APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID` y `APPROVAL_PIN_LOCKED` del cobro dicen cuál falló (código y HTTP sin cambios):
+
+```json
+{
+  "statusCode": 422,
+  "error": "APPROVAL_PIN_INVALID",
+  "remainingAttempts": 4,
+  "approvalTarget": "LINE",
+  "lineId": "f6231455-f3b5-4ce8-8a5d-920418da5311",
+  "lineIds": ["f6231455-f3b5-4ce8-8a5d-920418da5311"]
+}
+```
+
+- `approvalTarget`: `LINE` (una entrada de `unpricedLineApprovals`), `ZERO_TOTAL` (`approval` + `reason`), `RESERVED_STOCK` (`reservedStockApproval`) o `CREDIT_LIMIT` (`creditApproval`).
+- `lineId` / `lineIds` solo con `LINE`.
+- La ruta de «Regalar» (S4) tiene una sola aprobación y sus errores **no** traen `approvalTarget`.
+- Detalle completo: doc 72 §14.
 
 Si cualquier paso falla no se escribe nada: el borrador queda en `DRAFT`, sin folio, sin stock, sin pagos y sin auditoría. Solo queda registrado el intento de PIN fallido.
 
