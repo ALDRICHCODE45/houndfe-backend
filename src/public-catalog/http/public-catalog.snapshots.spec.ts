@@ -621,6 +621,8 @@ describe('F2.WU8 Slice 2 — documented guide contract evidence', () => {
           // restock-backorder / T5b: product reads batch-load reserved units.
           backorder: { groupBy: () => Promise.resolve([]) },
           stockMovement: { groupBy: () => Promise.resolve([]) },
+          // bulk-selling / T1: variant reads load the product bulk fields.
+          product: { findFirst: () => Promise.resolve(null) },
           variant: {
             findMany: () =>
               Promise.resolve([
