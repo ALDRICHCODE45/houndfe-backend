@@ -2,6 +2,7 @@ import type { BranchTransferSettings } from '@prisma/client';
 import type {
   ReceiveWarning,
   Transfer,
+  TransferAvailability,
   TransferLotInput,
   TransferSentLot,
   TransferSettings,
@@ -117,6 +118,9 @@ export function buildTransfer(
     tenantId: string;
     names: ReadonlyMap<string, string>;
     staleBefore: Date;
+    staleDays: number;
+    /** Line id → live source availability (source DRAFT views only). */
+    available?: ReadonlyMap<string, TransferAvailability>;
   },
 ): Transfer {
   return {
@@ -139,6 +143,7 @@ export function buildTransfer(
       row.status === 'SENT' &&
       row.sentAt !== null &&
       row.sentAt.getTime() < view.staleBefore.getTime(),
+    staleDays: view.staleDays,
     totalQuantity: row.lines.reduce(
       (sum, line) => sum + lineUnits(line.quantity, line.quantityScale),
       0,
@@ -198,6 +203,8 @@ export function buildTransfer(
         surplusNote: line.surplusNote,
         destinationProductId: line.destinationProductId,
         destinationVariantId: line.destinationVariantId,
+        destinationProductName: line.destinationProductName,
+        destinationVariantName: line.destinationVariantName,
         shortageResolution:
           line.shortageResolution === null
             ? null
@@ -211,6 +218,7 @@ export function buildTransfer(
               },
         // SAFETY: written by the receive command from ReceiveWarning values.
         warnings: (line.receiveWarnings ?? []) as ReceiveWarning[],
+        availableAtSource: view.available?.get(line.id) ?? null,
       };
     }),
     createdBy: { displayName: row.createdByDisplayName },

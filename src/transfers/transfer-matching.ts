@@ -43,9 +43,13 @@ export interface DestinationTarget {
 export interface Proposal {
   matchedBy: MatchedBy;
   target: DestinationTarget | null;
+  /** LINK only: the transfer that saved / last refreshed the link. */
+  linkedFromTransferId: string | null;
 }
 
 export interface MatchLine {
+  /** The transfer being received (stamped on the saved links). */
+  transferId: string;
   sourceTenantId: string;
   sourceProductId: string;
   sourceVariantId: string | null;
@@ -167,7 +171,12 @@ export class DestinationMatcher {
   /** S3 order: link → barcode → SKU → none. */
   async propose(line: MatchLine): Promise<Proposal> {
     const linked = await this.byLink(line);
-    if (linked) return { matchedBy: 'LINK', target: linked };
+    if (linked)
+      return {
+        matchedBy: 'LINK',
+        target: linked.target,
+        linkedFromTransferId: linked.linkedFromTransferId,
+      };
     return this.byCodes(line.snapshot);
   }
 
@@ -180,7 +189,12 @@ export class DestinationMatcher {
       barcodeKeys(snapshot.product.barcode),
       (keys) => ({ barcode: { in: keys } }),
     );
-    if (byBarcode) return { matchedBy: 'BARCODE', target: byBarcode };
+    if (byBarcode)
+      return {
+        matchedBy: 'BARCODE',
+        target: byBarcode,
+        linkedFromTransferId: null,
+      };
     const sku = (raw: string | null) => (raw?.trim() ? [raw.trim()] : []);
     const bySku = await this.byCode(
       variant,
@@ -188,8 +202,9 @@ export class DestinationMatcher {
       sku(snapshot.product.sku),
       ([value]) => ({ sku: { equals: value, mode: 'insensitive' } }),
     );
-    if (bySku) return { matchedBy: 'SKU', target: bySku };
-    return { matchedBy: 'NONE', target: null };
+    if (bySku)
+      return { matchedBy: 'SKU', target: bySku, linkedFromTransferId: null };
+    return { matchedBy: 'NONE', target: null, linkedFromTransferId: null };
   }
 
   /** Whether a code is already used by any product / variant here. */
@@ -216,7 +231,10 @@ export class DestinationMatcher {
     return product !== null || variant !== null || presentation !== null;
   }
 
-  private async byLink(line: MatchLine): Promise<DestinationTarget | null> {
+  private async byLink(line: MatchLine): Promise<{
+    target: DestinationTarget;
+    linkedFromTransferId: string | null;
+  } | null> {
     const variant = line.snapshot.variant;
     const keys = line.sourceVariantId ? [line.sourceVariantId, ''] : [''];
     const links = await this.tx.branchTransferProductLink.findMany({
@@ -236,7 +254,8 @@ export class DestinationMatcher {
         variant,
         key === '',
       );
-      if (target) return target;
+      if (target)
+        return { target, linkedFromTransferId: link.linkedFromTransferId };
     }
     return null;
   }
@@ -303,8 +322,13 @@ export class DestinationMatcher {
           sourceVariantKey,
           destProductId: target.productId,
           destVariantId,
+          linkedFromTransferId: line.transferId,
         },
-        update: { destProductId: target.productId, destVariantId },
+        update: {
+          destProductId: target.productId,
+          destVariantId,
+          linkedFromTransferId: line.transferId,
+        },
       });
     if (line.sourceVariantId) {
       await upsert(line.sourceVariantId, target.variantId);

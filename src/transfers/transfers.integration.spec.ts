@@ -2423,4 +2423,352 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
     ]);
     expect(await evidence(dest.tenantId)).toEqual(before);
   });
+
+  // ===========================================================================
+  // Read gaps (doc 71 §3.4, §4.2, §10.1): linkedFromFolio, destination names,
+  // availableAtSource, staleDays and role counts.
+  // ===========================================================================
+
+  it('S3 links — LINK proposals name the transfer that saved / refreshed the link (linkedFromFolio); never a transfer the viewer cannot see', async () => {
+    const { source, dest, third } = await trio();
+    const picked = await source.product({ quantity: 9 });
+    const legacy = await source.product({ quantity: 9 });
+    const foreign = await source.product({ quantity: 9 });
+    const fresh = await source.product({ quantity: 9, sku: `F-${code()}` });
+    const destPick = await dest.product({ name: 'Elegido' });
+    const legacyTarget = await dest.product({ name: 'Viejo' });
+    const foreignTarget = await dest.product({ name: 'Ajeno' });
+    // A link saved before linkedFromTransferId existed, and one pointing at a
+    // transfer between source and the third sucursal (invisible to dest).
+    const hidden = await sendTransfer(source, third, [line(foreign.id, 1)]);
+    await db.branchTransferProductLink.createMany({
+      data: [
+        {
+          tenantId: dest.tenantId,
+          sourceTenantId: source.tenantId,
+          sourceProductId: legacy.id,
+          sourceVariantKey: '',
+          destProductId: legacyTarget.id,
+        },
+        {
+          tenantId: dest.tenantId,
+          sourceTenantId: source.tenantId,
+          sourceProductId: foreign.id,
+          sourceVariantKey: '',
+          destProductId: foreignTarget.id,
+          linkedFromTransferId: hidden.id,
+        },
+      ],
+    });
+
+    const first = await sendTransfer(source, dest, [line(picked.id, 1)]);
+    const received = await dest.call(
+      'post',
+      `/inventory/transfers/${first.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [
+          receiveLine(first.lines[0].id, 1, {
+            mode: 'PICK',
+            productId: destPick.id,
+          }),
+        ],
+      },
+    );
+    expect(received.status).toBe(200);
+    const link = await db.branchTransferProductLink.findFirstOrThrow({
+      where: { tenantId: dest.tenantId, sourceProductId: picked.id },
+    });
+    expect(link.linkedFromTransferId).toBe(first.id);
+
+    const second = await sendTransfer(source, dest, [
+      line(picked.id, 1),
+      line(legacy.id, 1),
+      line(foreign.id, 1),
+      line(fresh.id, 1),
+    ]);
+    const preview = await dest.call(
+      'get',
+      `/inventory/transfers/${second.id}/receive-preview`,
+    );
+    expect(preview.status).toBe(200);
+    expect(
+      preview.body.lines.map((l: Json) => [
+        l.proposal.matchedBy,
+        l.proposal.linkedFromFolio,
+      ]),
+    ).toEqual([
+      ['LINK', first.folio],
+      ['LINK', null],
+      ['LINK', null],
+      ['NONE', null],
+    ]);
+
+    // Receiving again refreshes the link: the next proposal names `second`.
+    const again = await dest.call(
+      'post',
+      `/inventory/transfers/${second.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: second.lines.map((l: Json) =>
+          receiveLine(l.id, 1, { mode: l.position === 3 ? 'COPY' : 'MATCH' }),
+        ),
+      },
+    );
+    expect(again.status).toBe(200);
+    const thirdTransfer = await sendTransfer(source, dest, [
+      line(picked.id, 1),
+      line(legacy.id, 1),
+    ]);
+    const refreshed = await dest.call(
+      'get',
+      `/inventory/transfers/${thirdTransfer.id}/receive-preview`,
+    );
+    expect(
+      refreshed.body.lines.map((l: Json) => l.proposal.linkedFromFolio),
+    ).toEqual([second.folio, second.folio]);
+  });
+
+  it('S3 links — received lines freeze the destination product / variant names (null before the receipt)', async () => {
+    const { source, dest } = await trio();
+    const picked = await source.product({ quantity: 3 });
+    const { product: collar, chico } = await variantProduct(
+      source,
+      `COL${code()}`,
+    );
+    const destPick = await dest.product({ name: 'Croqueta destino' });
+    const sent = await sendTransfer(source, dest, [
+      line(picked.id, 2),
+      line(collar.id, 1, { variantId: chico.id }),
+    ]);
+    for (const l of sent.lines)
+      expect([l.destinationProductName, l.destinationVariantName]).toEqual([
+        null,
+        null,
+      ]);
+    const received = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [
+          receiveLine(sent.lines[0].id, 2, {
+            mode: 'PICK',
+            productId: destPick.id,
+          }),
+          receiveLine(sent.lines[1].id, 1, { mode: 'COPY' }),
+        ],
+      },
+    );
+    expect(received.status).toBe(200);
+    const names = (body: Json) =>
+      body.lines.map((l: Json) => [
+        l.destinationProductName,
+        l.destinationVariantName,
+      ]);
+    expect(names(received.body)).toEqual([
+      ['Croqueta destino', null],
+      [collar.name, 'Chico / Azul'],
+    ]);
+    // Frozen: renaming the destination product later does not change them,
+    // and both sides read the same names.
+    await db.product.update({
+      where: { id: destPick.id },
+      data: { name: 'Renombrado' },
+    });
+    const forSource = await source.call(
+      'get',
+      `/inventory/transfers/${sent.id}`,
+    );
+    const forDest = await dest.call('get', `/inventory/transfers/${sent.id}`);
+    expect(names(forSource.body)).toEqual(names(received.body));
+    expect(names(forDest.body)).toEqual(names(received.body));
+  });
+
+  it('availableAtSource — live per DRAFT line for the source only (lots, variants, bulk); null after send and for the destination', async () => {
+    const { source, dest, third } = await trio();
+    const lotted = await source.product({
+      useLotsAndExpirations: true,
+      quantity: 14,
+    });
+    await source.lot(lotted.id, 'VENCIDO', 5, '2020-01-31');
+    await source.lot(lotted.id, 'L-OK', 4, '2099-01-31');
+    const { product: collar, chico } = await variantProduct(
+      source,
+      `COL${code()}`,
+    );
+    const bulk = await source.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 1500,
+    });
+    const created = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [
+        line(lotted.id, 2),
+        line(collar.id, 1, { variantId: chico.id }),
+        line(bulk.id, 0.5),
+      ]),
+    );
+    expect(created.status).toBe(201);
+    const expected = [
+      // 14 on hand − 5 in an expired lot = 4 (valid lot) + 5 untracked.
+      {
+        quantity: 9,
+        quantityScale: 1,
+        displayUnit: null,
+        quantityDisplay: '9',
+      },
+      {
+        quantity: 5,
+        quantityScale: 1,
+        displayUnit: null,
+        quantityDisplay: '5',
+      },
+      {
+        quantity: 1500,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        quantityDisplay: '1.500',
+      },
+    ];
+    expect(created.body.lines.map((l: Json) => l.availableAtSource)).toEqual(
+      expected,
+    );
+    const id = created.body.id as string;
+    const detail = await source.call('get', `/inventory/transfers/${id}`);
+    expect(detail.body.lines.map((l: Json) => l.availableAtSource)).toEqual(
+      expected,
+    );
+    // Read live: a stock change shows on the next read.
+    await db.variant.update({
+      where: { id: chico.id },
+      data: { quantity: 2 },
+    });
+    const list = await source.call('get', '/inventory/transfers?role=sent');
+    expect(
+      list.body.items[0].lines.map(
+        (l: Json) => l.availableAtSource?.quantity ?? null,
+      ),
+    ).toEqual([9, 2, 1500]);
+
+    const sent = await source.call('post', `/inventory/transfers/${id}/send`, {
+      expectedVersion: 1,
+    });
+    expect(sent.status).toBe(200);
+    const nulls = (body: Json) =>
+      body.lines.map((l: Json) => l.availableAtSource);
+    expect(nulls(sent.body)).toEqual([null, null, null]);
+    const sourceAfter = await source.call('get', `/inventory/transfers/${id}`);
+    expect(nulls(sourceAfter.body)).toEqual([null, null, null]);
+    const forDest = await dest.call('get', `/inventory/transfers/${id}`);
+    expect(forDest.status).toBe(200);
+    expect(nulls(forDest.body)).toEqual([null, null, null]);
+    const destList = await dest.call('get', '/inventory/transfers');
+    expect(nulls(destList.body.items[0])).toEqual([null, null, null]);
+    const forThird = await third.call('get', `/inventory/transfers/${id}`);
+    expect([forThird.status, forThird.body.error]).toEqual([404, 'NOT_FOUND']);
+  });
+
+  it('S10 — staleDays of the viewer on list and detail without read:BranchTransferSettings; counts {sent, incoming, stale} per role; third sucursal isolated', async () => {
+    const reader: Grant[] = [
+      ['read', 'BranchTransfer'],
+      ['create', 'BranchTransfer'],
+      ['send', 'BranchTransfer'],
+    ];
+    const source = await branch('CEDIS', reader);
+    const dest = await branch('IKAAN PETS', reader);
+    const third = await branch('Otra sucursal', reader);
+    await db.branchTransferSettings.create({
+      data: { tenantId: source.tenantId, staleDays: 5 },
+    });
+    const noSettings = await source.call('get', '/inventory/transfer-settings');
+    expect([noSettings.status, noSettings.body.error]).toEqual([
+      403,
+      'FORBIDDEN',
+    ]);
+
+    const p = await source.product({ quantity: 10 });
+    const q = await dest.product({ quantity: 10 });
+    const days = (n: number) => new Date(Date.now() - n * 24 * 3600 * 1000);
+    // source → dest: one draft, one SENT 6 days ago, one SENT now.
+    await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [line(p.id, 1)]),
+    );
+    const old = await sendTransfer(source, dest, [line(p.id, 1)]);
+    const recent = await sendTransfer(source, dest, [line(p.id, 1)]);
+    // dest → source: one SENT 4 days ago, plus a dest draft.
+    const back = await sendTransfer(dest, source, [line(q.id, 1)]);
+    await dest.call(
+      'post',
+      '/inventory/transfers',
+      draft(source, [line(q.id, 1)]),
+    );
+    await db.branchTransfer.update({
+      where: { id: old.id },
+      data: { sentAt: days(6) },
+    });
+    await db.branchTransfer.update({
+      where: { id: back.id },
+      data: { sentAt: days(4) },
+    });
+
+    const sourceList = await source.call('get', '/inventory/transfers');
+    expect(sourceList.status).toBe(200);
+    expect(sourceList.body).toMatchObject({
+      total: 4,
+      staleDays: 5,
+      // stale (staleDays 5): only `old`; `back` is 4 days old.
+      counts: { sent: 3, incoming: 1, stale: 1 },
+    });
+    const destList = await dest.call('get', '/inventory/transfers');
+    expect(destList.body).toMatchObject({
+      total: 4,
+      staleDays: 3,
+      // stale (staleDays 3): `old` (incoming) and `back` (sent).
+      counts: { sent: 2, incoming: 2, stale: 2 },
+    });
+    // Counts ignore the page filters.
+    const filtered = await source.call(
+      'get',
+      '/inventory/transfers?role=incoming&status=SENT&stale=true&limit=1',
+    );
+    expect(filtered.body).toMatchObject({
+      items: [],
+      total: 0,
+      staleDays: 5,
+      counts: { sent: 3, incoming: 1, stale: 1 },
+    });
+    const staleTab = await dest.call('get', '/inventory/transfers?stale=true');
+    expect(staleTab.body.total).toBe(destList.body.counts.stale);
+
+    const detail = await source.call('get', `/inventory/transfers/${old.id}`);
+    expect(detail.body).toMatchObject({ staleDays: 5, stale: true });
+    const destDetail = await dest.call('get', `/inventory/transfers/${old.id}`);
+    expect(destDetail.body).toMatchObject({ staleDays: 3, stale: true });
+    const backForSource = await source.call(
+      'get',
+      `/inventory/transfers/${back.id}`,
+    );
+    expect(backForSource.body).toMatchObject({ staleDays: 5, stale: false });
+    expect(recent.staleDays).toBe(5);
+
+    const thirdList = await third.call('get', '/inventory/transfers');
+    expect(thirdList.body).toEqual({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 25,
+      staleDays: 3,
+      counts: { sent: 0, incoming: 0, stale: 0 },
+    });
+    for (const id of [old.id, back.id]) {
+      const res = await third.call('get', `/inventory/transfers/${id}`);
+      expect([res.status, res.body.error]).toEqual([404, 'NOT_FOUND']);
+    }
+  });
 });

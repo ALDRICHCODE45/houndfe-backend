@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { ClsService } from 'nestjs-cls';
 import type {
@@ -20,8 +21,8 @@ import {
 } from './transfer-contract';
 import { buildTransferSettings, staleBefore } from './transfer-response';
 import { TransferReceiver } from './transfer-receive';
-import { findTransfer, listTransfers } from './transfer-scope';
-import { presentTransfers } from './transfer-view';
+import { countTransfers, findTransfer, listTransfers } from './transfer-scope';
+import { presentTransfers, viewerStaleDays } from './transfer-view';
 
 type Tx = Prisma.TransactionClient;
 
@@ -33,11 +34,20 @@ type Tx = Prisma.TransactionClient;
  */
 @Injectable()
 export class TransferQueries {
+  /** Business calendar day for lot expiry (send precedent). */
+  private readonly businessTimezone: string;
+
   constructor(
     private readonly db: TenantPrismaService,
     private readonly cls: ClsService<TenantClsStore>,
     private readonly receiver: TransferReceiver,
-  ) {}
+    config: ConfigService,
+  ) {
+    this.businessTimezone = config.get<string>(
+      'PROMOTIONS_BUSINESS_TIMEZONE',
+      'America/Mexico_City',
+    );
+  }
 
   /**
    * T2 — doc 71 §10.1: per line, the destination product proposed (link →
@@ -67,30 +77,41 @@ export class TransferQueries {
   /**
    * Newest first; `role` sent | incoming | all (default), `status`, `stale`
    * (SENT for longer than the session branch `staleDays`). Items are the
-   * detail wire object.
+   * detail wire object. Read gaps: the page also carries the viewer's
+   * `staleDays` (no settings grant needed) and its tab `counts`, which
+   * ignore the filters (definitions in `countTransfers`).
    */
   listTransfers(rawQuery: unknown): Promise<TransferPage> {
     return this.sanitized(() => {
       const query = parseTransferListQuery(rawQuery);
       return this.read([['read', 'BranchTransfer']], async (tx, tenantId) => {
         const now = new Date();
-        const settings = await tx.branchTransferSettings.findFirst({
-          where: { tenantId },
-          select: { staleDays: true },
-        });
-        const { rows, total } = await listTransfers(tx, tenantId, {
-          role: query.role,
-          status: query.status,
-          stale: query.stale,
-          staleBefore: staleBefore(now, settings?.staleDays ?? 3),
-          skip: (query.page - 1) * query.limit,
-          take: query.limit,
-        });
+        const staleDays = await viewerStaleDays(tx, tenantId);
+        const before = staleBefore(now, staleDays);
+        const [{ rows, total }, counts] = await Promise.all([
+          listTransfers(tx, tenantId, {
+            role: query.role,
+            status: query.status,
+            stale: query.stale,
+            staleBefore: before,
+            skip: (query.page - 1) * query.limit,
+            take: query.limit,
+          }),
+          countTransfers(tx, tenantId, before),
+        ]);
         return {
-          items: await presentTransfers(tx, tenantId, rows, now),
+          items: await presentTransfers(
+            tx,
+            tenantId,
+            rows,
+            now,
+            this.businessTimezone,
+          ),
           total,
           page: query.page,
           limit: query.limit,
+          staleDays,
+          counts,
         };
       });
     });
@@ -102,7 +123,13 @@ export class TransferQueries {
       return this.read([['read', 'BranchTransfer']], async (tx, tenantId) => {
         const row = await findTransfer(tx, tenantId, id);
         if (!row) throw new TransferContractError('NOT_FOUND');
-        const [body] = await presentTransfers(tx, tenantId, [row], new Date());
+        const [body] = await presentTransfers(
+          tx,
+          tenantId,
+          [row],
+          new Date(),
+          this.businessTimezone,
+        );
         return body;
       });
     });

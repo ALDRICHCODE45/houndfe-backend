@@ -1123,7 +1123,13 @@ export class TransferCommands {
   private async present(ctx: CommandContext, id: string): Promise<Transfer> {
     const row = await findTransfer(ctx.tx, ctx.tenantId, id);
     if (!row) throw new TransferContractError('INTERNAL_ERROR');
-    const [body] = await presentTransfers(ctx.tx, ctx.tenantId, [row], ctx.now);
+    const [body] = await presentTransfers(
+      ctx.tx,
+      ctx.tenantId,
+      [row],
+      ctx.now,
+      this.businessTimezone,
+    );
     return body;
   }
 }
