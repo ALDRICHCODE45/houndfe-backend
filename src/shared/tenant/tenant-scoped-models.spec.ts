@@ -231,3 +231,12 @@ describe('TENANT_SCOPED_MODELS — customer credit registration (customer-credit
     expect(TENANT_SCOPED_MODELS.has('SaleCreditOverride')).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — customer credit reminders (customer-credit T2)', () => {
+  it.each(['CustomerCreditOverdueAlert', 'CustomerCreditReminderStage'])(
+    'registers %s so tenant-scoped reads inject where.tenantId',
+    (model) => {
+      expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
+    },
+  );
+});

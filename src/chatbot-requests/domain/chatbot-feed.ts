@@ -35,6 +35,12 @@ export const FEED_TYPE = {
   pickupExpiredReview: 'sale.pickup_expired_review',
   /** payment-reminders / T1 (S4): unpaid bot sale, AFTER_ORDER / BEFORE_DUE. */
   paymentReminder: 'sale.payment_reminder',
+  /**
+   * customer-credit / T2 (S8): the only CUSTOMER-level item (`customerId`
+   * set; no request, sale or backorder): one reminder listing every open
+   * debt of the customer.
+   */
+  creditReminder: 'customer.credit_reminder',
   // Restock backorder (restock-backorder / T2b, contract §10): the only
   // BACKORDER-level items (`requestId` and `saleId` NULL, `backorderId` set).
   backorderReserved: 'backorder.reserved',
@@ -72,6 +78,12 @@ const BACKORDER_FEED_TYPES: readonly string[] = [
 /** A backorder-level item: it has a `backorderId`, no request and no sale. */
 export const isBackorderFeedType = (type: string): boolean =>
   BACKORDER_FEED_TYPES.includes(type);
+
+const CUSTOMER_FEED_TYPES: readonly string[] = [FEED_TYPE.creditReminder];
+
+/** A customer-level item: it has a `customerId`, no request, sale or backorder. */
+export const isCustomerFeedType = (type: string): boolean =>
+  CUSTOMER_FEED_TYPES.includes(type);
 
 /** §3.3 and §6.4: 30 days of retention, a 25 s long-poll, 2 per credential. */
 export const FEED_LIMITS = {
@@ -360,6 +372,9 @@ export function classifyOutcome(
       // payment-reminders / T1: the same for `sale.payment_reminder` (outside
       // the window AFTER_ORDER is ACKed STALE; BEFORE_DUE uses a template).
       isSaleFeedType(current.type) ||
+      // customer-credit / T2 (S8): the credit reminder goes by template; a
+      // late one only confuses (the next stage carries fresh figures).
+      isCustomerFeedType(current.type) ||
       // Restock backorder (T2b): an arrival or expiry notice that waits for a
       // window or a session is stale by the time it is sent (24 h deadline).
       isBackorderFeedType(current.type))
@@ -939,6 +954,70 @@ export function buildPaymentReminderPayload(input: {
     dueAt: input.dueAt.toISOString(),
     conversationRef: input.conversationRef,
     kind: input.kind,
+  };
+}
+
+// ------------------------------------------ customer credit reminder (T2)
+
+/** One open sale of a `customer.credit_reminder`. */
+export interface CreditReminderPayloadSale {
+  saleId: string;
+  folio: string | null;
+  openDebtCents: number;
+  /** Due day YYYY-MM-DD (UTC calendar date of `dueDate`), or null. */
+  dueDate: string | null;
+  overdue: boolean;
+}
+
+/**
+ * `customer.credit_reminder` (customer-credit / T2, S8): one reminder per
+ * customer and stage listing EVERY open debt. `stages` are the (due day,
+ * offset) pairs that triggered it (offset < 0 before the due day, 0 on it,
+ * > 0 after); `reminderKey` names them and the partial unique index of
+ * migration 20261226000000 keys on it (one item per customer and key).
+ * `asOf` is the local business day of the sweep. The phone is the customer's
+ * own (`customers.phoneCountryCode` / `phone`; customers without phone get no
+ * item); `conversationRef` is the one chat of that phone key, else `null`.
+ */
+export function buildCreditReminderPayload(input: {
+  customerId: string;
+  customerFirstName: string;
+  customerName: string;
+  phoneCountryCode: string;
+  phone: string;
+  conversationRef: string | null;
+  branchName: string | null;
+  reminderKey: string;
+  asOf: string;
+  stages: ReadonlyArray<{ dueDate: string; offsetDays: number }>;
+  sales: readonly CreditReminderPayloadSale[];
+  totalOpenDebtCents: number;
+  overdueDebtCents: number;
+}): Record<string, unknown> {
+  return {
+    customerId: input.customerId,
+    customerFirstName: input.customerFirstName,
+    customerName: input.customerName,
+    phoneCountryCode: input.phoneCountryCode,
+    phone: input.phone,
+    conversationRef: input.conversationRef,
+    branchName: input.branchName,
+    reminderKey: input.reminderKey,
+    asOf: input.asOf,
+    stages: input.stages.map((stage) => ({
+      dueDate: stage.dueDate,
+      offsetDays: stage.offsetDays,
+    })),
+    sales: input.sales.map((sale) => ({
+      saleId: sale.saleId,
+      folio: sale.folio,
+      openDebtCents: sale.openDebtCents,
+      dueDate: sale.dueDate,
+      overdue: sale.overdue,
+    })),
+    salesCount: input.sales.length,
+    totalOpenDebtCents: input.totalOpenDebtCents,
+    overdueDebtCents: input.overdueDebtCents,
   };
 }
 

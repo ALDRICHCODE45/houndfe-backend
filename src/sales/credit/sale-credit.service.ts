@@ -22,6 +22,8 @@ import {
 } from '../../customers/credit/customer-credit';
 import { readBranchCredit } from '../../customers/credit/customer-credit.reader';
 import { customerSalesMetricsSql } from '../../customers/listing/customer-sales-metrics.sql';
+import { enqueueCreditBotOverLimitNotice } from '../../notifications/infrastructure/credit-notice.writer';
+import { botSaleCreditReasons } from './sale-credit-check';
 
 export interface ChargeCreditSnapshot {
   credit: EffectiveCredit;
@@ -78,6 +80,70 @@ export class SaleCreditService {
       openDebtCents: Number(debt?.openDebtCents ?? 0),
       overdueDebtCents: Number(debt?.overdueDebtCents ?? 0),
     };
+  }
+
+  /**
+   * customer-credit / T2 (S6) — a bot sale is never refused, but when it
+   * leaves the customer over the effective limit, with overdue debt, or the
+   * customer has no credit (each under the branch policy, see
+   * `botSaleCreditReasons`), staff get `credit.bot_over_limit` (one per
+   * sale). Call it inside the confirmation transaction BEFORE the sale is
+   * CONFIRMED (the debt read must not include it yet); the outbox row commits
+   * or rolls back with the sale. Reads only (no lock): the bot checkout
+   * already serializes per customer. Returns the reasons (empty = no notice).
+   */
+  async noticeBotSale(input: {
+    customer: CustomerCreditFields & {
+      id: string;
+      firstName: string;
+      lastName: string | null;
+    };
+    saleId: string;
+    folio: string | null;
+    requestedCents: number;
+    overdueBefore: Date;
+  }): Promise<string[]> {
+    if (input.requestedCents <= 0) return [];
+    const tenantId = this.tenantPrisma.getTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    const [debt] = await prisma.$queryRaw<
+      Array<{
+        openDebtCents: bigint | number;
+        overdueDebtCents: bigint | number;
+      }>
+    >(
+      customerSalesMetricsSql({
+        tenantId,
+        customerId: Prisma.sql`${input.customer.id}`,
+        overdueBefore: input.overdueBefore,
+      }),
+    );
+    const branch = await this.branchCredit();
+    const credit = effectiveCredit(input.customer, branch);
+    const openDebtCents = Number(debt?.openDebtCents ?? 0);
+    const overdueDebtCents = Number(debt?.overdueDebtCents ?? 0);
+    const reasons = botSaleCreditReasons({
+      credit,
+      branch,
+      openDebtCents,
+      overdueDebtCents,
+      requestedCents: input.requestedCents,
+    });
+    if (reasons.length === 0) return reasons;
+    await enqueueCreditBotOverLimitNotice(prisma, tenantId, {
+      customerId: input.customer.id,
+      customerName: [input.customer.firstName, input.customer.lastName]
+        .filter((part): part is string => Boolean(part && part.trim()))
+        .join(' '),
+      saleId: input.saleId,
+      saleFolio: input.folio,
+      reasons,
+      limitCents: credit.limitCents,
+      openDebtCents: openDebtCents + input.requestedCents,
+      requestedCents: input.requestedCents,
+      overdueDebtCents,
+    });
+    return reasons;
   }
 
   /** S5 / S6 — the effective term of a customer row (no lock). */

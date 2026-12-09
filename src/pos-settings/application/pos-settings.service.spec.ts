@@ -41,6 +41,9 @@ describe('PosSettingsService (S1)', () => {
       defaultCreditLimitCents: null,
       creditOverLimitPolicy: 'WARN',
       creditOverduePolicy: 'OFF',
+      // customer-credit / T2 (S8) — customer reminders OFF by default.
+      creditRemindersEnabled: false,
+      creditReminderOffsetsDays: [-3, 0, 7],
       updatedAt: null,
     });
     expect(h.tenantPosSettings.findUnique).toHaveBeenCalledWith({
@@ -119,6 +122,52 @@ describe('PosSettingsService (S1)', () => {
       { defaultCreditLimitCents: -1 },
       { creditOverLimitPolicy: 'NEVER' as never },
       { creditOverduePolicy: 'ALLOW' as never },
+    ]) {
+      await expect(
+        h.service.put('t1', 'actor', {
+          manualPriceManagerApprovalPercent: null,
+          ...bad,
+        }),
+      ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
+    }
+  });
+
+  it('customer-credit T2: stores the reminder switch and the offsets sorted; omitted = unchanged; bad offsets refused', async () => {
+    const h = harness(null);
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      creditRemindersEnabled: true,
+      creditReminderOffsetsDays: [7, -3, 0, 90, -30],
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: {
+          manualPriceManagerApprovalPercent: null,
+          creditRemindersEnabled: true,
+          creditReminderOffsetsDays: [-30, -3, 0, 7, 90],
+          updatedById: 'actor',
+        },
+      }),
+    );
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      creditReminderOffsetsDays: [],
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          creditReminderOffsetsDays: [],
+        }) as unknown,
+      }),
+    );
+    for (const bad of [
+      { creditReminderOffsetsDays: [-31] },
+      { creditReminderOffsetsDays: [91] },
+      { creditReminderOffsetsDays: [1.5] },
+      { creditReminderOffsetsDays: [0, 0] },
+      { creditReminderOffsetsDays: [-3, -2, -1, 0, 1, 2] },
+      { creditReminderOffsetsDays: null as never },
+      { creditRemindersEnabled: 'yes' as never },
     ]) {
       await expect(
         h.service.put('t1', 'actor', {

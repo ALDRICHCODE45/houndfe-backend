@@ -9,6 +9,7 @@ import {
 } from '../../customers/credit/customer-credit';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
 import {
+  botSaleCreditReasons,
   creditPinRequired,
   dueDateWarning,
   evaluateCreditCharge,
@@ -212,5 +213,63 @@ describe('dueDateWarning', () => {
       requestedDueDate: '2026-12-19T00:00:00.000Z',
       maxDueDate: expect.stringMatching(/^2026-12-18T/) as unknown as string,
     });
+  });
+});
+
+describe('botSaleCreditReasons (S6: the bot sale is never refused, staff are told)', () => {
+  it('defaults (no limit, overdue OFF) give no reason, even with overdue debt', () => {
+    expect(
+      botSaleCreditReasons(
+        input({ overdueDebtCents: 5000, openDebtCents: 9e6 }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('over the limit under WARN, ALLOW_WITH_PIN or BLOCK; never under ALLOW; equal passes', () => {
+    for (const policy of ['WARN', 'ALLOW_WITH_PIN', 'BLOCK'] as const) {
+      expect(
+        botSaleCreditReasons(
+          input({
+            limitCents: 1000,
+            openDebtCents: 500,
+            requestedCents: 501,
+            branch: { creditOverLimitPolicy: policy },
+          }),
+        ),
+      ).toEqual(['OVER_LIMIT']);
+    }
+    expect(
+      botSaleCreditReasons(
+        input({
+          limitCents: 1000,
+          openDebtCents: 500,
+          requestedCents: 501,
+          branch: { creditOverLimitPolicy: 'ALLOW' },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      botSaleCreditReasons(
+        input({ limitCents: 1000, openDebtCents: 500, requestedCents: 500 }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('overdue debt unless the overdue policy is OFF; both reasons in order', () => {
+    expect(
+      botSaleCreditReasons(
+        input({
+          limitCents: 0,
+          overdueDebtCents: 1,
+          branch: { creditOverduePolicy: 'BLOCK' },
+        }),
+      ),
+    ).toEqual(['OVER_LIMIT', 'OVERDUE']);
+  });
+
+  it('a customer without credit (creditEnabled=false) is a reason of its own, never a throw', () => {
+    expect(botSaleCreditReasons(input({ enabled: false }))).toEqual([
+      'CREDIT_DISABLED',
+    ]);
   });
 });

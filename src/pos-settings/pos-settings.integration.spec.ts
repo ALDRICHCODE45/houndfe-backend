@@ -124,6 +124,9 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
       defaultCreditLimitCents: null,
       creditOverLimitPolicy: 'WARN',
       creditOverduePolicy: 'OFF',
+      // customer-credit / T2 (S8) — customer reminders OFF by default.
+      creditRemindersEnabled: false,
+      creditReminderOffsetsDays: [-3, 0, 7],
       updatedAt: null,
     });
     await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 15 });

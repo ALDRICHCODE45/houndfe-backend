@@ -165,3 +165,36 @@ export function dueDateWarning(
     maxDueDate: max.toISOString(),
   };
 }
+
+/** customer-credit / T2 (S6) — why a bot sale is reported to staff. */
+export type BotSaleCreditReason = CreditReason | 'CREDIT_DISABLED';
+
+/**
+ * customer-credit / T2 (S6) — a bot sale is NEVER refused (the customer
+ * already confirmed on WhatsApp), but staff are told when the POS would have
+ * said something: the same rules as `evaluateCreditCharge` with any policy
+ * that is not ALLOW / OFF (WARN, ALLOW_WITH_PIN and BLOCK all report), plus
+ * `CREDIT_DISABLED` for a customer without credit. With the default settings
+ * (no limit, overdue OFF) nothing is reported. Never throws.
+ */
+export function botSaleCreditReasons(
+  input: CreditCheckInput,
+): BotSaleCreditReason[] {
+  if (!input.credit.enabled) return ['CREDIT_DISABLED'];
+  const reasons: BotSaleCreditReason[] = [];
+  const limit = input.credit.limitCents;
+  if (
+    limit !== null &&
+    input.openDebtCents + input.requestedCents > limit &&
+    input.branch.creditOverLimitPolicy !== 'ALLOW'
+  ) {
+    reasons.push('OVER_LIMIT');
+  }
+  if (
+    input.overdueDebtCents > 0 &&
+    input.branch.creditOverduePolicy !== 'OFF'
+  ) {
+    reasons.push('OVERDUE');
+  }
+  return reasons;
+}

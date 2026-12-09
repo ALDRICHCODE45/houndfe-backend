@@ -51,6 +51,7 @@ import { SaleHoldService } from './sale-hold.service';
 import { SaleHoldExpireService } from './sale-hold-expire.service';
 import { SaleHoldSweepScheduler } from './sale-hold-sweep.scheduler';
 import { PaymentReminderSweepStore } from './payment-reminder-sweep.store';
+import { CustomerCreditSweepStore } from './credit/customer-credit-sweep.store';
 import { SaleHoldSweepStore } from './sale-hold-sweep.store';
 import { TenantModule } from '../shared/tenant/tenant.module';
 import { OutboxModule } from '../shared/outbox/outbox.module';
@@ -160,6 +161,7 @@ import {
     SaleHoldSweepScheduler,
     // payment-reminders / T1 — payment reminder sweep (on the hold clock).
     PaymentReminderSweepStore,
+    CustomerCreditSweepStore,
     SaleHoldExpireService,
     SaleStockService,
     // customer-credit / T1 (S4-S6) — charge credit check + effective term.

@@ -10,6 +10,7 @@ import {
   emptyPaymentReminderResult,
   type PaymentReminderSweepStore,
 } from './payment-reminder-sweep.store';
+import type { CustomerCreditSweepStore } from './credit/customer-credit-sweep.store';
 
 describe('SaleHoldSweepScheduler (hold + payment reminder clock)', () => {
   const build = () => {
@@ -56,5 +57,35 @@ describe('SaleHoldSweepScheduler (hold + payment reminder clock)', () => {
     await scheduler.poll();
     expect(holdStore.runBatch).toHaveBeenCalledTimes(3);
     expect(reminders.tick).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('SaleHoldSweepScheduler (customer-credit T2 clock)', () => {
+  it('poll also drives the customer credit sweeps, isolated from the others', async () => {
+    const holdStore = {
+      batchSize: 100,
+      runBatch: jest
+        .fn()
+        .mockResolvedValue({ ...emptyHoldResult(), last: null }),
+    };
+    const reminders = {
+      tick: jest.fn().mockRejectedValue(new Error('boom')),
+    };
+    const credit = {
+      tickIfDue: jest.fn().mockResolvedValue(null),
+    };
+    const scheduler = new SaleHoldSweepScheduler(
+      holdStore as unknown as SaleHoldSweepStore,
+      reminders as unknown as PaymentReminderSweepStore,
+      credit as unknown as CustomerCreditSweepStore,
+    );
+    await expect(scheduler.poll()).resolves.toBeUndefined();
+    expect(credit.tickIfDue).toHaveBeenCalledTimes(1);
+
+    credit.tickIfDue.mockRejectedValueOnce(new Error('boom'));
+    await expect(scheduler.poll()).resolves.toBeUndefined();
+    await scheduler.poll();
+    expect(holdStore.runBatch).toHaveBeenCalledTimes(3);
+    expect(credit.tickIfDue).toHaveBeenCalledTimes(3);
   });
 });

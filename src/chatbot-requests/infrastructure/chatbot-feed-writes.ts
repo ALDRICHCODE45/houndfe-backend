@@ -34,18 +34,39 @@ import type { TenantClient } from './chatbot-request-writes';
 
 /**
  * One item: a request item (`requestId`), a sale-level item (`saleId`,
- * pay-in-store hold, T3) or a backorder-level item (`backorderId`, restock
- * backorder, T2b); exactly one of the three (CHECK
- * `chatbot_feed_items_subject_chk`).
+ * pay-in-store hold, T3), a backorder-level item (`backorderId`, restock
+ * backorder, T2b) or a customer-level item (`customerId`, customer-credit
+ * T2); exactly one of the four (CHECK `chatbot_feed_items_subject_chk`).
  */
 export type FeedDraft = {
   type: string;
   conversationRef: string | null;
   payload: Record<string, unknown>;
 } & (
-  | { requestId: string; saleId?: never; backorderId?: never }
-  | { saleId: string; requestId?: never; backorderId?: never }
-  | { backorderId: string; requestId?: never; saleId?: never }
+  | {
+      requestId: string;
+      saleId?: never;
+      backorderId?: never;
+      customerId?: never;
+    }
+  | {
+      saleId: string;
+      requestId?: never;
+      backorderId?: never;
+      customerId?: never;
+    }
+  | {
+      backorderId: string;
+      requestId?: never;
+      saleId?: never;
+      customerId?: never;
+    }
+  | {
+      customerId: string;
+      requestId?: never;
+      saleId?: never;
+      backorderId?: never;
+    }
 );
 
 /** Returns how many items were inserted (fewer only with `skipDuplicates`). */
@@ -69,6 +90,7 @@ export async function insertFeedItems(
       requestId: draft.requestId ?? null,
       saleId: draft.saleId ?? null,
       backorderId: draft.backorderId ?? null,
+      customerId: draft.customerId ?? null,
       type: draft.type,
       conversationRef: draft.conversationRef,
       payload: draft.payload as Prisma.InputJsonObject,

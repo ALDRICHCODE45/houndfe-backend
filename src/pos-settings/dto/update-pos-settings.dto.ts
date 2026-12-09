@@ -5,13 +5,27 @@
  * the optional `stockDeductionMode` and `reservedStockPolicy` (omitted =
  * unchanged).
  */
-import { IsIn, IsInt, IsOptional, Max, Min, ValidateIf } from 'class-validator';
+import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsOptional,
+  Max,
+  Min,
+  ValidateIf,
+} from 'class-validator';
 import {
   CREDIT_DAYS_MAX,
   CREDIT_DAYS_MIN,
   CREDIT_LIMIT_CENTS_MAX,
   CREDIT_OVERDUE_POLICIES,
   CREDIT_OVER_LIMIT_POLICIES,
+  CREDIT_REMINDER_OFFSETS_MAX,
+  CREDIT_REMINDER_OFFSET_MAX,
+  CREDIT_REMINDER_OFFSET_MIN,
   MANUAL_PRICE_APPROVAL_PERCENT_MAX,
   MANUAL_PRICE_APPROVAL_PERCENT_MIN,
   RESERVED_STOCK_POLICIES,
@@ -68,4 +82,19 @@ export class UpdatePosSettingsDto {
   @IsOptional()
   @IsIn(CREDIT_OVERDUE_POLICIES)
   creditOverduePolicy?: CreditOverduePolicy;
+
+  // customer-credit / T2 (S8) — optional, omitted = unchanged; null is 400.
+  @ValidateIf((_o: UpdatePosSettingsDto, value: unknown) => value !== undefined)
+  @IsBoolean()
+  creditRemindersEnabled?: boolean;
+
+  // Integers -30..90, unique, at most 5 (stored sorted; [] = none).
+  @ValidateIf((_o: UpdatePosSettingsDto, value: unknown) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(CREDIT_REMINDER_OFFSETS_MAX)
+  @ArrayUnique()
+  @IsInt({ each: true })
+  @Min(CREDIT_REMINDER_OFFSET_MIN, { each: true })
+  @Max(CREDIT_REMINDER_OFFSET_MAX, { each: true })
+  creditReminderOffsetsDays?: number[];
 }

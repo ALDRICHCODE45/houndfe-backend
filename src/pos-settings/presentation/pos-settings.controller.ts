@@ -81,6 +81,13 @@ export class PosSettingsController {
       ...(dto.creditOverduePolicy !== undefined
         ? { creditOverduePolicy: dto.creditOverduePolicy }
         : {}),
+      // customer-credit / T2 (S8) — omitted = unchanged.
+      ...(dto.creditRemindersEnabled !== undefined
+        ? { creditRemindersEnabled: dto.creditRemindersEnabled }
+        : {}),
+      ...(dto.creditReminderOffsetsDays !== undefined
+        ? { creditReminderOffsetsDays: dto.creditReminderOffsetsDays }
+        : {}),
     });
   }
 

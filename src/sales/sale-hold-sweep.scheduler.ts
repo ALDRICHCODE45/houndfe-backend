@@ -16,8 +16,13 @@
  * 30 s sale-level bot reminder sweeps, the candidate sets are disjoint
  * (pay-in-store vs not) and every lifecycle guard that already knows this
  * scheduler covers both. `tick` stays the hold sweep only.
+ *
+ * customer-credit / T2 (S7, S8): the customer credit sweeps (daily overdue
+ * alert, customer debt reminders) ride the same clock, in their own try, and
+ * throttle themselves (`CustomerCreditSweepStore.tickIfDue`: a day-level unit
+ * needs no 30 s cadence).
  */
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import {
   emptyHoldResult,
@@ -26,6 +31,7 @@ import {
   type HoldSweepResult,
 } from './sale-hold-sweep.store';
 import { PaymentReminderSweepStore } from './payment-reminder-sweep.store';
+import { CustomerCreditSweepStore } from './credit/customer-credit-sweep.store';
 
 const HOLD_SWEEP_INTERVAL_MS = 30_000;
 const MAX_BATCHES_PER_TICK = 5;
@@ -38,6 +44,9 @@ export class SaleHoldSweepScheduler {
   constructor(
     private readonly store: SaleHoldSweepStore,
     private readonly paymentReminders: PaymentReminderSweepStore,
+    // customer-credit / T2 — always provided by SalesModule; optional for
+    // direct unit constructors.
+    @Optional() private readonly creditSweeps?: CustomerCreditSweepStore,
   ) {}
 
   @Interval(HOLD_SWEEP_INTERVAL_MS)
@@ -70,8 +79,36 @@ export class SaleHoldSweepScheduler {
       this.logger.error('payment reminder sweep failed', {
         error: error instanceof Error ? error.message : String(error),
       });
+    }
+    try {
+      await this.tickCreditSweeps();
+    } catch (error) {
+      this.logger.error('customer credit sweep failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     } finally {
       this.running = false;
+    }
+  }
+
+  /** customer-credit / T2: the throttled credit sweeps. */
+  private async tickCreditSweeps(): Promise<void> {
+    if (!this.creditSweeps) return;
+    const total = await this.creditSweeps.tickIfDue();
+    if (!total) return;
+    const { alerts, reminders } = total;
+    // Counts only, and only when something happened.
+    if (
+      alerts.alerted +
+        alerts.failed +
+        reminders.sent +
+        reminders.noPhone +
+        reminders.failed >
+      0
+    ) {
+      this.logger.log(
+        `customer credit sweep: ${alerts.alerted} overdue alerts (${alerts.failed} failed), ${reminders.sent} reminders, ${reminders.noPhone} without phone (${reminders.failed} failed)`,
+      );
     }
   }
 

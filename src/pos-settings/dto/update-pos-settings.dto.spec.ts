@@ -40,4 +40,52 @@ describe('UpdatePosSettingsDto (S1)', () => {
       run({ manualPriceManagerApprovalPercent: 10, other: 1 }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
+
+  describe('customer-credit T2 (S8) reminder fields', () => {
+    it('accepts the switch and up to 5 unique integer offsets in -30..90', async () => {
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          creditRemindersEnabled: true,
+          creditReminderOffsetsDays: [-30, -3, 0, 7, 90],
+        }),
+      ).resolves.toMatchObject({
+        creditRemindersEnabled: true,
+        creditReminderOffsetsDays: [-30, -3, 0, 7, 90],
+      });
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          creditReminderOffsetsDays: [],
+        }),
+      ).resolves.toMatchObject({ creditReminderOffsetsDays: [] });
+    });
+
+    it.each([
+      [[-31]],
+      [[91]],
+      [[2.5]],
+      [['3']],
+      [[1, 1]],
+      [[1, 2, 3, 4, 5, 6]],
+      [null],
+      ['-3,0,7'],
+    ])('rejects offsets %p', async (value) => {
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          creditReminderOffsetsDays: value,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it.each([null, 'true', 1])('rejects the switch %p', async (value) => {
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          creditRemindersEnabled: value,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+  });
 });

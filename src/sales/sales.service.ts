@@ -7001,6 +7001,25 @@ export class SalesService {
           creditNote: customer.creditNote ?? null,
         }),
       );
+      // customer-credit / T2 (S6) — never blocks: when the sale leaves the
+      // customer outside its credit, staff get `credit.bot_over_limit` (an
+      // outbox row of this transaction). Read before the sale is CONFIRMED,
+      // so the open debt excludes it.
+      await this.saleCredit?.noticeBotSale({
+        customer: {
+          id: customer.id,
+          firstName: customer.firstName,
+          lastName: customer.lastName ?? null,
+          creditEnabled: customer.creditEnabled ?? null,
+          creditLimitCents: customer.creditLimitCents ?? null,
+          creditDays: customer.creditDays ?? null,
+          creditNote: customer.creditNote ?? null,
+        },
+        saleId,
+        folio,
+        requestedCents: debtCents,
+        overdueBefore: overdueCutoff(confirmedAt, this.businessTimeZone()),
+      });
 
       // Q2 / WU3 — persist the real engine-recomputed discountCents
       // (was hardcoded `0` pre-WU3), plus the per-line promo state from

@@ -1,6 +1,6 @@
 # 72 — Crédito por cliente: límite, plazo y revisión al cobrar
 
-**Estado:** backend T1 implementado en la rama `feat/customer-credit` (sin commit, sin merge). T1: valores por sucursal, crédito propio del cliente, bloque `credit` en las lecturas del cliente, revisión de crédito al cobrar (aviso, PIN de gerente o bloqueo), fecha de vencimiento con el plazo efectivo, ventas del bot y permisos. Migración: `20261225000000_customer_credit_storage`. **En desarrollo (T2):** avisos diarios de deuda vencida para el personal y recordatorios al cliente (§9).
+**Estado:** backend T1 y T2 implementados en la rama `feat/customer-credit` (sin merge). T1: valores por sucursal, crédito propio del cliente, bloque `credit` en las lecturas del cliente, revisión de crédito al cobrar (aviso, PIN de gerente o bloqueo), fecha de vencimiento con el plazo efectivo, ventas del bot y permisos. T2: aviso diario de deuda vencida al personal, aviso en la bandeja cuando una venta del bot deja al cliente fuera de su crédito y recordatorios de deuda al cliente por el bot (apagados por defecto) (§9). Migraciones: `20261225000000_customer_credit_storage` (T1) y `20261226000000_customer_credit_reminders` (T2).
 **Por qué:** CEDIS vende a crédito a 15 días y cada cliente tiene un crédito asignado (en Pulpos: $299k por cobrar, 55 clientes con deuda).
 **Criterio del dueño:** configurable y flexible. Con los valores por defecto **nada cambia** hasta que la sucursal lo configure.
 
@@ -20,7 +20,7 @@
 
 ## 2. Configuración por sucursal
 
-Se agregaron cuatro campos a la configuración del POS que ya existe:
+Se agregaron seis campos a la configuración del POS que ya existe (cuatro en T1, dos de recordatorios en T2):
 
 | Método | Ruta | Permiso |
 |---|---|---|
@@ -36,6 +36,8 @@ Se agregaron cuatro campos a la configuración del POS que ya existe:
   "defaultCreditLimitCents": null,
   "creditOverLimitPolicy": "WARN",
   "creditOverduePolicy": "OFF",
+  "creditRemindersEnabled": false,
+  "creditReminderOffsetsDays": [-3, 0, 7],
   "updatedAt": null
 }
 ```
@@ -46,15 +48,18 @@ Se agregaron cuatro campos a la configuración del POS que ya existe:
 | `defaultCreditLimitCents` | entero ≥ 0, o `null` (sin límite) | `null` |
 | `creditOverLimitPolicy` | `ALLOW` · `WARN` · `ALLOW_WITH_PIN` · `BLOCK` | `WARN` |
 | `creditOverduePolicy` | `OFF` · `WARN` · `ALLOW_WITH_PIN` · `BLOCK` | `OFF` |
+| `creditRemindersEnabled` | `true` / `false` | `false` |
+| `creditReminderOffsetsDays` | lista de hasta 5 enteros distintos entre −30 y 90 (días respecto al vencimiento; negativo = antes). `[]` = ningún recordatorio | `[-3, 0, 7]` |
 
-- **PUT:** los cuatro son **opcionales**: si no vienen, se conserva lo guardado (`manualPriceManagerApprovalPercent` sigue siendo obligatorio, como antes). `defaultCreditLimitCents: null` quita el límite. Un valor fuera de rango responde `400` (`defaultCreditDays: null` también es `400`: el plazo siempre existe).
+- **PUT:** los seis son **opcionales**: si no vienen, se conserva lo guardado (`manualPriceManagerApprovalPercent` sigue siendo obligatorio, como antes). `defaultCreditLimitCents: null` quita el límite. Un valor fuera de rango responde `400` (`defaultCreditDays: null`, `creditRemindersEnabled: null` y `creditReminderOffsetsDays: null` también son `400`).
+- `creditReminderOffsetsDays` se guarda **ordenado** (mandar `[7, -3, 0]` devuelve `[-3, 0, 7]`). Repetidos, decimales, más de 5 valores o fuera de −30…90 → `400`.
 - Qué hace cada política cuando el cobro pasa el límite (`creditOverLimitPolicy`) o el cliente ya tiene deuda vencida (`creditOverduePolicy`):
   - `ALLOW` / `OFF`: nada.
   - `WARN`: el cobro pasa y la respuesta trae `creditWarning` (§5.1).
   - `ALLOW_WITH_PIN`: `422` y se puede reintentar con PIN de gerente (§5.2).
   - `BLOCK`: `422` sin opción de PIN (§5.3).
 
-Textos sugeridos: «Plazo de crédito (días)», «Límite de crédito por defecto (vacío = sin límite)», «Si se pasa del límite: permitir / avisar / pedir PIN de gerente / bloquear», «Si tiene deuda vencida: no revisar / avisar / pedir PIN / bloquear».
+Textos sugeridos: «Plazo de crédito (días)», «Límite de crédito por defecto (vacío = sin límite)», «Si se pasa del límite: permitir / avisar / pedir PIN de gerente / bloquear», «Si tiene deuda vencida: no revisar / avisar / pedir PIN / bloquear», «Recordar la deuda al cliente por WhatsApp» y «Días del recordatorio (antes del vencimiento con signo menos)». Junto al interruptor: «Requiere la plantilla de WhatsApp aprobada».
 
 ## 3. Crédito propio del cliente
 
@@ -211,32 +216,73 @@ Texto sugerido: «La fecha elegida pasa el plazo de crédito del cliente (10 dí
 
 - Cuentan en la deuda del cliente (como antes: se guardan como crédito) y **nunca** se bloquean por el límite, la deuda vencida ni `creditEnabled: false`.
 - Su vencimiento usa el plazo efectivo del cliente (o el de la sucursal).
-- El aviso al personal en la bandeja cuando una venta del bot deja al cliente sobre el límite queda **en desarrollo** (§9).
+- Cuando una venta del bot deja al cliente fuera de su crédito, el personal recibe el aviso `credit.bot_over_limit` en la bandeja (§9.2). La venta del bot **no cambia** (respuesta igual que antes).
 
 ## 8. Permisos nuevos
 
 | Permiso | Uso |
 |---|---|
-| `read:CustomerCredit` | Ver el bloque `credit` sin `read:Sale`; en T2, recibir los avisos de deuda vencida |
+| `read:CustomerCredit` | Ver el bloque `credit` sin `read:Sale`; recibir los avisos `credit.overdue` y `credit.bot_over_limit` (§9) |
 | `update:CustomerCredit` | Cambiar `creditEnabled`, `creditLimitCents`, `creditDays`, `creditNote` del cliente |
 | `approve:CreditLimitOverride` | Autorizar con PIN un cobro sobre el límite o con deuda vencida |
 
 - El **Manager de fábrica** los tiene (sucursales nuevas y `prisma/seed.ts`). Para sucursales existentes, el despliegue corre `scripts/ops/grant-customer-credit-permissions.cjs`. Ningún otro rol los recibe por defecto.
 - `approve` ya existía como verbo (doc 70); el editor de roles debe mostrar el sujeto nuevo.
 
-## 9. En desarrollo (T2)
+## 9. Avisos y recordatorios (T2)
 
-- **Avisos de deuda vencida al personal:** una notificación diaria `credit.overdue` por cliente con deuda vencida (una por cliente y día) para quien tenga `read:CustomerCredit`.
-- **Recordatorios al cliente:** un recordatorio por cliente con todo lo que debe, en días relativos al vencimiento (`creditReminderOffsetsDays`, por defecto `[-3, 0, 7]`), con el interruptor `creditRemindersEnabled` **apagado por defecto** (enviar por WhatsApp necesita una plantilla nueva de Meta, igual que los recordatorios de pago).
-- **Aviso en la bandeja** cuando una venta del bot deja al cliente sobre su límite.
+### 9.1 Aviso diario de deuda vencida al personal: `credit.overdue`
 
-Los nombres de campos de este apartado pueden cambiar; no implementar todavía.
+- Una notificación en la bandeja (`GET /notifications`, mismo formato que las demás) **por cliente con deuda vencida y por día** (día local del negocio, zona `America/Mexico_City`). Se genera en cuanto empieza el día (el barrido corre cada pocos minutos); un cliente que sigue debiendo al día siguiente recibe otra.
+- «Deuda vencida» es el mismo corte que `GET /sales` y el bloque `credit` (`overdueDebtCents > 0`).
+- **Quién la recibe:** los usuarios activos de la sucursal con `read:CustomerCredit` (por defecto, el Manager). Solo en la app (sin correo). Siempre activo: no hay interruptor.
+- Elemento de la lista:
+
+```json
+{
+  "id": "…",
+  "type": "credit.overdue",
+  "title": "Cliente con deuda vencida",
+  "body": "Ana López · Vencido $300.00 · Debe $1,250.00",
+  "customerId": "c0a8…",
+  "saleId": null,
+  "folio": null,
+  "requestId": null,
+  "backorderId": null,
+  "transferId": null,
+  "createdAt": "2026-12-10T06:01:00.000Z",
+  "readAt": null,
+  "subtype": null,
+  "cause": null,
+  "reason": null,
+  "requestOpen": null,
+  "level": null
+}
+```
+
+- **Campo nuevo en todas las notificaciones:** `customerId` (`null` salvo en los avisos de crédito). Al tocar el aviso, abrir la ficha del cliente (`/customers/:customerId`).
+
+### 9.2 Venta del bot fuera del crédito: `credit.bot_over_limit`
+
+- Cuando una venta del bot (siempre confirmada, nunca se bloquea) deja al cliente **sobre su límite**, el cliente **tiene deuda vencida** o **no tiene crédito** (`creditEnabled: false`), el personal recibe **un aviso por venta**.
+- Sigue las mismas políticas de la sucursal que el cobro del POS: con `creditOverLimitPolicy: ALLOW` no se avisa por el límite; con `creditOverduePolicy: OFF` no se avisa por la deuda vencida. Con los valores por defecto (sin límite, vencida sin revisar) **no hay avisos**.
+- Mismos destinatarios que §9.1. Elemento de la lista: `type: "credit.bot_over_limit"`, `title: "Venta del bot fuera del crédito del cliente"`, `body` como «Ana López · Venta A-2612-000003 · Sobre el límite ($1,000.00), deuda vencida» (o «Cliente sin crédito»), `customerId`, `saleId` y `folio` de la venta. Al tocarlo, abrir la venta.
+
+### 9.3 Recordatorios de deuda al cliente (bot): `customer.credit_reminder`
+
+- **Apagado por defecto** (`creditRemindersEnabled: false`): enviarlos por WhatsApp necesita una plantilla nueva aprobada por Meta, igual que los recordatorios de pago (doc 66). Con el interruptor apagado no se envía ni se registra nada.
+- **Uno por cliente**, con **todo lo que debe**. Se dispara por el día de vencimiento de cada venta más cada valor de `creditReminderOffsetsDays` (con `[-3, 0, 7]`: 3 días antes, el día y 7 días después). Ventas que vencen el mismo día comparten recordatorio; si en un mismo día toca a dos vencimientos, va un solo mensaje.
+- Cada etapa (vencimiento + días) se envía **una sola vez**. El día del vencimiento solo va el «hoy vence» (no también el «faltan 3 días» atrasado). Una etapa que no se pudo enviar se envía con hasta **2 días** de retraso; después ya no. Nunca se recuerda el mismo día de la venta ni antes (una venta a 1 día no recibe el «faltan 3 días»).
+- Encender el interruptor tarde no manda los recordatorios viejos: empieza con la siguiente etapa (o una de hace ≤ 2 días).
+- **Clientes sin teléfono:** no se envía; la etapa queda registrada como saltada (no se reintenta) y se cuenta en el registro del barrido. Clientes archivados: no reciben recordatorios.
+- Es un elemento del feed del bot (no se ve en el POS). Datos que recibe el bot: cliente (`customerId`, `customerFirstName`, `customerName`), `phoneCountryCode` y `phone`, `conversationRef` (o `null`), `branchName`, `asOf` (día local), `stages` [`{dueDate, offsetDays}`], `sales` [`{saleId, folio, openDebtCents, dueDate, overdue}`], `salesCount`, `totalOpenDebtCents` y `overdueDebtCents`. El bot no puede posponerlo (va por plantilla).
+- Para el frontend solo cambian los dos campos de §2.
 
 ## 10. Errores
 
 | HTTP | `error` | Cuándo |
 |---|---|---|
-| 400 | (validación) | Valores fuera de rango en pos-settings o en el cliente |
+| 400 | (validación) | Valores fuera de rango en pos-settings (incluidos `creditRemindersEnabled` y `creditReminderOffsetsDays`) o en el cliente |
 | 403 | `CUSTOMER_CREDIT_FORBIDDEN` | Campos de crédito sin `update:CustomerCredit` |
 | 422 | `CREDIT_DISABLED` | Cliente con `creditEnabled: false` y la venta deja deuda |
 | 422 | `CREDIT_LIMIT_EXCEEDED` | Sobre el límite con `ALLOW_WITH_PIN` (sin PIN) o `BLOCK` |
@@ -245,7 +291,8 @@ Los nombres de campos de este apartado pueden cambiar; no implementar todavía.
 
 ## 11. Notas para el frontend
 
-- **Configuración:** en «Configuración del POS», sección «Crédito» con los cuatro campos de §2.
+- **Configuración:** en «Configuración del POS», sección «Crédito» con los seis campos de §2 (los dos de recordatorios con la nota de la plantilla de WhatsApp).
+- **Bandeja:** los avisos `credit.overdue` (abrir el cliente) y `credit.bot_over_limit` (abrir la venta) usan `customerId` / `saleId`.
 - **Ficha del cliente:** sección «Crédito» con los campos de §3 (solo con `update:CustomerCredit`) y las cifras del bloque `credit`. Indicar «(de la sucursal)» cuando `source` es `BRANCH`.
 - **Listado de clientes:** una columna «Crédito disponible» con `credit.availableCents` (o «Sin límite»).
 - **Cobro:** con cliente elegido y deuda, mostrar el disponible antes de cobrar. Al responder `CREDIT_LIMIT_EXCEEDED` / `CREDIT_OVERDUE` con `pinOverrideAllowed: true`, abrir el modal de PIN (aprobadores con `?purpose=CREDIT_LIMIT`) y reintentar el mismo cuerpo con `creditApproval` y un `Idempotency-Key` nuevo. Con `pinOverrideAllowed: false`, explicar que la sucursal no permite la venta. Mostrar `creditWarning` y `dueDateWarning` como aviso después de cobrar.
@@ -260,4 +307,7 @@ Los nombres de campos de este apartado pueden cambiar; no implementar todavía.
 6. **El bloque `credit` requiere `read:Sale` o `read:CustomerCredit`** porque muestra deuda (misma regla que `metrics`).
 7. **Mandar un campo de crédito sin permiso es `403`** (no se ignora en silencio), para que el formulario no crea que guardó.
 8. **El aviso de vencimiento compara días** (calendario UTC, como el corte de vencidas): elegir el último día del plazo no avisa.
-9. **Las ventas del bot nunca se bloquean** (el cliente ya confirmó por WhatsApp); el personal verá el aviso en T2.
+9. **Las ventas del bot nunca se bloquean** (el cliente ya confirmó por WhatsApp); el personal ve el aviso `credit.bot_over_limit` (§9.2), con las mismas políticas que el POS (ALLOW / OFF no avisan) y también cuando el cliente no tiene crédito.
+10. **Un aviso de deuda vencida por cliente y día**, siempre activo para quien tenga `read:CustomerCredit` (con 55 clientes en deuda son hasta 55 avisos diarios al Manager; si molesta, se puede agregar un interruptor o un resumen).
+11. **Recordatorios: solo la etapa más reciente**, con hasta 2 días de retraso, nunca el día de la venta ni antes; sin teléfono se salta y no se reintenta; clientes archivados no reciben.
+12. **El aviso del bot muestra la deuda después de la venta** (`openDebtCents` del aviso incluye esta venta, a diferencia de `creditWarning` del POS, que muestra la deuda previa).

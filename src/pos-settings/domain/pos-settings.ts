@@ -53,6 +53,38 @@ export const DEFAULT_CREDIT_DAYS = 15;
 /** Largest limit a signed 32-bit cents column holds. */
 export const CREDIT_LIMIT_CENTS_MAX = 2_147_483_647;
 
+/**
+ * customer-credit / T2 (S8) — customer debt reminders: the switch (OFF by
+ * default: sending needs a Meta template) and the offsets in days relative to
+ * the due day (negative = before). Integers -30..90, unique, at most 5;
+ * stored sorted. An empty list sends nothing.
+ */
+export const CREDIT_REMINDER_OFFSET_MIN = -30;
+export const CREDIT_REMINDER_OFFSET_MAX = 90;
+export const CREDIT_REMINDER_OFFSETS_MAX = 5;
+export const DEFAULT_CREDIT_REMINDER_OFFSETS: readonly number[] = [-3, 0, 7];
+
+export function isValidCreditReminderOffsets(
+  value: unknown,
+): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= CREDIT_REMINDER_OFFSETS_MAX &&
+    new Set(value).size === value.length &&
+    value.every(
+      (offset) =>
+        typeof offset === 'number' &&
+        Number.isInteger(offset) &&
+        offset >= CREDIT_REMINDER_OFFSET_MIN &&
+        offset <= CREDIT_REMINDER_OFFSET_MAX,
+    )
+  );
+}
+
+/** The stored form: ascending. */
+export const normalizeCreditReminderOffsets = (offsets: readonly number[]) =>
+  [...offsets].sort((a, b) => a - b);
+
 export interface PosSettingsInput {
   manualPriceManagerApprovalPercent: number | null;
   /** Omitted = keep the stored value (default AT_SALE). */
@@ -67,6 +99,10 @@ export interface PosSettingsInput {
   creditOverLimitPolicy?: CreditOverLimitPolicy;
   /** Omitted = keep the stored value (default OFF). */
   creditOverduePolicy?: CreditOverduePolicy;
+  /** customer-credit / T2 (S8) — omitted = keep (default false). */
+  creditRemindersEnabled?: boolean;
+  /** Omitted = keep (default [-3, 0, 7]). */
+  creditReminderOffsetsDays?: number[];
 }
 
 export interface PosSettingsResponse {
@@ -77,6 +113,8 @@ export interface PosSettingsResponse {
   defaultCreditLimitCents: number | null;
   creditOverLimitPolicy: CreditOverLimitPolicy;
   creditOverduePolicy: CreditOverduePolicy;
+  creditRemindersEnabled: boolean;
+  creditReminderOffsetsDays: number[];
   /** ISO timestamp of the last PUT; null while the defaults apply. */
   updatedAt: string | null;
 }
@@ -89,6 +127,8 @@ export const DEFAULT_POS_SETTINGS: PosSettingsResponse = {
   defaultCreditLimitCents: null,
   creditOverLimitPolicy: 'WARN',
   creditOverduePolicy: 'OFF',
+  creditRemindersEnabled: false,
+  creditReminderOffsetsDays: [...DEFAULT_CREDIT_REMINDER_OFFSETS],
   updatedAt: null,
 };
 
@@ -187,5 +227,17 @@ export function assertValidPosSettings(input: PosSettingsInput): void {
     )
   ) {
     throw invalid('creditOverduePolicy');
+  }
+  if (
+    input.creditRemindersEnabled !== undefined &&
+    typeof input.creditRemindersEnabled !== 'boolean'
+  ) {
+    throw invalid('creditRemindersEnabled');
+  }
+  if (
+    input.creditReminderOffsetsDays !== undefined &&
+    !isValidCreditReminderOffsets(input.creditReminderOffsetsDays)
+  ) {
+    throw invalid('creditReminderOffsetsDays');
   }
 }
