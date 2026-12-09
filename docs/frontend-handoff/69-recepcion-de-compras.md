@@ -66,7 +66,7 @@ Todos los comandos llevan el header `Idempotency-Key`. Reenviar el mismo key con
 - `page` empieza en 1 (por defecto 1). `limit` va de 1 a 100 (por defecto 25).
 - Orden: `receivedAt` descendente; empata por fecha de creación.
 - `from` y `to` son días `YYYY-MM-DD` en la zona horaria de la sucursal, sobre `receivedAt`, inclusive.
-- `status`: `ACTIVE | REVERSED`. `paymentStatus`: `PAID | OWED`.
+- `status`: `ACTIVE | REVERSED`. `paymentStatus`: `PAID | OWED | VOID` (`VOID` = recepción revertida que estaba adeudada, §3.2).
 - Un filtro inválido responde `400 MALFORMED`.
 
 ### 3.1 Crear una recepción
@@ -139,6 +139,7 @@ POST /procurement/goods-receipts
   "note": null,
   "costPolicy": "LAST_COST | WEIGHTED_AVERAGE | KEEP | null",
   "payment": { "status": "OWED", "dueDate": "2026-12-24", "amountCents": 27840 },
+  "refundDue": false,
   "totals": { "subtotalCents": 24000, "taxCents": 3840, "totalCents": 27840 },
   "lines": [
     {
@@ -181,7 +182,9 @@ POST /procurement/goods-receipts
 - `costPolicy` es la de la cabecera tal como vino (`null` = la de la sucursal). La que se aplicó en cada línea va en `costPolicyApplied`.
 - Con `KEEP`, `newCostNetCents` es igual a `previousCostNetCents`.
 - `lotCreated: true` indica que la recepción creó el lote; `false`, que sumó a uno existente.
-- `payment.amountCents` es siempre `totals.totalCents`.
+- `payment.amountCents` es siempre `totals.totalCents`, también en una recepción revertida.
+- `payment.status` en la respuesta puede ser `PAID`, `OWED` o `VOID`. `VOID` solo aparece en una recepción revertida (§3.2) y nunca se manda en un comando.
+- `refundDue` es `true` solo en una recepción `REVERSED` con pago `PAID`: el dinero ya salió y el proveedor lo debe devolver. En cualquier otro caso es `false`.
 - **Importes de la línea:** se calculan con el costo unitario exacto (hasta 4 decimales) × cantidad y se redondean una sola vez, a centavos y hacia arriba en la mitad. Ejemplo: `0.125` × 100 da `subtotalCents: 1250`.
   - `taxCents` se calcula con el IVA e IEPS del producto sobre el importe exacto. Con `EXCLUDES_TAX`, es el impuesto del neto exacto de la línea. Con `INCLUDES_TAX`, es el bruto de la línea redondeado menos el neto redondeado, así que subtotal + impuesto = bruto facturado.
   - `unitCostNetCents` es el costo neto por unidad redondeado a centavos; es el que se usa para actualizar el costo del producto (§4). Por eso `unitCostNetCents × receivedQuantity` puede diferir de `subtotalCents`.
@@ -215,6 +218,10 @@ POST /procurement/goods-receipts
   - **Lo apartado para pedidos por reposición no está disponible.** Esas unidades ya salieron de la `quantity` vendible (fila `BACKORDER_RESERVE`, doc 01), así que cuentan como consumidas. Para revertir hay que liberar o cancelar antes el pedido por reposición.
   - Si el producto, la variante o el lote ya no existen, o el producto dejó de controlar stock, `available` es 0.
   - Un lote caducado sí está disponible para la reversa (la mercancía sigue ahí y se devuelve).
+- **Pago:**
+  - Si estaba `OWED`, pasa a `VOID`: `dueDate: null` y `amountCents` se conserva como historial. Ya no cuenta como deuda con el proveedor.
+  - Si estaba `PAID`, sigue `PAID` y la recepción trae `refundDue: true` (el proveedor debe el reembolso; registrarlo llega con cuentas por pagar).
+  - Después de revertir, el pago ya no se puede cambiar (§3.3).
 - **El costo no se revierte** (queda como lo dejó la recepción). La respuesta lo indica con `costReverted: false`; cada línea conserva `previousCostNetCents` (el costo antes de la recepción) y `newCostNetCents` (el que dejó), por si se quiere corregir a mano.
 - **Lotes:** quedan aunque bajen a 0, también los que creó la recepción.
 - **Servicios y productos sin control de stock** (`stockApplied: false`) no mueven stock al revertir.
@@ -230,7 +237,9 @@ POST /procurement/goods-receipts
 
 - Con `OWED`: `dueDate` omitido conserva la fecha actual; `dueDate: null` la borra; una fecha `YYYY-MM-DD` la reemplaza.
 - Con `PAID`, la fecha de vencimiento se borra siempre (solo aplica a `OWED`).
+- `status` acepta solo `PAID` u `OWED`; `VOID` responde `400 MALFORMED` (lo pone únicamente la reversa).
 - Responde `200` con el detalle (`version` + 1). `expectedVersion` desactualizada: `409 VERSION_CONFLICT`. Recepción inexistente: `404 NOT_FOUND`.
+- Recepción revertida: `409 RECEIPT_ALREADY_REVERSED`, aunque la `expectedVersion` sea vieja. No cambia nada.
 
 ### 3.4 Configuración de la sucursal
 
@@ -331,7 +340,7 @@ Ningún rol los tiene por defecto; se asignan como el resto (r2).
 | `OVER_RECEIPT_BLOCKED` / `OVER_RECEIPT_TOLERANCE_EXCEEDED` | 409 | Política de sobre-recepción |
 | `OVER_RECEIPT_NOTE_REQUIRED` | 400 | Falta la nota |
 | `RECEIPT_STOCK_CONSUMED` | 409 | No se puede revertir porque el stock ya se consumió |
-| `RECEIPT_ALREADY_REVERSED` | 409 | La recepción ya está revertida |
+| `RECEIPT_ALREADY_REVERSED` | 409 | La recepción ya está revertida: al revertirla otra vez o al cambiar su pago |
 | `ORDER_HAS_RECEIPTS` | 409 | Se intentó cancelar una OC con recepciones; hay que cerrarla con faltante |
 | `ORDER_STATE_CONFLICT` | 409 | Cerrar una OC que no está `CONFIRMED` ni `PARTIALLY_RECEIVED`, o cancelar una `CLOSED` |
 | `FOLIO_NUMBER_IN_USE` | 409 | La configuración volvería a emitir un folio que ya existe (con cualquier prefijo), o la recepción caería en uno |
@@ -350,7 +359,7 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
   - Para productos que se agregan en el formulario (compra directa o fuera de la OC), `GET /products` ya devuelve `useLotsAndExpirations` y `useStock` en cada item. El mapper actual del picker (`purchase-order-products.api.ts`) los descarta: hay que conservarlos.
   - Las variantes no llevan lotes.
 
-## 9. Cambios al implementar (T1, T2 y T3)
+## 9. Cambios al implementar (T1, T2, T3 y posteriores)
 
 1. **Cerrar con faltante por línea:** el cuerpo admite `lineIds` opcional (§2). Sin `lineIds` se cierra toda la OC, como estaba acordado.
 2. **Errores nuevos:** `RECEIPT_VARIANT_REQUIRED`, `SUPPLIER_ARCHIVED` (solo compra directa), `ORDER_STATE_CONFLICT` (cerrar fuera de estado) e `IDEMPOTENCY_KEY_IN_FLIGHT`. Además se documentan `MALFORMED`, `FORBIDDEN` y `NOT_FOUND` (§7).
@@ -379,3 +388,9 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
     - El PUT compara el folio completo contra todas las recepciones existentes, no solo las del mismo prefijo (`409 FOLIO_NUMBER_IN_USE`).
     - El POST de recepción responde `409 FOLIO_NUMBER_IN_USE` en lugar de `500` si el folio ya existe.
 11. **T3 — redondeo de importes** (§3.1): `subtotalCents` y `taxCents` de cada línea salen del costo exacto × cantidad, redondeados una vez por línea. Antes se redondeaba el costo unitario y luego se multiplicaba (`0.125` × 100 daba 1300 en vez de 1250). `unitCostNetCents` sigue siendo el costo por unidad redondeado a centavos.
+12. **Pago de una recepción revertida** (§3.1, §3.2, §3.3):
+    - Revertir una recepción `OWED` deja `payment.status: VOID`, `dueDate: null` y conserva `amountCents`. Ya no cuenta como deuda con el proveedor.
+    - Revertir una recepción `PAID` la deja `PAID`, y el detalle, la lista y la respuesta de la reversa traen `refundDue: true`. Todas las recepciones traen `refundDue` (`false` salvo ese caso).
+    - El PATCH de pago sobre una recepción revertida responde `409 RECEIPT_ALREADY_REVERSED` y no cambia nada.
+    - La lista acepta `paymentStatus=VOID`.
+    - Las recepciones que ya estaban revertidas y `OWED` (por ejemplo C2 y C4 en dev) pasan a `VOID` con la migración; su `version` sube en 1.

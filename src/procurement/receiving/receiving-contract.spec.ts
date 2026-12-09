@@ -346,7 +346,20 @@ describe('receiving contract parsers (doc 69 §3)', () => {
       from: '2026-12-01',
       to: '2026-12-31',
     });
+    // VOID (a reversed OWED receipt) is a list filter, never a command value.
+    expect(parseGoodsReceiptListQuery({ paymentStatus: 'VOID' })).toEqual({
+      page: 1,
+      limit: 25,
+      paymentStatus: 'VOID',
+    });
+    expect(
+      code(() => parsePaymentInput({ expectedVersion: 2, status: 'VOID' })),
+    ).toBe('MALFORMED');
+    expect(
+      code(() => parseReceiptInput(body({ payment: { status: 'VOID' } }))),
+    ).toBe('MALFORMED');
     for (const query of [
+      { paymentStatus: 'void' },
       { limit: '101' },
       { page: '0' },
       { from: '2026-12-31', to: '2026-12-01' },

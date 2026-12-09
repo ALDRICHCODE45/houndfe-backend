@@ -1226,6 +1226,11 @@ export class ReceivingCommands {
       where: { tenantId, id, version: input.expectedVersion, status: 'ACTIVE' },
       data: {
         status: 'REVERSED',
+        // Doc 69 §3.2: an OWED payment is voided (no longer supplier debt;
+        // the amount stays as totalCents). PAID stays PAID → refundDue.
+        ...(receipt.paymentStatus === 'OWED'
+          ? { paymentStatus: 'VOID' as const, paymentDueDate: null }
+          : {}),
         reversedAt: ctx.now,
         reversedByDisplayName: ctx.actorName,
         reverseReason: input.reason,
@@ -1289,12 +1294,18 @@ export class ReceivingCommands {
     input: PaymentInput,
   ): Promise<{ body: GoodsReceipt; resourceId: string }> {
     const { tx, tenantId } = ctx;
-    const rows = await tx.$queryRaw<{ id: string; version: number }[]>(
+    const rows = await tx.$queryRaw<
+      { id: string; status: 'ACTIVE' | 'REVERSED'; version: number }[]
+    >(
       Prisma.sql`
-        SELECT r."id", r."version" FROM "procurement_goods_receipts" r
+        SELECT r."id", r."status", r."version" FROM "procurement_goods_receipts" r
         WHERE r."tenantId" = ${tenantId} AND r."id" = ${id} FOR UPDATE OF r`,
     );
     if (!rows[0]) throw new ReceivingContractError('NOT_FOUND');
+    // The payment of a reversed receipt is frozen (VOID or PAID + refundDue);
+    // like the reversal, this wins over a stale version.
+    if (rows[0].status === 'REVERSED')
+      throw new ReceivingContractError('RECEIPT_ALREADY_REVERSED');
     if (
       rows[0].version !== input.expectedVersion ||
       rows[0].version >= MAX_RECEIPT_INT
