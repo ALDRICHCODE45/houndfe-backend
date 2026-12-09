@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { CatalogPublishMode, CatalogStockPresentation } from '@prisma/client';
 import {
   Allow,
@@ -11,6 +11,8 @@ import {
   IsEnum,
   Validate,
   ValidateIf,
+  IsArray,
+  ValidateNested,
 } from 'class-validator';
 import {
   coerceCatalogCustomQuantity,
@@ -18,6 +20,20 @@ import {
   OnlineStockCustomQuantityConstraint,
   OnlineStockPatchDefersModeQuantityRule,
 } from './catalog-stock-custom-quantity.validator';
+
+/**
+ * multi-axis-variants / T1 (S2) — the variant's value on one product axis.
+ * `axis` is the axis name (matched case- and accent-insensitively).
+ */
+export class VariantOptionValueDto {
+  @IsString()
+  @MaxLength(50)
+  axis: string;
+
+  @IsString()
+  @MaxLength(100)
+  value: string;
+}
 
 export class CreateVariantDto {
   @IsOptional()
@@ -34,6 +50,17 @@ export class CreateVariantDto {
   @IsString()
   @MaxLength(100)
   value?: string;
+
+  /**
+   * multi-axis-variants (S2) — one value per product axis. On a product
+   * with axes the name is composed from them (S4); legacy `option`/`value`
+   * still map to one axis when `options` is omitted (S6).
+   */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => VariantOptionValueDto)
+  options?: VariantOptionValueDto[];
 
   @IsOptional()
   @IsString()
@@ -91,6 +118,19 @@ export class UpdateVariantDto {
   @IsString()
   @MaxLength(100)
   value?: string;
+
+  /**
+   * multi-axis-variants (S2) — PATCH semantics: each entry replaces the
+   * variant's value on that axis; omitted axes keep their stored value. The
+   * name is recomposed (S4); legacy `value` (with optional `option` naming
+   * the axis, default the first) maps to one entry when `options` is
+   * omitted (S6).
+   */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => VariantOptionValueDto)
+  options?: VariantOptionValueDto[];
 
   @IsOptional()
   @IsString()

@@ -43,8 +43,11 @@ export interface CatalogItemResponse {
   variants: Array<{
     variantId: string;
     name: string;
+    /** Compatibility: the first axis (null for a name-only variant). */
     option: string | null;
     value: string | null;
+    /** multi-axis-variants (S8) — every axis value in axis order; `[]` without axes. */
+    options: Array<{ axis: string; value: string }>;
     priceCents: number | null;
     stock: {
       status: ChatbotStockState;

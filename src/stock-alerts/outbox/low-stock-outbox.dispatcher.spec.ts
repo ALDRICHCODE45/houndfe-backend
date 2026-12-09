@@ -721,6 +721,86 @@ describe('LowStockOutboxDispatcher (F.5)', () => {
     );
   });
 
+  // S8 (multi-axis variants): a variant of a product with axes is labelled
+  // with its composed name, not only its first axis.
+  it.each([
+    [
+      'multi-axis variant uses the composed name',
+      {
+        option: 'Tamaño',
+        value: 'Chico',
+        name: 'Chico / Azul',
+        combinationKey: 'chico\u001fazul',
+      },
+      'Chico / Azul',
+    ],
+    [
+      'axis-less variant keeps option: value',
+      {
+        option: 'Concentración',
+        value: '500mg',
+        name: '500mg',
+        combinationKey: null,
+      },
+      'Concentración: 500mg',
+    ],
+    [
+      'name-only variant keeps null',
+      { option: null, value: null, name: 'Grande', combinationKey: null },
+      null,
+    ],
+  ])('enrich() variantDescription: %s', async (_label, variant, expected) => {
+    const tenantPrisma = {
+      getClient: () => ({
+        product: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue({ name: 'P', sku: null, category: null }),
+        },
+        variant: { findFirst: jest.fn().mockResolvedValue(variant) },
+      }),
+    };
+    const inngestService = {
+      send: jest.fn().mockResolvedValue({ ids: ['evt-id-1'] }),
+    };
+    const dispatcher = new LowStockOutboxDispatcher(
+      inngestService as never,
+      {
+        outboxEvent: { update: jest.fn().mockResolvedValue({ id: 'e' }) },
+      } as never,
+      tenantPrisma as never,
+      buildTenantRunner() as never,
+      { get: jest.fn(() => undefined) } as never,
+      5,
+    );
+
+    await dispatcher.dispatch(
+      buildClaimed({
+        id: 'evt-axes',
+        payload: {
+          tenantId: 'tenant-1',
+          productId: 'product-1',
+          variantKey: 'var-1',
+          variantId: 'var-1',
+          alertEpoch: 1,
+          newQuantity: 3,
+          minQuantity: 3,
+          productName: 'P',
+          variantDescription: null,
+          sku: null,
+          category: null,
+          deepLink: '',
+          occurredAt: '2026-07-06T12:00:00.000Z',
+        },
+      }),
+    );
+
+    const enriched = (inngestService.send.mock.calls[0] as unknown[])[1] as {
+      variantDescription: string | null;
+    };
+    expect(enriched.variantDescription).toBe(expected);
+  });
+
   it('enrich() deepLink fallback: when APP_WEB_URL is unset, the deepLink falls back to base.deepLink (no fabricated URL)', async () => {
     // Companion to the field-mapping test above. When APP_WEB_URL
     // is empty (e.g. an unconfigured tenant or a misconfigured

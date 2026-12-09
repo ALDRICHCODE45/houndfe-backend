@@ -246,6 +246,38 @@ describe('PrismaExpirationIntakeRepository', () => {
       );
     });
 
+    // multi-axis-variants T3 (S8) — bot contract: the snapshot keeps reading
+    // the compatibility columns. For a multi-axis variant `option`/`value`
+    // mirror the FIRST axis and `name` is the composed name; the axis rows
+    // are never read here.
+    it('snapshots a multi-axis variant from name/option/value only (first axis, composed name)', async () => {
+      const client = makeClient();
+      arrangeCreate(client);
+      client.variant.findFirst.mockResolvedValue({
+        id: VARIANT_ID,
+        name: 'Chico / Azul',
+        option: 'Tamaño',
+        value: 'Chico',
+      });
+      const { repo } = makeRepo(client);
+
+      await repo.submit(baseInput());
+
+      expect(client.variant.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          select: { id: true, name: true, option: true, value: true },
+        }),
+      );
+      expect(client.humanDecision.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          variantId: VARIANT_ID,
+          variantName: 'Chico / Azul',
+          variantOption: 'Tamaño',
+          variantValue: 'Chico',
+        }) as unknown,
+      });
+    });
+
     it('nulls the variant block and skips the variant lookup for a simple product', async () => {
       const client = makeClient();
       const record = makeRecord({

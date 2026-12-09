@@ -57,6 +57,8 @@ function fixture(sibling = false) {
     },
     // T8(b): the variant has no backorders (silent: the event order is asserted).
     backorder: { count: jest.fn(() => Promise.resolve(0)) },
+    // multi-axis-variants T2: the last variant out drops the axes (silent).
+    productAxis: { deleteMany: jest.fn(() => Promise.resolve({ count: 0 })) },
     product: {
       update: jest.fn(({ data }: { data: { hasVariants: boolean } }) => {
         events.push('flag');

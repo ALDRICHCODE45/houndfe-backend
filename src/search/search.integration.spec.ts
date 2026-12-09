@@ -475,6 +475,68 @@ describeIfDb('GET /search (PostgreSQL)', () => {
     ]);
   });
 
+  // multi-axis-variants T3 (S8) — no reader change: the variant name of a
+  // product with axes is composed from every axis value ("Grande / Rojo",
+  // S4), and the variant branch ranks «product name + variant name», so any
+  // axis value hits. Rows are written as the products API writes them.
+  it('a variant is found by any of its axis values (multi-axis S8)', async () => {
+    const tenantE = await world.tenant('Search E');
+    const member = await world.member(tenantE, 'Gerente E', ['Product:read']);
+    const productId = randomUUID();
+    await prisma.product.create({
+      data: {
+        id: productId,
+        tenantId: tenantE,
+        name: 'Collar Nylon',
+        hasVariants: true,
+      },
+    });
+    const size = await prisma.productAxis.create({
+      data: { productId, tenantId: tenantE, name: 'Tamaño', position: 0 },
+    });
+    const color = await prisma.productAxis.create({
+      data: { productId, tenantId: tenantE, name: 'Color', position: 1 },
+    });
+    const variantIds: Record<string, string> = {};
+    for (const [sizeValue, colorValue] of [
+      ['Chico', 'Azul'],
+      ['Grande', 'Rojo'],
+    ]) {
+      const id = randomUUID();
+      variantIds[colorValue] = id;
+      await prisma.variant.create({
+        data: {
+          id,
+          tenantId: tenantE,
+          productId,
+          name: `${sizeValue} / ${colorValue}`,
+          option: 'Tamaño',
+          value: sizeValue,
+          combinationKey: `${sizeValue.toLowerCase()}\u001f${colorValue.toLowerCase()}`,
+          quantity: 2,
+          optionValues: {
+            create: [
+              { tenantId: tenantE, axisId: size.id, value: sizeValue },
+              { tenantId: tenantE, axisId: color.id, value: colorValue },
+            ],
+          },
+        },
+      });
+    }
+
+    for (const q of ['rojo', 'collar rojo', 'grande', 'collar grande rojo']) {
+      const res = await search(member, { q, scopes: 'products' });
+      expect(res.status).toBe(200);
+      expect(group(res.body, 'products').items).toEqual([
+        expect.objectContaining({
+          id: variantIds.Rojo,
+          title: 'Collar Nylon — Grande / Rojo',
+          meta: expect.objectContaining({ variantId: variantIds.Rojo }),
+        }),
+      ]);
+    }
+  });
+
   it('exact SKU ignores spaces and case and carries the full item', async () => {
     const res = await search(full, { q: '  crq-001 ' });
     expect(res.body.exact).toEqual({

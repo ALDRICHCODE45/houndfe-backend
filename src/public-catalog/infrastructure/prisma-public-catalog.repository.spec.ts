@@ -155,6 +155,12 @@ describe('PrismaPublicCatalogRepository (WARNING-01 regression)', () => {
                 { name: { contains: '8 kg', mode: 'insensitive' } },
                 { option: { contains: '8 kg', mode: 'insensitive' } },
                 { value: { contains: '8 kg', mode: 'insensitive' } },
+                // multi-axis-variants T3 (S8) — any axis value.
+                {
+                  optionValues: {
+                    some: { value: { contains: '8 kg', mode: 'insensitive' } },
+                  },
+                },
               ],
             },
           },
@@ -184,7 +190,12 @@ describe('PrismaPublicCatalogRepository (WARNING-01 regression)', () => {
               variants: {
                 some: {
                   catalogPublishMode: { not: 'OFF' },
-                  OR: [{ name: text }, { option: text }, { value: text }],
+                  OR: [
+                    { name: text },
+                    { option: text },
+                    { value: text },
+                    { optionValues: { some: { value: text } } },
+                  ],
                 },
               },
             },
@@ -348,7 +359,12 @@ describe('PrismaPublicCatalogRepository (WARNING-01 regression)', () => {
           variants: {
             some: {
               catalogPublishMode: { not: 'OFF' },
-              OR: [{ name: text }, { option: text }, { value: text }],
+              OR: [
+                { name: text },
+                { option: text },
+                { value: text },
+                { optionValues: { some: { value: text } } },
+              ],
             },
           },
         },
@@ -848,6 +864,11 @@ describe('F1.WU5c1 repository publication gates', () => {
         { name: { contains: '8 kg', mode: 'insensitive' } },
         { option: { contains: '8 kg', mode: 'insensitive' } },
         { value: { contains: '8 kg', mode: 'insensitive' } },
+        {
+          optionValues: {
+            some: { value: { contains: '8 kg', mode: 'insensitive' } },
+          },
+        },
       ],
     });
   });

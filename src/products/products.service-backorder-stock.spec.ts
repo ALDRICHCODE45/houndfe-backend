@@ -534,6 +534,8 @@ describe('ProductsService — variant block (PRODUCT_HAS_ACTIVE_BACKORDERS)', ()
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: PLAIN }]),
       backorder: { count: jest.fn().mockResolvedValue(activeBackorders) },
+      // multi-axis-variants — a product without axes.
+      productAxis: { findMany: jest.fn().mockResolvedValue([]) },
       variant: {
         create: jest.fn().mockResolvedValue({ id: V1, name: 'Rojo' }),
       },

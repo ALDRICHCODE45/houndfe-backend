@@ -432,10 +432,99 @@ describe('toPublicProductDetail', () => {
       'price',
       'availability',
       'hasVariants',
+      'axes',
       'variants',
       'rating',
       'featuredLabel',
     ]);
+  });
+});
+
+// multi-axis-variants T3 (S6/S8) — axis rows as the repository projects
+// them, deliberately out of position order.
+const SIZE_COLOR_AXES = [
+  { name: 'Color', position: 1 },
+  { name: 'Tamaño', position: 0 },
+];
+const sizeColorValues = (size: string, color: string) => [
+  { value: color, axis: { name: 'Color', position: 1 } },
+  { value: size, axis: { name: 'Tamaño', position: 0 } },
+];
+const EXPECTED_AXES = [
+  { name: 'Tamaño', position: 0 },
+  { name: 'Color', position: 1 },
+];
+
+describe('toPublicProductDetail — multi-axis variants (T3 / S6)', () => {
+  const tenant = { id: 'tenant-1', slug: 'centro', name: 'Sucursal Centro' };
+  const base: ProductDetailWithIncludes = {
+    id: 'prod-1',
+    name: 'Collar',
+    description: null,
+    hasVariants: true,
+    useStock: true,
+    quantity: 0,
+    minQuantity: 0,
+    hidePriceInOnlineCatalog: false,
+    requiresPrescription: false,
+    category: null,
+    brand: null,
+    images: [],
+    priceLists: [{ priceCents: 10000 }],
+    variants: [],
+  };
+
+  it('adds axes in position order and options per variant in axis order, keeping option/value', () => {
+    const result = toPublicProductDetail(
+      {
+        ...base,
+        axes: SIZE_COLOR_AXES,
+        variants: [
+          makeDetailVariant('v-1', 10000, {
+            name: 'Chico / Azul',
+            option: 'Tamaño',
+            value: 'Chico',
+            optionValues: sizeColorValues('Chico', 'Azul'),
+          }),
+        ],
+      },
+      tenant,
+    );
+
+    expect(result.axes).toEqual(EXPECTED_AXES);
+    expect(result.variants[0]).toMatchObject({
+      name: 'Chico / Azul',
+      option: 'Tamaño',
+      value: 'Chico',
+      options: [
+        { axis: 'Tamaño', value: 'Chico' },
+        { axis: 'Color', value: 'Azul' },
+      ],
+    });
+  });
+
+  it('a product without axes answers axes [] and options [] (previous fields unchanged)', () => {
+    const result = toPublicProductDetail(
+      {
+        ...base,
+        variants: [
+          makeDetailVariant('v-1', 10000, {
+            name: 'Bulto',
+            option: null,
+            value: null,
+          }),
+        ],
+      },
+      tenant,
+    );
+
+    expect(result.axes).toEqual([]);
+    expect(result.variants[0]).toMatchObject({
+      name: 'Bulto',
+      option: null,
+      value: null,
+      options: [],
+    });
   });
 });
 
@@ -519,6 +608,7 @@ describe('toPublicProductDetailForContext', () => {
       'availability',
       'stockPresentation',
       'hasVariants',
+      'axes',
       'variants',
       'rating',
       'featuredLabel',
@@ -595,6 +685,7 @@ describe('toPublicProductDetailForContext', () => {
       'name',
       'option',
       'value',
+      'options',
       'image',
       'price',
       'availabilityByBranch',
@@ -833,6 +924,72 @@ describe('toPublicProductDetailForContext', () => {
       warn.mockRestore();
     },
   );
+});
+
+describe('toPublicProductDetailForContext — multi-axis variants (T3 / S6)', () => {
+  const tenant = { id: 'tenant-1', slug: 'centro', name: 'Sucursal Centro' };
+  const defaults = {
+    catalogStockPresentationDefault: 'SYSTEM_STATUS' as const,
+    catalogStockPresentationDefaultCustomQty: null,
+  };
+  const projection = (
+    overrides: Partial<PublicContextualDetailProjection>,
+  ): PublicContextualDetailProjection => ({
+    id: 'prod-1',
+    name: 'Collar',
+    description: null,
+    hasVariants: true,
+    useStock: true,
+    quantity: 0,
+    minQuantity: 0,
+    hidePriceInOnlineCatalog: false,
+    requiresPrescription: false,
+    category: null,
+    brand: null,
+    images: [],
+    priceLists: [{ priceCents: 10000 }],
+    variants: [],
+    stockPresentationParticipants: [{ quantity: 5, minQuantity: 1 }],
+    ...overrides,
+  });
+
+  it('adds axes and options in axis order', () => {
+    const result = toPublicProductDetailForContext(
+      projection({
+        axes: SIZE_COLOR_AXES,
+        variants: [
+          makeDetailVariant('v-1', 10000, {
+            name: 'Grande / Rojo',
+            option: 'Tamaño',
+            value: 'Grande',
+            optionValues: sizeColorValues('Grande', 'Rojo'),
+          }),
+        ],
+      }),
+      tenant,
+      defaults,
+    );
+
+    expect(result.axes).toEqual(EXPECTED_AXES);
+    expect(result.variants[0].options).toEqual([
+      { axis: 'Tamaño', value: 'Grande' },
+      { axis: 'Color', value: 'Rojo' },
+    ]);
+    expect(result.variants[0].option).toBe('Tamaño');
+    expect(result.variants[0].value).toBe('Grande');
+  });
+
+  it('a product without axes answers axes [] and options []', () => {
+    const result = toPublicProductDetailForContext(
+      projection({ variants: [makeDetailVariant('v-1', 10000)] }),
+      tenant,
+      defaults,
+    );
+
+    expect(result.axes).toEqual([]);
+    expect(result.variants[0].options).toEqual([]);
+    expect(result.variants[0].option).toBe('Talla');
+  });
 });
 
 // F3.WU9 slice 9 — contextual product/card mapping for the contextual list

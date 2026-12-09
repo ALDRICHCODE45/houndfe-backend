@@ -24,6 +24,7 @@ import {
   OnlineStockCustomQuantityConstraint,
   OnlineStockCustomQtyRequiredConstraint,
 } from './catalog-stock-custom-quantity.validator';
+import { VariantOptionValueDto } from './variant.dto';
 
 class PurchaseCostDto {
   @IsEnum(['NET', 'GROSS'])
@@ -52,6 +53,13 @@ export class CreateVariantInlineDto {
   @MaxLength(100)
   value?: string;
 
+  /** multi-axis-variants (S2) — one value per product axis (see CreateVariantDto). */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => VariantOptionValueDto)
+  options?: VariantOptionValueDto[];
+
   @IsOptional()
   @IsString()
   sku?: string;
@@ -74,6 +82,17 @@ export class CreateVariantInlineDto {
   @IsNumber()
   @Min(0)
   purchaseNetCostCents?: number | null;
+}
+
+/**
+ * multi-axis-variants / T1 (S1) — one product axis; its position is its
+ * index in `axes`. Uniqueness (case/accent-insensitive) and the 20-axis cap
+ * are service rules with their own error codes.
+ */
+export class CreateProductAxisInlineDto {
+  @IsString()
+  @MaxLength(50)
+  name: string;
 }
 
 export class CreateLotInlineDto {
@@ -350,6 +369,17 @@ export class CreateProductDto {
   priceCents?: number;
 
   // ── Inline sub-resources (optional, atomic creation) ──
+
+  /**
+   * multi-axis-variants (S1) — ordered axes (e.g. Tamaño, Color). Requires
+   * `hasVariants`; every inline variant then carries one value per axis.
+   * Create-only: axis editing is a separate contract (S5).
+   */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CreateProductAxisInlineDto)
+  axes?: CreateProductAxisInlineDto[];
 
   @IsOptional()
   @IsArray()

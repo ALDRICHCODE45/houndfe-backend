@@ -384,7 +384,7 @@ describe('F2.WU8 Slice 2 — documented guide contract evidence', () => {
       context: guideContext(),
     });
     expect(Object.keys(result).sort().join()).toBe(
-      'availability,brand,category,description,excludedCount,featuredLabel,hasVariants,id,images,name,price,priceContext,rating,slug,stockPresentation,variants',
+      'availability,axes,brand,category,description,excludedCount,featuredLabel,hasVariants,id,images,name,price,priceContext,rating,slug,stockPresentation,variants',
     );
     expect(result.excludedCount).toBe(0);
     expect(result.priceContext).toEqual(priceCtx(true));

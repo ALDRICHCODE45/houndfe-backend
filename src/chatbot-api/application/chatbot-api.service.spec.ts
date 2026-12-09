@@ -773,6 +773,8 @@ describe('ChatbotApiService', () => {
             name: '3 kg',
             option: 'Weight',
             value: '3kg',
+            // multi-axis-variants T3 — additive; no axis rows → [].
+            options: [],
             priceCents: 249900,
             stock: { status: 'low_stock', quantity: 2 },
           },
@@ -781,6 +783,7 @@ describe('ChatbotApiService', () => {
             name: '8 kg',
             option: 'Weight',
             value: '8kg',
+            options: [],
             priceCents: 499900,
             stock: { status: 'available', quantity: 7 },
           },
@@ -923,6 +926,8 @@ describe('ChatbotApiService', () => {
           name: '3 kg',
           option: 'Weight',
           value: '3kg',
+          // multi-axis-variants T3 — additive; no axis rows → [].
+          options: [],
           stock: { status: 'not_managed', quantity: null },
         },
       ],
@@ -1352,6 +1357,123 @@ describe('ChatbotApiService', () => {
 
       expect(item.category).toBeNull();
       expect(checked.category).toBeNull();
+    });
+  });
+
+  describe('multi-axis variants (multi-axis-variants T3 / S8)', () => {
+    const sizeColorValues = (size: string, color: string) => [
+      // Unsorted on purpose: the response follows the axis position.
+      { value: color, axis: { name: 'Color', position: 1 } },
+      { value: size, axis: { name: 'Tamaño', position: 0 } },
+    ];
+
+    it('adds options in axis order on search and stock, keeping option/value', async () => {
+      repository.findProducts.mockResolvedValue({
+        items: [
+          makeCatalogProduct({
+            variants: [
+              {
+                id: 'var-1',
+                name: 'Chico / Azul',
+                option: 'Tamaño',
+                value: 'Chico',
+                quantity: 4,
+                minQuantity: 1,
+                optionValues: sizeColorValues('Chico', 'Azul'),
+                variantPrices: [{ priceCents: 19900 }],
+              },
+            ],
+          }),
+        ],
+        total: 1,
+      });
+      repository.findProductById.mockResolvedValue(
+        makeDetailProduct({
+          variants: [
+            {
+              id: 'var-1',
+              name: 'Chico / Azul',
+              option: 'Tamaño',
+              value: 'Chico',
+              quantity: 4,
+              minQuantity: 1,
+              optionValues: sizeColorValues('Chico', 'Azul'),
+              images: [],
+              variantPrices: [{ priceCents: 19900 }],
+            },
+          ],
+        }),
+      );
+
+      const [item] = await service.searchCatalog({ q: 'azul' });
+      const checked = await service.checkStock('prod-1');
+
+      const expectedOptions = [
+        { axis: 'Tamaño', value: 'Chico' },
+        { axis: 'Color', value: 'Azul' },
+      ];
+      expect(item.variants[0]).toMatchObject({
+        name: 'Chico / Azul',
+        option: 'Tamaño',
+        value: 'Chico',
+        options: expectedOptions,
+      });
+      expect(checked.variants[0]).toMatchObject({
+        name: 'Chico / Azul',
+        option: 'Tamaño',
+        value: 'Chico',
+        options: expectedOptions,
+      });
+    });
+
+    it('a name-only variant answers options [] and keeps its name/option/value', async () => {
+      repository.findProducts.mockResolvedValue({
+        items: [
+          makeCatalogProduct({
+            variants: [
+              {
+                id: 'var-1',
+                name: 'Bulto',
+                option: null,
+                value: null,
+                quantity: 4,
+                minQuantity: 1,
+                variantPrices: [{ priceCents: 19900 }],
+              },
+            ],
+          }),
+        ],
+        total: 1,
+      });
+      repository.findProductById.mockResolvedValue(
+        makeDetailProduct({
+          variants: [
+            {
+              id: 'var-1',
+              name: 'Bulto',
+              option: null,
+              value: null,
+              quantity: 4,
+              minQuantity: 1,
+              optionValues: [],
+              images: [],
+              variantPrices: [{ priceCents: 19900 }],
+            },
+          ],
+        }),
+      );
+
+      const [item] = await service.searchCatalog({ q: 'bulto' });
+      const checked = await service.checkStock('prod-1');
+
+      for (const variant of [item.variants[0], checked.variants[0]]) {
+        expect(variant).toMatchObject({
+          name: 'Bulto',
+          option: null,
+          value: null,
+          options: [],
+        });
+      }
     });
   });
 

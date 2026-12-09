@@ -38,6 +38,11 @@ import { CreateLotDto, UpdateLotDto } from './dto/lot.dto';
 import { UpdatePriceListDto } from './dto/price-list.dto';
 import { CreateImageDto } from './dto/image.dto';
 import {
+  AddProductAxisDto,
+  RenameProductAxisDto,
+  ReorderProductAxesDto,
+} from './dto/product-axis.dto';
+import {
   BulkUpsertVariantPricesDto,
   UpsertVariantPriceDto,
 } from './dto/variant-price.dto';
@@ -108,6 +113,49 @@ export class ProductsController {
   @RequirePermissions(['update', 'Product'])
   restore(@Param('id', ParseUUIDPipe) id: string) {
     return this.productsService.restore(id);
+  }
+
+  // ==================== Axes (multi-axis-variants T2, S5) ====================
+  // Editing the product's axes is a product edit (`update:Product`, like
+  // PATCH /products/:id and the variant writes); removing an axis keeps every
+  // variant, only its value on that axis goes. Each answers the product detail.
+
+  @Post(':id/axes')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermissions(['update', 'Product'])
+  addAxis(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AddProductAxisDto,
+  ) {
+    return this.productsService.addAxis(id, dto);
+  }
+
+  @Put(':id/axes/order')
+  @RequirePermissions(['update', 'Product'])
+  reorderAxes(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReorderProductAxesDto,
+  ) {
+    return this.productsService.reorderAxes(id, dto);
+  }
+
+  @Patch(':id/axes/:axisId')
+  @RequirePermissions(['update', 'Product'])
+  renameAxis(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('axisId', ParseUUIDPipe) axisId: string,
+    @Body() dto: RenameProductAxisDto,
+  ) {
+    return this.productsService.renameAxis(id, axisId, dto);
+  }
+
+  @Delete(':id/axes/:axisId')
+  @RequirePermissions(['update', 'Product'])
+  removeAxis(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('axisId', ParseUUIDPipe) axisId: string,
+  ) {
+    return this.productsService.removeAxis(id, axisId);
   }
 
   // ==================== Variants ====================
