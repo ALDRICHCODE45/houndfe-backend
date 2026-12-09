@@ -16,6 +16,10 @@
  * reserved-stock / T2 (S6) — `purpose: 'RESERVED_STOCK'` swaps the permission
  * for `approve:ReservedStockOverride`; everything else (membership, PIN,
  * lockout) is identical.
+ *
+ * customer-credit / T1 (S4) — `purpose: 'CREDIT_LIMIT'` likewise requires
+ * `approve:CreditLimitOverride` (a charge over the credit limit or with
+ * overdue debt under an ALLOW_WITH_PIN branch policy).
  */
 import { Injectable } from '@nestjs/common';
 import { CaslAbilityFactory } from '../../auth/authorization/casl-ability.factory';

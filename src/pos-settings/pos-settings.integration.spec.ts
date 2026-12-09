@@ -119,6 +119,14 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
       // reserved-stock / T1 — historic behaviour by default.
       stockDeductionMode: 'AT_SALE',
       reservedStockPolicy: 'BLOCK',
+      // customer-credit / T1 (S1) — nothing changes until configured.
+      defaultCreditDays: 15,
+      defaultCreditLimitCents: null,
+      creditOverLimitPolicy: 'WARN',
+      creditOverduePolicy: 'OFF',
+      // customer-credit / T2 (S8) — customer reminders OFF by default.
+      creditRemindersEnabled: false,
+      creditReminderOffsetsDays: [-3, 0, 7],
       updatedAt: null,
     });
     await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 15 });

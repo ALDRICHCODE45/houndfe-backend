@@ -24,6 +24,7 @@ describe('toNotificationView (S10)', () => {
       saleId: null,
       backorderId: null,
       transferId: null,
+      customerId: null,
       createdAt: '2026-11-12T10:00:00.000Z',
       readAt: null,
       folio: 'S-000123',
@@ -233,6 +234,7 @@ describe('toNotificationView (S10)', () => {
         saleId: 's-1',
         backorderId: null,
         transferId: null,
+        customerId: null,
         createdAt: '2026-11-12T10:00:00.000Z',
         readAt: null,
         folio: 'V-000042',
@@ -291,6 +293,7 @@ describe('toNotificationView (S10)', () => {
           saleId: null,
           backorderId: 'b-1',
           transferId: null,
+          customerId: null,
           createdAt: '2026-11-12T10:00:00.000Z',
           readAt: null,
           folio: 'BO-000012',
@@ -343,6 +346,7 @@ describe('toNotificationView (S10)', () => {
         saleId: null,
         backorderId: null,
         transferId: 't-1',
+        customerId: null,
         createdAt: '2026-11-12T10:00:00.000Z',
         readAt: null,
         folio: 'T12',
@@ -360,6 +364,82 @@ describe('toNotificationView (S10)', () => {
           row({ type: 'TRANSFER_SENT', requestId: null, payload: null }),
         ),
       ).toMatchObject({ transferId: null, folio: null, body: '' });
+    });
+  });
+  describe('credit notices (customer-credit T2, S6/S7)', () => {
+    it('a credit.overdue row names the customer, no sale nor folio', () => {
+      expect(
+        toNotificationView(
+          row({
+            type: 'credit.overdue',
+            requestId: null,
+            requestStatus: null,
+            payload: {
+              customerId: 'c-1',
+              customerName: 'Ana',
+              day: '2026-12-10',
+              openDebtCents: 5000,
+              overdueDebtCents: 3000,
+              overdueCount: 1,
+            },
+          }),
+        ),
+      ).toEqual({
+        id: 'n-1',
+        type: 'credit.overdue',
+        title: 'Cliente con deuda vencida',
+        body: 'Ana · Vencido $30.00 · Debe $50.00',
+        requestId: null,
+        saleId: null,
+        backorderId: null,
+        transferId: null,
+        customerId: 'c-1',
+        createdAt: '2026-11-12T10:00:00.000Z',
+        readAt: null,
+        folio: null,
+        subtype: null,
+        cause: null,
+        reason: null,
+        requestOpen: null,
+        level: null,
+      });
+    });
+
+    it('a credit.bot_over_limit row names the customer and the sale with its folio', () => {
+      expect(
+        toNotificationView(
+          row({
+            type: 'credit.bot_over_limit',
+            requestId: null,
+            requestStatus: null,
+            payload: {
+              customerId: 'c-1',
+              customerName: 'Ana',
+              saleId: 's-1',
+              saleFolio: 'A-1',
+              reasons: ['OVERDUE'],
+              limitCents: null,
+              openDebtCents: 5000,
+              requestedCents: 2000,
+              overdueDebtCents: 3000,
+            },
+          }),
+        ),
+      ).toMatchObject({
+        type: 'credit.bot_over_limit',
+        body: 'Ana · Venta A-1 · Deuda vencida',
+        saleId: 's-1',
+        customerId: 'c-1',
+        folio: 'A-1',
+      });
+    });
+
+    it('reads an odd payload with nulls instead of failing', () => {
+      expect(
+        toNotificationView(
+          row({ type: 'credit.overdue', requestId: null, payload: null }),
+        ),
+      ).toMatchObject({ customerId: null, saleId: null, body: '' });
     });
   });
 });

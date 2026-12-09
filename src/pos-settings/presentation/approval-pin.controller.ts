@@ -12,6 +12,7 @@
  *
  * reserved-stock / T2 (S6) — `approve:ReservedStockOverride` also opens both
  * routes (either permission): a reserved-stock approver needs a PIN too.
+ * customer-credit / T1 (S4) — so does `approve:CreditLimitOverride`.
  */
 import { Body, Controller, Get, Header, Put, UseGuards } from '@nestjs/common';
 import { RequireAnyPermission } from '../../auth/authorization/decorators/require-any-permission.decorator';
@@ -35,6 +36,7 @@ export class ApprovalPinController {
   @RequireAnyPermission(
     ['validate', 'PriceOverride'],
     ['approve', 'ReservedStockOverride'],
+    ['approve', 'CreditLimitOverride'],
   )
   status(@CurrentUser() user: AuthenticatedUser): Promise<ApprovalPinStatus> {
     return this.pins.status(user.userId);
@@ -44,6 +46,7 @@ export class ApprovalPinController {
   @RequireAnyPermission(
     ['validate', 'PriceOverride'],
     ['approve', 'ReservedStockOverride'],
+    ['approve', 'CreditLimitOverride'],
   )
   @Header('Cache-Control', 'no-store')
   setPin(

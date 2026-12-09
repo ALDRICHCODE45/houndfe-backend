@@ -613,6 +613,11 @@ model Tenant {
   // the manager-approved sales that caused them.
   saleStockShortages         SaleStockShortage[]
   saleReservedStockOverrides SaleReservedStockOverride[]
+  // customer-credit / T1 (S4) — manager-approved credit overrides.
+  saleCreditOverrides        SaleCreditOverride[]
+  // customer-credit / T2 (S7, S8) — overdue alert and reminder stage tracking.
+  customerCreditOverdueAlerts  CustomerCreditOverdueAlert[]
+  customerCreditReminderStages CustomerCreditReminderStage[]
   // audit-fixes D17 — quotation manual price audit.
   quotationManualPriceAudits QuotationManualPriceAudit[]
   // pos-manager-approval / T2 — audit of removed / re-applied promotions.
@@ -1909,6 +1914,25 @@ enum ReservedStockPolicy {
   ALLOW_WITH_PIN
 }
 
+// customer-credit / T1 (S1, S4) — what a charge does when it pushes the
+// customer's open debt past the effective credit limit. WARN (default) lets
+// it through with `creditWarning` in the response.
+enum CreditOverLimitPolicy {
+  ALLOW
+  WARN
+  ALLOW_WITH_PIN
+  BLOCK
+}
+
+// customer-credit / T1 (S1, S4) — what a charge with debt does when the
+// customer already has overdue debt. OFF (default) = not checked.
+enum CreditOverduePolicy {
+  OFF
+  WARN
+  ALLOW_WITH_PIN
+  BLOCK
+}
+
 enum StockAdjustmentReason {
   PHYSICAL_COUNT
   DAMAGE
@@ -2265,6 +2289,8 @@ model Sale {
       stockShortages             SaleStockShortage[]
       reservedStockOverridesSold SaleReservedStockOverride[] @relation("ReservedStockOverrideSale")
       reservedStockOverridesLost SaleReservedStockOverride[] @relation("ReservedStockOverrideDonor")
+      // customer-credit / T1 (S4) — manager approvals of this charge's credit.
+      creditOverrides            SaleCreditOverride[]
 
       @@index([tenantId])
   @@index([tenantId, createdAt])
@@ -2905,6 +2931,13 @@ model Customer {
   archivedAt DateTime?
   archivedBy String?
 
+  // customer-credit / T1 (S2) — per-customer credit override; null = follow
+  // the branch (TenantPosSettings). `creditEnabled` false = never leave debt.
+  creditEnabled    Boolean?
+  creditLimitCents Int?
+  creditDays       Int?
+  creditNote       String?
+
   tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   sales      Sale[]
   quotations Quotation[]
@@ -2933,6 +2966,10 @@ model Customer {
   chatbotRequests    ChatbotRequest[]
   backorders         Backorder[]
   saleCollections    SaleCollection[]
+  // customer-credit / T2 (S7, S8) — credit reminders and overdue alerts.
+  chatbotFeedItems     ChatbotFeedItem[]
+  creditOverdueAlerts  CustomerCreditOverdueAlert[]
+  creditReminderStages CustomerCreditReminderStage[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -5432,9 +5469,12 @@ model ChatbotFeedItem {
   // `chatbot_feed_items_subject_chk`, migration-only): request items, the
   // sale-level items of a pay-in-store hold (pay-in-store-pickup / T3) or the
   // backorder-level items of a restock backorder (restock-backorder / T2b).
+  // customer-credit / T2 widened it: `customerId` (customer-level items,
+  // `customer.credit_reminder`).
   requestId         String?
   saleId            String?
   backorderId       String?
+  customerId        String?
   type              String
   conversationRef   String?
   payload           Json
@@ -5455,6 +5495,9 @@ model ChatbotFeedItem {
   sale      Sale?           @relation(fields: [tenantId, saleId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
   // Tenant-consistent: the item's tenant must own the backorder.
   backorder Backorder?      @relation(fields: [tenantId, backorderId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  // customer-credit / T2: the customer of a customer-level item (the writer
+  // passes the item's own tenant; `customers` has no (tenantId, id) key).
+  customer  Customer?       @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
   // Migration-only (20261111070000_chatbot_sla_sweep; partial index, not
   // expressible in Prisma's DSL): `chatbot_feed_items_overdue_notice_uq`, UNIQUE
@@ -5472,6 +5515,10 @@ model ChatbotFeedItem {
   // `chatbot_feed_items_backorder_stage_uq`, UNIQUE ("tenantId", "backorderId",
   // "type", (payload->>'version')) WHERE "backorderId" IS NOT NULL — one
   // `backorder.*` item per backorder, type and backorder version.
+  // Migration-only (20261226000000_customer_credit_reminders):
+  // `chatbot_feed_items_customer_reminder_uq`, UNIQUE ("customerId", "type",
+  // (payload->>'reminderKey')) WHERE "customerId" IS NOT NULL — one
+  // `customer.credit_reminder` per customer and stage set.
   @@index([tenantId, cursor])
   @@index([tenantId, requestId])
   @@index([createdAt])
@@ -6138,6 +6185,16 @@ model TenantPosSettings {
   // stock. Defaults keep the historic behaviour.
   stockDeductionMode                StockDeductionMode  @default(AT_SALE)
   reservedStockPolicy               ReservedStockPolicy @default(BLOCK)
+  // customer-credit / T1 (S1) — branch credit defaults. Null limit = no limit.
+  defaultCreditDays                 Int                   @default(15)
+  defaultCreditLimitCents           Int?
+  creditOverLimitPolicy             CreditOverLimitPolicy @default(WARN)
+  creditOverduePolicy               CreditOverduePolicy   @default(OFF)
+  // customer-credit / T2 (S8) — customer debt reminders (bot feed
+  // `customer.credit_reminder`). OFF by default: sending needs a Meta
+  // template. Offsets in days relative to the due day (-30..90, unique, ≤ 5).
+  creditRemindersEnabled            Boolean               @default(false)
+  creditReminderOffsetsDays         Int[]                 @default([-3, 0, 7])
   updatedById                       String?
   createdAt                         DateTime @default(now())
   updatedAt                         DateTime @updatedAt
@@ -6274,6 +6331,73 @@ model SaleReservedStockOverride {
   @@index([tenantId, saleId])
   @@index([tenantId, donorSaleId])
   @@map("sale_reserved_stock_overrides")
+}
+
+// customer-credit / T1 (S4) — audit of one manager-approved credit override
+// (ALLOW_WITH_PIN): the charge of `saleId` left `requestedCents` of debt to
+// `customerId` over the limit and/or with overdue debt. Append-only; the
+// numbers are the ones checked under the customer lock. Customer / user ids
+// carry no FK so the history survives deletes. Registered in
+// TENANT_SCOPED_MODELS; queries still pass `tenantId` explicitly.
+model SaleCreditOverride {
+  id               String   @id @default(uuid())
+  tenantId         String
+  saleId           String
+  customerId       String
+  overLimit        Boolean
+  overdue          Boolean
+  limitCents       Int?
+  openDebtCents    Int
+  requestedCents   Int
+  overdueDebtCents Int
+  actorUserId      String
+  approverUserId   String
+  createdAt        DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale   Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, saleId])
+  @@index([tenantId, customerId, createdAt])
+  @@map("sale_credit_overrides")
+}
+
+// customer-credit / T2 (S7) — the daily `credit.overdue` staff notice was
+// produced for this customer and LOCAL business day (written with the outbox
+// row, ON CONFLICT DO NOTHING: once per customer and day, whatever the number
+// of replicas or ticks). Rows older than a week are pruned by the sweep.
+model CustomerCreditOverdueAlert {
+  tenantId   String
+  customerId String
+  day        DateTime @db.Date
+  createdAt  DateTime @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, customerId, day])
+  @@index([day])
+  @@map("customer_credit_overdue_alerts")
+}
+
+// customer-credit / T2 (S8) — a reminder stage (due day + offset) of a
+// customer was handled: `SENT` (a `customer.credit_reminder` feed item went
+// with it) or `NO_PHONE` (skipped: the customer has no phone). Each stage is
+// handled once. Rows whose due day is past every possible stage are pruned.
+model CustomerCreditReminderStage {
+  tenantId   String
+  customerId String
+  dueDate    DateTime @db.Date
+  offsetDays Int
+  outcome    String
+  createdAt  DateTime @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, customerId, dueDate, offsetDays])
+  @@index([dueDate])
+  @@map("customer_credit_reminder_stages")
 }
 
 // audit-fixes D17 — one row per manual price change of a quotation line

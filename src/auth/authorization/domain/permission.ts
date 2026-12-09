@@ -151,6 +151,11 @@ export type AppSubjects =
   // per-sucursal transfer settings.
   | 'BranchTransfer'
   | 'BranchTransferSettings'
+  // customer-credit / T1 (S9) — customer credit (read the block / edit the
+  // per-customer limit and term) and the manager approval of a charge over
+  // the limit or with overdue debt (ALLOW_WITH_PIN).
+  | 'CustomerCredit'
+  | 'CreditLimitOverride'
   | 'all';
 
 /**
@@ -1294,5 +1299,27 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'BranchTransferSettings',
     action: 'update',
     description: 'Cambiar la configuración de traspasos de la sucursal',
+  },
+
+  // Customer credit (customer-credit / T1, S9, doc 72). Granular rows, no
+  // manage row. Default role: factory Manager only (default-roles.ts
+  // CUSTOMER_CREDIT_GRANTS); existing databases:
+  // scripts/ops/grant-customer-credit-permissions.cjs.
+  {
+    subject: 'CustomerCredit',
+    action: 'read',
+    description:
+      'Ver el crédito de los clientes (límite, plazo, deuda vencida)',
+  },
+  {
+    subject: 'CustomerCredit',
+    action: 'update',
+    description: 'Cambiar el límite, el plazo y el crédito de un cliente',
+  },
+  {
+    subject: 'CreditLimitOverride',
+    action: 'approve',
+    description:
+      'Autorizar con PIN personal una venta a crédito sobre el límite o con deuda vencida',
   },
 ];

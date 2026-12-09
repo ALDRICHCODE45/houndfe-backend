@@ -13,6 +13,7 @@ import { PrismaService } from '../../shared/prisma/prisma.service';
 import {
   DEFAULT_POS_SETTINGS,
   assertValidPosSettings,
+  normalizeCreditReminderOffsets,
   type PosSettingsInput,
   type PosSettingsResponse,
 } from '../domain/pos-settings';
@@ -24,9 +25,20 @@ const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
           row.manualPriceManagerApprovalPercent,
         stockDeductionMode: row.stockDeductionMode,
         reservedStockPolicy: row.reservedStockPolicy,
+        defaultCreditDays: row.defaultCreditDays,
+        defaultCreditLimitCents: row.defaultCreditLimitCents,
+        creditOverLimitPolicy: row.creditOverLimitPolicy,
+        creditOverduePolicy: row.creditOverduePolicy,
+        creditRemindersEnabled: row.creditRemindersEnabled,
+        creditReminderOffsetsDays: row.creditReminderOffsetsDays,
         updatedAt: row.updatedAt.toISOString(),
       }
-    : { ...DEFAULT_POS_SETTINGS };
+    : {
+        ...DEFAULT_POS_SETTINGS,
+        creditReminderOffsetsDays: [
+          ...DEFAULT_POS_SETTINGS.creditReminderOffsetsDays,
+        ],
+      };
 
 @Injectable()
 export class PosSettingsService {
@@ -50,6 +62,30 @@ export class PosSettingsService {
         : {}),
       ...(input.reservedStockPolicy !== undefined
         ? { reservedStockPolicy: input.reservedStockPolicy }
+        : {}),
+      // customer-credit / T1 (S1) — omitted = unchanged.
+      ...(input.defaultCreditDays !== undefined
+        ? { defaultCreditDays: input.defaultCreditDays }
+        : {}),
+      ...(input.defaultCreditLimitCents !== undefined
+        ? { defaultCreditLimitCents: input.defaultCreditLimitCents }
+        : {}),
+      ...(input.creditOverLimitPolicy !== undefined
+        ? { creditOverLimitPolicy: input.creditOverLimitPolicy }
+        : {}),
+      ...(input.creditOverduePolicy !== undefined
+        ? { creditOverduePolicy: input.creditOverduePolicy }
+        : {}),
+      // customer-credit / T2 (S8) — omitted = unchanged; offsets sorted.
+      ...(input.creditRemindersEnabled !== undefined
+        ? { creditRemindersEnabled: input.creditRemindersEnabled }
+        : {}),
+      ...(input.creditReminderOffsetsDays !== undefined
+        ? {
+            creditReminderOffsetsDays: normalizeCreditReminderOffsets(
+              input.creditReminderOffsetsDays,
+            ),
+          }
         : {}),
       updatedById: actorUserId,
     };

@@ -72,6 +72,7 @@ const ROW_KEYS = [
   'petSpecies',
   'matchedPetName',
   'metrics',
+  'credit', // customer-credit / T1 (S3)
 ];
 
 const METRIC_KEYS = [
@@ -643,7 +644,7 @@ describeIfDb('GET /customers/listing (PostgreSQL)', () => {
       for (const row of res.body.data) {
         expect(row).not.toHaveProperty('metrics');
         expect(Object.keys(row)).toEqual(
-          ROW_KEYS.filter((k) => k !== 'metrics'),
+          ROW_KEYS.filter((k) => k !== 'metrics' && k !== 'credit'),
         );
       }
       expect(res.body.filterSummary).toEqual({ count: 2 });
@@ -1159,6 +1160,7 @@ describeIfDb('GET /customers/listing (PostgreSQL)', () => {
         ...ROW_KEYS.slice(0, ROW_KEYS.indexOf('metrics')),
         'matchedAddressId',
         'metrics',
+        'credit',
       ]);
       const byCity = await listing(b.member, {
         city: 'Ciudad de México',

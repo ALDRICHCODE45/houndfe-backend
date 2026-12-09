@@ -31,6 +31,12 @@ import {
   type TransferNoticePayload,
 } from './transfer-notice';
 import {
+  creditNoticeText,
+  isCreditNoticeType,
+  type CreditBotOverLimitPayload,
+  type CreditOverduePayload,
+} from './credit-notice';
+import {
   SALE_HOLD_REVIEW_NOTICE,
   saleHoldReviewText,
   type SaleHoldReviewPayload,
@@ -58,6 +64,11 @@ export interface NotificationView {
    * `TRANSFER_RECEIVED_WITH_DIFFERENCES`) points at; `null` otherwise.
    */
   transferId: string | null;
+  /**
+   * customer-credit / T2: the customer a credit notice (`credit.overdue`,
+   * `credit.bot_over_limit`) points at; `null` otherwise.
+   */
+  customerId: string | null;
   createdAt: string;
   readAt: string | null;
   /**
@@ -105,6 +116,7 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
     return toBackorderNoticeView(row, row.type);
   if (isTransferNoticeType(row.type))
     return toTransferNoticeView(row, row.type);
+  if (isCreditNoticeType(row.type)) return toCreditNoticeView(row, row.type);
   const payload = payloadOf(row.payload);
   const reason = (NOTICE_REASONS as readonly unknown[]).includes(
     payload?.reason,
@@ -119,6 +131,7 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
     saleId: null,
     backorderId: null,
     transferId: null,
+    customerId: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio:
@@ -150,6 +163,7 @@ function toSaleNoticeView(row: NotificationViewRow): NotificationView {
     saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
     backorderId: null,
     transferId: null,
+    customerId: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
@@ -177,6 +191,7 @@ function toBackorderNoticeView(
     backorderId:
       typeof payload.backorderId === 'string' ? payload.backorderId : null,
     transferId: null,
+    customerId: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.folio === 'string' ? payload.folio : null,
@@ -204,9 +219,42 @@ function toTransferNoticeView(
     backorderId: null,
     transferId:
       typeof payload.transferId === 'string' ? payload.transferId : null,
+    customerId: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.folio === 'string' ? payload.folio : null,
+    subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/**
+ * customer-credit / T2: a credit notice. The customer from the payload; the
+ * bot notice also names its sale and folio.
+ */
+function toCreditNoticeView(
+  row: NotificationViewRow,
+  type: Parameters<typeof creditNoticeText>[0],
+): NotificationView {
+  const payload = (payloadOf(row.payload) ?? {}) as unknown as Partial<
+    CreditOverduePayload & CreditBotOverLimitPayload
+  >;
+  return {
+    id: row.id,
+    type: row.type,
+    ...creditNoticeText(type, payload),
+    requestId: null,
+    saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
+    backorderId: null,
+    transferId: null,
+    customerId:
+      typeof payload.customerId === 'string' ? payload.customerId : null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
     subtype: null,
     cause: null,
     reason: null,

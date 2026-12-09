@@ -117,6 +117,8 @@ describe('CustomersListingService (contract §3, §10.1)', () => {
         overdueBefore: new Date('2026-11-26T00:00:00.000Z'),
         timeZone: 'America/Mexico_City',
       },
+      // customer-credit / T1 (S3): read:Sale also unlocks the credit block.
+      credit: { overdueBefore: new Date('2026-11-26T00:00:00.000Z') },
     };
     expect(reader.findPage).toHaveBeenCalledWith(expectedInput);
     expect(reader.summarize).toHaveBeenCalledWith(expectedInput);
@@ -360,5 +362,30 @@ describe('CustomersListingService — §4 filters and §5 options (T3)', () => {
       q: undefined,
       limit: 50,
     });
+  });
+});
+
+describe('CustomersListingService — credit block (customer-credit T1, S3)', () => {
+  it('read:CustomerCredit without read:Sale asks for the credit block, never the metrics', async () => {
+    const { service, reader } = setup();
+    await service.list(query(), {
+      can: jest.fn(
+        (action: string, subject: string) =>
+          action === 'read' &&
+          (subject === 'Customer' || subject === 'CustomerCredit'),
+      ),
+    });
+    expect(reader.findPage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metrics: null,
+        credit: { overdueBefore: new Date('2026-11-26T00:00:00.000Z') },
+      }),
+    );
+  });
+
+  it('without read:Sale nor read:CustomerCredit there is no credit key', async () => {
+    const { service, reader } = setup();
+    await service.list(query(), ability(false));
+    expect(reader.findPage.mock.calls[0][0]).not.toHaveProperty('credit');
   });
 });

@@ -11,6 +11,10 @@
  * reserved-stock / T2 (S6) — `?purpose=RESERVED_STOCK` lists the approvers of
  * selling reserved stock (`approve:ReservedStockOverride`); absent or
  * `PRICE_OVERRIDE` keeps the manual price list. Any other value is 400.
+ *
+ * customer-credit / T1 (S4) — `?purpose=CREDIT_LIMIT` lists who may approve a
+ * charge over the credit limit or with overdue debt
+ * (`approve:CreditLimitOverride`).
  */
 import {
   BadRequestException,
@@ -30,6 +34,10 @@ import {
   ApproverDirectoryService,
   type PosApprover,
 } from '../application/approver-directory.service';
+import {
+  APPROVAL_PURPOSES,
+  type ApprovalPurpose,
+} from '../domain/approver-rule';
 
 @Controller('pos-settings/approvers')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -45,15 +53,14 @@ export class ApproversController {
   ): Promise<PosApprover[]> {
     if (
       purpose !== undefined &&
-      purpose !== 'PRICE_OVERRIDE' &&
-      purpose !== 'RESERVED_STOCK'
+      !(APPROVAL_PURPOSES as readonly string[]).includes(purpose)
     ) {
       throw new BadRequestException(
-        'purpose must be PRICE_OVERRIDE or RESERVED_STOCK',
+        'purpose must be PRICE_OVERRIDE, RESERVED_STOCK or CREDIT_LIMIT',
       );
     }
-    return purpose === 'RESERVED_STOCK'
-      ? this.directory.list(user.tenantId, 'RESERVED_STOCK')
-      : this.directory.list(user.tenantId);
+    return purpose === undefined || purpose === 'PRICE_OVERRIDE'
+      ? this.directory.list(user.tenantId)
+      : this.directory.list(user.tenantId, purpose as ApprovalPurpose);
   }
 }

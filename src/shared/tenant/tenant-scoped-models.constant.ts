@@ -24,6 +24,13 @@ export const TENANT_SCOPED_MODELS = new Set([
   // Reserved stock: per-sale shortages and PIN override audit rows.
   'SaleStockShortage',
   'SaleReservedStockOverride',
+  // customer-credit / T1 (S4) — manager-approved credit override audit rows.
+  'SaleCreditOverride',
+  // customer-credit / T2 (S7, S8) — daily overdue alert marks and customer
+  // reminder stages (written by the sweep with raw SQL and an explicit
+  // tenantId; listed so any Prisma read through the tenant client is scoped).
+  'CustomerCreditOverdueAlert',
+  'CustomerCreditReminderStage',
   // Supplier state and durable evidence must all receive tenant injection.
   'ProcurementSupplier',
   'ProcurementSupplierAudit',

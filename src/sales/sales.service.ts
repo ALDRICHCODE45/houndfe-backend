@@ -45,6 +45,10 @@ import { CustomerPetError } from '../customer-pets/domain/customer-pet-error';
 import { businessToday } from '../inventory/domain/fefo-allocator';
 import { shippingHttpError } from '../shipping/shipping-http-error';
 import {
+  ConcurrentLockConflictError,
+  mapDeadlockToConflict,
+} from '../customers/domain/concurrent-lock-conflict.error';
+import {
   resolveSaleLinePet,
   type SaleLinePetFacts,
   type SaleLinePetSnapshot,
@@ -184,6 +188,38 @@ import {
   isTenderMethod,
   type TenderMethod,
 } from './domain/tender-method';
+import {
+  DEFAULT_CREDIT_DAYS,
+  creditDueDate,
+} from '../customers/credit/customer-credit';
+import { overdueCutoff } from '../customers/listing/customer-sales-metrics.sql';
+import { SaleCreditService } from './credit/sale-credit.service';
+import {
+  creditPinRequired,
+  dueDateWarning,
+  evaluateCreditCharge,
+  type CreditWarning,
+  type DueDateWarning,
+} from './credit/sale-credit-check';
+
+/**
+ * customer-credit / T1 (S4) — the outcome of the charge credit check: the
+ * effective term (S5), the WARN warning and the approved override to audit.
+ */
+interface ChargeCreditOutcome {
+  creditDays: number;
+  warning: CreditWarning | null;
+  override: {
+    customerId: string;
+    overLimit: boolean;
+    overdue: boolean;
+    limitCents: number | null;
+    openDebtCents: number;
+    requestedCents: number;
+    overdueDebtCents: number;
+    approverUserId: string;
+  } | null;
+}
 
 /**
  * sales-history-redesign — business timezone of the overdue cut-off and the
@@ -625,10 +661,16 @@ export function sortPaymentsForHash(
   );
 }
 
+/**
+ * customer-credit / T1 (S5) — `creditDays` is the effective term (customer
+ * `creditDays` ?? branch `defaultCreditDays`, 15 by default); it replaces the
+ * former hardcoded 15. An explicit request date always wins.
+ */
 function resolveDueDate(
   dueDateIso: string | undefined,
   confirmedAt: Date,
   paymentStatus: 'PAID' | 'PARTIAL' | 'CREDIT',
+  creditDays: number = DEFAULT_CREDIT_DAYS,
 ): Date | null {
   if (paymentStatus === 'PAID') {
     return null;
@@ -638,9 +680,7 @@ function resolveDueDate(
     return new Date(dueDateIso);
   }
 
-  const defaultDueDate = new Date(confirmedAt);
-  defaultDueDate.setDate(defaultDueDate.getDate() + 15);
-  return defaultDueDate;
+  return creditDueDate(confirmedAt, creditDays);
 }
 
 function isSupportedCollectionMethod(
@@ -928,6 +968,12 @@ export class SalesService {
     // explicitly (mutation responses that return the sale detail).
     @Optional()
     private readonly cls?: ClsService,
+    // customer-credit / T1 (S4-S6) — customer lock + debt + branch credit
+    // settings of the charge check and the effective term. Always provided by
+    // SalesModule; optional so direct unit constructors keep the legacy
+    // behaviour (no check, 15-day term) — the same as the default settings.
+    @Optional()
+    private readonly saleCredit?: SaleCreditService,
   ) {}
 
   /**
@@ -939,11 +985,8 @@ export class SalesService {
   private canReadSaleComments(caller?: OrderCaller | null): boolean {
     const ability =
       caller ??
-      (
-        this.cls?.get(CLS_REQ) as
-          | { ability?: OrderCaller }
-          | undefined
-      )?.ability;
+      (this.cls?.get(CLS_REQ) as { ability?: OrderCaller } | undefined)
+        ?.ability;
     return ability?.can('read', 'SaleComment') === true;
   }
 
@@ -5093,31 +5136,36 @@ export class SalesService {
     idempotencyKey: string,
   ) {
     const cashSessionId = dto.cashSessionId;
-    if (cashSessionId === undefined) {
-      return this.executeChargeDraft(
-        saleId,
-        actorId,
-        dto,
-        idempotencyKey,
-        undefined,
-      );
-    }
+    // customer-credit / T3 (verify N1) — a lost lock race (deadlock victim)
+    // rolled everything back: answer the retryable 409
+    // CONCURRENT_UPDATE_CONFLICT instead of a 500.
+    return mapDeadlockToConflict(() => {
+      if (cashSessionId === undefined) {
+        return this.executeChargeDraft(
+          saleId,
+          actorId,
+          dto,
+          idempotencyKey,
+          undefined,
+        );
+      }
 
-    // Cash-register closing / T4 — bound path. Open the ambient transaction
-    // BEFORE the idempotency acquire so a rejected session fence (or any
-    // later failure) rolls the freshly acquired idempotency row back with
-    // the money writes; the nested `saleRepo.runInTransaction` joins it.
-    // Acquire/replay still happens BEFORE the session assertion so a
-    // completed same-key replay keeps working after the session is frozen.
-    return this.tenantPrisma.runInTransaction(() =>
-      this.executeChargeDraft(
-        saleId,
-        actorId,
-        dto,
-        idempotencyKey,
-        cashSessionId,
-      ),
-    );
+      // Cash-register closing / T4 — bound path. Open the ambient transaction
+      // BEFORE the idempotency acquire so a rejected session fence (or any
+      // later failure) rolls the freshly acquired idempotency row back with
+      // the money writes; the nested `saleRepo.runInTransaction` joins it.
+      // Acquire/replay still happens BEFORE the session assertion so a
+      // completed same-key replay keeps working after the session is frozen.
+      return this.tenantPrisma.runInTransaction(() =>
+        this.executeChargeDraft(
+          saleId,
+          actorId,
+          dto,
+          idempotencyKey,
+          cashSessionId,
+        ),
+      );
+    });
   }
 
   private async executeChargeDraft(
@@ -5175,6 +5223,8 @@ export class SalesService {
         deliveryMethod?: SaleDeliveryMethod;
         fulfillmentMode?: 'DELIVERY' | 'PICKUP';
         deliveryStatus?: 'PENDING';
+        creditWarning?: CreditWarning;
+        dueDateWarning?: DueDateWarning;
       };
     }
     if (idempotency.kind === 'conflict') {
@@ -5203,6 +5253,21 @@ export class SalesService {
           actorId,
         );
       }
+      // customer-credit / T3 (verify N1) — lock order customer → sale row.
+      // A customer DELETE locks the customer, then its sales; the bot
+      // checkout locks the customer before its sale. The charge used to lock
+      // the sale row first and the customer later (credit check) and
+      // deadlocked with the DELETE. Moving this one lock (instead of making
+      // the DELETE lock sales first) keeps every other order unchanged:
+      // customer → sale row → donor sales → products …
+      // Whether the charge leaves debt is only known after the in-transaction
+      // recompute (under the sale lock), so every charge of a draft WITH a
+      // customer takes it (FOR NO KEY UPDATE: does not block the FK key-share
+      // of unrelated sale writes; only same-customer charges/edits/DELETE
+      // serialize). The id is read unlocked, so it is re-checked below.
+      const preLockedCustomerId = this.saleCredit
+        ? await this.saleCredit.lockDraftCustomer(saleId)
+        : null;
       const sale = await this.saleRepo.findByIdForUpdate(saleId);
       if (!sale) {
         throw new BusinessRuleViolationError(
@@ -5221,6 +5286,18 @@ export class SalesService {
           'SALE_ALREADY_CONFIRMED',
           'SALE_ALREADY_CONFIRMED',
         );
+      }
+      // The draft's customer changed between the unlocked read and the sale
+      // lock: locking the new customer now would invert the order again, so
+      // abort (nothing written yet) with the retryable 409 — the client
+      // re-sends the charge, which then locks the current customer first.
+      // A customer cleared meanwhile needs no lock (no credit check).
+      if (
+        this.saleCredit &&
+        sale.customerId &&
+        sale.customerId !== preLockedCustomerId
+      ) {
+        throw new ConcurrentLockConflictError();
       }
       // pos-orders-shipping / T3 (contract §3.1, §3.3) — an order draft
       // («Pasar a pedido»): the legacy `delivery` flag conflicts with its
@@ -5456,6 +5533,16 @@ export class SalesService {
       const changeDueCents =
         hasCash && paymentStatus === 'PAID' ? tenderedCents - totalCents : 0;
 
+      // customer-credit / T1 (S4) — a charge that leaves debt locks the
+      // customer row (already held since T3: customer → sale row → donor
+      // sales → products …; re-locking is a no-op), sums
+      // the open debt and applies the branch policies. A refusal (or a bad
+      // PIN) throws here, before any stock, folio or money write.
+      const credit =
+        debtCents > 0 && sale.customerId
+          ? await this.checkChargeCredit(sale.customerId, debtCents, dto)
+          : null;
+
       // Custom Payment Methods (custom-payment-methods / WU2 — D5/D8):
       // resolve each non-credit entry via `IPaymentMethodResolver` and
       // attach `metadataJson.catalog` to the canonical row. Reviewer mode
@@ -5517,10 +5604,25 @@ export class SalesService {
 
       const confirmedAt = new Date();
       const folio = await this.saleRepo.allocateNextFolio(confirmedAt);
-      const dueDate = resolveDueDate(dto.dueDate, confirmedAt, paymentStatus);
+      const dueDate = resolveDueDate(
+        dto.dueDate,
+        confirmedAt,
+        paymentStatus,
+        credit?.creditDays,
+      );
       if (dueDate !== null) {
         sale.setDueDate(dueDate);
       }
+      // customer-credit / T1 (S5) — an explicit date past the effective term
+      // is kept (cashier flexibility) and answered with a warning.
+      const dueDateNotice: DueDateWarning | null =
+        dto.dueDate && credit && paymentStatus !== 'PAID'
+          ? dueDateWarning(
+              new Date(dto.dueDate),
+              confirmedAt,
+              credit.creditDays,
+            )
+          : null;
       const createdPayments = await this.saleRepo.persistChargeConfirmation({
         saleId,
         userId: actorId,
@@ -5638,6 +5740,19 @@ export class SalesService {
         });
       }
 
+      // customer-credit / T1 (S4) — who approved the credit override and the
+      // numbers checked under the customer lock, with the confirmation.
+      if (credit?.override) {
+        await this.tenantPrisma.getClient().saleCreditOverride.create({
+          data: {
+            tenantId,
+            saleId,
+            ...credit.override,
+            actorUserId: actorId,
+          },
+        });
+      }
+
       // zero-price-lines / S3 — one audit row per approved unpriced line, in
       // the SAME ambient transaction as the confirmation (the line flag rode
       // `items` above).
@@ -5715,6 +5830,9 @@ export class SalesService {
               deliveryStatus: 'PENDING' as const,
             }
           : {}),
+        // customer-credit / T1 (S4, S5) — additive, only when they apply.
+        ...(credit?.warning ? { creditWarning: credit.warning } : {}),
+        ...(dueDateNotice ? { dueDateWarning: dueDateNotice } : {}),
       };
 
       await this.saleRepo.markChargeIdempotencySucceeded(
@@ -5877,6 +5995,55 @@ export class SalesService {
           pin: approval.pin,
           purpose: 'RESERVED_STOCK',
         }),
+    };
+  }
+
+  /**
+   * customer-credit / T1 (S4) — `SaleCreditService.lockForCharge` locks the
+   * customer row and reads its override, open / overdue debt and the branch
+   * settings; `evaluateCreditCharge` decides. Under ALLOW_WITH_PIN the
+   * `creditApproval` is verified (purpose CREDIT_LIMIT); its errors pass
+   * through unchanged. Runs inside the charge transaction. null = no credit
+   * collaborator wired (direct unit constructors): legacy behaviour.
+   */
+  private async checkChargeCredit(
+    customerId: string,
+    debtCents: number,
+    dto: ChargeSaleDto,
+  ): Promise<ChargeCreditOutcome | null> {
+    if (!this.saleCredit) return null;
+    const snapshot = await this.saleCredit.lockForCharge(
+      customerId,
+      overdueCutoff(this.now(), this.businessTimeZone()),
+    );
+    const input = { ...snapshot, requestedCents: debtCents };
+    const decision = evaluateCreditCharge(input);
+
+    let override: ChargeCreditOutcome['override'] = null;
+    if (decision.pinReasons.length > 0) {
+      const approval = dto.creditApproval;
+      if (!approval) throw creditPinRequired(decision.pinReasons, input);
+      await this.requireManagerApproval().verify({
+        tenantId: this.tenantPrisma.getTenantId(),
+        approverUserId: approval.approverUserId,
+        pin: approval.pin,
+        purpose: 'CREDIT_LIMIT',
+      });
+      override = {
+        customerId,
+        overLimit: decision.pinReasons.includes('OVER_LIMIT'),
+        overdue: decision.pinReasons.includes('OVERDUE'),
+        limitCents: snapshot.credit.limitCents,
+        openDebtCents: snapshot.openDebtCents,
+        requestedCents: debtCents,
+        overdueDebtCents: snapshot.overdueDebtCents,
+        approverUserId: approval.approverUserId,
+      };
+    }
+    return {
+      creditDays: snapshot.credit.days,
+      warning: decision.warning,
+      override,
     };
   }
 
@@ -6853,7 +7020,39 @@ export class SalesService {
 
       const confirmedAt = new Date();
       const folio = await this.saleRepo.allocateNextFolio(confirmedAt);
-      const dueDate = resolveDueDate(undefined, confirmedAt, 'CREDIT');
+      // customer-credit / T1 (S6) — a bot sale is never blocked by the credit
+      // limit (it counts toward the debt like any CREDIT sale); its due date
+      // uses the effective term: customer days, otherwise the branch's.
+      const dueDate = resolveDueDate(
+        undefined,
+        confirmedAt,
+        'CREDIT',
+        await this.saleCredit?.creditDays({
+          creditEnabled: customer.creditEnabled ?? null,
+          creditLimitCents: customer.creditLimitCents ?? null,
+          creditDays: customer.creditDays ?? null,
+          creditNote: customer.creditNote ?? null,
+        }),
+      );
+      // customer-credit / T2 (S6) — never blocks: when the sale leaves the
+      // customer outside its credit, staff get `credit.bot_over_limit` (an
+      // outbox row of this transaction). Read before the sale is CONFIRMED,
+      // so the open debt excludes it.
+      await this.saleCredit?.noticeBotSale({
+        customer: {
+          id: customer.id,
+          firstName: customer.firstName,
+          lastName: customer.lastName ?? null,
+          creditEnabled: customer.creditEnabled ?? null,
+          creditLimitCents: customer.creditLimitCents ?? null,
+          creditDays: customer.creditDays ?? null,
+          creditNote: customer.creditNote ?? null,
+        },
+        saleId,
+        folio,
+        requestedCents: debtCents,
+        overdueBefore: overdueCutoff(confirmedAt, this.businessTimeZone()),
+      });
 
       // Q2 / WU3 — persist the real engine-recomputed discountCents
       // (was hardcoded `0` pre-WU3), plus the per-line promo state from

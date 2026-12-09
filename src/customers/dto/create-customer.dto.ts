@@ -3,10 +3,19 @@ import {
   IsOptional,
   IsEmail,
   IsArray,
+  IsBoolean,
   IsIn,
+  IsInt,
+  Max,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
+import {
+  CREDIT_DAYS_MAX,
+  CREDIT_DAYS_MIN,
+  CREDIT_LIMIT_CENTS_MAX,
+} from '../credit/customer-credit';
 import { Type } from 'class-transformer';
 import { MEXICAN_STATES } from '../domain/constants';
 import { FISCAL_REGIMES } from '../domain/constants';
@@ -106,6 +115,32 @@ export class CreateCustomerDto {
   @IsOptional()
   @IsIn([...MEXICAN_STATES])
   billingState?: string;
+
+  // ── Credit override (customer-credit / T1, S2) ──
+  // null = follow the branch (TenantPosSettings); absent = unchanged. Sending
+  // any of the four keys (null included) needs `update:CustomerCredit`
+  // (403 otherwise, checked by the controller).
+
+  @IsOptional()
+  @IsBoolean()
+  creditEnabled?: boolean | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(CREDIT_LIMIT_CENTS_MAX)
+  creditLimitCents?: number | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(CREDIT_DAYS_MIN)
+  @Max(CREDIT_DAYS_MAX)
+  creditDays?: number | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  creditNote?: string | null;
 
   // ── Inline addresses (optional, atomic creation) ──
 

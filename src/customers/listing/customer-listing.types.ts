@@ -4,6 +4,7 @@
  */
 import type { CustomersListingOptionField } from './customers-listing-options-query.dto';
 import type { CustomersListingSortBy } from './customers-listing-query.dto';
+import type { CustomerCreditBlock } from '../credit/customer-credit';
 
 /** Contract §2.1 — counts/sums 0 and dates/average `null` without sales. */
 export interface CustomerSalesMetrics {
@@ -56,6 +57,8 @@ export interface CustomerListingRow {
    */
   matchedAddressId?: string;
   metrics?: CustomerSalesMetrics;
+  /** customer-credit / T1 (S3) — absent without read:Sale / read:CustomerCredit. */
+  credit?: CustomerCreditBlock;
 }
 
 /**
@@ -182,6 +185,13 @@ export interface CustomersListingReadInput {
    * timezone (local date of `lastPurchaseAt` for `noPurchaseMoreThanDays`).
    */
   metrics: { overdueBefore: Date; timeZone: string } | null;
+  /**
+   * customer-credit / T1 (S3) — set by `GET /customers/listing` only, when the
+   * caller holds `read:Sale` or `read:CustomerCredit`: rows then carry the
+   * `credit` block (overdue cut-off of the request). Absent (bulk actions,
+   * callers without either grant) = no credit block and no extra statement.
+   */
+  credit?: { overdueBefore: Date };
   /**
    * customers-bulk-actions — INTERNAL id conditions of the bulk selection
    * (`src/customers/bulk`), never a public listing param. `include`: only

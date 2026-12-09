@@ -54,6 +54,12 @@ import {
   type TransferNoticePayload,
 } from '../domain/transfer-notice';
 import {
+  CREDIT_NOTICE_GRANTS,
+  asCreditNotice,
+  creditNoticePayload,
+  type CreditNotice,
+} from '../domain/credit-notice';
+import {
   emailDisabledAmong,
   resolveRecipients,
   usersWithGrants,
@@ -156,6 +162,11 @@ export class ChatbotRequestNotifyConsumer {
     const transferNotice = asTransferNotice(row.payload);
     if (transferNotice) {
       await this.applyTransferNotice(tx, row, transferNotice);
+      return;
+    }
+    const creditNotice = asCreditNotice(row.payload);
+    if (creditNotice) {
+      await this.applyCreditNotice(tx, row, creditNotice);
       return;
     }
     const notice = parseNotice(row.payload);
@@ -304,6 +315,25 @@ export class ChatbotRequestNotifyConsumer {
       grants: TRANSFER_NOTICE_GRANTS[notice.type],
       // SAFETY: the payload holds only strings and a number.
       payload: payload as unknown as Prisma.InputJsonObject,
+      dedupKey: notice.dedupKey,
+    });
+  }
+
+  /**
+   * customer-credit / T2 (S6, S7): a customer credit notice (`credit.overdue`,
+   * `credit.bot_over_limit`). Same delivery as the transfer notice: no
+   * request, recipients from `read:CustomerCredit`, no email.
+   */
+  private async applyCreditNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: CreditNotice,
+  ): Promise<void> {
+    await this.deliverStaffNotice(tx, row, {
+      type: notice.type,
+      grants: CREDIT_NOTICE_GRANTS,
+      // SAFETY: the payload holds only strings, numbers, null and a string list.
+      payload: creditNoticePayload(notice) as unknown as Prisma.InputJsonObject,
       dedupKey: notice.dedupKey,
     });
   }

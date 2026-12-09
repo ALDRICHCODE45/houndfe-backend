@@ -57,4 +57,24 @@ describe('ApproversController (S8)', () => {
     await expect(controller.list(user)).resolves.toEqual([{ id: 'a' }]);
     expect(directory.list).toHaveBeenCalledWith('t1');
   });
+
+  it('customer-credit / T1 — ?purpose=CREDIT_LIMIT lists the credit approvers; unknown purposes are 400', async () => {
+    const user: AuthenticatedUser = {
+      userId: 'u1',
+      email: 'u1@x.invalid',
+      tenantId: 't1',
+      tenantSlug: 'centro',
+      isSuperAdmin: false,
+    };
+    directory.list.mockClear();
+    await controller.list(user, 'CREDIT_LIMIT');
+    expect(directory.list).toHaveBeenCalledWith('t1', 'CREDIT_LIMIT');
+    await controller.list(user, 'RESERVED_STOCK');
+    expect(directory.list).toHaveBeenLastCalledWith('t1', 'RESERVED_STOCK');
+    await controller.list(user, 'PRICE_OVERRIDE');
+    expect(directory.list).toHaveBeenLastCalledWith('t1');
+    expect(() => controller.list(user, 'CREDIT')).toThrow(
+      'purpose must be PRICE_OVERRIDE, RESERVED_STOCK or CREDIT_LIMIT',
+    );
+  });
 });

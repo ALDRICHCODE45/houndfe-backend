@@ -113,6 +113,8 @@ const ITEM_KEYS = [
   'body',
   'cause',
   'createdAt',
+  // customer-credit / T2: additive, null on every non-credit notice.
+  'customerId',
   'folio',
   'id',
   'level',

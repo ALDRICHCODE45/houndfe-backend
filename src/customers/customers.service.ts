@@ -1,4 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Customer, normalizePhoneDigits } from './domain/customer.entity';
 import type { ICustomerRepository } from './domain/customer.repository';
 import { CUSTOMER_REPOSITORY } from './domain/customer.repository';
@@ -18,6 +19,53 @@ import {
   customerOwnSearchSql,
   normalizeCustomerSearch,
 } from './customer-search.sql';
+import { safeTimeZone } from './credit/customer-credit';
+import { readCustomerCreditBlocks } from './credit/customer-credit.reader';
+import {
+  DEFAULT_BUSINESS_TIMEZONE,
+  overdueCutoff,
+} from './listing/customer-sales-metrics.sql';
+
+/**
+ * customer-credit / T1 (S2) — the four override keys. Absent = unchanged;
+ * null = back to the branch default (`creditNote`: blank = null).
+ */
+export const CUSTOMER_CREDIT_KEYS = [
+  'creditEnabled',
+  'creditLimitCents',
+  'creditDays',
+  'creditNote',
+] as const;
+
+/** True when the body carries any credit key (null included). */
+export function hasCreditOverride(dto: object): boolean {
+  return CUSTOMER_CREDIT_KEYS.some(
+    (key) => (dto as Record<string, unknown>)[key] !== undefined,
+  );
+}
+
+function creditOverrideData(dto: CreateCustomerDto | UpdateCustomerDto) {
+  return {
+    ...(dto.creditEnabled !== undefined
+      ? { creditEnabled: dto.creditEnabled }
+      : {}),
+    ...(dto.creditLimitCents !== undefined
+      ? { creditLimitCents: dto.creditLimitCents }
+      : {}),
+    ...(dto.creditDays !== undefined ? { creditDays: dto.creditDays } : {}),
+    ...(dto.creditNote !== undefined
+      ? { creditNote: textOrNull(dto.creditNote) }
+      : {}),
+  };
+}
+
+/**
+ * customer-credit / T1 (S3) — `withCredit` adds the `credit` block (debt
+ * included), decided by the controller from the caller's ability.
+ */
+export interface CustomerReadOptions {
+  withCredit?: boolean;
+}
 
 /**
  * Prisma passes `contains` to `LIKE` as is, so `%`, `_` and `\` in a search
@@ -42,11 +90,15 @@ export class CustomersService {
     private readonly customerRepo: ICustomerRepository,
     private readonly prisma: PrismaService,
     private readonly tenantPrisma: TenantPrismaService,
+    // customer-credit / T1 — business timezone of the overdue cut-off.
+    // Optional so existing `new CustomersService(repo, prisma, tenantPrisma)`
+    // callers keep compiling (default Mexico City).
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   // ==================== Customer CRUD ====================
 
-  async create(dto: CreateCustomerDto) {
+  async create(dto: CreateCustomerDto, options: CustomerReadOptions = {}) {
     const tenantId = this.tenantPrisma.getTenantId();
     const customer = Customer.create({
       id: crypto.randomUUID(),
@@ -76,7 +128,11 @@ export class CustomersService {
 
     await this.prisma.$transaction(async (tx) => {
       await tx.customer.create({
-        data: { ...p, tenantId } as Prisma.CustomerUncheckedCreateInput,
+        data: {
+          ...p,
+          ...creditOverrideData(dto),
+          tenantId,
+        } as Prisma.CustomerUncheckedCreateInput,
       });
 
       if (dto.addresses?.length) {
@@ -100,7 +156,7 @@ export class CustomersService {
       }
     });
 
-    return this.buildFullResponse(customerId);
+    return this.buildFullResponse(customerId, options);
   }
 
   /**
@@ -165,11 +221,15 @@ export class CustomersService {
     });
   }
 
-  async findOne(id: string) {
-    return this.buildFullResponse(id, { withPetCount: true });
+  async findOne(id: string, options: CustomerReadOptions = {}) {
+    return this.buildFullResponse(id, { ...options, withPetCount: true });
   }
 
-  async update(id: string, dto: UpdateCustomerDto) {
+  async update(
+    id: string,
+    dto: UpdateCustomerDto,
+    options: CustomerReadOptions = {},
+  ) {
     const customer = await this.customerRepo.findById(id);
     if (!customer) throw new EntityNotFoundError('Customer', id);
 
@@ -223,9 +283,22 @@ export class CustomersService {
       customer.billingState = dto.billingState || null;
 
     customer.updatedAt = new Date();
-    await this.customerRepo.save(customer);
+    const credit = creditOverrideData(dto);
+    if (Object.keys(credit).length === 0) {
+      await this.customerRepo.save(customer);
+    } else {
+      // customer-credit / T1 (S2) — the override columns live outside the
+      // aggregate; written in the same transaction as the profile.
+      await this.tenantPrisma.runInTransaction(async () => {
+        await this.customerRepo.save(customer);
+        await this.tenantPrisma.getClient().customer.update({
+          where: { id },
+          data: credit,
+        });
+      });
+    }
 
-    return this.buildFullResponse(id);
+    return this.buildFullResponse(id, options);
   }
 
   /**
@@ -421,7 +494,7 @@ export class CustomersService {
 
   private async buildFullResponse(
     customerId: string,
-    options: { withPetCount?: boolean } = {},
+    options: { withPetCount?: boolean; withCredit?: boolean } = {},
   ) {
     const prisma = this.tenantPrisma.getClient();
     const data = await prisma.customer.findUnique({
@@ -475,6 +548,30 @@ export class CustomersService {
       ...(options.withPetCount
         ? { activePetsCount: data._count?.pets ?? 0 }
         : {}),
+      // customer-credit / T1 (S3): absent (not null) without the read grant.
+      ...(options.withCredit
+        ? { credit: await this.creditBlock(customerId) }
+        : {}),
     };
+  }
+
+  /** customer-credit / T1 (S3) — effective credit + debt of one customer. */
+  private async creditBlock(customerId: string) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const timeZone = safeTimeZone(
+      this.config?.get<string>('PROMOTIONS_BUSINESS_TIMEZONE'),
+      DEFAULT_BUSINESS_TIMEZONE,
+    );
+    const blocks = await readCustomerCreditBlocks(
+      this.tenantPrisma.getClient(),
+      {
+        tenantId,
+        customerIds: [customerId],
+        overdueBefore: overdueCutoff(new Date(), timeZone),
+      },
+    );
+    const block = blocks.get(customerId);
+    if (!block) throw new EntityNotFoundError('Customer', customerId);
+    return block;
   }
 }

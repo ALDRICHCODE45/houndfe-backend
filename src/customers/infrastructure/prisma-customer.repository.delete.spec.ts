@@ -3,7 +3,9 @@
  * with a clear 409 while a WAITING/RESERVED backorder exists, otherwise delete
  * the terminal backorders (CONFIRMED/EXPIRED/CANCELLED) with the customer.
  */
+import { Prisma } from '@prisma/client';
 import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { ConcurrentLockConflictError } from '../domain/concurrent-lock-conflict.error';
 import { CustomerHasActiveBackordersError } from '../domain/customer-has-active-backorders.error';
 import { PrismaCustomerRepository } from './prisma-customer.repository';
 
@@ -122,5 +124,22 @@ describe('PrismaCustomerRepository.delete — backorders (T1b)', () => {
     client.customer.delete.mockRejectedValueOnce(failure);
 
     await expect(repo.delete('cust-1')).rejects.toBe(failure);
+  });
+
+  // customer-credit / T3 (verify N1) — a deadlock victim is retryable: 409.
+  it('maps a deadlock (40P01) to 409 CONCURRENT_UPDATE_CONFLICT', async () => {
+    const { repo, client } = makeRepo(null);
+    client.$queryRaw.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError('deadlock detected', {
+        code: 'P2010',
+        clientVersion: 'test',
+        meta: { code: '40P01' },
+      }),
+    );
+
+    await expect(repo.delete('cust-1')).rejects.toBeInstanceOf(
+      ConcurrentLockConflictError,
+    );
+    expect(client.customer.delete).not.toHaveBeenCalled();
   });
 });
