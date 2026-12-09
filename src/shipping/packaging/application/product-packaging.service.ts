@@ -6,6 +6,7 @@
  * `TENANT_SCOPED_MODELS`, and every query also carries the owning `tenantId`
  * explicitly. A product or variant outside the caller's tenant is a 404.
  */
+import { BULK_SCALE } from '../../../products/domain/bulk-quantity';
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { ClsService } from 'nestjs-cls';
@@ -125,7 +126,7 @@ export class ProductPackagingService {
     const variantIds = [
       ...new Set(lines.flatMap((l) => (l.variantId ? [l.variantId] : []))),
     ];
-    const [products, variants] = await Promise.all([
+    const [products, variants, scales] = await Promise.all([
       this.prisma.productPackaging.findMany({
         where: { tenantId, productId: { in: productIds } },
       }),
@@ -137,7 +138,12 @@ export class ProductPackagingService {
         },
         include: { variant: { select: { productId: true } } },
       }),
+      this.prisma.product.findMany({
+        where: { tenantId, id: { in: productIds }, quantityScale: BULK_SCALE },
+        select: { id: true },
+      }),
     ]);
+    const bulk = new Set(scales.map((p) => p.id));
     const byProduct = new Map(products.map((p) => [p.productId, p]));
     const byVariant = new Map(variants.map((v) => [v.variantId, v]));
     return lines.map((line) => {
@@ -150,7 +156,12 @@ export class ProductPackagingService {
       return {
         productId: line.productId,
         variantId: line.variantId,
-        quantity: line.quantity,
+        // bulk-selling / T3 (S8): `line.quantity` is base units; a bulk
+        // product's packaging describes 1 kg / l, so it ships in whole kg
+        // packs rounded up (750 g → 1 pack, never under-weighed).
+        quantity: bulk.has(line.productId)
+          ? Math.max(1, Math.ceil(line.quantity / BULK_SCALE))
+          : line.quantity,
         packageWeightG: view?.weightG ?? null,
         dims: view && {
           lengthCm: view.lengthCm,

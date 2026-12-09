@@ -99,6 +99,14 @@ import {
   resolveLineQuantity,
 } from '../products/bulk/bulk-line-input';
 import { unprocessable } from '../products/bulk/bulk-http-errors';
+import { scaledLineCents } from '../products/domain/bulk-line';
+import { quantityDisplay } from '../products/domain/bulk-quantity';
+import {
+  toBotBaseItems,
+  type BotBaseItem,
+  type BotBulkColumns,
+  type BotBulkProduct,
+} from './bot-bulk-quantity';
 import type { UpdateItemQuantityDto } from './dto/update-item-quantity.dto';
 import type { OverrideItemPriceDto } from './dto/override-item-price.dto';
 import type { AvailablePricesResponseDto } from './dto/available-prices-response.dto';
@@ -330,6 +338,9 @@ type ConfirmBotSaleInput = {
     // customer-pets / T3 (contract §4.2) — the pet this line is for: ACTIVE,
     // of `customerId`. Lines that stack (same product + variant) must agree.
     petId?: string | null;
+    // bulk-selling / T3 (S8) — set by `toBotBaseItems` only: the line is a
+    // by-weight line and `quantity` is already in grams / millilitres.
+    bulk?: BotBulkColumns;
   }>;
   // restock-backorder / T3 — the checkout's handle on the backorders its lines
   // confirm (validation, locks, CONFIRMED). Required iff a line has `backorderId`.
@@ -799,6 +810,18 @@ function linePetProps(
   'petId' | 'petNameSnapshot' | 'petSpeciesSnapshot' | 'petStatus'
 > {
   return pet ? { ...pet, petStatus: 'ACTIVE' } : {};
+}
+
+/**
+ * bulk-selling / T3 (S8) — `SaleItemProps` of a bot by-weight line (grams at
+ * scale 1000, priced per kg / l); none for an ordinary line.
+ */
+function botBulkProps(
+  bulk: BotBulkColumns | undefined,
+): Pick<SaleItemProps, 'quantityScale' | 'quantityUnit'> {
+  return bulk
+    ? { quantityScale: bulk.quantityScale, quantityUnit: bulk.quantityUnit }
+    : {};
 }
 
 /** pos-manager-approval / T2 (S4) — ORDER_DISCOUNT = ORDER, any other = LINE. */
@@ -6607,11 +6630,14 @@ export class SalesService {
       }
       customerList = customer.globalPriceListId ?? null;
     }
+    // bulk-selling / T3 (S8) — kg / l of a bulk product → grams (by-weight
+    // lines priced per kg); the response echoes the quantity as sent.
+    const baseItems = await this.botBaseItems(input.items);
     const { sale } = await this.buildBotPricingSale(
       {
         customerId: input.customerId,
         cashierUserId: 'bot-pricing-preview',
-        items: input.items.map((item) => ({
+        items: baseItems.map((item) => ({
           ...item,
           productName: item.productId,
           // Never seed a quote from the informational submitted price.
@@ -6626,13 +6652,19 @@ export class SalesService {
     // using the stacked quantity's tier and per-unit rounding. Whole-line
     // rewards are allocated cumulatively so their sum remains exact.
     const allocatedQuantities = new Map<string, number>();
-    const items = input.items.map((inputItem) => {
+    const items = baseItems.map((inputItem) => {
       const item = sale.items.find((line) =>
         line.matches(inputItem.productId, inputItem.variantId),
       )!;
       const unitPriceCents =
         item.prePriceCentsBeforeDiscount ?? item.unitPriceCents;
-      const originalPriceCents = unitPriceCents * inputItem.quantity;
+      // bulk-selling / T3 — never qty × price on a by-weight line.
+      const scale = item.quantityScale;
+      const originalPriceCents = scaledLineCents(
+        unitPriceCents,
+        inputItem.quantity,
+        scale,
+      );
       const allocated = allocatedQuantities.get(item.id) ?? 0;
       const next = allocated + inputItem.quantity;
       allocatedQuantities.set(item.id, next);
@@ -6643,16 +6675,30 @@ export class SalesService {
         Math.floor((reward * next) / item.quantity) -
         Math.floor((reward * allocated) / item.quantity);
       const finalPriceCents =
-        item.unitPriceCents * inputItem.quantity - rewardShare;
+        scaledLineCents(item.unitPriceCents, inputItem.quantity, scale) -
+        rewardShare;
       return {
         productId: inputItem.productId,
         variantId: inputItem.variantId,
-        quantity: inputItem.quantity,
+        quantity: inputItem.requestedQuantity,
         unitPriceCents,
         originalPriceCents,
         finalPriceCents,
         discountAmountCents: originalPriceCents - finalPriceCents,
         appliedPromotionTitle: item.discountTitle ?? null,
+        // bulk-selling / T3 (S8) — bulk lines only: `quantity` above is kg /
+        // l, `baseQuantity` its grams; `unitPriceCents` is per kg / l.
+        ...(inputItem.bulk
+          ? {
+              soldInBulk: true as const,
+              baseQuantity: inputItem.quantity,
+              quantityDisplay: quantityDisplay(
+                inputItem.quantity,
+                inputItem.bulk.quantityScale,
+              ),
+              displayUnit: inputItem.bulk.quantityUnit,
+            }
+          : {}),
       };
     });
 
@@ -6746,6 +6792,7 @@ export class SalesService {
         unitPriceCents: item.unitPriceCents,
         unitPriceCurrency: 'MXN',
         ...linePetProps(item.pet),
+        ...botBulkProps(item.bulk),
       });
     }
     // D5 — bind the customer's default price list BEFORE the engine runs, so
@@ -6785,9 +6832,40 @@ export class SalesService {
         unitPriceCents: item.fixedPriceCents!,
         unitPriceCurrency: 'MXN',
         ...linePetProps(item.pet),
+        ...botBulkProps(item.bulk),
       });
     }
     return { sale, ...metadata };
+  }
+
+  /** bulk-selling / T3 (S8) — bot quantities in base units (see bot-bulk-quantity.ts). */
+  private async botBaseItems<
+    T extends {
+      productId: string;
+      quantity: number;
+      backorderId?: string | null;
+    },
+  >(items: readonly T[]): Promise<Array<BotBaseItem<T>>> {
+    // Explicit tenant predicate: the confirmation runs on the raw
+    // transaction client (see O1 in confirmBotSale). A product missing here
+    // is left to the existing membership checks.
+    const tenantId = this.tenantPrisma.getTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    const products = new Map<string, BotBulkProduct>();
+    for (const productId of new Set(items.map((item) => item.productId))) {
+      const row = await prisma.product.findUnique({
+        where: { id: productId, tenantId },
+        select: { soldInBulk: true, quantityScale: true, unit: true },
+      });
+      if (row)
+        products.set(productId, {
+          id: productId,
+          soldInBulk: row.soldInBulk === true,
+          quantityScale: row.quantityScale ?? 1,
+          unit: row.unit ?? '',
+        });
+    }
+    return toBotBaseItems(items, products);
   }
 
   private async seedBotPreviewPrices(sale: Sale): Promise<void> {
@@ -6916,6 +6994,18 @@ export class SalesService {
       }
     }
     return this.saleRepo.runInTransaction(async () => {
+      // bulk-selling / T3 (S8) — kg / l of a bulk product → grams before any
+      // price, stock or line rule (all of them work in base units).
+      input = {
+        ...input,
+        items: (await this.botBaseItems(input.items)).map((item) => {
+          const line: ConfirmBotSaleInput['items'][number] & {
+            requestedQuantity?: number;
+          } = { ...item };
+          delete line.requestedQuantity;
+          return line;
+        }),
+      };
       // restock-backorder / T3 — lines that confirm a backorder are validated
       // first (no locks yet; the locked re-check runs right before the stock
       // charge) and carry the backorder's frozen price. Without a backorder

@@ -18,7 +18,7 @@ import {
   resolveInventoryPrincipal,
 } from './inventory-authority';
 import {
-  hashAdjustmentBody,
+  hashAdjustmentInput,
   InventoryContractError,
   MAX_POSTGRES_INT,
   parseAdjustmentBody,
@@ -97,7 +97,7 @@ export class InventoryCommands {
       rawKey,
     ]);
     const { actorId, tenantId } = resolveInventoryPrincipal(this.cls, this.db);
-    const requestHash = hashAdjustmentBody(input);
+    const requestHash = hashAdjustmentInput(input);
     const namespace = {
       tenantId,
       actorId,
@@ -214,13 +214,22 @@ export class InventoryCommands {
   ): Promise<void> {
     const { productId, variantId, lotId } = input.target;
     const products = await tx.$queryRaw<
-      { type: string; useStock: boolean; quantity: number }[]
-    >(Prisma.sql`SELECT "type", "useStock", "quantity" FROM "products"
+      {
+        type: string;
+        useStock: boolean;
+        quantity: number;
+        quantityScale: number;
+      }[]
+    >(Prisma.sql`SELECT "type", "useStock", "quantity", "quantityScale"
+      FROM "products"
       WHERE "id" = ${productId} AND "tenantId" = ${tenantId} FOR UPDATE`);
     const product = products[0];
     if (!product) throw new InventoryContractError('NOT_FOUND');
     if (!product.useStock || product.type === 'SERVICE')
       throw new InventoryContractError('STOCK_NOT_TRACKED');
+    // bulk-selling / T3 (S7): kg / l only make sense for a bulk product.
+    if (input.deltaKg !== undefined && product.quantityScale !== 1000)
+      throw new InventoryContractError('PRODUCT_NOT_BULK');
     // Lots add to the product total; variants own their column.
     const columns: number[] = [];
     if (variantId) {

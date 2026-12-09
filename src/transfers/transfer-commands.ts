@@ -61,6 +61,8 @@ import {
 } from './transfer-scope';
 import { TransferReceiver } from './transfer-receive';
 import { presentTransfers } from './transfer-view';
+import { baseQuantity, lineUnits } from './transfer-bulk';
+import { rescaleDelta } from '../inventory/domain/sale-reversal';
 
 type Tx = Prisma.TransactionClient;
 type Operation = Prisma.BranchTransferCommandCreateInput['operation'];
@@ -505,6 +507,7 @@ export class TransferCommands {
           useStock: true,
           useLotsAndExpirations: true,
           hasVariants: true,
+          quantityScale: true,
         },
       }),
       tx.variant.findMany({
@@ -543,6 +546,9 @@ export class TransferCommands {
           if (lotById.get(lot.lotId)?.productId !== product.id)
             throw new TransferContractError('NOT_FOUND');
       }
+      // bulk-selling / T3 (S7): a bulk line takes kg / l, stored in grams /
+      // millilitres with the product scale as its snapshot.
+      const quantityScale = product.quantityScale === 1000 ? 1000 : 1;
       return {
         id: randomUUID(),
         position,
@@ -552,11 +558,12 @@ export class TransferCommands {
         variantName: variant?.name ?? null,
         sku: variant ? (variant.sku ?? product.sku) : product.sku,
         unitSnapshot: product.unit,
-        quantity: line.quantity,
+        quantity: baseQuantity(line.quantity, quantityScale),
+        quantityScale,
         requestedLots: line.lots
           ? line.lots.map((lot) => ({
               lotId: lot.lotId,
-              quantity: lot.quantity,
+              quantity: baseQuantity(lot.quantity, quantityScale),
             }))
           : null,
       };
@@ -607,6 +614,10 @@ export class TransferCommands {
         priceLists: { include: { tierPrices: true } },
         images: { orderBy: { sortOrder: 'asc' } },
         lots: true,
+        bulkPresentations: {
+          where: { archivedAt: null },
+          orderBy: { position: 'asc' },
+        },
       },
     });
     const productById = new Map(products.map((p) => [p.id, p]));
@@ -619,6 +630,10 @@ export class TransferCommands {
       if (!product) throw new TransferContractError('NOT_FOUND');
       if (product.type !== 'PRODUCT' || !product.useStock)
         throw new TransferContractError('TRANSFER_PRODUCT_NOT_STOCKED');
+      // bulk-selling / T3: the draft quantity is in the scale it was written
+      // in (a conversion is blocked while a draft holds the product).
+      if (product.quantityScale !== line.quantityScale)
+        throw new TransferContractError('TRANSFER_SCALE_MISMATCH');
       const short = (
         lotId: string | null,
         required: number,
@@ -800,6 +815,17 @@ export class TransferCommands {
           useLotsAndExpirations: product.useLotsAndExpirations,
           hasVariants: product.hasVariants,
           minQuantity: product.minQuantity,
+          soldInBulk: product.soldInBulk,
+          quantityScale: product.quantityScale,
+          presentations: product.bulkPresentations.map((pr) => ({
+            variantId: pr.variantId,
+            name: pr.name,
+            baseQuantity: pr.baseQuantity,
+            fixedPriceCents: pr.fixedPriceCents,
+            sku: pr.sku,
+            barcode: pr.barcode,
+            position: pr.position,
+          })),
           visibility: {
             sellInPos: product.sellInPos,
             includeInOnlineCatalog: product.includeInOnlineCatalog,
@@ -874,7 +900,10 @@ export class TransferCommands {
       tx,
       row,
       source?.name ?? '',
-      lines.reduce((sum, line) => sum + line.quantity, 0),
+      lines.reduce(
+        (sum, line) => sum + lineUnits(line.quantity, line.quantityScale),
+        0,
+      ),
     );
     return { body: await this.present(ctx, id), resourceId: id };
   }
@@ -971,19 +1000,22 @@ export class TransferCommands {
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    // bulk-selling / T3 (S7): each movement carries its own scale; the
+    // pending quantity is summed per scale and rescaled to the product's
+    // current one below (a conversion is blocked while SENT, so they match).
     const net = new Map<
       string,
-      { bucket: StockChange['bucket']; out: number }
+      { bucket: StockChange['bucket']; out: number; scale: number }
     >();
     for (const m of rows) {
-      const key = `${m.bucketKind}:${m.productId}:${m.variantId ?? ''}:${m.lotId ?? ''}`;
+      const key = `${m.bucketKind}:${m.productId}:${m.variantId ?? ''}:${m.lotId ?? ''}:${m.quantityScale}`;
       const bucket: StockChange['bucket'] =
         m.bucketKind === 'VARIANT'
           ? { kind: 'VARIANT', productId: m.productId, variantId: m.variantId! }
           : m.bucketKind === 'LOT'
             ? { kind: 'LOT', productId: m.productId, lotId: m.lotId! }
             : { kind: 'PRODUCT_UNTRACKED', productId: m.productId };
-      const entry = net.get(key) ?? { bucket, out: 0 };
+      const entry = net.get(key) ?? { bucket, out: 0, scale: m.quantityScale };
       entry.out -= m.delta;
       net.set(key, entry);
     }
@@ -996,7 +1028,7 @@ export class TransferCommands {
     const [products, variants, lots] = await Promise.all([
       tx.product.findMany({
         where: { tenantId, id: { in: productIds } },
-        select: { id: true, hasVariants: true },
+        select: { id: true, hasVariants: true, quantityScale: true },
       }),
       tx.variant.findMany({
         where: { tenantId, productId: { in: productIds } },
@@ -1011,9 +1043,11 @@ export class TransferCommands {
     const variantIds = new Set(variants.map((v) => v.id));
     const lotIds = new Set(lots.map((l) => l.id));
     const changes: StockChange[] = [];
-    for (const { bucket, out } of pending) {
+    for (const { bucket, out: sent, scale } of pending) {
       const product = productById.get(bucket.productId);
       if (!product) continue;
+      const out = rescaleDelta(sent, scale, product.quantityScale);
+      if (out <= 0) continue;
       if (bucket.kind === 'VARIANT') {
         if (variantIds.has(bucket.variantId))
           changes.push({ bucket, delta: out });

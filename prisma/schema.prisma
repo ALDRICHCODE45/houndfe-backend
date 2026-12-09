@@ -1194,6 +1194,10 @@ model ProcurementGoodsReceiptLine {
   overReceiptNote      String?
   // false for services / useStock=false products: cost only, no stock.
   stockApplied         Boolean
+  // bulk-selling / T3 (S7) — product scale when written: 1000 = quantity,
+  // lots and overReceiptQuantity in grams / millilitres. CHECK IN (1, 1000)
+  // is migration-only.
+  quantityScale        Int @default(1)
   tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "gr_line_tenant_fk")
   receipt ProcurementGoodsReceipt @relation(fields: [tenantId, receiptId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "gr_line_receipt_fk")
   lots    ProcurementGoodsReceiptLot[]
@@ -1349,6 +1353,10 @@ model BranchTransferLine {
   sku             String?
   unitSnapshot    UnitOfMeasure
   quantity        Int
+  // bulk-selling / T3 (S7) — source product scale when drafted: 1000 =
+  // quantity, lots and receivedQuantity in grams / millilitres.
+  // CHECK IN (1, 1000) is migration-only.
+  quantityScale   Int @default(1)
   requestedLots   Json?
   snapshot        Json?
   // T2 receipt (written by the destination): where the units went (ids of

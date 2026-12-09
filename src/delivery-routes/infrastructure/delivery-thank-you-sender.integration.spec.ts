@@ -391,4 +391,37 @@ describeIfDb('DeliveryThankYouSender (Integration - Real DB)', () => {
       await expectSkipped(inputFor(g, stop), 'provenance-unverified');
     },
   );
+
+  it('bulk-selling / T3 — the summary prices a by-weight line per kg (0.750 kg × $80.00/kg = $60.00), integer lines unchanged', async () => {
+    const g = await seedGraph();
+    await prisma.saleItem.create({
+      data: {
+        saleId: g.saleId,
+        productId: g.productId,
+        productName: 'Croqueta granel',
+        quantity: 750,
+        quantityScale: 1000,
+        quantityUnit: 'kg',
+        unitPriceCents: 8000,
+        tenantId: g.tenantId,
+        createdAt: new Date(Date.now() + 1000),
+      },
+    });
+    const summary = await summaryReader.findConfirmedDeliveredSummary({
+      tenantId: g.tenantId,
+      saleId: g.saleId,
+    });
+    expect(
+      summary?.items.map((item) => [
+        item.productName,
+        item.quantity,
+        item.quantityScale,
+        item.quantityDisplay,
+        item.lineTotalCents,
+      ]),
+    ).toEqual([
+      [SNAPSHOT_PRODUCT_NAME, 2, 1, '2', 25_000],
+      ['Croqueta granel', 750, 1000, '0.750 kg', 6000],
+    ]);
+  });
 });

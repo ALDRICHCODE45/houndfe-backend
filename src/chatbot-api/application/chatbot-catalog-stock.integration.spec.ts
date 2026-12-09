@@ -178,4 +178,38 @@ describeIfDb('ChatbotApiService sellable catalog stock (Integration)', () => {
       stock: { status: 'out_of_stock', quantity: 0 },
     });
   });
+
+  it('bulk-selling / T3 — a bulk product reports its grams also in kg (search and stock check)', async () => {
+    const productId = randomUUID();
+    await prisma.product.create({
+      data: {
+        id: productId,
+        tenantId,
+        name: `${productName} granel ${productId.slice(0, 8)}`,
+        unit: 'KILOGRAMO',
+        soldInBulk: true,
+        quantityScale: 1000,
+        quantity: 1250,
+        minQuantity: 2000,
+        useStock: true,
+      },
+    });
+    const bulkStock = {
+      status: 'low_stock',
+      quantity: 1250,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      quantityDisplay: '1.250',
+    };
+    await expect(service.checkStock(productId)).resolves.toMatchObject({
+      soldInBulk: true,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      stock: bulkStock,
+    });
+    const results = await service.searchCatalog({ q: productName, limit: 50 });
+    expect(results.find((item) => item.productId === productId)?.stock).toEqual(
+      bulkStock,
+    );
+  });
 });

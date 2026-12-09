@@ -476,12 +476,14 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
         lotNumber: 'L-ENE',
         expirationDate: '2099-01-31',
         quantity: 2,
+        quantityDisplay: '2',
       },
       {
         lotId: later.id,
         lotNumber: 'L-JUN',
         expirationDate: '2099-06-30',
         quantity: 4,
+        quantityDisplay: '4',
       },
     ]);
     expect(sent.body.lines[0].untrackedQuantity).toBe(1);
@@ -658,6 +660,7 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
         lotNumber: 'L-OK',
         expirationDate: '2099-01-31',
         quantity: 2,
+        quantityDisplay: '2',
       },
     ]);
   });
@@ -2139,5 +2142,285 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
       `/inventory/transfers/${draftOnly.body.id}/receive-preview`,
     );
     expect([hidden.status, hidden.body.error]).toEqual([404, 'NOT_FOUND']);
+  });
+  // ---------------------------------------------------------------------------
+  // bulk-selling / T3 (S7) — bulk («granel») lines: kg in, grams inside
+  // ---------------------------------------------------------------------------
+
+  it('S7 bulk — 0.5 kg: draft in grams, send, receive as COPY keeps bulk + presentations; integer lines unchanged', async () => {
+    const { source, dest } = await trio();
+    const croqueta = await source.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 2000,
+      minQuantity: 500,
+      sku: `CROQ-${code()}`,
+      purchaseNetCostCents: 6000,
+      purchaseGrossCostCents: 6000,
+    });
+    await db.bulkPresentation.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: croqueta.id,
+        name: 'Bolsa 400 g',
+        baseQuantity: 400,
+        fixedPriceCents: 3500,
+        sku: `CROQ400-${code()}`,
+        position: 0,
+      },
+    });
+    await db.bulkPresentation.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: croqueta.id,
+        name: 'Archivada',
+        baseQuantity: 1000,
+        position: 1,
+        archivedAt: new Date(),
+      },
+    });
+    const plain = await source.product({ quantity: 5, sku: `PL-${code()}` });
+
+    // Non-bulk fractions stay refused (draft and receive).
+    const before = await evidence(source.tenantId);
+    const bad = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [line(plain.id, 1.5)]),
+    );
+    expect([bad.status, bad.body.error]).toEqual([
+      400,
+      'TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED',
+    ]);
+    expect(await evidence(source.tenantId)).toEqual(before);
+
+    const created = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [line(croqueta.id, 0.5), line(plain.id, 2)]),
+    );
+    expect(created.status).toBe(201);
+    expect(created.body.lines[0]).toMatchObject({
+      quantity: 500,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      quantityDisplay: '0.500',
+    });
+    expect(created.body.lines[1]).toMatchObject({
+      quantity: 2,
+      quantityScale: 1,
+      displayUnit: null,
+      quantityDisplay: '2',
+    });
+    const sent = await source.call(
+      'post',
+      `/inventory/transfers/${created.body.id}/send`,
+      { expectedVersion: 1 },
+    );
+    expect(sent.status).toBe(200);
+    expect(sent.body.lines[0]).toMatchObject({
+      untrackedQuantity: 500,
+      untrackedQuantityDisplay: '0.500',
+    });
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: croqueta.id } }))
+        .quantity,
+    ).toBe(1500);
+    const out = await db.stockMovement.findMany({
+      where: { tenantId: source.tenantId, groupId: created.body.id },
+      orderBy: { productId: 'asc' },
+    });
+    expect(
+      out.map((m) => [m.productId === croqueta.id, m.delta, m.quantityScale]),
+    ).toEqual(
+      expect.arrayContaining([
+        [true, -500, 1000],
+        [false, -2, 1],
+      ]),
+    );
+
+    const preview = await dest.call(
+      'get',
+      `/inventory/transfers/${created.body.id}/receive-preview`,
+    );
+    expect(preview.status).toBe(200);
+    expect(preview.body.lines[0]).toMatchObject({
+      quantity: 500,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      quantityDisplay: '0.500',
+    });
+
+    const plainBad = await dest.call(
+      'post',
+      `/inventory/transfers/${created.body.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [
+          receiveLine(sent.body.lines[0].id, 0.5, { mode: 'COPY' }),
+          receiveLine(sent.body.lines[1].id, 1.5, { mode: 'COPY' }),
+        ],
+      },
+    );
+    expect([plainBad.status, plainBad.body.error]).toEqual([
+      400,
+      'TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED',
+    ]);
+
+    const received = await dest.call(
+      'post',
+      `/inventory/transfers/${created.body.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [
+          receiveLine(sent.body.lines[0].id, '0.5', { mode: 'COPY' }),
+          receiveLine(sent.body.lines[1].id, 2, { mode: 'COPY' }),
+        ],
+      },
+    );
+    expect(received.status).toBe(200);
+    expect(received.body.status).toBe('RECEIVED');
+    expect(received.body.lines[0]).toMatchObject({
+      receivedQuantity: 500,
+      receivedQuantityDisplay: '0.500',
+    });
+    const copyId = received.body.lines[0].destinationProductId as string;
+    const copy = await db.product.findUniqueOrThrow({
+      where: { id: copyId },
+      include: { bulkPresentations: { orderBy: { position: 'asc' } } },
+    });
+    expect(copy).toMatchObject({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 500,
+      minQuantity: 500,
+      purchaseNetCostCents: 6000,
+    });
+    // Only the active presentations travel (archived ones stay behind).
+    expect(
+      copy.bulkPresentations.map((pr) => [
+        pr.tenantId,
+        pr.name,
+        pr.baseQuantity,
+        pr.fixedPriceCents,
+        pr.archivedAt,
+      ]),
+    ).toEqual([[dest.tenantId, 'Bolsa 400 g', 400, 3500, null]]);
+    const inMoves = await db.stockMovement.findMany({
+      where: { tenantId: dest.tenantId, productId: copyId },
+    });
+    expect(inMoves.map((m) => [m.delta, m.quantityScale])).toEqual([
+      [500, 1000],
+    ]);
+    const plainCopy = await db.product.findUniqueOrThrow({
+      where: { id: received.body.lines[1].destinationProductId },
+    });
+    expect(plainCopy).toMatchObject({
+      soldInBulk: false,
+      quantityScale: 1,
+      quantity: 2,
+    });
+  });
+
+  it('S7 bulk — shortage of 0.2 kg returns 200 g; recall of a SENT bulk transfer returns the grams', async () => {
+    const { source, dest } = await trio();
+    const bulk = (data: Json = {}) =>
+      source.product({
+        unit: 'KILOGRAMO',
+        soldInBulk: true,
+        quantityScale: 1000,
+        quantity: 1000,
+        sku: `BK-${code()}`,
+        ...data,
+      });
+    const a = await bulk();
+    await dest.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      sku: a.sku,
+    });
+    const sent = await sendTransfer(source, dest, [line(a.id, '0.5')]);
+    const received = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [receiveLine(sent.lines[0].id, 0.3, { mode: 'MATCH' })],
+      },
+    );
+    expect(received.status).toBe(200);
+    expect(received.body.status).toBe('RECEIVED_WITH_DIFFERENCES');
+    expect(received.body.lines[0]).toMatchObject({
+      receivedQuantity: 300,
+      shortageQuantity: 200,
+      shortageQuantityDisplay: '0.200',
+    });
+    const resolved = await source.call(
+      'post',
+      `/inventory/transfers/${sent.id}/resolve-shortage`,
+      {
+        expectedVersion: 3,
+        lineId: sent.lines[0].id,
+        action: 'RETURN_TO_SOURCE',
+        reason: 'Se quedó en el camión',
+      },
+    );
+    expect(resolved.status).toBe(200);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: a.id } })).quantity,
+    ).toBe(700);
+
+    const b = await bulk();
+    const recall = await sendTransfer(source, dest, [line(b.id, 0.25)]);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: b.id } })).quantity,
+    ).toBe(750);
+    const cancelled = await source.call(
+      'post',
+      `/inventory/transfers/${recall.id}/cancel`,
+      { expectedVersion: 2, reason: 'Ya no' },
+    );
+    expect(cancelled.status).toBe(200);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: b.id } })).quantity,
+    ).toBe(1000);
+  });
+
+  it('S7 bulk — a destination product in another scale is refused with 409 TRANSFER_SCALE_MISMATCH', async () => {
+    const { source, dest } = await trio();
+    const a = await source.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 1000,
+      sku: `MM-${code()}`,
+    });
+    // Same SKU in the destination, sold by whole kg (scale 1).
+    await dest.product({ unit: 'KILOGRAMO', sku: a.sku });
+    const sent = await sendTransfer(source, dest, [line(a.id, 1)]);
+    const preview = await dest.call(
+      'get',
+      `/inventory/transfers/${sent.id}/receive-preview`,
+    );
+    expect(preview.body.lines[0].warnings).toContain(
+      'DESTINATION_SCALE_MISMATCH',
+    );
+    const before = await evidence(dest.tenantId);
+    const res = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [receiveLine(sent.lines[0].id, 1, { mode: 'MATCH' })],
+      },
+    );
+    expect([res.status, res.body.error]).toEqual([
+      409,
+      'TRANSFER_SCALE_MISMATCH',
+    ]);
+    expect(await evidence(dest.tenantId)).toEqual(before);
   });
 });

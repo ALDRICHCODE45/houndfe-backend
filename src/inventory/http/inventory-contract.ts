@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
+  BULK_SCALE,
+  parseKg,
+  toDisplay,
+} from '../../products/domain/bulk-quantity';
+import {
   parseSupplierId,
   parseSupplierIdempotencyKey,
   SupplierContractError,
@@ -33,7 +38,14 @@ export interface AdjustmentTarget {
 export interface AdjustmentInput {
   target: AdjustmentTarget;
   expectedVersion: number;
+  /** Base units (grams / millilitres for a bulk product). */
   delta: number;
+  /**
+   * bulk-selling / T3 (S7) — present only when the body sent `deltaKg` (the
+   * canonical signed kg / l text); `delta` is then its grams. Only bulk
+   * products accept it (PRODUCT_NOT_BULK).
+   */
+  deltaKg?: string;
   reason: StockAdjustmentReason;
   note: string | null;
 }
@@ -146,6 +158,7 @@ const ERROR_STATUS = {
   STOCK_VERSION_CONFLICT: 409,
   INSUFFICIENT_STOCK: 409,
   STOCK_NOT_TRACKED: 409,
+  PRODUCT_NOT_BULK: 400,
   IDEMPOTENCY_KEY_CONFLICT: 409,
   IDEMPOTENCY_KEY_IN_FLIGHT: 409,
   INTERNAL_ERROR: 500,
@@ -221,9 +234,29 @@ export function parseAdjustmentBody(value: unknown): AdjustmentInput {
   return parse(() => {
     const data = fields(
       value,
-      ['target', 'expectedVersion', 'delta', 'reason', 'note'],
-      ['target', 'expectedVersion', 'delta', 'reason'],
+      ['target', 'expectedVersion', 'delta', 'deltaKg', 'reason', 'note'],
+      ['target', 'expectedVersion', 'reason'],
     );
+    // bulk-selling / T3 (S7): exactly one of `delta` (integer, base units)
+    // or `deltaKg` (signed decimal text in kg / l, ≤ 3 decimals, ≠ 0).
+    const hasDelta = Object.hasOwn(data, 'delta');
+    const hasKg = Object.hasOwn(data, 'deltaKg');
+    if (hasDelta === hasKg) malformed();
+    let deltaKg: string | undefined;
+    if (hasKg) {
+      const raw = data.deltaKg;
+      if (typeof raw !== 'string' || !/^-?[0-9]/.test(raw)) malformed();
+      const negative = raw.startsWith('-');
+      let grams: number;
+      try {
+        grams = parseKg(negative ? raw.slice(1) : raw);
+      } catch {
+        malformed();
+      }
+      if (grams === 0) malformed();
+      data.delta = negative ? -grams : grams;
+      deltaKg = `${negative ? '-' : ''}${toDisplay(grams, BULK_SCALE)}`;
+    }
     const target = fields(
       data.target,
       ['productId', 'variantId', 'lotId'],
@@ -275,6 +308,7 @@ export function parseAdjustmentBody(value: unknown): AdjustmentInput {
       target: parsedTarget,
       expectedVersion,
       delta,
+      ...(deltaKg === undefined ? {} : { deltaKg }),
       reason: reason as StockAdjustmentReason,
       note,
     };
@@ -316,7 +350,11 @@ export function parseMovementsQuery(value: unknown): MovementsQuery {
 
 /** SHA-256 of the normalized closed body in fixed schema order; includes CAS. */
 export function hashAdjustmentBody(value: unknown): string {
-  const body = parseAdjustmentBody(value);
+  return hashAdjustmentInput(parseAdjustmentBody(value));
+}
+
+/** Same hash from an already parsed body (`deltaKg` only when sent). */
+export function hashAdjustmentInput(body: AdjustmentInput): string {
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -327,6 +365,7 @@ export function hashAdjustmentBody(value: unknown): string {
         body.delta,
         body.reason,
         body.note,
+        ...(body.deltaKg === undefined ? [] : [body.deltaKg]),
       ]),
       'utf8',
     )

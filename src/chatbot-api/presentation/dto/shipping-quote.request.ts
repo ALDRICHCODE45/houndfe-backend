@@ -3,7 +3,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
-  IsInt,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
@@ -25,8 +25,13 @@ export class ShippingQuoteItemDto {
   variantId?: string;
 
   @Type(() => Number)
-  @IsInt()
-  @Min(1)
+  /**
+   * bulk-selling / T3 (S8): whole units, or kg / l with up to 3 decimals for
+   * a bulk product («0.75» = 750 g). A fraction for any other product is
+   * 400 QUANTITY_INVALID.
+   */
+  @IsNumber({ maxDecimalPlaces: 3, allowNaN: false, allowInfinity: false })
+  @Min(0.001)
   @Max(10000)
   quantity!: number;
 }

@@ -21,6 +21,11 @@ import {
   type PublicStockStatus,
 } from '../../domain/value-objects/stock-status.vo';
 import { isEffectivelyPriceHidden } from '../../domain/value-objects/effective-price-hidden.vo';
+import {
+  publicBulkProductFields,
+  withPublicBulkStock,
+  type PublicBulkSource,
+} from './public-bulk';
 import type {
   StockPresentationDefaults,
   StockPresentationSource,
@@ -286,7 +291,8 @@ export function toPublicProductDetail(
  * repository projection plus its preserved participant snapshot
  * (`PublicStockPresentationParticipant` rows, structurally compatible).
  */
-export interface PublicContextualDetailProjection extends ProductDetailWithIncludes {
+export interface PublicContextualDetailProjection
+  extends ProductDetailWithIncludes, PublicBulkSource {
   stockPresentationParticipants: ReadonlyArray<{
     quantity: number;
     minQuantity: number;
@@ -301,7 +307,10 @@ export interface PublicContextualDetailProjection extends ProductDetailWithInclu
  * its preserved participant snapshot.
  */
 export interface PublicContextualListProjection
-  extends ProductWithIncludes, PersistedStockPresentationOverrides {
+  extends
+    ProductWithIncludes,
+    PersistedStockPresentationOverrides,
+    PublicBulkSource {
   stockPresentationParticipants: ReadonlyArray<{
     quantity: number;
     minQuantity: number;
@@ -400,39 +409,48 @@ export function toPublicProductDetailForContext(
       product.onlineStockPresentationCustomQty ?? null,
   };
 
-  const productStock = mappedStockOrThrow(
-    product.hasVariants
-      ? mapPublicAggregateVariantStockPresentation({
-          product: { ...productPresentationSource, useStock: product.useStock },
-          tenant: stockDefaults,
-          variantParticipants: product.stockPresentationParticipants,
-        })
-      : mapPublicProductStockPresentation({
-          product: {
-            ...productPresentationSource,
-            useStock: product.useStock,
-            quantity: product.quantity,
-            minQuantity: product.minQuantity,
-          },
-          tenant: stockDefaults,
-        }),
+  const productStock = withPublicBulkStock(
+    mappedStockOrThrow(
+      product.hasVariants
+        ? mapPublicAggregateVariantStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+            },
+            tenant: stockDefaults,
+            variantParticipants: product.stockPresentationParticipants,
+          })
+        : mapPublicProductStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+              quantity: product.quantity,
+              minQuantity: product.minQuantity,
+            },
+            tenant: stockDefaults,
+          }),
+    ),
+    product,
   );
 
   const variants: PublicContextualVariantDto[] = publicVariants.map((v) => {
-    const stock = mappedStockOrThrow(
-      mapPublicVariantStockPresentation({
-        // A null-mode variant inherits the resolved product configuration
-        // (including product/tenant custom quantity) inside the domain VO.
-        product: { ...productPresentationSource, useStock: product.useStock },
-        variant: {
-          onlineStockPresentation: v.onlineStockPresentation ?? null,
-          onlineStockPresentationCustomQty:
-            v.onlineStockPresentationCustomQty ?? null,
-          quantity: v.quantity,
-          minQuantity: v.minQuantity,
-        },
-        tenant: stockDefaults,
-      }),
+    const stock = withPublicBulkStock(
+      mappedStockOrThrow(
+        mapPublicVariantStockPresentation({
+          // A null-mode variant inherits the resolved product configuration
+          // (including product/tenant custom quantity) inside the domain VO.
+          product: { ...productPresentationSource, useStock: product.useStock },
+          variant: {
+            onlineStockPresentation: v.onlineStockPresentation ?? null,
+            onlineStockPresentationCustomQty:
+              v.onlineStockPresentationCustomQty ?? null,
+            quantity: v.quantity,
+            minQuantity: v.minQuantity,
+          },
+          tenant: stockDefaults,
+        }),
+      ),
+      product,
     );
 
     return {
@@ -487,6 +505,7 @@ export function toPublicProductDetailForContext(
         },
     availability: productStock.status,
     stockPresentation: productStock,
+    ...publicBulkProductFields(product),
     hasVariants: product.hasVariants,
     axes: toProductAxes(product.axes),
     variants,
@@ -522,22 +541,28 @@ export function toPublicProductCardForContext(
       product.onlineStockPresentationCustomQty ?? null,
   };
 
-  const stock = mappedCardStockOrThrow(
-    product.hasVariants
-      ? mapPublicAggregateVariantStockPresentation({
-          product: { ...productPresentationSource, useStock: product.useStock },
-          tenant: stockDefaults,
-          variantParticipants: product.stockPresentationParticipants,
-        })
-      : mapPublicProductStockPresentation({
-          product: {
-            ...productPresentationSource,
-            useStock: product.useStock,
-            quantity: product.quantity,
-            minQuantity: product.minQuantity,
-          },
-          tenant: stockDefaults,
-        }),
+  const stock = withPublicBulkStock(
+    mappedCardStockOrThrow(
+      product.hasVariants
+        ? mapPublicAggregateVariantStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+            },
+            tenant: stockDefaults,
+            variantParticipants: product.stockPresentationParticipants,
+          })
+        : mapPublicProductStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+              quantity: product.quantity,
+              minQuantity: product.minQuantity,
+            },
+            tenant: stockDefaults,
+          }),
+    ),
+    product,
   );
 
   return {
@@ -559,6 +584,7 @@ export function toPublicProductCardForContext(
         },
     availability: stock.status,
     stockPresentation: stock,
+    ...publicBulkProductFields(product),
     hasVariants: product.hasVariants,
     rating: null,
     featuredLabel: null,

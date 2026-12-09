@@ -1,8 +1,9 @@
 import {
   IsArray,
-  IsInt,
+  IsNumber,
   IsOptional,
   IsUUID,
+  Max,
   Min,
   ValidateNested,
   ArrayMinSize,
@@ -17,8 +18,14 @@ export class CartItemDto {
   @IsUUID()
   variantId?: string;
 
-  @IsInt()
-  @Min(1)
+  /**
+   * bulk-selling / T3 (S8): whole units for ordinary products (a fraction is
+   * the per-item `QUANTITY_INVALID` blocking code); kg / l with up to 3
+   * decimals for a bulk product («0.75» = 750 g).
+   */
+  @IsNumber({ maxDecimalPlaces: 3, allowNaN: false, allowInfinity: false })
+  @Min(0.001)
+  @Max(2_147_483)
   quantity: number;
 }
 

@@ -194,6 +194,7 @@ Every row of `confirmed.rows[]` and `canceled.rows[]` gains `customer: { id, nam
 - `quantity` = units sold. `netSalesCents` = sum of the line totals **after line discounts and line promotions**.
 - Order: `quantity` desc → `netSalesCents` desc → `productId` (then `variantId`, no-variant first) as a final tie-breaker.
 - **Caveat:** order-level (sale-wide) discounts and promotions are **not distributed** to lines, so the sum of `topProducts[].netSalesCents` **can be greater than** `confirmed.summary.netSalesCents`. Label the amount column **«antes de descuentos de la venta»** and never present it as part of the seller's total.
+- **Bulk products (doc 73 §9.8, additive):** every `topProducts` row (and every `zeroPriceLines` row, doc 67) also carries **`quantityScale`** (`1` or `1000`), **`displayUnit`** (`"kg"` / `"l"` on a bulk row, else `null`) and **`quantityDisplay`** (`"1.250"` on a bulk row, `"12"` otherwise). When `quantityScale` is 1000, `quantity` is in grams / millilitres: show `quantityDisplay` + `displayUnit` («1.250 kg»), never `quantity` as units. A product sold in units and later in bulk within the period appears in **two rows** (grouped by product, variant **and** scale); the order compares `quantity ÷ quantityScale`.
 
 ### 5.3 `dailyTotals`
 

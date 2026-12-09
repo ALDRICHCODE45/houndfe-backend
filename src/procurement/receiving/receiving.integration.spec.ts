@@ -2118,4 +2118,251 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
     expect(res.body).toEqual({ statusCode: 403, error: 'FORBIDDEN' });
     expect(await evidence(f.tenantId)).toEqual(before);
   });
+  // ---------------------------------------------------------------------------
+  // bulk-selling / T3 (S7) — bulk («granel») products: kg / l in, grams stored
+  // ---------------------------------------------------------------------------
+
+  const bulkProduct = (f: Fixture, data: Json = {}) =>
+    f.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      ...data,
+    });
+
+  it('S7 bulk — receives 1.250 kg against a PO: 1250 g of stock, cost per kg (LAST_COST), kg on the order', async () => {
+    const f = await seed();
+    const croqueta = await bulkProduct(f, {
+      quantity: 2000,
+      purchaseNetCostCents: 6000,
+      purchaseGrossCostCents: 6000,
+    });
+    const order = await confirmedOrder(f, [
+      {
+        productId: croqueta.id,
+        quantity: '2.5',
+        unit: 'KILOGRAMO',
+        amount: '80.00',
+      },
+    ]);
+    const res = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [
+        line(croqueta.id, 1.25, {
+          orderLineId: order.lines[0].lineId,
+          unitCost: { amount: '80.00', taxBasis: 'EXCLUDES_TAX' },
+          costPolicy: 'LAST_COST',
+        }),
+      ]),
+      orderId: order.id,
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.lines[0]).toMatchObject({
+      receivedQuantity: 1250,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      receivedQuantityDisplay: '1.250',
+      unitCostNetCents: 8000,
+      previousCostNetCents: 6000,
+      newCostNetCents: 8000,
+      // $80.00 / kg × 1.250 kg = $100.00
+      subtotalCents: 10000,
+      overReceiptQuantity: 0,
+      overReceiptQuantityDisplay: '0.000',
+    });
+    const product = await db.product.findUniqueOrThrow({
+      where: { id: croqueta.id },
+    });
+    expect(product).toMatchObject({
+      quantity: 3250,
+      purchaseNetCostCents: 8000,
+    });
+    const movements = await db.stockMovement.findMany({
+      where: { tenantId: f.tenantId, groupId: res.body.id },
+    });
+    expect(movements.map((m) => [m.delta, m.quantityScale])).toEqual([
+      [1250, 1000],
+    ]);
+    const po = (await f.call('get', `/procurement/purchase-orders/${order.id}`))
+      .body as Json;
+    expect(po.status).toBe('PARTIALLY_RECEIVED');
+    expect(po.lines[0].receivedQuantity).toBe('1.25');
+
+    // The rest as a decimal string closes the order.
+    const rest = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [
+        line(croqueta.id, '1.250', { orderLineId: order.lines[0].lineId }),
+      ]),
+      orderId: order.id,
+    });
+    expect(rest.status).toBe(201);
+    expect(rest.body.lines[0].receivedQuantity).toBe(1250);
+    const done = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(done.status).toBe('RECEIVED');
+  });
+
+  it('S7 bulk — WEIGHTED_AVERAGE is per kg (grams weigh both sides) and INCLUDES_TAX works on kg', async () => {
+    const f = await seed();
+    // 2 kg on hand at $60.00 / kg; receive 1.250 kg at $80.00 / kg:
+    // (2000 × 6000 + 1250 × 8000) / 3250 = 6769.23 → 6769 per kg.
+    const croqueta = await bulkProduct(f, {
+      quantity: 2000,
+      ivaRate: 'IVA_16',
+      purchaseNetCostCents: 6000,
+      purchaseGrossCostCents: 6960,
+    });
+    const res = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [
+        line(croqueta.id, '1.25', {
+          unitCost: { amount: '92.80', taxBasis: 'INCLUDES_TAX' },
+          costPolicy: 'WEIGHTED_AVERAGE',
+        }),
+      ]),
+    );
+    expect(res.status).toBe(201);
+    expect(res.body.lines[0]).toMatchObject({
+      receivedQuantity: 1250,
+      unitCostNetCents: 8000,
+      newCostNetCents: 6769,
+      // gross 92.80 × 1.25 = 116.00; net 100.00; tax 16.00
+      subtotalCents: 10000,
+      taxCents: 1600,
+    });
+    expect(
+      await db.product.findUniqueOrThrow({ where: { id: croqueta.id } }),
+    ).toMatchObject({ quantity: 3250, purchaseNetCostCents: 6769 });
+  });
+
+  it('S7 bulk — lots in kg, more than 3 decimals refused, integer products unchanged; reversal by line scale', async () => {
+    const f = await seed();
+    const lotted = await bulkProduct(f, { useLotsAndExpirations: true });
+    const plain = await f.product();
+    const before = await evidence(f.tenantId);
+    for (const [lines, error] of [
+      [[line(lotted.id, '1.2345')], 'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED'],
+      [[line(plain.id, 0.5)], 'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED'],
+      [
+        [
+          line(lotted.id, 1, {
+            lots: [
+              { lotNumber: 'A', expirationDate: '2027-01-31', quantity: 0.4 },
+              { lotNumber: 'B', expirationDate: '2027-02-28', quantity: 0.5 },
+            ],
+          }),
+        ],
+        'LOTS_QUANTITY_MISMATCH',
+      ],
+    ] as Array<[Json[], string]>) {
+      const res = await f.call(
+        'post',
+        '/procurement/goods-receipts',
+        receiptBody(f, lines),
+      );
+      expect([res.status, res.body.error]).toEqual([400, error]);
+    }
+    expect(await evidence(f.tenantId)).toEqual(before);
+
+    const res = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [
+        line(lotted.id, 0.75, {
+          lots: [
+            { lotNumber: 'A', expirationDate: '2027-01-31', quantity: 0.25 },
+            { lotNumber: 'B', expirationDate: '2027-02-28', quantity: '0.5' },
+          ],
+        }),
+        line(plain.id, 3),
+      ]),
+    );
+    expect(res.status).toBe(201);
+    expect(
+      res.body.lines[0].lots.map((l: Json) => [l.quantity, l.quantityDisplay]),
+    ).toEqual([
+      [250, '0.250'],
+      [500, '0.500'],
+    ]);
+    expect(res.body.lines[1]).toMatchObject({
+      receivedQuantity: 3,
+      quantityScale: 1,
+      displayUnit: null,
+      receivedQuantityDisplay: '3',
+    });
+    const lots = await db.lot.findMany({
+      where: { productId: lotted.id },
+      orderBy: { lotNumber: 'asc' },
+    });
+    expect(lots.map((l) => l.quantity)).toEqual([250, 500]);
+
+    const reversed = await reverse(
+      f,
+      res.body.id,
+      { expectedVersion: 1, reason: 'Error' },
+      'rev-bulk',
+    );
+    expect(reversed.status).toBe(200);
+    expect(
+      (await db.lot.findMany({ where: { productId: lotted.id } })).map(
+        (l) => l.quantity,
+      ),
+    ).toEqual([0, 0]);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: plain.id } }))
+        .quantity,
+    ).toBe(0);
+  });
+
+  it('S7 bulk — a receipt written before a unit conversion reverses in the new scale, or 409 RECEIPT_SCALE_MISMATCH', async () => {
+    const f = await seed();
+    const kilo = await f.product({ unit: 'KILOGRAMO' });
+    const whole = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(kilo.id, 2)]),
+    );
+    expect(whole.status).toBe(201);
+    expect(whole.body.lines[0].quantityScale).toBe(1);
+    // Converted to bulk afterwards (2 units → 2000 g): the reversal takes 2000 g.
+    await db.product.update({
+      where: { id: kilo.id },
+      data: { soldInBulk: true, quantityScale: 1000, quantity: 2000 },
+    });
+    const ok = await reverse(
+      f,
+      whole.body.id,
+      { expectedVersion: 1, reason: 'Error' },
+      'rev-scale-1',
+    );
+    expect(ok.status).toBe(200);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: kilo.id } })).quantity,
+    ).toBe(0);
+
+    // A bulk receipt of 1.250 kg cannot be expressed in whole units.
+    const bulk = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(kilo.id, 1.25)]),
+    );
+    expect(bulk.status).toBe(201);
+    await db.product.update({
+      where: { id: kilo.id },
+      data: { soldInBulk: false, quantityScale: 1, quantity: 1 },
+    });
+    const before = await evidence(f.tenantId);
+    const refused = await reverse(
+      f,
+      bulk.body.id,
+      { expectedVersion: 1, reason: 'Error' },
+      'rev-scale-2',
+    );
+    expect([refused.status, refused.body.error]).toEqual([
+      409,
+      'RECEIPT_SCALE_MISMATCH',
+    ]);
+    expect(await evidence(f.tenantId)).toEqual(before);
+  });
 });

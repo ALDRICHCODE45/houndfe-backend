@@ -139,10 +139,11 @@ export class PrismaOrderChargeGuard implements OrderChargeGuard {
       const [items, boxes] = await Promise.all([
         this.packaging.resolvePackageItems(
           scope,
+          // bulk-selling / T3 (S8): base units (see boxPackage).
           sale.items.map((item) => ({
             productId: item.productId,
             variantId: item.variantId,
-            quantity: item.quantity,
+            quantity: item.stockQuantity ?? item.quantity,
           })),
         ),
         this.shippingSettings.listActiveBoxes(scope),

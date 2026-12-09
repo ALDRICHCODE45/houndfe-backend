@@ -91,6 +91,32 @@ describe('receiving cost arithmetic (doc 69 §4)', () => {
     },
   );
 
+  it('bulk-selling / T3 — kg quantities with 3 decimals stay exact (per-kg cost)', () => {
+    // $80.00 / kg × 1.250 kg = $100.00; IVA 16 % = $16.00.
+    expect(
+      receiptLineAmounts('80.00', 'EXCLUDES_TAX', BigInt(160), '1.25'),
+    ).toEqual({
+      unitCostNetCents: BigInt(8000),
+      subtotalCents: BigInt(10000),
+      taxCents: BigInt(1600),
+    });
+    // 4-decimal amount × 3-decimal kg: 12.3456 × 0.333 = 4.1110848 → 411.
+    expect(
+      receiptLineAmounts('12.3456', 'EXCLUDES_TAX', BigInt(0), '0.333')
+        .subtotalCents,
+    ).toBe(BigInt(411));
+    // Gross 92.80 × 1.25 = 116.00 → net 100.00, tax 16.00.
+    expect(
+      receiptLineAmounts('92.80', 'INCLUDES_TAX', BigInt(160), 1.25),
+    ).toEqual({
+      unitCostNetCents: BigInt(8000),
+      subtotalCents: BigInt(10000),
+      taxCents: BigInt(1600),
+    });
+    // Weighted average in grams: (2000 × 6000 + 1250 × 8000) / 3250 → 6769.
+    expect(nextNetCost('WEIGHTED_AVERAGE', 6000, 2000, 1250, 8000)).toBe(6769);
+  });
+
   it.each([
     ['LAST_COST', 10000, 10, 10, 12000, 12000],
     ['KEEP', 10000, 10, 10, 12000, 10000],

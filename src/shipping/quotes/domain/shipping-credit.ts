@@ -33,6 +33,11 @@ export const DEFAULT_SHIPPING_CREDIT_RULE: ShippingCreditRule = {
 
 export interface CreditLine {
   quantity: number;
+  /**
+   * bulk-selling / T3 (S8) — a bulk line from the bot pricing: `quantity` is
+   * kg / l, so the line counts as ONE piece for per-piece support.
+   */
+  soldInBulk?: boolean;
   /** Line total after every discount, from the sale repricing. */
   finalPriceCents: number;
 }

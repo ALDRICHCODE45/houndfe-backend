@@ -34,6 +34,13 @@ export interface ReceiptLineAmounts {
   taxCents: bigint;
 }
 
+/** `"1.25"` → 12500000 (ten-millionths); at most 7 decimals. */
+function toTenMillionths(value: string): bigint {
+  const [integer, fraction = ''] = value.split('.');
+  if (fraction.length > 7) throw new RangeError('Too many decimals');
+  return BigInt(integer + fraction.padEnd(7, '0'));
+}
+
 /**
  * Unit net cost and the line subtotal/tax (T3 M2). The line works on the
  * exact `amount × quantity` and rounds once, half up, to cents; only the
@@ -42,28 +49,31 @@ export interface ReceiptLineAmounts {
  * the net line is the exact gross line without IVA + IEPS, and
  * `tax = rounded gross - rounded net` (never negative), so the line total
  * equals the invoiced gross.
+ *
+ * bulk-selling / T3 (S7): `quantity` is the line quantity in the unit the
+ * cost is quoted in — whole units, or kg / l with up to 3 decimals for a
+ * bulk product (the amount is then «per kg / l»). The exact product keeps at
+ * most 4 + 3 = 7 decimals, so it is carried in ten-millionths.
  */
 export function receiptLineAmounts(
   amount: string,
   taxBasis: ReceiptTaxBasis,
   tenths: bigint,
-  quantity: number,
+  quantity: number | string,
 ): ReceiptLineAmounts {
   const e4 = amountToTenThousandths(amount);
-  // Integer quantity: the exact product keeps at most the amount's 4 decimals.
-  const lineE4 = amountToTenThousandths(
-    multiplyDecimals(amount, String(quantity)),
-  );
+  const lineE7 = toTenMillionths(multiplyDecimals(amount, String(quantity)));
+  const E5 = BigInt(100_000);
   if (taxBasis === 'EXCLUDES_TAX') {
     return {
       unitCostNetCents: roundHalfUp(e4, BigInt(100)),
-      subtotalCents: roundHalfUp(lineE4, BigInt(100)),
-      taxCents: roundHalfUp(lineE4 * tenths, BigInt(100_000)),
+      subtotalCents: roundHalfUp(lineE7, E5),
+      taxCents: roundHalfUp(lineE7 * tenths, BigInt(100_000_000)),
     };
   }
   const divisor = BigInt(1000) + tenths;
-  const subtotalCents = roundHalfUp(lineE4 * TEN, divisor);
-  const gross = roundHalfUp(lineE4, BigInt(100));
+  const subtotalCents = roundHalfUp(lineE7, BigInt(100) * divisor);
+  const gross = roundHalfUp(lineE7, E5);
   return {
     unitCostNetCents: roundHalfUp(e4 * TEN, divisor),
     subtotalCents,
@@ -75,6 +85,10 @@ export function receiptLineAmounts(
  * New net cost of the bucket (doc 69 §4). WEIGHTED_AVERAGE uses the on-hand
  * quantity read under the stock locks; with no stock or no previous cost
  * (0 = unknown, like the PO current-cost prefill) it equals LAST_COST.
+ *
+ * bulk-selling / T3 (S7): `onHand` and `quantity` must be in the SAME unit
+ * (base units: grams / millilitres for a bulk product) while both costs are
+ * per kg / l — the weights cancel, so the average stays a cost per kg / l.
  */
 export function nextNetCost(
   policy: CostPolicy,

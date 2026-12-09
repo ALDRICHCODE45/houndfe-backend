@@ -36,6 +36,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { lockCatalogLifecycle } from '../../catalog-editorial/infrastructure/prisma-catalog-lifecycle-gate';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { countTransfersInProgress } from '../../transfers/transfer-scope';
 import {
   BULK_SCALE,
   MAX_INT_QUANTITY,
@@ -257,34 +258,18 @@ export class ProductBulkService {
    * Transfers whose quantities are still in flight for this product: as the
    * source, DRAFT / SENT ones and received ones with an unresolved shortage;
    * as the destination, SENT ones whose line is linked to this product.
-   * Transfer rows are shared by two tenants, hence raw SQL with explicit
-   * tenant predicates (src/transfers/transfer-scope.ts rule).
+   * Transfer rows are shared by two tenants: the query lives in
+   * src/transfers/transfer-scope.ts (single access path rule).
    */
   private async transfersInProgress(
     tenantId: string,
     productId: string,
   ): Promise<number> {
-    const rows = await this.tenantPrisma.getClient().$queryRaw<
-      Array<{ count: number }>
-    >(Prisma.sql`
-      SELECT count(DISTINCT t."id")::int AS "count"
-        FROM "branch_transfers" t
-        JOIN "branch_transfer_lines" l ON l."transferId" = t."id"
-       WHERE (t."sourceTenantId" = ${tenantId}
-              AND l."sourceProductId" = ${productId}
-              AND (t."status" IN ('DRAFT', 'SENT')
-                   OR (t."status" = 'RECEIVED_WITH_DIFFERENCES'
-                       AND l."shortageResolution" IS NULL
-                       AND COALESCE(l."receivedQuantity", 0) < l."quantity")))
-          OR (t."destTenantId" = ${tenantId}
-              AND t."status" = 'SENT'
-              AND EXISTS (
-                SELECT 1 FROM "branch_transfer_product_links" k
-                 WHERE k."tenantId" = ${tenantId}
-                   AND k."sourceTenantId" = t."sourceTenantId"
-                   AND k."sourceProductId" = l."sourceProductId"
-                   AND k."destProductId" = ${productId}))`);
-    return rows[0]?.count ?? 0;
+    return countTransfersInProgress(
+      this.tenantPrisma.getClient(),
+      tenantId,
+      productId,
+    );
   }
 
   /** Confirmed / partially received purchase orders with a pending line of the product. */

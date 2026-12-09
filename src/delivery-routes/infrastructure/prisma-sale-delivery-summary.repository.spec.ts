@@ -175,6 +175,9 @@ describe('PrismaSaleDeliverySummaryRepository.findConfirmedDeliveredSummary', ()
         prePriceCentsBeforeDiscount: true,
         promotionId: true,
         rewardKind: true,
+        // bulk-selling / T3 — scale snapshot for the per-kg line total.
+        quantityScale: true,
+        quantityUnit: true,
       });
       expect(saleFindFirst.mock.calls[0][0].select.items.orderBy).toEqual([
         { createdAt: 'asc' },
@@ -323,6 +326,8 @@ describe('PrismaSaleDeliverySummaryRepository.findConfirmedDeliveredSummary', ()
             productName: 'Café molido',
             variantName: '500 g',
             quantity: 2,
+            quantityScale: 1,
+            quantityDisplay: '2',
             unitPriceCents: 15000,
             lineTotalCents: 30000,
             discountAmountCents: null,

@@ -36,6 +36,8 @@ export interface DestinationTarget {
   variantName: string | null;
   /** The destination product can hold lot buckets for this line. */
   lotsEnabled: boolean;
+  /** bulk-selling / T3: the destination product's scale (1 / 1000). */
+  quantityScale: number;
 }
 
 export interface Proposal {
@@ -58,6 +60,7 @@ const PRODUCT_SELECT = {
   hasVariants: true,
   useLotsAndExpirations: true,
   archivedAt: true,
+  quantityScale: true,
 } as const satisfies Prisma.ProductSelect;
 
 /** The codes the barcode search treats as one (trimmed + twins). */
@@ -102,6 +105,7 @@ export class DestinationMatcher {
         productName: product.name,
         variantName: null,
         lotsEnabled: product.useLotsAndExpirations,
+        quantityScale: product.quantityScale,
       };
     }
     let variant: { id: string; name: string } | null = null;
@@ -120,6 +124,7 @@ export class DestinationMatcher {
       productName: product.name,
       variantName: variant.name,
       lotsEnabled: false,
+      quantityScale: product.quantityScale,
     };
   }
 
@@ -193,7 +198,8 @@ export class DestinationMatcher {
       kind === 'barcode'
         ? { barcode: { in: barcodeKeys(raw) } }
         : { sku: { equals: raw.trim(), mode: 'insensitive' as const } };
-    const [product, variant] = await Promise.all([
+    // bulk-selling / T3: presentations share the SKU / barcode space.
+    const [product, variant, presentation] = await Promise.all([
       this.tx.product.findFirst({
         where: { tenantId: this.tenantId, ...where },
         select: { id: true },
@@ -202,8 +208,12 @@ export class DestinationMatcher {
         where: { tenantId: this.tenantId, ...where },
         select: { id: true },
       }),
+      this.tx.bulkPresentation.findFirst({
+        where: { tenantId: this.tenantId, ...where },
+        select: { id: true },
+      }),
     ]);
-    return product !== null || variant !== null;
+    return product !== null || variant !== null || presentation !== null;
   }
 
   private async byLink(line: MatchLine): Promise<DestinationTarget | null> {

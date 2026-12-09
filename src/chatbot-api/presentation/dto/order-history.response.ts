@@ -19,6 +19,15 @@ export interface OrderHistoryItem {
   variantName: string | null;
   quantity: number;
   unitPriceCents: number;
+  /**
+   * bulk-selling / T3 (S8) — bulk lines only (absent otherwise): a
+   * by-weight line has `quantity` in grams and `unitPriceCents` per kg / l;
+   * a presentation line has `quantity` in packs and `presentation`.
+   */
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
+  quantityDisplay?: string;
+  presentation?: { name: string; baseQuantityDisplay: string } | null;
   /** `null` for lines without a pet snapshot (never an object of nulls). */
   pet: OrderHistoryPet | null;
 }

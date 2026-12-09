@@ -48,6 +48,12 @@ import {
 } from './transfer-matching';
 import type { TransferLineSnapshot } from './transfer-response';
 import {
+  displayUnitFor,
+  quantityDisplay,
+} from '../products/domain/bulk-quantity';
+import { rescaleDelta } from '../inventory/domain/sale-reversal';
+import { baseQuantity, lineUnits } from './transfer-bulk';
+import {
   asDestination,
   asSource,
   findTransfer,
@@ -152,9 +158,21 @@ export class TransferReceiver {
       const snapshot = snapshotOf(line);
       const proposal = await matcher.propose(matchLine(row, line));
       const target = proposal.target;
+      const scale = line.quantityScale;
+      const warnings = lotWarnings(
+        snapshot,
+        target,
+        this.copyHoldsLots(snapshot),
+      );
+      // bulk-selling / T3 (S7): the receive refuses this destination (409).
+      if (target && target.quantityScale !== scale)
+        warnings.push('DESTINATION_SCALE_MISMATCH');
       lines.push({
         lineId: line.id,
         quantity: line.quantity,
+        quantityScale: scale,
+        displayUnit: displayUnitFor(line.unitSnapshot, scale !== 1),
+        quantityDisplay: quantityDisplay(line.quantity, scale),
         proposal: {
           mode: target ? ('MATCH' as const) : ('COPY' as const),
           matchedBy: proposal.matchedBy,
@@ -169,9 +187,14 @@ export class TransferReceiver {
           lotNumber: lot.lotNumber,
           expirationDate: lot.expirationDate,
           quantity: lot.quantity,
+          quantityDisplay: quantityDisplay(lot.quantity, scale),
         })),
         untrackedQuantity: snapshot.untrackedQuantity,
-        warnings: lotWarnings(snapshot, target, this.copyHoldsLots(snapshot)),
+        untrackedQuantityDisplay: quantityDisplay(
+          snapshot.untrackedQuantity,
+          scale,
+        ),
+        warnings,
       });
     }
     return { transferId: row.id, version: row.version, copyPolicy, lines };
@@ -217,7 +240,9 @@ export class TransferReceiver {
     )) {
       const line = lineById.get(entry.lineId)!;
       const snapshot = snapshotOf(line);
-      const surplus = entry.receivedQuantity > line.quantity;
+      // bulk-selling / T3 (S7): kg / l on a bulk line, whole units otherwise.
+      const received = baseQuantity(entry.receivedQuantity, line.quantityScale);
+      const surplus = received > line.quantity;
       if (surplus && entry.surplusNote === null)
         throw new TransferContractError('TRANSFER_SURPLUS_NOTE_REQUIRED');
       let destination = entry.destination;
@@ -256,10 +281,14 @@ export class TransferReceiver {
             'TRANSFER_DESTINATION_PRODUCT_INVALID',
           );
       }
+      // bulk-selling / T3 (S7, agent): grams never enter a product counted
+      // in units (or the reverse) — convert the destination product first.
+      if (target && target.quantityScale !== line.quantityScale)
+        throw new TransferContractError('TRANSFER_SCALE_MISMATCH');
       planned.push({
         line,
         snapshot,
-        received: entry.receivedQuantity,
+        received,
         surplusNote: surplus ? entry.surplusNote : null,
         mode: destination.mode,
         target,
@@ -276,6 +305,8 @@ export class TransferReceiver {
       if (!productId) {
         const collision = (await matcher.byCodes(plan.snapshot)).target;
         if (collision) {
+          if (collision.quantityScale !== plan.line.quantityScale)
+            throw new TransferContractError('TRANSFER_SCALE_MISMATCH');
           plan.target = collision;
           continue;
         }
@@ -526,8 +557,14 @@ export class TransferReceiver {
         warnings: plan.warnings,
       });
     }
+    // bulk-selling / T3: a short bulk line counts as 1 unit in the notice.
     const missing = planned.reduce(
-      (sum, plan) => sum + Math.max(plan.line.quantity - plan.received, 0),
+      (sum, plan) =>
+        sum +
+        lineUnits(
+          Math.max(plan.line.quantity - plan.received, 0),
+          plan.line.quantityScale,
+        ),
       0,
     );
     await asDestination.update(tx, tenantId, row, {
@@ -673,9 +710,68 @@ export class TransferReceiver {
         throw new TransferContractError('TRANSFER_COPY_FAILED');
       throw error;
     }
+    if (s.soldInBulk === true && s.quantityScale === 1000)
+      await this.copyBulk(ctx, created.id, s, matcher, () => {
+        dropped = true;
+      });
     if (dropped) plan.warnings.push('COPY_CODE_DROPPED');
     if (copyPrices) await this.copyVariantPrices(ctx, created.id, s, matcher);
     return created.id;
+  }
+
+  /**
+   * bulk-selling / T3 (S7) — the copy of a bulk product is bulk too: the
+   * create use case has no bulk input, so the flag and the scale are set on
+   * the fresh copy (stock 0; its minimum and tier thresholds came from the
+   * snapshot already in grams), then the ACTIVE presentations are copied
+   * (their variant matched by combination; a code already used here is
+   * dropped, COPY_CODE_DROPPED).
+   */
+  private async copyBulk(
+    ctx: ReceiveContext,
+    productId: string,
+    s: TransferLineSnapshot['product'],
+    matcher: DestinationMatcher,
+    onDropped: () => void,
+  ): Promise<void> {
+    const { tx, tenantId } = ctx;
+    await tx.product.updateMany({
+      where: { tenantId, id: productId },
+      data: { soldInBulk: true, quantityScale: 1000 },
+    });
+    for (const presentation of s.presentations ?? []) {
+      let variantId: string | null = null;
+      if (presentation.variantId !== null) {
+        const source = s.variants.find((v) => v.id === presentation.variantId);
+        const variant = source
+          ? await matcher.variantByCombination(productId, source)
+          : null;
+        if (!variant) continue;
+        variantId = variant.id;
+      }
+      const keep = async (kind: 'sku' | 'barcode', value: string | null) => {
+        if (!value?.trim()) return null;
+        if (await matcher.codeTaken(kind, value)) {
+          onDropped();
+          return null;
+        }
+        return value.trim();
+      };
+      await tx.bulkPresentation.create({
+        data: {
+          tenantId,
+          productId,
+          variantId,
+          name: presentation.name,
+          baseQuantity: presentation.baseQuantity,
+          fixedPriceCents: presentation.fixedPriceCents,
+          sku: await keep('sku', presentation.sku),
+          barcode: await keep('barcode', presentation.barcode),
+          position: presentation.position,
+        },
+        select: { id: true },
+      });
+    }
   }
 
   /** Variant prices of the copy (the create use case starts them at 0). */
@@ -789,7 +885,7 @@ export class TransferReceiver {
     const [product, variant, lots] = await Promise.all([
       tx.product.findFirst({
         where: { tenantId, id: productId },
-        select: { id: true, hasVariants: true },
+        select: { id: true, hasVariants: true, quantityScale: true },
       }),
       line.sourceVariantId
         ? tx.variant.findFirst({
@@ -831,9 +927,19 @@ export class TransferReceiver {
         });
       }
     }
-    if (!changes.length) return;
+    // bulk-selling / T3 (S7): the line's grams go back in the product's
+    // current scale (equal unless converted after the receipt).
+    const scaled = changes.flatMap((change) => {
+      const delta = rescaleDelta(
+        change.delta,
+        line.quantityScale,
+        product.quantityScale,
+      );
+      return delta > 0 ? [{ ...change, delta }] : [];
+    });
+    if (!scaled.length) return;
     const movements = await this.writer.apply(
-      changes,
+      scaled,
       {
         type: 'TRANSFER_SHORTAGE_RETURN',
         groupType: 'TRANSFER',

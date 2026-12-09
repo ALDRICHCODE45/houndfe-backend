@@ -1420,6 +1420,10 @@ export class PrismaPublicCatalogRepository implements IPublicCatalogRepository {
         minQuantity: true,
         hidePriceInOnlineCatalog: true,
         requiresPrescription: true,
+        // bulk-selling / T3 (S8): kg quantities and scaled line totals.
+        unit: true,
+        soldInBulk: true,
+        quantityScale: true,
         images: {
           where: { isMain: true, variantId: null },
           take: 1,

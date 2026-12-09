@@ -44,13 +44,25 @@ export interface SaleDeliverySummaryItem {
   productName: string;
   /** Persisted `SaleItem.variantName` (null when the line has no variant). */
   variantName: string | null;
-  /** Persisted `SaleItem.quantity`. */
+  /**
+   * Persisted `SaleItem.quantity`: grams / millilitres when `quantityScale`
+   * is 1000 (bulk-selling / T3).
+   */
   quantity: number;
+  /**
+   * bulk-selling / T3 — the line's scale snapshot (1 / 1000). Optional in
+   * the type only so template fixtures predating it still compile; the
+   * reader always sets it.
+   */
+  quantityScale?: number;
+  /** Printed quantity: «0.750 kg» on a by-weight line, «3» otherwise. */
+  quantityDisplay?: string;
   /** Persisted `SaleItem.unitPriceCents` (already NET for per-unit discounts). */
   unitPriceCents: number;
   /**
    * NET line total the template renders:
-   * `unitPriceCents * quantity - rewardCents`, where `rewardCents` is
+   * `unitPriceCents * quantity - rewardCents` (round(price × g / 1000)
+   * half-up on a bulk by-weight line), where `rewardCents` is
    * the persisted `discountAmountCents` of a promotion-reward line only.
    * Never subtract `discountAmountCents` again for reward lines, and
    * never subtract it at all for coupon/free-form rows.

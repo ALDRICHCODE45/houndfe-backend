@@ -297,6 +297,8 @@ Implementamos la opción conservadora que pidió el dueño («zero-total approva
 
   `listUnitPriceCents` es el precio unitario antes del regalo; es `null` en las líneas sin precio. En `topProducts`, el regalo cuenta sus piezas con venta neta $0.00.
 
+  - **Granel (doc 73 §9.8, solo se agregan campos):** cada fila de `zeroPriceLines` y de `topProducts` trae también **`quantityScale`** (`1` o `1000`), **`displayUnit`** (`"kg"` / `"l"` en una línea por peso, si no `null`) y **`quantityDisplay`** (`"0.400"` en granel, `"2"` en los demás). Cuando `quantityScale` es 1000, `quantity` va en gramos / mililitros: mostrar «0.400 kg» con `quantityDisplay` + `displayUnit`. `listUnitPriceCents` de un regalo por peso es el precio **por kg / l**.
+
   - **Límite:** solo trae líneas de las ventas que vienen en `confirmed.rows`, y como máximo `rowLimit` (1000) líneas. Campo nuevo **`zeroPriceLinesTruncated`** (boolean): es `true` cuando el periodo tenía más líneas y la lista viene recortada a las primeras `rowLimit`, de la más antigua a la más nueva. En ese caso el PDF agrega la nota «Lista recortada: solo las primeras 1000 líneas del periodo.».
   - Si una línea guardada tiene el nombre de quien aprobó vacío (datos viejos), el reporte muestra «Usuario sin nombre» en lugar de fallar.
 

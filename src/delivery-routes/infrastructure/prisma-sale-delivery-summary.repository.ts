@@ -37,7 +37,8 @@
  * `subtotalCents` / `discountCents` / `totalCents` are the persisted
  * `Sale` columns, passed through verbatim. Per line, `unitPriceCents` is
  * the persisted price and `lineTotalCents` mirrors the confirmed-sale
- * receipt convention (`unitPriceCents * quantity - rewardCents`), where
+ * receipt convention (`unitPriceCents * quantity - rewardCents`, with the
+ * per-kg rounding of `scaledLineCents` on a bulk by-weight line), where
  * `rewardCents` is the persisted `discountAmountCents` of a
  * promotion-reward line only (`isBxgy` shape: `promotionId` set,
  * `prePriceCentsBeforeDiscount` present, `unitPriceCents ===
@@ -55,6 +56,10 @@
  */
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../shared/prisma/prisma.service';
+import {
+  printedLineQuantity,
+  scaledLineCents,
+} from '../../products/domain/bulk-line';
 import type {
   ISaleDeliverySummaryReader,
   SaleDeliverySummary,
@@ -76,6 +81,9 @@ type ProjectedSaleItem = {
   prePriceCentsBeforeDiscount: number | null;
   promotionId: string | null;
   rewardKind: PersistedRewardKind;
+  /** bulk-selling / T3 — optional on rows / mocks predating the columns. */
+  quantityScale?: number | null;
+  quantityUnit?: string | null;
 };
 
 /**
@@ -120,8 +128,14 @@ function mapItem(item: ProjectedSaleItem): SaleDeliverySummaryItem {
     productName: item.productName,
     variantName: item.variantName ?? null,
     quantity: item.quantity,
+    quantityScale: item.quantityScale ?? 1,
+    quantityDisplay: printedLineQuantity(item.quantity, item),
     unitPriceCents: item.unitPriceCents,
-    lineTotalCents: item.unitPriceCents * item.quantity - rewardCents,
+    // bulk-selling / T3 (S8): a by-weight line (grams, price per kg) is
+    // round(price × g / 1000) half-up — never price × grams.
+    lineTotalCents:
+      scaledLineCents(item.unitPriceCents, item.quantity, item.quantityScale) -
+      rewardCents,
     discountAmountCents,
     discountTitle: item.discountTitle ?? null,
     rewardKind,
@@ -192,6 +206,8 @@ export class PrismaSaleDeliverySummaryRepository implements ISaleDeliverySummary
             prePriceCentsBeforeDiscount: true,
             promotionId: true,
             rewardKind: true,
+            quantityScale: true,
+            quantityUnit: true,
           },
           // Fully deterministic: `createdAt` orders lines as recorded and
           // `id` breaks same-millisecond ties, so two reads of the same

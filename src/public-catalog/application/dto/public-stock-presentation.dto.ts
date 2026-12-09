@@ -32,4 +32,12 @@ export interface PublicStockPresentationDto {
    * Absent for every other mode.
    */
   exactQuantity?: number | null;
+  /**
+   * bulk-selling / T3 (S8) — bulk products only (absent otherwise): the
+   * quantities above are grams / millilitres; these show them in kg / l.
+   */
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
+  customQuantityDisplay?: string | null;
+  exactQuantityDisplay?: string | null;
 }

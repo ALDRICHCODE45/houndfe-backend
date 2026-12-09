@@ -15,6 +15,13 @@ import { PUBLIC_CATALOG_REPOSITORY } from '../ports/public-catalog.repository';
 import { mapStockStatus } from '../../domain/value-objects/stock-status.vo';
 import { isEffectivelyPriceHidden } from '../../domain/value-objects/effective-price-hidden.vo';
 import { coversPublishedSubjectV2 } from '../../../catalog-editorial/domain/editorial-published-subjects-v2';
+import {
+  BULK_SCALE,
+  displayUnitFor,
+  parseKg,
+  quantityDisplay,
+} from '../../../products/domain/bulk-quantity';
+import { scaledLineCents } from '../../../products/domain/bulk-line';
 
 interface CartInput {
   items: Array<{
@@ -144,6 +151,19 @@ export class ValidatePublicCartUseCase {
       const warnings: CartWarningCode[] = [];
       const blockingCodes: CartBlockingCode[] = [];
       const hidden = isEffectivelyPriceHidden(candidate);
+      // bulk-selling / T3 (S8): a bulk product takes kg / l (≤ 3 decimals,
+      // checked by the body DTO) priced per kg; every other product whole
+      // units only.
+      const bulk =
+        candidate.soldInBulk === true && candidate.quantityScale === BULK_SCALE;
+      const baseQuantity = bulk
+        ? parseKg(String(item.quantity))
+        : item.quantity;
+      const quantityInvalid = !bulk && !Number.isInteger(item.quantity);
+      if (quantityInvalid) {
+        blockingCodes.push('QUANTITY_INVALID');
+        globalWarnings.add('QUANTITY_INVALID');
+      }
       let unitPriceCents: number | null = null;
       let lineTotalCents: number | null = null;
 
@@ -169,7 +189,9 @@ export class ValidatePublicCartUseCase {
           globalWarnings.add('PRICE_NOT_AVAILABLE_IN_CONTEXT');
         } else {
           unitPriceCents = priceCents;
-          lineTotalCents = priceCents * item.quantity;
+          lineTotalCents = quantityInvalid
+            ? null
+            : scaledLineCents(priceCents, baseQuantity, bulk ? BULK_SCALE : 1);
         }
       }
 
@@ -207,6 +229,14 @@ export class ValidatePublicCartUseCase {
         lineTotalCents: priceBlocked ? null : lineTotalCents,
         availability,
         priceHidden: hidden,
+        ...(bulk
+          ? {
+              soldInBulk: true as const,
+              baseQuantity,
+              quantityDisplay: quantityDisplay(baseQuantity, BULK_SCALE),
+              displayUnit: displayUnitFor(candidate.unit ?? '', true),
+            }
+          : {}),
       });
 
       // Blocked lines never contribute to the aggregate total.

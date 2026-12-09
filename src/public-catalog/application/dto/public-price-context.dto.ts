@@ -68,6 +68,10 @@ export interface PublicCatalogContextualProductBody extends Omit<
   availability: PublicStockStatus | null;
   stockPresentation: PublicStockPresentationDto;
   variants: PublicContextualVariantDto[];
+  /** bulk-selling / T3 (S8) — bulk products only (absent otherwise). */
+  soldInBulk?: true;
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
   /**
    * P4 S3 — Published product/presentation attributes (detail only); absent
    * when the switch is off.
@@ -102,6 +106,10 @@ export interface PublicCatalogContextualProductCard extends Omit<
 > {
   availability: PublicStockStatus | null;
   stockPresentation: PublicStockPresentationDto;
+  /** bulk-selling / T3 (S8) — bulk products only (absent otherwise). */
+  soldInBulk?: true;
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
 }
 
 /**

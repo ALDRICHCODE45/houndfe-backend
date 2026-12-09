@@ -186,6 +186,8 @@ export interface TransferLineData {
   sku: string | null;
   unitSnapshot: Prisma.BranchTransferLineUncheckedCreateInput['unitSnapshot'];
   quantity: number;
+  /** bulk-selling / T3: 1000 = quantity / requested lots in grams. */
+  quantityScale: number;
   requestedLots: Prisma.InputJsonValue | null;
 }
 
@@ -389,4 +391,37 @@ async function createLines(
       requestedLots: line.requestedLots ?? Prisma.DbNull,
     })),
   });
+}
+
+/**
+ * bulk-selling / T1 (doc 73 §3.4, TRANSFERS_IN_PROGRESS) — transfers whose
+ * quantities are still in flight for `productId` of `tenantId`: as the
+ * source, DRAFT / SENT ones and received ones with an unresolved shortage;
+ * as the destination, SENT ones whose line is linked to this product. Lives
+ * here because these rows are shared by two tenants (single access path).
+ */
+export async function countTransfersInProgress(
+  client: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  tenantId: string,
+  productId: string,
+): Promise<number> {
+  const rows = await client.$queryRaw<Array<{ count: number }>>(Prisma.sql`
+    SELECT count(DISTINCT t."id")::int AS "count"
+      FROM "branch_transfers" t
+      JOIN "branch_transfer_lines" l ON l."transferId" = t."id"
+     WHERE (t."sourceTenantId" = ${tenantId}
+            AND l."sourceProductId" = ${productId}
+            AND (t."status" IN ('DRAFT', 'SENT')
+                 OR (t."status" = 'RECEIVED_WITH_DIFFERENCES'
+                     AND l."shortageResolution" IS NULL
+                     AND COALESCE(l."receivedQuantity", 0) < l."quantity")))
+        OR (t."destTenantId" = ${tenantId}
+            AND t."status" = 'SENT'
+            AND EXISTS (
+              SELECT 1 FROM "branch_transfer_product_links" k
+               WHERE k."tenantId" = ${tenantId}
+                 AND k."sourceTenantId" = t."sourceTenantId"
+                 AND k."sourceProductId" = l."sourceProductId"
+                 AND k."destProductId" = ${productId}))`);
+  return rows[0]?.count ?? 0;
 }
