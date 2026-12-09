@@ -16,6 +16,7 @@ import type {
 } from './po-contract';
 import { addDecimals, subtractDecimalsFloor } from './po-decimal';
 import { computePurchaseOrderReferenceToken } from './po-reference-token';
+import type { LiveLineProduct } from './po-references';
 import {
   buildPurchaseOrderDiagnostics,
   type PurchaseOrderReferenceFacts,
@@ -113,7 +114,9 @@ export function storedOrderInput(
 
 /**
  * po-receiving (doc 69 §2): line progress. A DRAFT has received/closed "0";
- * stored lines carry their own columns.
+ * stored lines carry their own columns. Lot and bulk flags are the product's,
+ * read live (`lineProducts`); a line without a product row reads false / 1 /
+ * null.
  */
 export function purchaseOrderLineView(
   line: OrderLine,
@@ -121,14 +124,17 @@ export function purchaseOrderLineView(
     ProcurementPurchaseOrderLine,
     'receivedQuantity' | 'closedQuantity'
   > = { receivedQuantity: '0', closedQuantity: '0' },
-  lotTracking: ReadonlyMap<string, boolean> = new Map(),
+  lineProducts: ReadonlyMap<string, LiveLineProduct> = new Map(),
 ): PurchaseOrderLineView {
+  const product =
+    line.productId === null ? undefined : lineProducts.get(line.productId);
   return {
     ...line,
     useLotsAndExpirations:
-      line.productId !== null &&
-      line.variantId === null &&
-      lotTracking.get(line.productId) === true,
+      line.variantId === null && product?.useLotsAndExpirations === true,
+    soldInBulk: product?.soldInBulk ?? false,
+    quantityScale: product?.quantityScale ?? 1,
+    displayUnit: product?.displayUnit ?? null,
     receivedQuantity: progress.receivedQuantity,
     pendingQuantity:
       line.orderedQuantity === null
@@ -165,7 +171,7 @@ export function buildPurchaseOrder(
   row: ProcurementPurchaseOrder,
   supplierCurrentVersion: number | null,
   source: DraftResponseSource | FrozenResponseSource,
-  lotTracking: ReadonlyMap<string, boolean> = new Map(),
+  lineProducts: ReadonlyMap<string, LiveLineProduct> = new Map(),
 ): PurchaseOrder {
   const common = {
     id: row.id,
@@ -200,7 +206,7 @@ export function buildPurchaseOrder(
     return {
       ...order,
       lines: order.lines.map((line) =>
-        purchaseOrderLineView(line, undefined, lotTracking),
+        purchaseOrderLineView(line, undefined, lineProducts),
       ),
       ...common,
       supplierDisplaySnapshot:
@@ -237,7 +243,7 @@ export function buildPurchaseOrder(
   return {
     ...order,
     lines: order.lines.map((line, index) =>
-      purchaseOrderLineView(line, source.lines[index], lotTracking),
+      purchaseOrderLineView(line, source.lines[index], lineProducts),
     ),
     ...common,
     supplierDisplaySnapshot: frozenSupplier,

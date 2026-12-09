@@ -584,7 +584,7 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
     );
     expect(explicit.status).toBe(201);
     expect(explicit.body.lines[0].requestedLots).toEqual([
-      { lotId: valid.id, quantity: 2 },
+      { lotId: valid.id, quantity: 2, quantityDisplay: '2' },
     ]);
     const mismatch = await source.call(
       'post',
@@ -641,6 +641,10 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
             lotId: null,
             required: 4,
             available: 3,
+            quantityScale: 1,
+            displayUnit: null,
+            requiredDisplay: '4',
+            availableDisplay: '3',
           },
         ],
       },
@@ -2571,7 +2575,7 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
     ).toBe(1000);
   });
 
-  it('S7 bulk — a destination product in another scale is refused with 409 TRANSFER_SCALE_MISMATCH', async () => {
+  it('S7 bulk — a destination product in another scale is refused with 409 TRANSFER_SCALE_MISMATCH naming every offending line', async () => {
     const { source, dest } = await trio();
     const a = await source.product({
       unit: 'KILOGRAMO',
@@ -2580,9 +2584,20 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
       quantity: 1000,
       sku: `MM-${code()}`,
     });
-    // Same SKU in the destination, sold by whole kg (scale 1).
-    await dest.product({ unit: 'KILOGRAMO', sku: a.sku });
-    const sent = await sendTransfer(source, dest, [line(a.id, 1)]);
+    const b = await source.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 1000,
+      sku: `MC-${code()}`,
+    });
+    // Same SKUs in the destination, sold by whole kg (scale 1).
+    const destA = await dest.product({ unit: 'KILOGRAMO', sku: a.sku });
+    const destB = await dest.product({ unit: 'KILOGRAMO', sku: b.sku });
+    const sent = await sendTransfer(source, dest, [
+      line(a.id, 1),
+      line(b.id, 0.5),
+    ]);
     const preview = await dest.call(
       'get',
       `/inventory/transfers/${sent.id}/receive-preview`,
@@ -2591,19 +2606,155 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
       'DESTINATION_SCALE_MISMATCH',
     );
     const before = await evidence(dest.tenantId);
+    // Line 1 by MATCH, line 2 by COPY whose code already exists here.
     const res = await dest.call(
       'post',
       `/inventory/transfers/${sent.id}/receive`,
       {
         expectedVersion: 2,
-        lines: [receiveLine(sent.lines[0].id, 1, { mode: 'MATCH' })],
+        lines: [
+          receiveLine(sent.lines[0].id, 1, { mode: 'MATCH' }),
+          receiveLine(sent.lines[1].id, 0.5, { mode: 'COPY' }),
+        ],
       },
+    );
+    expect(res.body).toEqual({
+      statusCode: 409,
+      error: 'TRANSFER_SCALE_MISMATCH',
+      details: {
+        mismatches: [
+          {
+            lineId: sent.lines[0].id,
+            productId: a.id,
+            variantId: null,
+            destinationProductId: destA.id,
+            quantityScale: 1000,
+            productQuantityScale: 1,
+          },
+          {
+            lineId: sent.lines[1].id,
+            productId: b.id,
+            variantId: null,
+            destinationProductId: destB.id,
+            quantityScale: 1000,
+            productQuantityScale: 1,
+          },
+        ],
+      },
+    });
+    expect(await evidence(dest.tenantId)).toEqual(before);
+  });
+
+  it('S7 bulk — send refuses a line whose source product changed scale since the draft (409 TRANSFER_SCALE_MISMATCH with lineId)', async () => {
+    const { source, dest } = await trio();
+    const a = await source.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 1000,
+    });
+    const plain = await source.product({ quantity: 5 });
+    const created = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [line(plain.id, 1), line(a.id, 0.5)]),
+    );
+    expect(created.status).toBe(201);
+    // Bypasses the conversion guard (§3.4) on purpose.
+    await db.product.update({
+      where: { id: a.id },
+      data: { soldInBulk: false, quantityScale: 1, quantity: 1 },
+    });
+    const before = await evidence(source.tenantId);
+    const res = await source.call(
+      'post',
+      `/inventory/transfers/${created.body.id}/send`,
+      { expectedVersion: 1 },
+    );
+    expect(res.body).toEqual({
+      statusCode: 409,
+      error: 'TRANSFER_SCALE_MISMATCH',
+      details: {
+        mismatches: [
+          {
+            lineId: created.body.lines[1].id,
+            productId: a.id,
+            variantId: null,
+            destinationProductId: null,
+            quantityScale: 1000,
+            productQuantityScale: 1,
+          },
+        ],
+      },
+    });
+    expect(await evidence(source.tenantId)).toEqual(before);
+  });
+
+  it('S7 bulk — TRANSFER_INSUFFICIENT_STOCK and requestedLots carry kg / l display fields', async () => {
+    const { source, dest } = await trio();
+    const lotted = await source.product({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      useLotsAndExpirations: true,
+      quantity: 600,
+    });
+    const lotA = await source.lot(lotted.id, 'G-A', 600, '2099-01-31');
+    const loose = await source.product({
+      unit: 'LITRO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 300,
+    });
+    const created = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [
+        line(lotted.id, 0.8, { lots: [{ lotId: lotA.id, quantity: 0.8 }] }),
+        line(loose.id, 0.5),
+      ]),
+    );
+    expect(created.status).toBe(201);
+    expect(created.body.lines[0].requestedLots).toEqual([
+      { lotId: lotA.id, quantity: 800, quantityDisplay: '0.800' },
+    ]);
+    const before = await evidence(source.tenantId);
+    const res = await source.call(
+      'post',
+      `/inventory/transfers/${created.body.id}/send`,
+      { expectedVersion: 1 },
     );
     expect([res.status, res.body.error]).toEqual([
       409,
-      'TRANSFER_SCALE_MISMATCH',
+      'TRANSFER_INSUFFICIENT_STOCK',
     ]);
-    expect(await evidence(dest.tenantId)).toEqual(before);
+    expect(res.body.details.shortages).toEqual([
+      {
+        lineId: created.body.lines[0].id,
+        productId: lotted.id,
+        variantId: null,
+        lotId: lotA.id,
+        required: 800,
+        available: 600,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        requiredDisplay: '0.800',
+        availableDisplay: '0.600',
+      },
+      {
+        lineId: created.body.lines[1].id,
+        productId: loose.id,
+        variantId: null,
+        lotId: null,
+        required: 500,
+        available: 300,
+        quantityScale: 1000,
+        displayUnit: 'l',
+        requiredDisplay: '0.500',
+        availableDisplay: '0.300',
+      },
+    ]);
+    expect(await evidence(source.tenantId)).toEqual(before);
   });
 
   // ===========================================================================

@@ -283,6 +283,9 @@ describe('shared purchase-order response builder (closed orders)', () => {
         pendingQuantity: '2',
         closedQuantity: '0',
         useLotsAndExpirations: false,
+        soldInBulk: false,
+        quantityScale: 1,
+        displayUnit: null,
       })),
       supplierDisplaySnapshot: {
         id: supplierId,
@@ -428,7 +431,17 @@ describe('po-receiving line progress and close-short fields', () => {
       confirmedByDisplayName: 'Ana Compras',
       lineSubtotalsSnapshot: [],
     });
-    const tracking = new Map([[productId, true]]);
+    const tracking = new Map([
+      [
+        productId,
+        {
+          useLotsAndExpirations: true,
+          soldInBulk: false,
+          quantityScale: 1,
+          displayUnit: null,
+        },
+      ],
+    ]);
     expect(
       buildPurchaseOrder(row, 1, { lines: [stored()] }, tracking).lines[0]
         .useLotsAndExpirations,
@@ -449,6 +462,53 @@ describe('po-receiving line progress and close-short fields', () => {
       buildPurchaseOrder(row, 1, { lines: [stored()] }).lines[0]
         .useLotsAndExpirations,
     ).toBe(false);
+  });
+  it('carries the live bulk flags of the product on every line (variant lines too); defaults without a product row', () => {
+    const row = header({
+      status: 'CONFIRMED',
+      confirmedAt: time,
+      confirmedByDisplayName: 'Ana Compras',
+      lineSubtotalsSnapshot: [],
+    });
+    const live = new Map([
+      [
+        productId,
+        {
+          useLotsAndExpirations: false,
+          soldInBulk: true,
+          quantityScale: 1000,
+          displayUnit: 'kg' as const,
+        },
+      ],
+    ]);
+    const pick = (line: {
+      soldInBulk: boolean;
+      quantityScale: number;
+      displayUnit: string | null;
+    }) => [line.soldInBulk, line.quantityScale, line.displayUnit];
+    expect(
+      pick(buildPurchaseOrder(row, 1, { lines: [stored()] }, live).lines[0]),
+    ).toEqual([true, 1000, 'kg']);
+    expect(
+      pick(
+        buildPurchaseOrder(
+          row,
+          1,
+          {
+            lines: [
+              {
+                ...stored(),
+                variantId: '40000000-0000-4000-8000-000000000009',
+              },
+            ],
+          },
+          live,
+        ).lines[0],
+      ),
+    ).toEqual([true, 1000, 'kg']);
+    expect(
+      pick(buildPurchaseOrder(row, 1, { lines: [stored()] }).lines[0]),
+    ).toEqual([false, 1, null]);
   });
   it('never reports a negative pending after an over-receipt', () => {
     const row = header({

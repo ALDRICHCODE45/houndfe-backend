@@ -108,13 +108,20 @@ POST /inventory/transfers/:id/send
   "error": "TRANSFER_INSUFFICIENT_STOCK",
   "details": {
     "shortages": [
-      { "lineId": "uuid", "productId": "uuid", "variantId": null, "lotId": null, "required": 4, "available": 3 }
+      {
+        "lineId": "uuid", "productId": "uuid", "variantId": null, "lotId": null,
+        "required": 4, "available": 3,
+        "quantityScale": 1, "displayUnit": null,
+        "requiredDisplay": "4", "availableDisplay": "3"
+      }
     ]
   }
 }
 ```
 
   - `lotId` va con valor cuando la línea pidió ese lote a mano; si no, es `null` y `available` es lo disponible para FEFO (lotes vigentes + stock sin lote) o de la variante.
+  - `required` y `available` van en unidad base (gramos / mililitros si la línea es a granel). `quantityScale` (la de la línea), `displayUnit`, `requiredDisplay` y `availableDisplay` siempre vienen: a granel `1000`, `"kg"` / `"l"` y 3 decimales (`"0.800"`); en productos normales `1`, `null` y el entero como texto.
+  - Si la escala del producto de alguna línea cambió desde el borrador, responde antes `409 TRANSFER_SCALE_MISMATCH` con `details.mismatches` (§9).
   - Para corregir: editar el borrador (§3.1) y volver a enviar.
 - **Efecto:**
   - El stock sale del origen: una fila `TRANSFER_OUT` por cubeta en el kardex (§8).
@@ -237,7 +244,7 @@ POST /inventory/transfers/:id/cancel
 ### 4.2 Líneas
 
 - `productName`, `variantName`, `sku` y `unit` se toman del producto del origen al guardar el borrador y se congelan al enviar.
-- `requestedLots`: los lotes elegidos a mano en el borrador (`[{ lotId, quantity }]`), o `null` = FEFO.
+- `requestedLots`: los lotes elegidos a mano en el borrador (`[{ lotId, quantity, quantityDisplay }]`), o `null` = FEFO. `quantity` va en unidad base; `quantityDisplay` en la escala de la línea (`"0.800"` a granel, `"2"` si no).
 - `sentLots`: `null` mientras no se envíe. Después del envío, los lotes que realmente salieron (`[]` si no salió de ningún lote).
 - `untrackedQuantity`: `null` mientras no se envíe. Después, las unidades que no salieron de un lote: del stock sin lote o, en una línea con variante, de la variante. Siempre `sentLots` + `untrackedQuantity` = `quantity`.
 - Los ids son del **origen**; en el destino sirven solo como referencia.
@@ -363,6 +370,7 @@ GET /inventory/branches
 | `TRANSFER_DESTINATION_PRODUCT_INVALID` | 400 | `PICK` de algo que no es un producto con stock, activo y de la sucursal (o sin la variante que hace falta); `MATCH` sin propuesta o distinto de la propuesta actual |
 | `TRANSFER_LOT_EXPIRED` | 409 | Un lote elegido a mano ya caducó |
 | `TRANSFER_INSUFFICIENT_STOCK` | 409 | No alcanza el stock disponible; trae `details.shortages` |
+| `TRANSFER_SCALE_MISMATCH` | 409 | Granel contra unidades (doc 73 §10.2): al recibir, el producto destino de una línea (MATCH, PICK o el que ya tiene el código al copiar) tiene otra escala; al enviar, el producto del origen cambió de escala desde el borrador. Trae `details.mismatches` |
 | `TRANSFER_STATE_CONFLICT` | 409 | La acción no aplica al estado (editar o enviar algo que no es borrador, cancelar algo cancelado, recibir algo que no está `SENT`, resolver algo que no está `RECEIVED_WITH_DIFFERENCES`) |
 | `TRANSFER_NO_SHORTAGE` | 409 | La línea no tiene faltante o ya se resolvió |
 | `TRANSFER_COPY_FAILED` | 409 | La copia del producto no se pudo crear en el destino (datos del origen que el destino rechaza) |
@@ -372,7 +380,27 @@ GET /inventory/branches
 | `IDEMPOTENCY_KEY_REUSED` | 409 | Mismo key con otro cuerpo |
 | `IDEMPOTENCY_KEY_IN_FLIGHT` | 409 | El mismo key se está procesando en otra petición; reintentar |
 
-- El cuerpo de error es `{ statusCode, error }`, más `details` solo en `TRANSFER_INSUFFICIENT_STOCK`.
+- El cuerpo de error es `{ statusCode, error }`, más `details` solo en `TRANSFER_INSUFFICIENT_STOCK` (`shortages`) y `TRANSFER_SCALE_MISMATCH` (`mismatches`).
+- `details.mismatches` nombra **todas** las líneas con otra escala, en el orden de las líneas:
+
+  ```json
+  {
+    "statusCode": 409,
+    "error": "TRANSFER_SCALE_MISMATCH",
+    "details": {
+      "mismatches": [
+        {
+          "lineId": "uuid", "productId": "uuid", "variantId": null,
+          "destinationProductId": "uuid | null",
+          "quantityScale": 1000, "productQuantityScale": 1
+        }
+      ]
+    }
+  }
+  ```
+
+  - `productId` / `variantId` son los del origen (los de la línea); `destinationProductId` es el producto del destino con el que choca (`null` al enviar). `quantityScale` es la de la línea y `productQuantityScale` la de ese producto.
+  - Al recibir, los demás errores de validación (`400`) de cualquier línea ganan: el `409` sale después de revisar todas las líneas. Al enviar, gana sobre `TRANSFER_INSUFFICIENT_STOCK`. Nada se escribe.
 - Los campos de lectura nuevos (`linkedFromFolio`, `destinationProductName` / `destinationVariantName`, `availableAtSource`, `staleDays`, `counts`) **no agregan errores**: `staleDays` y `counts` vienen con `read:BranchTransfer`, sin `read:BranchTransferSettings`.
 - El estado gana sobre la versión: enviar un traspaso ya enviado responde `TRANSFER_STATE_CONFLICT` aunque la `expectedVersion` también esté vieja.
 - En la recepción, una cantidad negativa es `TRANSFER_QUANTITY_INVALID` y una con decimales `TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED` (0 sí se permite).
@@ -499,7 +527,8 @@ Avisos en la bandeja (doc de notificaciones), solo en la app, sin correo:
 - **Recibido:** «Se guardó en {destinationProductName}{ / destinationVariantName}». Con `NOT_RECEIVED` (`destinationProductName: null`): «No llegó».
 - **Recibir 0:** en una línea con cantidad recibida 0 no hace falta elegir destino (se puede ocultar o deshabilitar el selector); si se manda, se ignora.
 - **Nuevo traspaso:** elegir el destino con `GET /inventory/branches` y los productos con el buscador de productos de la sucursal. Para lotes a mano, `GET /inventory/products/:id/stock` trae los lotes y su caducidad.
-- **Al enviar,** si llega `TRANSFER_INSUFFICIENT_STOCK`, marcar cada línea de `details.shortages` con su disponible y dejar editar el borrador.
+- **Al enviar,** si llega `TRANSFER_INSUFFICIENT_STOCK`, marcar cada línea de `details.shortages` con su disponible (`availableDisplay` + `displayUnit`) y dejar editar el borrador.
+- **Al recibir,** si llega `TRANSFER_SCALE_MISMATCH`, marcar cada `details.mismatches[].lineId` («El producto destino se vende por otra unidad») y dejar elegir otro destino (`PICK`) o convertir el producto destino.
 - **Recuperar:** el botón «Cancelar envío» en un traspaso `SENT` propio pide el motivo.
 - **Destino:** un traspaso `INCOMING` en `SENT` muestra «Recibir»: pedir `GET …/receive-preview`, mostrar por línea la propuesta (`matchedBy`: «Vinculado en {linkedFromFolio}» o «Vinculado en un traspaso anterior» si es `null`, «Por código de barras», «Por SKU», «Se creará una copia») y dejar cambiarla por otro producto del buscador de la sucursal (`PICK`) o por la copia (`COPY`). Con `copyPolicy: AUTO` se puede recibir sin tocar nada. Pedir la cantidad recibida por línea (por defecto `quantity`) y la nota si recibe de más. Mostrar `warnings`.
 - **Origen:** un traspaso `OUTGOING` en `RECEIVED_WITH_DIFFERENCES` muestra, en cada línea con `shortageQuantity > 0` y sin `shortageResolution`, los botones «Regresar a mi stock» (`RETURN_TO_SOURCE`) y «Dar por perdido» (`WRITE_OFF`), los dos con motivo.
@@ -529,3 +558,4 @@ Avisos en la bandeja (doc de notificaciones), solo en la app, sin correo:
 18. **(Huecos de lectura) `availableAtSource`** solo existe para el origen en `DRAFT` y se lee en vivo; es la disponibilidad del producto / variante para FEFO (lotes vigentes + sin lote), aunque la línea tenga lotes elegidos a mano. El destino nunca la recibe.
 19. **(Huecos de lectura) `linkedFromFolio`** es el último traspaso que guardó o actualizó el vínculo; los vínculos anteriores a la migración dan `null`. Los nombres del destino en la línea se congelan al recibir.
 20. **(Recibir 0) Línea que no llegó:** con `receivedQuantity: 0` no se pide destino (ni con `ASK`) y el que se mande se ignora: no se crea un producto vacío en el destino ni se guarda vínculo. La línea lleva `NOT_RECEIVED` y destino `null`; las líneas recibidas en 0 antes de este cambio conservan el producto que se eligió entonces.
+21. **(Huecos de lectura de compras) `TRANSFER_SCALE_MISMATCH` con detalle:** nombra todas las líneas con otra escala (§9). Una vez detectado un choque no se crean más copias en esa recepción: solo se revisan los códigos de las demás líneas `COPY` para nombrarlas también (todo se deshace con el `409`). Una copia que no se llegó a crear no puede detectar un choque contra otra copia de la misma recepción; en ese caso, raro, el choque sale en el siguiente intento.

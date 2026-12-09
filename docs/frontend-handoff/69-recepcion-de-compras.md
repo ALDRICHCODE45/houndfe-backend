@@ -43,6 +43,7 @@
 - **Detalle de la OC:**
   - Cada línea suma `receivedQuantity`, `pendingQuantity` y `closedQuantity` (strings decimales, como `orderedQuantity`). `pendingQuantity = max(0, pedido − recibido − cerrado)`; es `null` mientras `orderedQuantity` sea `null` (borrador).
   - Cada línea trae además `useLotsAndExpirations: boolean`, siempre presente. Es `true` cuando recibir esa línea exige lotes: producto con control de stock y lotes, sin variante. Se lee del producto en vivo.
+  - Cada línea trae también, siempre presentes y leídos del producto en vivo (doc 73 §10.1): `soldInBulk: boolean`, `quantityScale` (1000 a granel, 1 si no) y `displayUnit` (`"kg"` / `"l"` a granel, si no `null`). Una línea con variante lleva los de su producto; una línea sin producto (o con un producto que ya no existe) lleva `false`, `1`, `null`. Con esto el formulario sabe si la línea se recibe en kg / l sin pedir `GET /products/:id` (no hace falta `read:Product`).
   - La OC suma `closedAt`, `closedBy: { displayName }` y `closeReason`, `null` mientras no esté `CLOSED`.
 - **PDF y envío por correo** de la OC siguen disponibles en `PARTIALLY_RECEIVED`, `RECEIVED` y `CLOSED`, no solo en `CONFIRMED`.
 
@@ -207,14 +208,20 @@ POST /procurement/goods-receipts
     "error": "RECEIPT_STOCK_CONSUMED",
     "details": {
       "shortages": [
-        { "productId": "uuid", "variantId": null, "lotId": "uuid | null", "required": 4, "available": 1 }
+        {
+          "productId": "uuid", "variantId": null, "lotId": "uuid | null",
+          "required": 4, "available": 1,
+          "quantityScale": 1, "displayUnit": null,
+          "requiredDisplay": "4", "availableDisplay": "1"
+        }
       ]
     }
   }
   ```
 
   - Una entrada por cada «cubeta» que no alcanza, en el orden de las líneas y sus lotes: el lote (`lotId`), la variante (`variantId`) o el stock sin lote del producto (los dos `null`).
-  - `required` es lo que la recepción metió en esa cubeta; `available`, lo que hay hoy.
+  - `required` es lo que la recepción metió en esa cubeta; `available`, lo que hay hoy. Los dos van en unidad base (gramos / mililitros si `quantityScale` es 1000).
+  - `quantityScale`, `displayUnit`, `requiredDisplay` y `availableDisplay` siempre vienen: a granel, `1000`, `"kg"` / `"l"` y texto con 3 decimales (`"1.250"`, `"0.250"`); en productos normales, `1`, `null` y el entero como texto (`"4"`). La escala es la actual del producto (la misma con la que se resta, doc 73 §10.1); si el producto ya no existe, la de la línea de la recepción.
   - **Lo apartado para pedidos por reposición no está disponible.** Esas unidades ya salieron de la `quantity` vendible (fila `BACKORDER_RESERVE`, doc 01), así que cuentan como consumidas. Para revertir hay que liberar o cancelar antes el pedido por reposición.
   - Si el producto, la variante o el lote ya no existen, o el producto dejó de controlar stock, `available` es 0.
   - Un lote caducado sí está disponible para la reversa (la mercancía sigue ahí y se devuelve).
@@ -394,3 +401,6 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
     - El PATCH de pago sobre una recepción revertida responde `409 RECEIPT_ALREADY_REVERSED` y no cambia nada.
     - La lista acepta `paymentStatus=VOID`.
     - Las recepciones que ya estaban revertidas y `OWED` (por ejemplo C2 y C4 en dev) pasan a `VOID` con la migración; su `version` sube en 1.
+13. **Granel en la OC y en los faltantes** (huecos de lectura de compras, solo se agregan campos):
+    - Cada línea del detalle de la OC (y de toda respuesta que devuelve la OC: crear, editar, confirmar, cancelar, cerrar) trae `soldInBulk`, `quantityScale` y `displayUnit`, leídos del producto en vivo (§2). La lista de OCs no trae líneas y no cambia.
+    - Cada entrada de `details.shortages` en `RECEIPT_STOCK_CONSUMED` trae `quantityScale`, `displayUnit`, `requiredDisplay` y `availableDisplay` (§3.2). Ya no hace falta convertir con la escala de la línea en el frontend.

@@ -41,7 +41,8 @@ import {
   type TransferResolveInput,
   type TransferDraftInput,
   type TransferDraftUpdateInput,
-  type TransferErrorDetails,
+  type TransferScaleMismatchDetails,
+  type TransferShortageDetails,
   type TransferLineInput,
   type TransferSettings,
   type TransferSettingsInput,
@@ -63,10 +64,12 @@ import { TransferReceiver } from './transfer-receive';
 import { presentTransfers } from './transfer-view';
 import { baseQuantity, lineUnits } from './transfer-bulk';
 import { rescaleDelta } from '../inventory/domain/sale-reversal';
+import { shortageDisplayFields } from '../products/domain/bulk-quantity';
 
 type Tx = Prisma.TransactionClient;
 type Operation = Prisma.BranchTransferCommandCreateInput['operation'];
-type Shortage = TransferErrorDetails['shortages'][number];
+type Shortage = TransferShortageDetails['shortages'][number];
+type ScaleMismatch = TransferScaleMismatchDetails['mismatches'][number];
 
 export interface TransferCommandResult<T> {
   statusCode: 200 | 201 | 204;
@@ -625,28 +628,34 @@ export class TransferCommands {
 
     const changes: StockChange[] = [];
     const shortages: Shortage[] = [];
+    const mismatches: ScaleMismatch[] = [];
     for (const line of lines) {
       const product = productById.get(line.sourceProductId);
       if (!product) throw new TransferContractError('NOT_FOUND');
       if (product.type !== 'PRODUCT' || !product.useStock)
         throw new TransferContractError('TRANSFER_PRODUCT_NOT_STOCKED');
       // bulk-selling / T3: the draft quantity is in the scale it was written
-      // in (a conversion is blocked while a draft holds the product).
-      if (product.quantityScale !== line.quantityScale)
-        throw new TransferContractError('TRANSFER_SCALE_MISMATCH');
+      // in (a conversion is blocked while a draft holds the product). Every
+      // such line is named in one 409 (bulk-procurement-read-gaps).
+      if (product.quantityScale !== line.quantityScale) {
+        mismatches.push({
+          lineId: line.id,
+          productId: product.id,
+          variantId: line.sourceVariantId,
+          destinationProductId: null,
+          quantityScale: line.quantityScale,
+          productQuantityScale: product.quantityScale,
+        });
+        continue;
+      }
       const short = (
         lotId: string | null,
         required: number,
         available: number,
       ) =>
-        shortages.push({
-          lineId: line.id,
-          productId: product.id,
-          variantId: line.sourceVariantId,
-          lotId,
-          required,
-          available: Math.max(available, 0),
-        });
+        shortages.push(
+          lineShortage(line, product.id, lotId, required, available),
+        );
       if (line.sourceVariantId !== null) {
         const variant = product.variants.find(
           (v) => v.id === line.sourceVariantId,
@@ -711,6 +720,10 @@ export class TransferCommands {
         short(null, line.quantity, error.available);
       }
     }
+    if (mismatches.length)
+      throw new TransferContractError('TRANSFER_SCALE_MISMATCH', {
+        mismatches,
+      });
     if (shortages.length)
       throw new TransferContractError('TRANSFER_INSUFFICIENT_STOCK', {
         shortages,
@@ -743,15 +756,18 @@ export class TransferCommands {
             .get(l.sourceProductId)
             ?.lots.some((lot) => lot.id === error.bucketId),
         );
+      const hit = line ?? lines[0];
       throw new TransferContractError('TRANSFER_INSUFFICIENT_STOCK', {
         shortages: [
           {
-            lineId: line?.id ?? lines[0].id,
-            productId: line?.sourceProductId ?? error.bucketId,
+            ...lineShortage(
+              hit,
+              line?.sourceProductId ?? error.bucketId,
+              error.bucketKind === 'LOT' ? error.bucketId : null,
+              error.requested,
+              error.available,
+            ),
             variantId: line?.sourceVariantId ?? null,
-            lotId: error.bucketKind === 'LOT' ? error.bucketId : null,
-            required: error.requested,
-            available: Math.max(error.available, 0),
           },
         ],
       });
@@ -1178,4 +1194,37 @@ async function lockSettings(
     WHERE s."tenantId" = ${tenantId} FOR UPDATE OF s`);
   if (!rows[0]) throw new TransferContractError('INTERNAL_ERROR');
   return rows[0];
+}
+
+/**
+ * One `TRANSFER_INSUFFICIENT_STOCK` entry in the line's scale: base units
+ * plus their kg / l display (bulk-procurement-read-gaps).
+ */
+function lineShortage(
+  line: {
+    id: string;
+    sourceVariantId: string | null;
+    unitSnapshot: string;
+    quantityScale: number;
+  },
+  productId: string,
+  lotId: string | null,
+  required: number,
+  available: number,
+): Shortage {
+  const free = Math.max(available, 0);
+  return {
+    lineId: line.id,
+    productId,
+    variantId: line.sourceVariantId,
+    lotId,
+    required,
+    available: free,
+    ...shortageDisplayFields(
+      line.unitSnapshot,
+      line.quantityScale,
+      required,
+      free,
+    ),
+  };
 }

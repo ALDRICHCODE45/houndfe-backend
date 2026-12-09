@@ -178,7 +178,13 @@ export function buildTransfer(
         quantityScale: scale,
         displayUnit: displayUnitFor(line.unitSnapshot, scale !== 1),
         quantityDisplay: quantityDisplay(line.quantity, scale),
-        requestedLots: requested,
+        requestedLots: requested
+          ? requested.map((lot) => ({
+              lotId: lot.lotId,
+              quantity: lot.quantity,
+              quantityDisplay: quantityDisplay(lot.quantity, scale),
+            }))
+          : null,
         sentLots: snapshot
           ? snapshot.lots.map(
               (lot): TransferSentLot => ({

@@ -39,6 +39,7 @@ import {
   type ReceiveWarning,
   type TransferReceiveInput,
   type TransferResolveInput,
+  type TransferScaleMismatchDetails,
 } from './transfer-contract';
 import {
   DestinationMatcher,
@@ -252,6 +253,18 @@ export class TransferReceiver {
     // 1. Validate every line and resolve MATCH / PICK before any write.
     const matcher = new DestinationMatcher(tx, tenantId);
     const planned: PlannedLine[] = [];
+    // bulk-procurement-read-gaps: every line whose destination is in another
+    // scale is named in one 409 TRANSFER_SCALE_MISMATCH (below).
+    const mismatches: TransferScaleMismatchDetails['mismatches'] = [];
+    const mismatch = (line: PlannedLine['line'], target: DestinationTarget) =>
+      mismatches.push({
+        lineId: line.id,
+        productId: line.sourceProductId,
+        variantId: line.sourceVariantId,
+        destinationProductId: target.productId,
+        quantityScale: line.quantityScale,
+        productQuantityScale: target.quantityScale,
+      });
     for (const entry of [...input.lines].sort(
       (a, b) =>
         lineById.get(a.lineId)!.position - lineById.get(b.lineId)!.position,
@@ -317,8 +330,10 @@ export class TransferReceiver {
       }
       // bulk-selling / T3 (S7, agent): grams never enter a product counted
       // in units (or the reverse) — convert the destination product first.
-      if (target && target.quantityScale !== line.quantityScale)
-        throw new TransferContractError('TRANSFER_SCALE_MISMATCH');
+      if (target && target.quantityScale !== line.quantityScale) {
+        mismatch(line, target);
+        continue;
+      }
       planned.push({
         line,
         snapshot,
@@ -331,7 +346,9 @@ export class TransferReceiver {
     }
 
     // 2. Copies (S3): a code already used here means "matched"; one copy per
-    // source product, shared by its lines.
+    // source product, shared by its lines. Once a scale mismatch is known
+    // no copy is written: the remaining code collisions are only checked so
+    // the 409 names them too (copies of earlier lines roll back with it).
     const copies = new Map<string, string>();
     for (const plan of planned) {
       if (plan.mode !== 'COPY') continue;
@@ -340,10 +357,11 @@ export class TransferReceiver {
         const collision = (await matcher.byCodes(plan.snapshot)).target;
         if (collision) {
           if (collision.quantityScale !== plan.line.quantityScale)
-            throw new TransferContractError('TRANSFER_SCALE_MISMATCH');
-          plan.target = collision;
+            mismatch(plan.line, collision);
+          else plan.target = collision;
           continue;
         }
+        if (mismatches.length) continue;
         productId = await this.copyProduct(
           ctx,
           matcher,
@@ -360,6 +378,11 @@ export class TransferReceiver {
       );
       if (!plan.target) throw new TransferContractError('TRANSFER_COPY_FAILED');
     }
+
+    if (mismatches.length)
+      throw new TransferContractError('TRANSFER_SCALE_MISMATCH', {
+        mismatches,
+      });
 
     // 3. Stock locks, then the locked state of every destination product.
     const targets = planned.flatMap((plan) =>

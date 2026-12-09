@@ -10,7 +10,10 @@ import {
   type PurchaseOrderCancel,
   type PurchaseOrderConfirm,
 } from './po-contract';
-import { readLotTracking, readPurchaseOrderReferences } from './po-references';
+import {
+  readLiveLineProducts,
+  readPurchaseOrderReferences,
+} from './po-references';
 import { computePurchaseOrderReferenceToken } from './po-reference-token';
 import { buildPurchaseOrder, storedOrderInput } from './po-response';
 import { buildPurchaseOrderDiagnostics } from './po-validation';
@@ -96,7 +99,7 @@ export async function confirmPurchaseOrder(
     frozen,
     refs.supplierVersion,
     { lines: frozenLines },
-    refs.lotTracking,
+    refs.lineProducts,
   );
 }
 
@@ -162,7 +165,7 @@ export async function cancelPurchaseOrder(
     WHERE s."tenantId" = ${scope.tenantId} AND s."id" = ${row.supplierId}
   `);
   // po-receiving: lock-free read of the lot flag every PO line carries.
-  const lotTracking = await readLotTracking(
+  const lineProducts = await readLiveLineProducts(
     tx,
     scope.tenantId,
     lines.map((line) => line.productId),
@@ -171,6 +174,6 @@ export async function cancelPurchaseOrder(
     cancelled,
     suppliers[0]?.version ?? null,
     { lines },
-    lotTracking,
+    lineProducts,
   );
 }

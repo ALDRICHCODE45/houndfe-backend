@@ -117,6 +117,14 @@ export interface PurchaseOrderLineView extends OrderLine {
    * PRODUCT with lots and expirations, no variant). Read live.
    */
   useLotsAndExpirations: boolean;
+  /**
+   * bulk-procurement-read-gaps (doc 73 §10.1): the product's bulk flags, read
+   * live like `useLotsAndExpirations` (variant lines take their product's).
+   * `false` / 1 / null for an integer product or a line without a product.
+   */
+  soldInBulk: boolean;
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
 }
 export interface PurchaseOrder extends Omit<OrderInput, 'lines'> {
   lines: PurchaseOrderLineView[];

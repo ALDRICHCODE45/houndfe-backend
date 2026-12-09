@@ -218,7 +218,12 @@ const ERROR_STATUS = {
   INTERNAL_ERROR: 500,
 } as const;
 export type ReceivingErrorCode = keyof typeof ERROR_STATUS;
-/** Doc 69 §3.2: `RECEIPT_STOCK_CONSUMED` lists what is missing. */
+/**
+ * Doc 69 §3.2: `RECEIPT_STOCK_CONSUMED` lists what is missing. `required` /
+ * `available` are base units (grams / millilitres when `quantityScale` is
+ * 1000); bulk-procurement-read-gaps adds the scale, `displayUnit` and their
+ * display strings (integer products: 1, null, `String(n)`).
+ */
 export interface ReceivingErrorDetails {
   shortages: Array<{
     productId: string;
@@ -226,6 +231,10 @@ export interface ReceivingErrorDetails {
     lotId: string | null;
     required: number;
     available: number;
+    quantityScale: number;
+    displayUnit: 'kg' | 'l' | null;
+    requiredDisplay: string;
+    availableDisplay: string;
   }>;
 }
 export interface ReceivingErrorEnvelope {

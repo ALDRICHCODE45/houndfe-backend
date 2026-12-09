@@ -177,6 +177,9 @@ describe('purchase-order read boundary', () => {
           pendingQuantity: '2.5',
           closedQuantity: '0',
           useLotsAndExpirations: false,
+          soldInBulk: false,
+          quantityScale: 1,
+          displayUnit: null,
         },
       ],
       supplierDisplaySnapshot: {
