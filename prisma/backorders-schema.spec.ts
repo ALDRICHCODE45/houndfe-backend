@@ -510,12 +510,16 @@ describe('restock-backorder journal enum migration drift guard (T2a)', () => {
       'REMOVAL',
       'BACKORDER_RESERVE',
       'BACKORDER_RELEASE',
+      // Added later by 20261222000000_po_receiving_enums (O4).
+      'PURCHASE_RECEIPT',
+      'PURCHASE_RECEIPT_REVERSAL',
     ]);
     expect(enumMembers('StockMovementGroupType')).toEqual([
       'SALE',
       'ADJUSTMENT',
       'PRODUCT',
       'BACKORDER',
+      'PURCHASE_RECEIPT',
     ]);
   });
 });
