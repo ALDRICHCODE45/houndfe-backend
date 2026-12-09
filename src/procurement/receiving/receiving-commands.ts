@@ -30,7 +30,7 @@ import {
   multiplyDecimals,
   subtractDecimalsFloor,
 } from '../purchase-orders/po-decimal';
-import { readLotTracking } from '../purchase-orders/po-references';
+import { readLiveLineProducts } from '../purchase-orders/po-references';
 import { buildPurchaseOrder } from '../purchase-orders/po-response';
 import { requireReceivingAuthority } from './receiving-authority';
 import {
@@ -56,7 +56,10 @@ import {
   type ReverseReceiptInput,
 } from './receiving-contract';
 import { nextNetCost, receiptLineAmounts, taxTenths } from './receiving-cost';
-import { toDisplay } from '../../products/domain/bulk-quantity';
+import {
+  shortageDisplayFields,
+  toDisplay,
+} from '../../products/domain/bulk-quantity';
 import {
   buildGoodsReceipt,
   buildReceivingSettings,
@@ -1003,9 +1006,12 @@ export class ReceivingCommands {
       required: number;
       /** bulk-selling / T3: the receipt line's scale (its movements'). */
       scale: number;
+      /** Unit of `scale` (line snapshot, then the current product's). */
+      unit: string;
     }
     const removals = new Map<string, Removal>();
     let scale = 1;
+    let unit = '';
     const remove = (bucket: StockChange['bucket'], quantity: number) => {
       const key =
         bucket.kind === 'VARIANT'
@@ -1015,11 +1021,12 @@ export class ReceivingCommands {
             : `P:${bucket.productId}`;
       const entry = removals.get(key);
       if (entry) entry.required += quantity;
-      else removals.set(key, { bucket, key, required: quantity, scale });
+      else removals.set(key, { bucket, key, required: quantity, scale, unit });
     };
     for (const line of lines) {
       if (!line.stockApplied) continue;
       scale = line.quantityScale;
+      unit = line.unitSnapshot;
       if (line.variantId !== null)
         remove(
           {
@@ -1059,6 +1066,7 @@ export class ReceivingCommands {
             useStock: true,
             hasVariants: true,
             quantityScale: true,
+            unit: true,
           },
         }),
         tx.variant.findMany({
@@ -1076,7 +1084,9 @@ export class ReceivingCommands {
       // grams that are not whole units cannot go back → 409, nothing changes.
       for (const removal of removals.values()) {
         const current = productById.get(removal.bucket.productId);
-        if (!current || current.quantityScale === removal.scale) continue;
+        if (!current) continue;
+        removal.unit = current.unit;
+        if (current.quantityScale === removal.scale) continue;
         const rescaled =
           current.quantityScale > removal.scale
             ? removal.required * (current.quantityScale / removal.scale)
@@ -1111,7 +1121,7 @@ export class ReceivingCommands {
       for (const removal of removals.values()) {
         const free = available(removal.bucket);
         if (free < removal.required)
-          shortages.push(shortageOf(removal.bucket, removal.required, free));
+          shortages.push(shortageOf(removal, removal.required, free));
       }
       if (shortages.length)
         throw new ReceivingContractError('RECEIPT_STOCK_CONSUMED', {
@@ -1501,7 +1511,7 @@ export class ReceivingCommands {
     const before = await tx.procurementPurchaseOrderAudit.findFirstOrThrow({
       where: { tenantId, orderId: order.id, orderVersion: order.version },
     });
-    const lotTracking = await readLotTracking(
+    const lineProducts = await readLiveLineProducts(
       tx,
       tenantId,
       lines.map((line) => line.productId),
@@ -1510,7 +1520,7 @@ export class ReceivingCommands {
       row,
       supplierVersion,
       { lines },
-      lotTracking,
+      lineProducts,
     );
     await tx.procurementPurchaseOrderAudit.create({
       data: {
@@ -1570,8 +1580,15 @@ async function lockSettings(
 
 type Shortage = ReceivingErrorDetails['shortages'][number];
 
+interface ShortageSource {
+  bucket: StockChange['bucket'];
+  /** Base-unit scale of the quantities and its unit (display fields). */
+  scale: number;
+  unit: string;
+}
+
 function shortageOf(
-  bucket: StockChange['bucket'],
+  { bucket, scale, unit }: ShortageSource,
   required: number,
   available: number,
 ): Shortage {
@@ -1581,13 +1598,14 @@ function shortageOf(
     lotId: bucket.kind === 'LOT' ? bucket.lotId : null,
     required,
     available,
+    ...shortageDisplayFields(unit, scale, required, available),
   };
 }
 
 /** Maps a journal refusal back to the receipt bucket it hit. */
 function shortageFromError(
   error: InsufficientStockError,
-  removals: ReadonlyArray<{ bucket: StockChange['bucket']; required: number }>,
+  removals: ReadonlyArray<ShortageSource & { required: number }>,
 ): Shortage {
   const match = removals.find(({ bucket }) =>
     bucket.kind === 'VARIANT'
@@ -1597,13 +1615,23 @@ function shortageFromError(
         : bucket.productId === error.bucketId,
   );
   if (match && error.bucketKind !== 'PRODUCT')
-    return shortageOf(match.bucket, error.requested, error.available);
+    return shortageOf(match, error.requested, Math.max(error.available, 0));
   const productId = match?.bucket.productId ?? error.bucketId;
+  // A product-total refusal: the scale of any removal of that product.
+  const sibling =
+    match ?? removals.find(({ bucket }) => bucket.productId === productId);
+  const available = Math.max(error.available, 0);
   return {
     productId,
     variantId: null,
     lotId: null,
     required: error.requested,
-    available: Math.max(error.available, 0),
+    available,
+    ...shortageDisplayFields(
+      sibling?.unit ?? '',
+      sibling?.scale ?? 1,
+      error.requested,
+      available,
+    ),
   };
 }

@@ -1,4 +1,9 @@
 import { Prisma, type Product, type Variant } from '@prisma/client';
+import {
+  BULK_SCALE,
+  displayUnitFor,
+  type BulkDisplayUnit,
+} from '../../products/domain/bulk-quantity';
 import type {
   OrderInput,
   PurchaseOrder,
@@ -8,8 +13,8 @@ import type { PurchaseOrderReferenceFacts } from './po-validation';
 
 export interface PurchaseOrderReferences {
   facts: PurchaseOrderReferenceFacts;
-  /** po-receiving: productId → its non-variant lines need lots on receipt. */
-  lotTracking: ReadonlyMap<string, boolean>;
+  /** po-receiving: productId → live lot / bulk facts for its lines. */
+  lineProducts: ReadonlyMap<string, LiveLineProduct>;
   /** Live supplier.version read under the same lock; null when absent. */
   supplierVersion: number | null;
   supplierDisplaySnapshot: SupplierDisplaySnapshot | null;
@@ -26,45 +31,73 @@ export type ReferenceProduct = Pick<
   | 'hasVariants'
   | 'useStock'
   | 'useLotsAndExpirations'
+  | 'soldInBulk'
 >;
-type LotTrackingProduct = Pick<
+type LineFactsProduct = Pick<
   Product,
-  'id' | 'type' | 'hasVariants' | 'useStock' | 'useLotsAndExpirations'
+  | 'id'
+  | 'type'
+  | 'unit'
+  | 'hasVariants'
+  | 'useStock'
+  | 'useLotsAndExpirations'
+  | 'soldInBulk'
 >;
 
-/**
- * po-receiving (doc 69 §8): a receipt line of this product needs lots exactly
- * when the receiving rule does (stocked PRODUCT with lots, no variants).
- */
-export function lotTrackingOf(
-  products: Iterable<LotTrackingProduct>,
-): Map<string, boolean> {
+/** Live product facts every PO line view carries (doc 69 §2, doc 73 §10.1). */
+export interface LiveLineProduct {
+  /**
+   * po-receiving (doc 69 §8): a receipt line of this product needs lots
+   * exactly when the receiving rule does (stocked PRODUCT with lots, no
+   * variants).
+   */
+  useLotsAndExpirations: boolean;
+  /**
+   * bulk-procurement-read-gaps: the product's bulk flags. The scale follows
+   * from `soldInBulk` (products CHECK: soldInBulk <=> quantityScale = 1000),
+   * so no stock column is read here.
+   */
+  soldInBulk: boolean;
+  quantityScale: number;
+  displayUnit: BulkDisplayUnit | null;
+}
+
+export function liveLineProductsOf(
+  products: Iterable<LineFactsProduct>,
+): Map<string, LiveLineProduct> {
   return new Map(
     [...products].map((product) => [
       product.id,
-      product.type === 'PRODUCT' &&
-        product.useStock &&
-        product.useLotsAndExpirations &&
-        !product.hasVariants,
+      {
+        useLotsAndExpirations:
+          product.type === 'PRODUCT' &&
+          product.useStock &&
+          product.useLotsAndExpirations &&
+          !product.hasVariants,
+        soldInBulk: product.soldInBulk,
+        quantityScale: product.soldInBulk ? BULK_SCALE : 1,
+        displayUnit: displayUnitFor(product.unit, product.soldInBulk),
+      },
     ]),
   );
 }
 
 /** Lock-free read for responses that hold no product rows (cancel, receipts). */
-export async function readLotTracking(
+export async function readLiveLineProducts(
   tx: Prisma.TransactionClient,
   tenantId: string,
   productIds: Iterable<string | null>,
-): Promise<Map<string, boolean>> {
+): Promise<Map<string, LiveLineProduct>> {
   const ids = [
     ...new Set([...productIds].filter((id): id is string => id !== null)),
   ].sort();
   if (!ids.length) return new Map();
-  const rows = await tx.$queryRaw<LotTrackingProduct[]>(Prisma.sql`
-    SELECT p."id", p."type", p."hasVariants", p."useStock", p."useLotsAndExpirations"
+  const rows = await tx.$queryRaw<LineFactsProduct[]>(Prisma.sql`
+    SELECT p."id", p."type", p."unit", p."hasVariants", p."useStock",
+      p."useLotsAndExpirations", p."soldInBulk"
     FROM "products" p WHERE p."tenantId" = ${tenantId}
       AND p."id" IN (${Prisma.join(ids)})`);
-  return lotTrackingOf(rows);
+  return liveLineProductsOf(rows);
 }
 export type ReferenceVariant = Pick<Variant, 'id' | 'name' | 'productId'>;
 
@@ -134,7 +167,7 @@ export async function readPurchaseOrderReferences(
       ? []
       : await tx.$queryRaw<ReferenceProduct[]>(Prisma.sql`
     SELECT p."id", p."name", p."type", p."unit", p."hasVariants",
-      p."useStock", p."useLotsAndExpirations"
+      p."useStock", p."useLotsAndExpirations", p."soldInBulk"
     FROM "products" p WHERE p."tenantId" = ${tenantId}
       AND p."id" IN (${Prisma.join(productIds)})
     ORDER BY p."id" ASC FOR UPDATE OF p
@@ -168,7 +201,7 @@ export async function readPurchaseOrderReferences(
   );
   return {
     facts,
-    lotTracking: lotTrackingOf(products),
+    lineProducts: liveLineProductsOf(products),
     supplierVersion: suppliers[0]?.version ?? null,
     tenantName,
     supplierDisplaySnapshot: suppliers[0]

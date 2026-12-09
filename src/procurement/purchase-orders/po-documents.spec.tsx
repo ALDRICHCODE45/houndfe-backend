@@ -36,6 +36,9 @@ function order(overrides: Partial<PurchaseOrder> = {}): PurchaseOrder {
         pendingQuantity: '10',
         closedQuantity: '0',
         useLotsAndExpirations: false,
+        soldInBulk: false,
+        quantityScale: 1,
+        displayUnit: null,
         informedUnitCost: {
           amount: '70.50',
           currency: 'MXN',
@@ -52,6 +55,9 @@ function order(overrides: Partial<PurchaseOrder> = {}): PurchaseOrder {
         pendingQuantity: '3',
         closedQuantity: '0',
         useLotsAndExpirations: false,
+        soldInBulk: false,
+        quantityScale: 1,
+        displayUnit: null,
         informedUnitCost: {
           amount: '28.3333',
           currency: 'MXN',

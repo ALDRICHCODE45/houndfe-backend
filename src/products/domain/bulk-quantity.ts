@@ -88,6 +88,31 @@ export function quantityDisplay(
   return toDisplay(qty, scale ?? 1);
 }
 
+/**
+ * bulk-procurement-read-gaps — display fields of a stock shortage (receipt
+ * reversal, transfer send) in base units at `scale`: kg / l with 3 decimals
+ * for a bulk line; scale 1, no unit and plain integers otherwise.
+ */
+export function shortageDisplayFields(
+  unit: string,
+  scale: number,
+  required: number,
+  available: number,
+): {
+  quantityScale: number;
+  displayUnit: BulkDisplayUnit | null;
+  requiredDisplay: string;
+  availableDisplay: string;
+} {
+  const quantityScale = scale === BULK_SCALE ? BULK_SCALE : 1;
+  return {
+    quantityScale,
+    displayUnit: displayUnitFor(unit, quantityScale === BULK_SCALE),
+    requiredDisplay: toDisplay(required, quantityScale),
+    availableDisplay: toDisplay(available, quantityScale),
+  };
+}
+
 const KG_PATTERN = /^(0|[1-9][0-9]*)(\.[0-9]+)?$/;
 
 /**

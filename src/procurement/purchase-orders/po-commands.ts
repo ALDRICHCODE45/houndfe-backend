@@ -523,7 +523,7 @@ export class PurchaseOrderCommands {
             displays: (invalidLines) =>
               displays(order, refs, baseline, invalidLines),
           },
-          refs.lotTracking,
+          refs.lineProducts,
         );
         if (order.lines.length) {
           const orderId = body.id;

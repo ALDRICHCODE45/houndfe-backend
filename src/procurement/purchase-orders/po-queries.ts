@@ -27,7 +27,7 @@ import {
 } from './po-contract';
 import {
   deriveReferenceFacts,
-  lotTrackingOf,
+  liveLineProductsOf,
   type ReferenceProduct,
   type ReferenceVariant,
 } from './po-references';
@@ -66,7 +66,7 @@ async function resolvePage(
   const supplierIds = [
     ...new Set(rows.flatMap((row) => (row.supplierId ? [row.supplierId] : []))),
   ].sort();
-  // po-receiving: every order needs the live lot flag of its products, so
+  // po-receiving: every order needs the live lot / bulk flags of its products, so
   // products are batched for all rows (variants stay DRAFT-only).
   const productIds = [
     ...new Set(
@@ -90,7 +90,7 @@ async function resolvePage(
   const products = productIds.length
     ? await tx.$queryRaw<ReferenceProduct[]>(Prisma.sql`
     SELECT p."id", p."name", p."type", p."unit", p."hasVariants",
-      p."useStock", p."useLotsAndExpirations" FROM "products" p
+      p."useStock", p."useLotsAndExpirations", p."soldInBulk" FROM "products" p
     WHERE p."tenantId" = ${tenantId} AND p."id" IN (${Prisma.join(productIds)})`)
     : [];
   const variants = variantIds.length
@@ -100,7 +100,7 @@ async function resolvePage(
     : [];
   const supplierById = new Map(suppliers.map((value) => [value.id, value]));
   const productById = new Map(products.map((value) => [value.id, value]));
-  const lotTracking = lotTrackingOf(products);
+  const lineProducts = liveLineProductsOf(products);
   const variantById = new Map(variants.map((value) => [value.id, value]));
   return rows.map((row) => {
     const supplier = supplierById.get(row.supplierId ?? '');
@@ -110,7 +110,7 @@ async function resolvePage(
         row,
         supplierVersion,
         { lines: row.lines },
-        lotTracking,
+        lineProducts,
       );
     const order = storedOrderInput(row, row.lines);
     return buildPurchaseOrder(
@@ -157,7 +157,7 @@ async function resolvePage(
           }),
         }),
       },
-      lotTracking,
+      lineProducts,
     );
   });
 }

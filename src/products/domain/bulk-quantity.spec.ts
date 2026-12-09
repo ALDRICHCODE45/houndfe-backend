@@ -11,6 +11,7 @@ import {
   lineTotal,
   parseKg,
   quantityDisplay,
+  shortageDisplayFields,
   toDisplay,
 } from './bulk-quantity';
 
@@ -148,6 +149,37 @@ describe('bulk-quantity helpers', () => {
     it('quantityDisplay defaults to the integer when the scale is missing', () => {
       expect(quantityDisplay(5, undefined)).toBe('5');
       expect(quantityDisplay(5, BULK_SCALE)).toBe('0.005');
+    });
+  });
+
+  describe('shortageDisplayFields (bulk-procurement-read-gaps)', () => {
+    it('reads kg / l at scale 1000 with 3 decimals', () => {
+      expect(shortageDisplayFields('KILOGRAMO', 1000, 1250, 250)).toEqual({
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        requiredDisplay: '1.250',
+        availableDisplay: '0.250',
+      });
+      expect(shortageDisplayFields('LITRO', 1000, 500, 0)).toEqual({
+        quantityScale: 1000,
+        displayUnit: 'l',
+        requiredDisplay: '0.500',
+        availableDisplay: '0.000',
+      });
+    });
+    it('keeps integer products as scale 1, no unit, plain integers', () => {
+      expect(shortageDisplayFields('KILOGRAMO', 1, 5, 1)).toEqual({
+        quantityScale: 1,
+        displayUnit: null,
+        requiredDisplay: '5',
+        availableDisplay: '1',
+      });
+      expect(shortageDisplayFields('UNIDAD', 1, 3, 0)).toEqual({
+        quantityScale: 1,
+        displayUnit: null,
+        requiredDisplay: '3',
+        availableDisplay: '0',
+      });
     });
   });
 });

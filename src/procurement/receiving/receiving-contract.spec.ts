@@ -316,6 +316,10 @@ describe('receiving contract parsers (doc 69 §3)', () => {
         lotId: 'l',
         required: 4,
         available: 1,
+        quantityScale: 1,
+        displayUnit: null,
+        requiredDisplay: '4',
+        availableDisplay: '1',
       },
     ];
     expect(

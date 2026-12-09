@@ -79,6 +79,9 @@ export interface TransferListQuery {
   limit: number;
 }
 
+export interface TransferRequestedLot extends TransferLotInput {
+  quantityDisplay: string;
+}
 export interface TransferSentLot {
   lotId: string;
   lotNumber: string;
@@ -192,7 +195,11 @@ export interface TransferLine {
   quantityScale: number;
   displayUnit: 'kg' | 'l' | null;
   quantityDisplay: string;
-  requestedLots: TransferLotInput[] | null;
+  /**
+   * Lots chosen by hand in the draft (null = FEFO). `quantity` is base units;
+   * bulk-procurement-read-gaps adds `quantityDisplay` in the line scale.
+   */
+  requestedLots: TransferRequestedLot[] | null;
   /** Lots that left the source at send (null while DRAFT / never sent). */
   sentLots: TransferSentLot[] | null;
   /** Units that left the untracked portion (or the variant) at send. */
@@ -321,8 +328,14 @@ const ERROR_STATUS = {
   INTERNAL_ERROR: 500,
 } as const;
 export type TransferErrorCode = keyof typeof ERROR_STATUS;
-/** `TRANSFER_INSUFFICIENT_STOCK` lists every line that cannot leave. */
-export interface TransferErrorDetails {
+/**
+ * `TRANSFER_INSUFFICIENT_STOCK` lists every line that cannot leave.
+ * `required` / `available` are base units (grams / millilitres when
+ * `quantityScale` is 1000); bulk-procurement-read-gaps adds the line scale,
+ * `displayUnit` and their display strings (integer lines: 1, null,
+ * `String(n)`).
+ */
+export interface TransferShortageDetails {
   shortages: Array<{
     lineId: string;
     productId: string;
@@ -330,8 +343,32 @@ export interface TransferErrorDetails {
     lotId: string | null;
     required: number;
     available: number;
+    quantityScale: number;
+    displayUnit: 'kg' | 'l' | null;
+    requiredDisplay: string;
+    availableDisplay: string;
   }>;
 }
+/**
+ * bulk-procurement-read-gaps: `TRANSFER_SCALE_MISMATCH` names every line
+ * whose product is in another scale: `productId` / `variantId` are the
+ * line's source; `destinationProductId` is the destination product it hit
+ * (null at send, where the source product itself changed scale);
+ * `quantityScale` is the line's, `productQuantityScale` that product's.
+ */
+export interface TransferScaleMismatchDetails {
+  mismatches: Array<{
+    lineId: string;
+    productId: string;
+    variantId: string | null;
+    destinationProductId: string | null;
+    quantityScale: number;
+    productQuantityScale: number;
+  }>;
+}
+export type TransferErrorDetails =
+  | TransferShortageDetails
+  | TransferScaleMismatchDetails;
 export interface TransferErrorEnvelope {
   statusCode: number;
   error: TransferErrorCode;

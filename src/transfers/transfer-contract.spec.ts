@@ -196,6 +196,10 @@ describe('transfer contract parsers (doc 71)', () => {
           lotId: null,
           required: 2,
           available: 1,
+          quantityScale: 1,
+          displayUnit: null,
+          requiredDisplay: '2',
+          availableDisplay: '1',
         },
       ],
     };
@@ -207,6 +211,28 @@ describe('transfer contract parsers (doc 71)', () => {
       statusCode: 409,
       error: 'TRANSFER_INSUFFICIENT_STOCK',
       details,
+    });
+    // bulk-procurement-read-gaps: TRANSFER_SCALE_MISMATCH names its lines.
+    const mismatch = {
+      mismatches: [
+        {
+          lineId: L,
+          productId: P,
+          variantId: null,
+          destinationProductId: null,
+          quantityScale: 1000,
+          productQuantityScale: 1,
+        },
+      ],
+    };
+    expect(
+      transferErrorEnvelope(
+        new TransferContractError('TRANSFER_SCALE_MISMATCH', mismatch),
+      ),
+    ).toEqual({
+      statusCode: 409,
+      error: 'TRANSFER_SCALE_MISMATCH',
+      details: mismatch,
     });
     expect(transferErrorEnvelope(new Error('x'))).toEqual({
       statusCode: 500,

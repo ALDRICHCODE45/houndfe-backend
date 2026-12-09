@@ -1292,21 +1292,34 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
     const f = await seed();
     const lotted = await f.product({ useLotsAndExpirations: true });
     const plain = await f.product();
+    // bulk-procurement-read-gaps: bulk flags read live from the product.
+    const bulk = await f.product({
+      unit: 'LITRO',
+      soldInBulk: true,
+      quantityScale: 1000,
+    });
     const order = await confirmedOrder(f, [
       { productId: lotted.id, quantity: '2' },
       { productId: plain.id, quantity: '2' },
+      { productId: bulk.id, quantity: '1.5', unit: 'LITRO' },
     ]);
-    expect(order.lines.map((l: Json) => l.useLotsAndExpirations)).toEqual([
-      true,
-      false,
-    ]);
+    const bulkFields = (l: Json) => [
+      l.useLotsAndExpirations,
+      l.soldInBulk,
+      l.quantityScale,
+      l.displayUnit,
+    ];
+    const expected = [
+      [true, false, 1, null],
+      [false, false, 1, null],
+      [false, true, 1000, 'l'],
+    ];
+    expect(order.lines.map(bulkFields)).toEqual(expected);
     const detail = await f.call(
       'get',
       `/procurement/purchase-orders/${order.id}`,
     );
-    expect(detail.body.lines.map((l: Json) => l.useLotsAndExpirations)).toEqual(
-      [true, false],
-    );
+    expect(detail.body.lines.map(bulkFields)).toEqual(expected);
     const list = await f.call('get', '/procurement/purchase-orders');
     expect(list.status).toBe(200);
   });
@@ -1951,6 +1964,10 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
             lotId: null,
             required: 5,
             available: 1,
+            quantityScale: 1,
+            displayUnit: null,
+            requiredDisplay: '5',
+            availableDisplay: '1',
           },
           {
             productId: lotted.id,
@@ -1958,6 +1975,10 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
             lotId: lotA,
             required: 4,
             available: 1,
+            quantityScale: 1,
+            displayUnit: null,
+            requiredDisplay: '4',
+            availableDisplay: '1',
           },
           {
             productId: withVariants.id,
@@ -1965,6 +1986,10 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
             lotId: null,
             required: 3,
             available: 0,
+            quantityScale: 1,
+            displayUnit: null,
+            requiredDisplay: '3',
+            availableDisplay: '0',
           },
         ],
       },
@@ -2005,6 +2030,10 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
         lotId: null,
         required: 5,
         available: 3,
+        quantityScale: 1,
+        displayUnit: null,
+        requiredDisplay: '5',
+        availableDisplay: '3',
       },
     ]);
     expect(await evidence(f.tenantId)).toEqual(before);
@@ -2428,6 +2457,66 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
       (await db.product.findUniqueOrThrow({ where: { id: plain.id } }))
         .quantity,
     ).toBe(0);
+  });
+
+  it('S7 bulk — RECEIPT_STOCK_CONSUMED shortages carry quantityScale, displayUnit and kg / l display strings', async () => {
+    const f = await seed();
+    const croqueta = await bulkProduct(f);
+    const lotted = await bulkProduct(f, { useLotsAndExpirations: true });
+    const created = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [
+        line(croqueta.id, 1.25),
+        line(lotted.id, 0.75, {
+          lots: [
+            { lotNumber: 'A', expirationDate: '2027-01-31', quantity: 0.5 },
+            { lotNumber: 'B', expirationDate: '2027-02-28', quantity: 0.25 },
+          ],
+        }),
+      ]),
+    );
+    expect(created.status).toBe(201);
+    const lotA = created.body.lines[1].lots[0].lotId as string;
+    // Sold 1 kg of croqueta and 0.4 kg of the lotted one (FEFO: lot A).
+    await sell(f, [
+      { productId: croqueta.id, quantity: 1000 },
+      { productId: lotted.id, quantity: 400 },
+    ]);
+    const before = await evidence(f.tenantId);
+    const res = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'Devolución',
+    });
+    expect([res.status, res.body.error]).toEqual([
+      409,
+      'RECEIPT_STOCK_CONSUMED',
+    ]);
+    expect(res.body.details.shortages).toEqual([
+      {
+        productId: croqueta.id,
+        variantId: null,
+        lotId: null,
+        required: 1250,
+        available: 250,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        requiredDisplay: '1.250',
+        availableDisplay: '0.250',
+      },
+      {
+        productId: lotted.id,
+        variantId: null,
+        lotId: lotA,
+        required: 500,
+        available: 100,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        requiredDisplay: '0.500',
+        availableDisplay: '0.100',
+      },
+    ]);
+    expect(await evidence(f.tenantId)).toEqual(before);
   });
 
   it('S7 bulk — a receipt written before a unit conversion reverses in the new scale, or 409 RECEIPT_SCALE_MISMATCH', async () => {
