@@ -88,6 +88,8 @@ When the journal was switched on, the migration wrote one `OPENING` movement (ac
 | `REMOVAL` | Stock that disappears with its row. It carries `removalCause`. | − |
 | `BACKORDER_RESERVE` | Restock backorder («pedido por reposición»): stock arrived and the units were set aside for a waiting backorder (see [26-restock-backorder.md](26-restock-backorder.md)). One row **per bucket** (lot, variant or untracked). The units leave the sellable `quantity`. Group `BACKORDER`. | − |
 | `BACKORDER_RELEASE` | The reverse of `BACKORDER_RESERVE`: the units go back to the **same buckets** when the backorder is cancelled (customer or staff), expires after 24 h, or is confirmed (the sale charge follows in the same transaction, net zero). Group `BACKORDER`. | + |
+| `PURCHASE_RECEIPT` | Label «Entrada por compra». A goods receipt (against a purchase order or a direct purchase, see [69-recepcion-de-compras.md](69-recepcion-de-compras.md)). One row **per bucket** received (lot, variant or untracked). `note` is the receipt folio. Group `PURCHASE_RECEIPT`. | + |
+| `PURCHASE_RECEIPT_REVERSAL` | Label «Reversa de compra». Reversing a goods receipt: removes exactly the buckets the receipt added, never below 0. `note` is the receipt folio. Group `PURCHASE_RECEIPT` (same id as the receipt). | − |
 
 Backorder movements, in short:
 
@@ -95,6 +97,13 @@ Backorder movements, in short:
 - Actor: `Sistema` when the system reserves (arrival, sweep) or releases an expired backorder; `Bot` when the customer cancels from chat or the checkout consumes the reservation; the user's name when staff cancel from the POS.
 - A reserve right after a stock increase is expected: e.g. an `ADJUSTMENT +5` followed by `BACKORDER_RESERVE −2` (same lot or bucket order as a sale would take, never an expired lot). The product balance after the reserve is what the counter can sell.
 - Reserved units are **not** in `quantity`. To show them use `reservedForBackorders` and `stockOnHand` (§7); `GET /inventory/products/:productId/stock` keeps reporting the sellable figures.
+
+Purchase movements, in short:
+
+- `group` is `{ "type": "PURCHASE_RECEIPT", "id": "<goodsReceiptId>" }` for both the entry and its reversal; use it to link to `GET /procurement/goods-receipts/:id` (and from there to its order).
+- A `BACKORDER_RESERVE` can follow a `PURCHASE_RECEIPT` right away (received stock is set aside for waiting backorders).
+- Reserved units are not available to a reversal: while a backorder holds received units the reversal answers `409 RECEIPT_STOCK_CONSUMED` (doc 69 §3.2).
+- The backend sends the `type` code; the labels «Entrada por compra» and «Reversa de compra» are shown by the frontend, like every other type.
 
 `removalCause` is one of:
 
@@ -221,6 +230,7 @@ Each field means:
   - `ADJUSTMENT` with the adjustment id;
   - `PRODUCT` with the product id, for `INITIAL` and `REMOVAL`.
   - `BACKORDER` with the backorder id, for `BACKORDER_RESERVE` and `BACKORDER_RELEASE`.
+  - `PURCHASE_RECEIPT` with the goods receipt id, for `PURCHASE_RECEIPT` and `PURCHASE_RECEIPT_REVERSAL`.
 - `nextCursor: null` means this is the last page.
 - An unknown product, or a product of another tenant, returns an **empty page**, not a 404. A deleted product still returns its full history (including the `REMOVAL` rows), because history outlives deleted rows.
 

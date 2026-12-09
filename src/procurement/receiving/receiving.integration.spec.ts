@@ -77,6 +77,7 @@ const ALL_GRANTS: Grant[] = [
   ['create', 'ProcurementGoodsReceipt'],
   ['update', 'ProcurementGoodsReceipt'],
   ['create', 'ProcurementOrderClosure'],
+  ['create', 'ProcurementGoodsReceiptReversal'],
   ['read', 'ProcurementReceivingSettings'],
   ['update', 'ProcurementReceivingSettings'],
 ];
@@ -87,6 +88,7 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
   let writer: StockJournalWriter;
   let suppliers: SupplierCommands;
   let cls: ClsService;
+  let tenantDb: TenantPrismaService;
   const increases: Array<{ productId: string; variantId: string | null }> = [];
   const server = () => app.getHttpServer() as SupertestApp;
 
@@ -142,7 +144,8 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
     await app.init();
     writer = moduleRef.get(StockJournalWriter);
     cls = moduleRef.get(ClsService);
-    suppliers = new SupplierCommands(moduleRef.get(TenantPrismaService), cls);
+    tenantDb = moduleRef.get(TenantPrismaService);
+    suppliers = new SupplierCommands(tenantDb, cls);
     // S10: the backorder allocator observes increases through this hook;
     // recording them proves receipts run it in the same transaction.
     writer.registerStockIncreaseListener({
@@ -315,7 +318,7 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
         orderBy: [{ orderId: 'asc' }, { position: 'asc' }],
       }),
       db.procurementPurchaseOrderAudit.count({ where }),
-      db.procurementGoodsReceipt.count({ where }),
+      db.procurementGoodsReceipt.findMany({ where, orderBy: { id: 'asc' } }),
       db.procurementGoodsReceiptLine.count({ where }),
       db.procurementReceivingCommand.count({ where }),
       db.procurementReceivingSettings.findMany({ where }),
@@ -1416,5 +1419,601 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
       Array(5).fill([403, 'FORBIDDEN']),
     );
     expect(await evidence(owner.tenantId)).toEqual(before);
+  });
+
+  // ---------------------------------------------------------------------------
+  // T2 — S8 reversal (doc 69 §3.2)
+  // ---------------------------------------------------------------------------
+
+  const inTenant = <T>(f: Fixture, work: () => Promise<T>): Promise<T> =>
+    cls.runWith(
+      { tenantId: f.tenantId, userId: f.actorId, isSuperAdmin: false },
+      () => tenantDb.runInTransaction(work),
+    );
+  const sell = (
+    f: Fixture,
+    items: Array<{
+      productId: string;
+      variantId?: string | null;
+      quantity: number;
+    }>,
+  ) =>
+    inTenant(f, () =>
+      writer.charge(items, {
+        saleId: randomUUID(),
+        actor: { id: null, displayName: 'Caja' },
+      }),
+    );
+  const reverse = (
+    f: Fixture,
+    receiptId: string,
+    body: Json,
+    key?: string | null,
+  ) =>
+    f.call(
+      'post',
+      `/procurement/goods-receipts/${receiptId}/reverse`,
+      body,
+      key,
+    );
+  const reversalRows = (tenantId: string, groupId: string) =>
+    db.stockMovement.findMany({
+      where: { tenantId, groupId, type: 'PURCHASE_RECEIPT_REVERSAL' },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+
+  it('S8 — reverses a receipt against an order: stock, lots (kept at 0), order back to CONFIRMED, receipt REVERSED, kardex, cost kept', async () => {
+    const f = await seed();
+    const plain = await f.product({
+      quantity: 10,
+      purchaseNetCostCents: 10000,
+      purchaseGrossCostCents: 11600,
+    });
+    const lotted = await f.product({
+      useLotsAndExpirations: true,
+      quantity: 3,
+    });
+    const existing = await db.lot.create({
+      data: {
+        tenantId: f.tenantId,
+        productId: lotted.id,
+        lotNumber: 'L-OLD',
+        quantity: 3,
+        expirationDate: new Date('2027-06-30T00:00:00.000Z'),
+      },
+    });
+    const order = await confirmedOrder(f, [
+      { productId: plain.id, quantity: '5' },
+      { productId: lotted.id, quantity: '6' },
+    ]);
+    const [l1, l2] = order.lines.map((l: Json) => l.lineId as string);
+    const created = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [
+        line(plain.id, 5, { orderLineId: l1 }),
+        line(lotted.id, 6, {
+          orderLineId: l2,
+          lots: [
+            { lotNumber: 'L-OLD', expirationDate: '2027-06-30', quantity: 4 },
+            { lotNumber: 'L-NEW', expirationDate: '2027-08-31', quantity: 2 },
+          ],
+        }),
+      ]),
+      orderId: order.id,
+    });
+    expect(created.status).toBe(201);
+    const received = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(received.status).toBe('RECEIVED');
+    const newLotId = created.body.lines[1].lots[1].lotId as string;
+
+    const body = { expectedVersion: 1, reason: 'Proveedor equivocado' };
+    const res = await reverse(f, created.body.id, body, 'rev-1');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      id: created.body.id,
+      status: 'REVERSED',
+      version: 2,
+      reversedBy: { displayName: 'Rita Recibe' },
+      reverseReason: 'Proveedor equivocado',
+      costReverted: false,
+      lines: [
+        { previousCostNetCents: 10000, newCostNetCents: 12000 },
+        expect.objectContaining({ receivedQuantity: 6 }),
+      ],
+    });
+    expect(typeof res.body.reversedAt).toBe('string');
+
+    // Stock back; the lot the receipt created stays at 0; cost not reverted.
+    const p1 = await db.product.findUniqueOrThrow({ where: { id: plain.id } });
+    expect(p1).toMatchObject({ quantity: 10, purchaseNetCostCents: 12000 });
+    const p2 = await db.product.findUniqueOrThrow({ where: { id: lotted.id } });
+    expect(p2.quantity).toBe(3);
+    const lots = await db.lot.findMany({
+      where: { productId: lotted.id },
+      orderBy: { lotNumber: 'asc' },
+    });
+    expect(lots.map((l) => [l.id, l.lotNumber, l.quantity])).toEqual([
+      [newLotId, 'L-NEW', 0],
+      [existing.id, 'L-OLD', 3],
+    ]);
+
+    // Kardex: inverse rows, same group as the receipt.
+    const rows = await reversalRows(f.tenantId, created.body.id);
+    expect(
+      rows.map((m) => [
+        m.productId,
+        m.bucketKind,
+        m.lotNumber,
+        m.delta,
+        m.balanceAfter,
+        m.groupType,
+        m.actorDisplayName,
+      ]),
+    ).toEqual([
+      [
+        plain.id,
+        'PRODUCT_UNTRACKED',
+        null,
+        -5,
+        10,
+        'PURCHASE_RECEIPT',
+        'Rita Recibe',
+      ],
+      [lotted.id, 'LOT', 'L-OLD', -4, 3, 'PURCHASE_RECEIPT', 'Rita Recibe'],
+      [lotted.id, 'LOT', 'L-NEW', -2, 0, 'PURCHASE_RECEIPT', 'Rita Recibe'],
+    ]);
+
+    // The order goes back: nothing received, everything pending, new version.
+    const after = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(after.status).toBe('CONFIRMED');
+    expect(after.version).toBe(received.version + 1);
+    expect(
+      after.lines.map((l: Json) => [l.receivedQuantity, l.pendingQuantity]),
+    ).toEqual([
+      ['0', '5'],
+      ['0', '6'],
+    ]);
+    const audits = await db.procurementPurchaseOrderAudit.findMany({
+      where: { tenantId: f.tenantId, orderId: order.id },
+      orderBy: { orderVersion: 'asc' },
+    });
+    expect(audits.map((a) => a.operation)).toEqual([
+      'CREATE',
+      'CONFIRM',
+      'RECEIVE',
+      'RECEIPT_REVERSAL',
+    ]);
+
+    // Detail and list read the reversed receipt (no costReverted there).
+    const detail = await f.call(
+      'get',
+      `/procurement/goods-receipts/${created.body.id}`,
+    );
+    expect(res.body.costReverted).toBe(false);
+    expect(detail.body).toEqual({ ...res.body, costReverted: undefined });
+    expect(Object.hasOwn(detail.body as Json, 'costReverted')).toBe(false);
+    const reversedList = await f.call(
+      'get',
+      '/procurement/goods-receipts?status=REVERSED',
+    );
+    expect(reversedList.body.total).toBe(1);
+
+    // Same key + body replays; same key + other body is reuse; new key is a repeat.
+    const before = await evidence(f.tenantId);
+    const replay = await reverse(f, created.body.id, body, 'rev-1');
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(res.body);
+    const reused = await reverse(
+      f,
+      created.body.id,
+      { expectedVersion: 1, reason: 'otro' },
+      'rev-1',
+    );
+    expect([reused.status, reused.body.error]).toEqual([
+      409,
+      'IDEMPOTENCY_KEY_REUSED',
+    ]);
+    const again = await reverse(f, created.body.id, body);
+    expect(again.status).toBe(409);
+    expect(again.body).toEqual({
+      statusCode: 409,
+      error: 'RECEIPT_ALREADY_REVERSED',
+    });
+    const againFresh = await reverse(f, created.body.id, {
+      expectedVersion: 2,
+      reason: 'x',
+    });
+    expect([againFresh.status, againFresh.body.error]).toEqual([
+      409,
+      'RECEIPT_ALREADY_REVERSED',
+    ]);
+    expect(await evidence(f.tenantId)).toEqual(before);
+
+    // With no active receipt left the order can be cancelled again.
+    const cancel = await f.call(
+      'post',
+      `/procurement/purchase-orders/${order.id}/cancel`,
+      { expectedVersion: after.version },
+    );
+    expect(cancel.status).toBe(200);
+  });
+
+  it('S8 — reversing the second of two receipts leaves the order PARTIALLY_RECEIVED; then the first returns it to CONFIRMED', async () => {
+    const f = await seed();
+    const p = await f.product();
+    const extra = await f.product();
+    const order = await confirmedOrder(f, [{ productId: p.id, quantity: '5' }]);
+    const orderLineId = order.lines[0].lineId as string;
+    const first = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [line(p.id, 2, { orderLineId })]),
+      orderId: order.id,
+    });
+    const second = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [line(p.id, 3, { orderLineId }), line(extra.id, 1)]),
+      orderId: order.id,
+    });
+    expect([first.status, second.status]).toEqual([201, 201]);
+    const full = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(full.status).toBe('RECEIVED');
+
+    const r2 = await reverse(f, second.body.id, {
+      expectedVersion: 1,
+      reason: 'Llegó dañado',
+    });
+    expect(r2.status).toBe(200);
+    const partial = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(partial).toMatchObject({
+      status: 'PARTIALLY_RECEIVED',
+      version: full.version + 1,
+    });
+    expect(partial.lines[0]).toMatchObject({
+      receivedQuantity: '2',
+      pendingQuantity: '3',
+    });
+    const [pAfter, extraAfter] = await Promise.all([
+      db.product.findUniqueOrThrow({ where: { id: p.id } }),
+      db.product.findUniqueOrThrow({ where: { id: extra.id } }),
+    ]);
+    expect([pAfter.quantity, extraAfter.quantity]).toEqual([2, 0]);
+
+    const r1 = await reverse(f, first.body.id, {
+      expectedVersion: 1,
+      reason: 'Todo mal',
+    });
+    expect(r1.status).toBe(200);
+    const confirmed = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(confirmed.status).toBe('CONFIRMED');
+    expect(confirmed.lines[0]).toMatchObject({
+      receivedQuantity: '0',
+      pendingQuantity: '5',
+    });
+    // The order is receivable again.
+    const again = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [line(p.id, 5, { orderLineId })]),
+      orderId: order.id,
+    });
+    expect(again.status).toBe(201);
+  });
+
+  it('S8 — a CLOSED order stays CLOSED: the reversed quantity is closed too (pending stays 0)', async () => {
+    const f = await seed();
+    const p = await f.product();
+    const order = await confirmedOrder(f, [{ productId: p.id, quantity: '5' }]);
+    const receipt = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [
+        line(p.id, 2, { orderLineId: order.lines[0].lineId }),
+      ]),
+      orderId: order.id,
+    });
+    expect(receipt.status).toBe(201);
+    const current = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    const closed = await f.call(
+      'post',
+      `/procurement/purchase-orders/${order.id}/close`,
+      { expectedVersion: current.version, reason: 'Ya no surten' },
+    );
+    expect(closed.body.status).toBe('CLOSED');
+
+    const res = await reverse(f, receipt.body.id, {
+      expectedVersion: 1,
+      reason: 'Devolución',
+    });
+    expect(res.status).toBe(200);
+    const after = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(after).toMatchObject({
+      status: 'CLOSED',
+      version: closed.body.version + 1,
+      closeReason: 'Ya no surten',
+    });
+    expect(after.lines[0]).toMatchObject({
+      receivedQuantity: '0',
+      closedQuantity: '5',
+      pendingQuantity: '0',
+    });
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: p.id } })).quantity,
+    ).toBe(0);
+  });
+
+  it('S8 — reverses a direct purchase (variant, service line) without touching any order', async () => {
+    const f = await seed();
+    const withVariants = await f.product({ hasVariants: true });
+    const variant = await db.variant.create({
+      data: {
+        tenantId: f.tenantId,
+        productId: withVariants.id,
+        name: 'Rojo',
+        quantity: 1,
+      },
+    });
+    const service = await f.product({ type: 'SERVICE', useStock: false });
+    const created = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [
+        line(withVariants.id, 4, { variantId: variant.id }),
+        line(service.id, 1),
+      ]),
+    );
+    expect(created.status).toBe(201);
+    const audits = await db.procurementPurchaseOrderAudit.count({
+      where: { tenantId: f.tenantId },
+    });
+    const res = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'Captura duplicada',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      orderId: null,
+      status: 'REVERSED',
+      costReverted: false,
+    });
+    expect(
+      (await db.variant.findUniqueOrThrow({ where: { id: variant.id } }))
+        .quantity,
+    ).toBe(1);
+    const rows = await reversalRows(f.tenantId, created.body.id);
+    expect(rows.map((m) => [m.variantId, m.bucketKind, m.delta])).toEqual([
+      [variant.id, 'VARIANT', -4],
+    ]);
+    expect(
+      await db.procurementPurchaseOrderAudit.count({
+        where: { tenantId: f.tenantId },
+      }),
+    ).toBe(audits);
+  });
+
+  it('S8 — consumed stock: 409 RECEIPT_STOCK_CONSUMED with every shortage and nothing changes', async () => {
+    const f = await seed();
+    const plain = await f.product();
+    const lotted = await f.product({ useLotsAndExpirations: true });
+    const withVariants = await f.product({ hasVariants: true });
+    const variant = await db.variant.create({
+      data: {
+        tenantId: f.tenantId,
+        productId: withVariants.id,
+        name: 'Azul',
+        quantity: 0,
+      },
+    });
+    const created = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [
+        line(plain.id, 5),
+        line(lotted.id, 6, {
+          lots: [
+            { lotNumber: 'A', expirationDate: '2027-03-31', quantity: 4 },
+            { lotNumber: 'B', expirationDate: '2027-09-30', quantity: 2 },
+          ],
+        }),
+        line(withVariants.id, 3, { variantId: variant.id }),
+      ]),
+    );
+    expect(created.status).toBe(201);
+    const lotA = created.body.lines[1].lots[0].lotId as string;
+    // Sales: plain −4, lotted −3 (FEFO from lot A), variant −3.
+    await sell(f, [
+      { productId: plain.id, quantity: 4 },
+      { productId: lotted.id, quantity: 3 },
+      { productId: withVariants.id, variantId: variant.id, quantity: 3 },
+    ]);
+    const before = await evidence(f.tenantId);
+    const res = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'Devolución',
+    });
+    expect(res.status).toBe(409);
+    expect(res.body).toEqual({
+      statusCode: 409,
+      error: 'RECEIPT_STOCK_CONSUMED',
+      details: {
+        shortages: [
+          {
+            productId: plain.id,
+            variantId: null,
+            lotId: null,
+            required: 5,
+            available: 1,
+          },
+          {
+            productId: lotted.id,
+            variantId: null,
+            lotId: lotA,
+            required: 4,
+            available: 1,
+          },
+          {
+            productId: withVariants.id,
+            variantId: variant.id,
+            lotId: null,
+            required: 3,
+            available: 0,
+          },
+        ],
+      },
+    });
+    expect(await evidence(f.tenantId)).toEqual(before);
+  });
+
+  it('S8 — backorder reservations are not available: the reversal waits until they are released', async () => {
+    const f = await seed();
+    const p = await f.product();
+    const created = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 5)]),
+    );
+    expect(created.status).toBe(201);
+    const backorderId = randomUUID();
+    const actor = { id: null, displayName: 'Sistema' };
+    await inTenant(f, () =>
+      writer.reserveBackorder({
+        backorderId,
+        productId: p.id,
+        variantId: null,
+        quantity: 2,
+        actor,
+      }),
+    );
+    const before = await evidence(f.tenantId);
+    const blocked = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'Devolución',
+    });
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.details.shortages).toEqual([
+      {
+        productId: p.id,
+        variantId: null,
+        lotId: null,
+        required: 5,
+        available: 3,
+      },
+    ]);
+    expect(await evidence(f.tenantId)).toEqual(before);
+
+    await inTenant(f, () => writer.releaseBackorder({ backorderId, actor }));
+    const ok = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'Devolución',
+    });
+    expect(ok.status).toBe(200);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: p.id } })).quantity,
+    ).toBe(0);
+  });
+
+  it('S8 — concurrent reversals with different keys remove the stock once', async () => {
+    const f = await seed();
+    const p = await f.product({ quantity: 1 });
+    const order = await confirmedOrder(f, [{ productId: p.id, quantity: '4' }]);
+    const created = await f.call('post', '/procurement/goods-receipts', {
+      ...receiptBody(f, [
+        line(p.id, 4, { orderLineId: order.lines[0].lineId }),
+      ]),
+      orderId: order.id,
+    });
+    expect(created.status).toBe(201);
+    const body = { expectedVersion: 1, reason: 'Devolución' };
+    const results = await Promise.all([
+      reverse(f, created.body.id, body, 'race-a'),
+      reverse(f, created.body.id, body, 'race-b'),
+    ]);
+    expect(results.map((res) => res.status).sort()).toEqual([200, 409]);
+    expect(results.find((res) => res.status === 409)?.body.error).toBe(
+      'RECEIPT_ALREADY_REVERSED',
+    );
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: p.id } })).quantity,
+    ).toBe(1);
+    expect(await reversalRows(f.tenantId, created.body.id)).toHaveLength(1);
+    const after = (
+      await f.call('get', `/procurement/purchase-orders/${order.id}`)
+    ).body as Json;
+    expect(after.lines[0].receivedQuantity).toBe('0');
+  });
+
+  it('S8 — stale version, unknown receipt and malformed bodies change nothing', async () => {
+    const f = await seed();
+    const p = await f.product();
+    const created = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 2)]),
+    );
+    const paid = await f.call(
+      'patch',
+      `/procurement/goods-receipts/${created.body.id}/payment`,
+      { expectedVersion: 1, status: 'OWED' },
+    );
+    expect(paid.body.version).toBe(2);
+    const before = await evidence(f.tenantId);
+    const stale = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'x',
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toEqual({ statusCode: 409, error: 'VERSION_CONFLICT' });
+    const missing = await reverse(f, randomUUID(), {
+      expectedVersion: 1,
+      reason: 'x',
+    });
+    expect([missing.status, missing.body.error]).toEqual([404, 'NOT_FOUND']);
+    for (const bad of [
+      { expectedVersion: 2 },
+      { expectedVersion: 2, reason: '   ' },
+      { expectedVersion: 2, reason: 'x'.repeat(501) },
+      { expectedVersion: 0, reason: 'x' },
+      { expectedVersion: 2, reason: 'x', extra: true },
+    ]) {
+      const res = await reverse(f, created.body.id, bad);
+      expect([res.status, res.body.error]).toEqual([400, 'MALFORMED']);
+    }
+    const noKey = await reverse(
+      f,
+      created.body.id,
+      { expectedVersion: 2, reason: 'x' },
+      null,
+    );
+    expect([noKey.status, noKey.body.error]).toEqual([400, 'MALFORMED']);
+    expect(await evidence(f.tenantId)).toEqual(before);
+  });
+
+  it('S11 — reversing needs create:ProcurementGoodsReceiptReversal (403, nothing changes)', async () => {
+    const f = await seed(
+      ALL_GRANTS.filter(
+        ([, subject]) => subject !== 'ProcurementGoodsReceiptReversal',
+      ),
+    );
+    const p = await f.product();
+    const created = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 2)]),
+    );
+    expect(created.status).toBe(201);
+    const before = await evidence(f.tenantId);
+    const res = await reverse(f, created.body.id, {
+      expectedVersion: 1,
+      reason: 'x',
+    });
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ statusCode: 403, error: 'FORBIDDEN' });
+    expect(await evidence(f.tenantId)).toEqual(before);
   });
 });

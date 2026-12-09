@@ -5,6 +5,7 @@ import {
   parsePaymentInput,
   parseReceiptInput,
   parseReceivingSettingsInput,
+  parseReverseReceiptInput,
   receivingErrorEnvelope,
   ReceivingContractError,
 } from './receiving-contract';
@@ -228,6 +229,32 @@ describe('receiving contract parsers (doc 69 §3)', () => {
         parseReceivingSettingsInput({ ...settings, folioPrefix: 'C 1' }),
       ),
     ).toBe('MALFORMED');
+  });
+
+  it('parses the reverse body strictly (doc 69 §3.2)', () => {
+    expect(
+      parseReverseReceiptInput({ expectedVersion: 3, reason: '  Devolución ' }),
+    ).toEqual({ expectedVersion: 3, reason: 'Devolución' });
+    for (const bad of [
+      undefined,
+      null,
+      [],
+      {},
+      { expectedVersion: 3 },
+      { reason: 'x' },
+      { expectedVersion: 0, reason: 'x' },
+      { expectedVersion: 1.5, reason: 'x' },
+      { expectedVersion: '3', reason: 'x' },
+      { expectedVersion: 3, reason: '   ' },
+      { expectedVersion: 3, reason: 'x'.repeat(501) },
+      { expectedVersion: 3, reason: 7 },
+      { expectedVersion: 3, reason: 'x', lineIds: [] },
+    ])
+      expect(code(() => parseReverseReceiptInput(bad))).toBe('MALFORMED');
+    expect(
+      parseReverseReceiptInput({ expectedVersion: 3, reason: 'x'.repeat(500) })
+        .reason,
+    ).toHaveLength(500);
   });
 
   it('hashes the parsed body so key reuse with another body is detected', () => {

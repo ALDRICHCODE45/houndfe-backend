@@ -15,6 +15,7 @@ import type {
   AppliedStockMovement,
   StockChange,
 } from '../../inventory/domain/stock-journal.types';
+import { InsufficientStockError } from '../../inventory/domain/stock-journal.errors';
 import { StockJournalWriter } from '../../inventory/infrastructure/stock-journal.writer';
 import { IepsRate } from '../../products/domain/value-objects/ieps-rate.value-object';
 import { IvaRate } from '../../products/domain/value-objects/iva-rate.value-object';
@@ -41,6 +42,7 @@ import {
   parseReceivingId,
   parseReceivingIdempotencyKey,
   parseReceivingSettingsInput,
+  parseReverseReceiptInput,
   ReceivingContractError,
   type CloseOrderInput,
   type CostPolicy,
@@ -48,7 +50,10 @@ import {
   type PaymentInput,
   type ReceiptInput,
   type ReceivingSettings,
+  type ReceivingErrorDetails,
   type ReceivingSettingsInput,
+  type ReversedGoodsReceipt,
+  type ReverseReceiptInput,
 } from './receiving-contract';
 import { nextNetCost, receiptLineAmounts, taxTenths } from './receiving-cost';
 import {
@@ -107,7 +112,8 @@ function checkedInt(value: bigint | number): number {
  * Business lock order (inventory journal contract): purchase-order row FOR
  * UPDATE → receiving settings row FOR UPDATE (folio) → supplier FOR SHARE →
  * products FOR UPDATE (id asc) → lots → variants (`StockJournalWriter.
- * lockStock`) → backorder rows (the allocator, inside `apply`).
+ * lockStock`) → backorder rows (the allocator, inside `apply`). The reversal
+ * takes order row → receipt row FOR UPDATE → stock, in the same direction.
  */
 @Injectable()
 export class ReceivingCommands {
@@ -158,6 +164,28 @@ export class ReceivingCommands {
           grants: [['update', 'ProcurementGoodsReceipt']],
         },
         (ctx) => this.pay(ctx, id, input),
+      );
+    });
+  }
+
+  reverseReceipt(
+    rawId: unknown,
+    rawKey: unknown,
+    body: unknown,
+  ): Promise<ReceivingCommandResult<ReversedGoodsReceipt>> {
+    return this.sanitized(() => {
+      const id = parseReceivingId(rawId);
+      const input = parseReverseReceiptInput(body);
+      return this.execute(
+        {
+          operation: 'REVERSE_RECEIPT',
+          target: id,
+          rawKey,
+          input,
+          statusCode: 200,
+          grants: [['create', 'ProcurementGoodsReceiptReversal']],
+        },
+        (ctx) => this.reverse(ctx, id, input),
       );
     });
   }
@@ -872,6 +900,325 @@ export class ReceivingCommands {
   }
 
   // ---------------------------------------------------------------------------
+  // Reverse a receipt (doc 69 §3.2, S8)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Removes everything the receipt put in, bucket by bucket, as
+   * PURCHASE_RECEIPT_REVERSAL rows (group PURCHASE_RECEIPT, groupId = receipt
+   * id). Never leaves stock negative: "available" is the bucket's journaled
+   * `quantity`, which already excludes units held for backorders
+   * (BACKORDER_RESERVE takes them out), so reserved units count as consumed.
+   * A bucket that vanished (product, variant or lot deleted) or a product that
+   * stopped tracking stock has 0 available. Any shortage → 409
+   * RECEIPT_STOCK_CONSUMED listing all of them, before the first write.
+   *
+   * Costs are not reverted. Lots stay (even at 0). The order subtracts what
+   * the receipt received and recomputes its status; a CLOSED order stays
+   * CLOSED and the quantity that would become pending is closed too.
+   */
+  private async reverse(
+    ctx: CommandContext,
+    id: string,
+    input: ReverseReceiptInput,
+  ): Promise<{ body: ReversedGoodsReceipt; resourceId: string }> {
+    const { tx, tenantId } = ctx;
+
+    // 1. Order row first (orderId is immutable, so an unlocked read finds it).
+    const head = await tx.procurementGoodsReceipt.findFirst({
+      where: { tenantId, id },
+      select: { orderId: true },
+    });
+    if (!head) throw new ReceivingContractError('NOT_FOUND');
+    const order =
+      head.orderId === null
+        ? null
+        : await this.lockOrder(tx, tenantId, head.orderId);
+
+    // 2. Receipt row.
+    const locked = await tx.$queryRaw<
+      { id: string; status: 'ACTIVE' | 'REVERSED'; version: number }[]
+    >(Prisma.sql`
+      SELECT r."id", r."status", r."version" FROM "procurement_goods_receipts" r
+      WHERE r."tenantId" = ${tenantId} AND r."id" = ${id} FOR UPDATE OF r`);
+    if (!locked[0]) throw new ReceivingContractError('NOT_FOUND');
+    if (locked[0].status === 'REVERSED')
+      throw new ReceivingContractError('RECEIPT_ALREADY_REVERSED');
+    if (
+      locked[0].version !== input.expectedVersion ||
+      locked[0].version >= MAX_RECEIPT_INT
+    )
+      throw new ReceivingContractError('VERSION_CONFLICT');
+    const receipt = await tx.procurementGoodsReceipt.findFirstOrThrow({
+      where: { tenantId, id },
+      include: RECEIPT_INCLUDE,
+    });
+    const lines = [...receipt.lines].sort((a, b) => a.position - b.position);
+
+    // 3. The buckets to empty, in receipt order (line, then lot position).
+    interface Removal {
+      bucket: StockChange['bucket'];
+      key: string;
+      required: number;
+    }
+    const removals = new Map<string, Removal>();
+    const remove = (bucket: StockChange['bucket'], quantity: number) => {
+      const key =
+        bucket.kind === 'VARIANT'
+          ? `V:${bucket.variantId}`
+          : bucket.kind === 'LOT'
+            ? `L:${bucket.lotId}`
+            : `P:${bucket.productId}`;
+      const entry = removals.get(key);
+      if (entry) entry.required += quantity;
+      else removals.set(key, { bucket, key, required: quantity });
+    };
+    for (const line of lines) {
+      if (!line.stockApplied) continue;
+      if (line.variantId !== null)
+        remove(
+          {
+            kind: 'VARIANT',
+            productId: line.productId,
+            variantId: line.variantId,
+          },
+          line.quantity,
+        );
+      else if (line.lots.length)
+        for (const lot of [...line.lots].sort(
+          (a, b) => a.position - b.position,
+        ))
+          remove(
+            { kind: 'LOT', productId: line.productId, lotId: lot.lotId },
+            lot.quantity,
+          );
+      else
+        remove(
+          { kind: 'PRODUCT_UNTRACKED', productId: line.productId },
+          line.quantity,
+        );
+    }
+
+    // 4. Stock locks (journal order), then availability under them.
+    const productIds = [
+      ...new Set([...removals.values()].map((r) => r.bucket.productId)),
+    ].sort();
+    if (productIds.length) {
+      await this.writer.lockStock(productIds);
+      const [products, variants, lots] = await Promise.all([
+        tx.product.findMany({
+          where: { tenantId, id: { in: productIds } },
+          select: {
+            id: true,
+            quantity: true,
+            useStock: true,
+            hasVariants: true,
+          },
+        }),
+        tx.variant.findMany({
+          where: { tenantId, productId: { in: productIds } },
+          select: { id: true, productId: true, quantity: true },
+        }),
+        tx.lot.findMany({
+          where: { tenantId, productId: { in: productIds } },
+          select: { id: true, productId: true, quantity: true },
+        }),
+      ]);
+      const productById = new Map(products.map((p) => [p.id, p]));
+      const available = (bucket: StockChange['bucket']): number => {
+        const product = productById.get(bucket.productId);
+        if (!product || !product.useStock) return 0;
+        const own = lots.filter((lot) => lot.productId === product.id);
+        if (bucket.kind === 'VARIANT') {
+          const variant = variants.find(
+            (v) => v.id === bucket.variantId && v.productId === product.id,
+          );
+          return Math.max(variant?.quantity ?? 0, 0);
+        }
+        if (product.hasVariants) return 0;
+        if (bucket.kind === 'LOT')
+          return Math.max(
+            own.find((lot) => lot.id === bucket.lotId)?.quantity ?? 0,
+            0,
+          );
+        return Math.max(
+          product.quantity - own.reduce((sum, lot) => sum + lot.quantity, 0),
+          0,
+        );
+      };
+      const shortages: ReceivingErrorDetails['shortages'] = [];
+      for (const removal of removals.values()) {
+        const free = available(removal.bucket);
+        if (free < removal.required)
+          shortages.push(shortageOf(removal.bucket, removal.required, free));
+      }
+      if (shortages.length)
+        throw new ReceivingContractError('RECEIPT_STOCK_CONSUMED', {
+          shortages,
+        });
+    }
+
+    // 5. The order: subtract what this receipt received, recompute status.
+    let orderPlan: {
+      order: ProcurementPurchaseOrder;
+      lines: ProcurementPurchaseOrderLine[];
+      changed: Set<string>;
+      status: ProcurementPurchaseOrder['status'];
+    } | null = null;
+    if (order) {
+      const orderLines = await tx.procurementPurchaseOrderLine.findMany({
+        where: { tenantId, orderId: order.id },
+        orderBy: { position: 'asc' },
+      });
+      const returned = new Map<string, string>();
+      for (const line of lines)
+        if (line.orderLineId !== null)
+          returned.set(
+            line.orderLineId,
+            addDecimals(
+              returned.get(line.orderLineId) ?? '0',
+              String(line.quantity),
+            ),
+          );
+      const closed = order.status === 'CLOSED';
+      const changed = new Set<string>();
+      const nextLines = orderLines.map((line) => {
+        const quantity = returned.get(line.lineId);
+        if (quantity === undefined) return line;
+        changed.add(line.lineId);
+        const receivedQuantity = subtractDecimalsFloor(
+          line.receivedQuantity,
+          quantity,
+        );
+        if (!closed) return { ...line, receivedQuantity };
+        // CLOSED stays CLOSED: what would be pending again is closed too.
+        const reopened = subtractDecimalsFloor(
+          line.orderedQuantity ?? '0',
+          addDecimals(receivedQuantity, line.closedQuantity),
+        );
+        return reopened === '0'
+          ? { ...line, receivedQuantity }
+          : {
+              ...line,
+              receivedQuantity,
+              closedQuantity: addDecimals(line.closedQuantity, reopened),
+              lineCloseReason: line.lineCloseReason ?? order.closeReason,
+            };
+      });
+      let status = order.status;
+      if (!closed) {
+        const others = await tx.procurementGoodsReceipt.count({
+          where: {
+            tenantId,
+            orderId: order.id,
+            status: 'ACTIVE',
+            id: { not: id },
+          },
+        });
+        const allDone = nextLines.every(
+          (line) =>
+            compareDecimals(
+              addDecimals(line.receivedQuantity, line.closedQuantity),
+              line.orderedQuantity ?? '0',
+            ) >= 0,
+        );
+        status =
+          others === 0
+            ? 'CONFIRMED'
+            : allDone
+              ? 'RECEIVED'
+              : 'PARTIALLY_RECEIVED';
+      }
+      orderPlan = { order, lines: nextLines, changed, status };
+    }
+
+    // 6. Writes: stock, receipt, order.
+    const changes: StockChange[] = [...removals.values()].map((removal) => ({
+      bucket: removal.bucket,
+      delta: -removal.required,
+    }));
+    if (changes.length) {
+      let movements: AppliedStockMovement[];
+      try {
+        movements = await this.writer.apply(
+          changes,
+          {
+            type: 'PURCHASE_RECEIPT_REVERSAL',
+            groupType: 'PURCHASE_RECEIPT',
+            groupId: id,
+            actor: { id: ctx.actorId, displayName: ctx.actorName },
+            note: receipt.folio,
+          },
+          ctx.now,
+        );
+      } catch (error) {
+        // Safety net (e.g. a product total below its lots): same contract.
+        if (!(error instanceof InsufficientStockError)) throw error;
+        throw new ReceivingContractError('RECEIPT_STOCK_CONSUMED', {
+          shortages: [shortageFromError(error, [...removals.values()])],
+        });
+      }
+      await this.crossing.record(movements);
+    }
+
+    const updated = await tx.procurementGoodsReceipt.updateMany({
+      where: { tenantId, id, version: input.expectedVersion, status: 'ACTIVE' },
+      data: {
+        status: 'REVERSED',
+        reversedAt: ctx.now,
+        reversedByDisplayName: ctx.actorName,
+        reverseReason: input.reason,
+        version: { increment: 1 },
+      },
+    });
+    if (updated.count !== 1)
+      throw new ReceivingContractError('VERSION_CONFLICT');
+
+    if (orderPlan) {
+      for (const line of orderPlan.lines) {
+        if (!orderPlan.changed.has(line.lineId)) continue;
+        await tx.procurementPurchaseOrderLine.updateMany({
+          where: { tenantId, orderId: orderPlan.order.id, lineId: line.lineId },
+          data: {
+            receivedQuantity: line.receivedQuantity,
+            closedQuantity: line.closedQuantity,
+            lineCloseReason: line.lineCloseReason,
+          },
+        });
+      }
+      const suppliers =
+        orderPlan.order.supplierId === null
+          ? []
+          : await tx.$queryRaw<{ version: number }[]>(Prisma.sql`
+            SELECT s."version" FROM "procurement_suppliers" s
+            WHERE s."tenantId" = ${tenantId}
+              AND s."id" = ${orderPlan.order.supplierId}`);
+      await this.advanceOrder(
+        ctx,
+        orderPlan.order,
+        orderPlan.lines,
+        suppliers[0]?.version ?? null,
+        {
+          operation: 'RECEIPT_REVERSAL',
+          data:
+            orderPlan.status === orderPlan.order.status
+              ? {}
+              : { status: orderPlan.status },
+        },
+      );
+    }
+
+    const row = await tx.procurementGoodsReceipt.findFirstOrThrow({
+      where: { tenantId, id },
+      include: RECEIPT_INCLUDE,
+    });
+    return {
+      body: { ...buildGoodsReceipt(row), costReverted: false },
+      resourceId: id,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Payment status (doc 69 §3.3)
   // ---------------------------------------------------------------------------
 
@@ -1048,7 +1395,8 @@ export class ReceivingCommands {
   }
 
   /**
-   * Bumps the order version under its lock, writes the RECEIVE/CLOSE audit
+   * Bumps the order version under its lock, writes the RECEIVE/CLOSE/
+   * RECEIPT_REVERSAL audit
    * (every version keeps a matching audit, which PO commands rely on) and
    * returns the order wire object built from the stored lines.
    */
@@ -1058,7 +1406,7 @@ export class ReceivingCommands {
     lines: ProcurementPurchaseOrderLine[],
     supplierVersion: number | null,
     change: {
-      operation: 'RECEIVE' | 'CLOSE';
+      operation: 'RECEIVE' | 'CLOSE' | 'RECEIPT_REVERSAL';
       data: Prisma.ProcurementPurchaseOrderUpdateManyMutationInput;
     },
   ): Promise<PurchaseOrder> {
@@ -1121,4 +1469,44 @@ async function lockSettings(
     WHERE s."tenantId" = ${tenantId} FOR UPDATE OF s`);
   if (!rows[0]) throw new ReceivingContractError('INTERNAL_ERROR');
   return rows[0];
+}
+
+type Shortage = ReceivingErrorDetails['shortages'][number];
+
+function shortageOf(
+  bucket: StockChange['bucket'],
+  required: number,
+  available: number,
+): Shortage {
+  return {
+    productId: bucket.productId,
+    variantId: bucket.kind === 'VARIANT' ? bucket.variantId : null,
+    lotId: bucket.kind === 'LOT' ? bucket.lotId : null,
+    required,
+    available,
+  };
+}
+
+/** Maps a journal refusal back to the receipt bucket it hit. */
+function shortageFromError(
+  error: InsufficientStockError,
+  removals: ReadonlyArray<{ bucket: StockChange['bucket']; required: number }>,
+): Shortage {
+  const match = removals.find(({ bucket }) =>
+    bucket.kind === 'VARIANT'
+      ? bucket.variantId === error.bucketId
+      : bucket.kind === 'LOT'
+        ? bucket.lotId === error.bucketId
+        : bucket.productId === error.bucketId,
+  );
+  if (match && error.bucketKind !== 'PRODUCT')
+    return shortageOf(match.bucket, error.requested, error.available);
+  const productId = match?.bucket.productId ?? error.bucketId;
+  return {
+    productId,
+    variantId: null,
+    lotId: null,
+    required: error.requested,
+    available: Math.max(error.available, 0),
+  };
 }

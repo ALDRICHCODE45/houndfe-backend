@@ -65,6 +65,11 @@ export interface CloseOrderInput {
   /** Closes only these lines' pending quantity; null = every line. */
   lineIds: string[] | null;
 }
+/** Doc 69 §3.2: reverse the whole receipt. */
+export interface ReverseReceiptInput {
+  expectedVersion: number;
+  reason: string;
+}
 export interface ReceivingSettings {
   folioPrefix: string;
   nextFolioNumber: number;
@@ -154,6 +159,13 @@ export interface GoodsReceipt {
   reverseReason: string | null;
 }
 
+/**
+ * Reverse response (doc 69 §3.2): the receipt detail plus `costReverted`,
+ * always false — the lines keep `previousCostNetCents` / `newCostNetCents`
+ * as stored so a manual correction knows the value before the receipt.
+ */
+export type ReversedGoodsReceipt = GoodsReceipt & { costReverted: false };
+
 const ERROR_STATUS = {
   MALFORMED: 400,
   UNAUTHORIZED: 401,
@@ -185,7 +197,7 @@ const ERROR_STATUS = {
   INTERNAL_ERROR: 500,
 } as const;
 export type ReceivingErrorCode = keyof typeof ERROR_STATUS;
-/** Doc 69 §3.2: `RECEIPT_STOCK_CONSUMED` lists what is missing (T2). */
+/** Doc 69 §3.2: `RECEIPT_STOCK_CONSUMED` lists what is missing. */
 export interface ReceivingErrorDetails {
   shortages: Array<{
     productId: string;
@@ -485,6 +497,15 @@ export function parseCloseOrderInput(value: unknown): CloseOrderInput {
       expectedVersion: version(data.expectedVersion),
       reason: requiredText(data.reason, 500),
       lineIds,
+    };
+  });
+}
+export function parseReverseReceiptInput(value: unknown): ReverseReceiptInput {
+  return parse(() => {
+    const data = fields(value, ['expectedVersion', 'reason']);
+    return {
+      expectedVersion: version(data.expectedVersion),
+      reason: requiredText(data.reason, 500),
     };
   });
 }

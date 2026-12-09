@@ -1,6 +1,6 @@
 # 69 — Recepción de compras (O4 / D27)
 
-**Estado:** contrato acordado; backend T1 implementado en la rama `feat/po-receiving` (sin merge): crear recepción, lista y detalle, pago, cerrar OC, configuración. La reversa (§3.2) llega en T2. Los cambios hechos al implementar están en la §9.
+**Estado:** contrato acordado; backend T1 y T2 implementados en la rama `feat/po-receiving` (sin merge): crear recepción, lista y detalle, pago, cerrar OC, configuración y reversa (§3.2). Los cambios hechos al implementar están en la §9.
 **Por qué:** el cliente registra compras a diario. Hoy una orden de compra (OC) nunca suma stock. Con esta feature se recibe mercancía contra una OC, o como compra directa sin OC, y entra al inventario y al costo.
 **Criterio del dueño:** todo configurable y reversible donde se pueda.
 
@@ -33,7 +33,7 @@
 - Cancelar una OC `PARTIALLY_RECEIVED` o `RECEIVED`, o una `CONFIRMED` que ya tiene recepciones activas, responde `409 ORDER_HAS_RECEIPTS`.
 - Cualquier recepción contra la OC la mueve al menos a `PARTIALLY_RECEIVED`, aunque solo traiga productos fuera de la OC. Pasa a `RECEIVED` cuando en todas las líneas recibido + cerrado ≥ pedido.
 - Cada recepción y cada cierre suben la `version` de la OC. Recargar la OC antes de cerrarla o cancelarla.
-- Una recepción revertida resta lo recibido y la OC recalcula su estado. Puede volver de `RECEIVED` a `PARTIALLY_RECEIVED` o a `CONFIRMED` (T2).
+- Una recepción revertida resta lo recibido y la OC recalcula su estado (§3.2): `PARTIALLY_RECEIVED` o `RECEIVED` si le quedan otras recepciones activas, `CONFIRMED` si no le queda ninguna. Una OC `CLOSED` sigue `CLOSED`.
 - **Cerrar con faltante:** `POST /procurement/purchase-orders/:id/close` con `{ expectedVersion, reason, lineIds? }` y el header `Idempotency-Key`.
   - Solo se puede desde `CONFIRMED` o `PARTIALLY_RECEIVED`. Desde otro estado: `409 ORDER_STATE_CONFLICT`.
   - `reason` es obligatorio (1 a 500 caracteres).
@@ -186,10 +186,14 @@ POST /procurement/goods-receipts
 
 ### 3.2 Revertir
 
-`POST /procurement/goods-receipts/:id/reverse` con `{ "expectedVersion": 3, "reason": "texto" }`.
+`POST /procurement/goods-receipts/:id/reverse` con `{ "expectedVersion": 3, "reason": "texto" }` y el header `Idempotency-Key`.
 
-- Resta todo lo recibido, incluidos sus lotes, y la recepción queda `status: REVERSED`.
-- Si el stock disponible no alcanza porque ya se vendió, la respuesta es `409 RECEIPT_STOCK_CONSUMED` con el detalle de qué falta. **Nunca deja stock negativo.**
+- **Cuerpo:** los dos campos son obligatorios. `expectedVersion` es la `version` de la recepción. `reason` va de 1 a 500 caracteres y se recorta (trim). Otro campo, o uno inválido: `400 MALFORMED`.
+- Resta todo lo recibido, incluidos sus lotes, y la recepción queda `status: REVERSED`, con `reversedAt`, `reversedBy: { displayName }`, `reverseReason` y `version` + 1.
+- **Respuesta `200`:** el detalle de la recepción (§3.1) más `costReverted: false`. El GET de detalle y la lista no traen `costReverted`.
+- **Orden de los errores:** recepción inexistente `404 NOT_FOUND`; ya revertida `409 RECEIPT_ALREADY_REVERSED` (aunque la `expectedVersion` sea vieja); `expectedVersion` desactualizada `409 VERSION_CONFLICT`; stock insuficiente `409 RECEIPT_STOCK_CONSUMED`. Ninguno cambia nada.
+- **Reintento:** el mismo `Idempotency-Key` con el mismo cuerpo devuelve la misma respuesta `200`. Con otro key, la recepción ya revertida responde `409 RECEIPT_ALREADY_REVERSED`.
+- Si el stock disponible no alcanza porque ya se vendió, la respuesta es `409 RECEIPT_STOCK_CONSUMED` con el detalle de qué falta. **Nunca deja stock negativo.** No se revierte nada parcialmente: o se resta todo, o nada.
 
   ```json
   {
@@ -203,8 +207,19 @@ POST /procurement/goods-receipts
   }
   ```
 
-  Las rutas de recepción usan su propio filtro de errores, que ya admite `details`. La reversa en sí llega en T2.
-- **El costo no se revierte** (queda como lo dejó la recepción). La respuesta lo indica con `costReverted: false` y el valor anterior, por si se quiere corregir a mano.
+  - Una entrada por cada «cubeta» que no alcanza, en el orden de las líneas y sus lotes: el lote (`lotId`), la variante (`variantId`) o el stock sin lote del producto (los dos `null`).
+  - `required` es lo que la recepción metió en esa cubeta; `available`, lo que hay hoy.
+  - **Lo apartado para pedidos por reposición no está disponible.** Esas unidades ya salieron de la `quantity` vendible (fila `BACKORDER_RESERVE`, doc 01), así que cuentan como consumidas. Para revertir hay que liberar o cancelar antes el pedido por reposición.
+  - Si el producto, la variante o el lote ya no existen, o el producto dejó de controlar stock, `available` es 0.
+  - Un lote caducado sí está disponible para la reversa (la mercancía sigue ahí y se devuelve).
+- **El costo no se revierte** (queda como lo dejó la recepción). La respuesta lo indica con `costReverted: false`; cada línea conserva `previousCostNetCents` (el costo antes de la recepción) y `newCostNetCents` (el que dejó), por si se quiere corregir a mano.
+- **Lotes:** quedan aunque bajen a 0, también los que creó la recepción.
+- **Servicios y productos sin control de stock** (`stockApplied: false`) no mueven stock al revertir.
+- **OC:** a cada línea se le resta lo que recibió esta recepción y la OC sube su `version` (recargarla). El estado se recalcula:
+  - con otras recepciones activas: `RECEIVED` si en todas las líneas recibido + cerrado ≥ pedido, si no `PARTIALLY_RECEIVED`;
+  - sin otras recepciones activas: `CONFIRMED` (se puede volver a recibir o cancelar);
+  - **una OC `CLOSED` sigue `CLOSED`**: lo que volvería a quedar pendiente pasa a `closedQuantity`, así que `pendingQuantity` sigue en 0. `closeReason` no cambia.
+- Una compra directa no toca ninguna OC.
 
 ### 3.3 Pago
 
@@ -276,6 +291,7 @@ PUT /procurement/receiving-settings   (header Idempotency-Key)
   - `PURCHASE_RECEIPT_REVERSAL`: «Reversa de compra».
 - **Grupo:** `PURCHASE_RECEIPT`, con `groupId` igual al id de la recepción, que sirve para enlazar a la recepción y a su OC.
 - **Pedidos de reposición:** si hay pedidos esperando, el stock recibido se les aparta automáticamente. Por eso pueden aparecer filas `BACKORDER_RESERVE` justo después de la entrada.
+- **Reversa:** una fila `PURCHASE_RECEIPT_REVERSAL` por cubeta (lote, variante o stock sin lote), con `delta` negativo y el mismo grupo que la entrada. La `note` de las dos filas es el folio de la recepción.
 
 ## 6. Permisos nuevos
 
@@ -329,7 +345,7 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
   - Para productos que se agregan en el formulario (compra directa o fuera de la OC), `GET /products` ya devuelve `useLotsAndExpirations` y `useStock` en cada item. El mapper actual del picker (`purchase-order-products.api.ts`) los descarta: hay que conservarlos.
   - Las variantes no llevan lotes.
 
-## 9. Cambios al implementar (T1)
+## 9. Cambios al implementar (T1 y T2)
 
 1. **Cerrar con faltante por línea:** el cuerpo admite `lineIds` opcional (§2). Sin `lineIds` se cierra toda la OC, como estaba acordado.
 2. **Errores nuevos:** `RECEIPT_VARIANT_REQUIRED`, `SUPPLIER_ARCHIVED` (solo compra directa), `ORDER_STATE_CONFLICT` (cerrar fuera de estado) e `IDEMPOTENCY_KEY_IN_FLIGHT`. Además se documentan `MALFORMED`, `FORBIDDEN` y `NOT_FOUND` (§7).
@@ -346,4 +362,10 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
 5. **Pago:** al pasar a `PAID` la fecha de vencimiento se borra, porque solo aplica a `OWED` (§3.3).
 6. **`receivedAt` es opcional** (por defecto, la hora del servidor) y las cantidades aceptan número o string entero.
 7. **Cada recepción y cada cierre suben la `version` de la OC.** Hay que recargar la OC antes de cerrarla o cancelarla.
-8. **Pendiente para T2:** `POST /procurement/goods-receipts/:id/reverse` y las etiquetas de kardex «Entrada por compra» y «Reversa de compra». El tipo `PURCHASE_RECEIPT` ya aparece en el kardex.
+8. **T2 — reversa implementada** (§3.2):
+   - La respuesta es el detalle de la recepción más `costReverted: false`; el costo previo va en cada línea (`previousCostNetCents` / `newCostNetCents`).
+   - `RECEIPT_ALREADY_REVERSED` gana sobre `VERSION_CONFLICT`.
+   - Lo apartado para pedidos por reposición cuenta como no disponible.
+   - Una OC `CLOSED` sigue `CLOSED`; lo que volvería a quedar pendiente se cierra.
+   - Una OC sin recepciones activas vuelve a `CONFIRMED`.
+9. **Etiquetas del kardex:** `PURCHASE_RECEIPT` «Entrada por compra» y `PURCHASE_RECEIPT_REVERSAL` «Reversa de compra». El backend no traduce tipos de movimiento: las etiquetas viven en el frontend, como las demás del doc 01.

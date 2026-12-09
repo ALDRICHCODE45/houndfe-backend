@@ -20,13 +20,14 @@ import {
   parseReceiptInput,
   parseReceivingId,
   parseReceivingIdempotencyKey,
+  parseReverseReceiptInput,
 } from './receiving-contract';
 import { ReceivingCommands } from './receiving-commands';
 import { ReceivingHttpFilter } from './receiving-http.filter';
 import { jsonBody, noBody, noQuery } from './receiving-http';
 import { ReceivingQueries } from './receiving-queries';
 
-/** Doc 69 §3 — goods receipts (reverse lands in T2). */
+/** Doc 69 §3 — goods receipts: list, detail, receive, reverse, payment. */
 @Controller('procurement/goods-receipts')
 @UseFilters(ReceivingHttpFilter)
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -66,6 +67,23 @@ export class GoodsReceiptsController {
     const key = parseReceivingIdempotencyKey(request.rawHeaders);
     parseReceiptInput(request.body);
     const result = await this.commands.createReceipt(key, request.body);
+    response.status(result.statusCode);
+    return result.body;
+  }
+
+  @Post(':receiptId/reverse')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['create', 'ProcurementGoodsReceiptReversal'])
+  async reverse(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    noQuery(request);
+    jsonBody(request);
+    const id = parseReceivingId(request.params.receiptId);
+    const key = parseReceivingIdempotencyKey(request.rawHeaders);
+    parseReverseReceiptInput(request.body);
+    const result = await this.commands.reverseReceipt(id, key, request.body);
     response.status(result.statusCode);
     return result.body;
   }
