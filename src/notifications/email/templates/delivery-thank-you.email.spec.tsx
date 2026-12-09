@@ -168,6 +168,23 @@ describe('delivery-thank-you email template (DTE-3)', () => {
     expect(total).toContain('font-weight:700');
   });
 
+  it('prints the display quantity of a by-weight line (bulk-selling)', () => {
+    const html = render({
+      summary: baseSummary({
+        items: [
+          {
+            ...BASE_ITEM,
+            quantity: 750,
+            quantityScale: 1000,
+            quantityDisplay: '0.750 kg',
+          },
+        ],
+      }),
+    });
+    expect(html).toContain('>0.750 kg</td>');
+    expect(html).not.toContain('>750</td>');
+  });
+
   it('renders a coupon line verbatim: net unit price, informational discount, no second subtraction', () => {
     const html = render({
       summary: baseSummary({
