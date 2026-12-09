@@ -8,8 +8,21 @@ import type {
   PetSpecies,
   PetStatus,
 } from '../../customer-pets/domain/customer-pet.types';
+import {
+  bulkLineSnapshot,
+  bulkLineView,
+  scaledLineCents,
+  stockQuantityOf,
+  type BulkLineColumns,
+  type BulkLineSnapshot,
+} from '../../products/domain/bulk-line';
 
-export interface SaleItemProps {
+/**
+ * bulk-selling / T2 — `BulkLineColumns`: `quantityScale` (1000 = `quantity`
+ * in grams / millilitres), `quantityUnit`, the presentation snapshot
+ * (`quantity` = packs) and `requestedAmountCents` (amount-based line).
+ */
+export interface SaleItemProps extends BulkLineColumns {
   id: string;
   saleId: string;
   productId: string;
@@ -251,6 +264,9 @@ export class SaleItem {
   /** zero-price-lines / T2 — see `SaleItemZeroPriceApproval`. */
   private _zeroPriceApproval: SaleItemZeroPriceApproval | null = null;
 
+  /** bulk-selling / T2 — scale, unit, presentation and amount snapshot. */
+  private _bulk: BulkLineSnapshot = bulkLineSnapshot(null);
+
   private constructor(
     public readonly id: string,
     public readonly saleId: string,
@@ -324,6 +340,7 @@ export class SaleItem {
     item._zeroPriceApproval = props.zeroPriceApproval
       ? { ...props.zeroPriceApproval }
       : null;
+    item._bulk = bulkLineSnapshot(props);
     return item;
   }
 
@@ -364,6 +381,7 @@ export class SaleItem {
     item._zeroPriceApproval = props.zeroPriceApproval
       ? { ...props.zeroPriceApproval }
       : null;
+    item._bulk = bulkLineSnapshot(props);
     return item;
   }
 
@@ -418,7 +436,97 @@ export class SaleItem {
   }
 
   get subtotalCents(): number {
-    return this._unitPriceCents * this._quantity;
+    return this.lineAmountCents(this._unitPriceCents);
+  }
+
+  /**
+   * bulk-selling / T2 (S3) — the line amount of `unitPriceCents` at this
+   * line's quantity: `unit × qty`, or round(unit × g / 1000) half-up on a
+   * by-weight line. Every price × quantity of the line goes through here.
+   */
+  lineAmountCents(unitPriceCents: number): number {
+    return scaledLineCents(
+      unitPriceCents,
+      this._quantity,
+      this._bulk.quantityScale,
+    );
+  }
+
+  /** bulk-selling / T2 — 1000 = `quantity` in grams / millilitres. */
+  get quantityScale(): number {
+    return this._bulk.quantityScale;
+  }
+
+  get quantityUnit(): 'kg' | 'l' | null {
+    return this._bulk.quantityUnit;
+  }
+
+  get presentationId(): string | null {
+    return this._bulk.presentationId;
+  }
+
+  get presentationName(): string | null {
+    return this._bulk.presentationName;
+  }
+
+  get presentationBaseQuantity(): number | null {
+    return this._bulk.presentationBaseQuantity;
+  }
+
+  get requestedAmountCents(): number | null {
+    return this._bulk.requestedAmountCents;
+  }
+
+  /** bulk-selling / T2 — the persisted bulk columns of the line. */
+  get bulkColumns(): BulkLineSnapshot {
+    return { ...this._bulk };
+  }
+
+  /** Base units drawn from stock (packs × base on a presentation line). */
+  get stockQuantity(): number {
+    return stockQuantityOf(this._quantity, this._bulk);
+  }
+
+  /** bulk-selling / T2 — a presentation line (`quantity` = packs). */
+  isPresentationLine(): boolean {
+    return this._bulk.presentationBaseQuantity !== null;
+  }
+
+  /** bulk-selling / T2 — a by-weight line (`quantity` in base units). */
+  isScaledLine(): boolean {
+    return this._bulk.quantityScale !== 1;
+  }
+
+  /** bulk-selling / T2 — a by-weight or presentation line. */
+  isBulkLine(): boolean {
+    return this.isScaledLine() || this.isPresentationLine();
+  }
+
+  /**
+   * bulk-selling / T2 (S4) — the amount an amount-based line was sold by
+   * (null = by weight). Only by-weight lines carry it.
+   */
+  setRequestedAmount(amountCents: number | null): void {
+    if (amountCents !== null && !this.isScaledLine()) {
+      throw new InvalidArgumentError('REQUESTED_AMOUNT_NOT_BULK');
+    }
+    this._bulk = { ...this._bulk, requestedAmountCents: amountCents };
+  }
+
+  /**
+   * Stacking rule (Sale.addItem): same product + variant, never onto a gift,
+   * and — bulk-selling / T2 — same presentation, and never to or from an
+   * amount-based line (each «$20» stays its own line).
+   */
+  canStackWith(other: SaleItem): boolean {
+    return (
+      !this.isGift() &&
+      this.matches(other.productId, other.variantId) &&
+      this.presentationId === other.presentationId &&
+      this.quantityScale === other.quantityScale &&
+      this.requestedAmountCents === null &&
+      other.requestedAmountCents === null
+    );
   }
 
   get originalPriceCents(): number | null {
@@ -712,7 +820,7 @@ export class SaleItem {
         'BXGY_REWARD_INVALID: lineDiscountCents must be a positive integer',
       );
     }
-    if (input.lineDiscountCents > this._unitPriceCents * this._quantity) {
+    if (input.lineDiscountCents > this.lineAmountCents(this._unitPriceCents)) {
       throw new InvalidArgumentError(
         'BXGY_REWARD_INVALID: lineDiscountCents must be at most unitPriceCents * quantity',
       );
@@ -788,9 +896,9 @@ export class SaleItem {
     }
     const discountCents = this.isBuyXGetYReward()
       ? this._discountAmountCents!
-      : ((this._prePriceCentsBeforeDiscount ?? this._unitPriceCents) -
-          this._unitPriceCents) *
-        this._quantity;
+      : this.lineAmountCents(
+          this._prePriceCentsBeforeDiscount ?? this._unitPriceCents,
+        ) - this.lineAmountCents(this._unitPriceCents);
     if (discountCents <= 0) return null;
     return {
       promotionId: this._promotionId,
@@ -904,7 +1012,7 @@ export class SaleItem {
       discountedAt: this.discountedAt,
       promotionId: this.promotionId,
       // NET per-line subtotal — see formula in the block comment above.
-      subtotalCents: this._unitPriceCents * this._quantity - bxgyRewardCents,
+      subtotalCents: this.subtotalCents - bxgyRewardCents,
       // WU5 — D4 wire discriminator. Authoritative source is `_rewardKind`;
       // the column-derived `isBxgy` predicate is the back-compat fallback
       // (only fires for the rare in-memory call site that did not pass
@@ -927,6 +1035,9 @@ export class SaleItem {
       // zero-price-lines / T2 — `{kind, approverUserId, approverName, reason}`
       // when the line is at $0.00 with an approval (gift / unpriced), else null.
       zeroPriceApproval: this.zeroPriceApproval,
+      // bulk-selling / T2 (S6) — quantityScale, displayUnit, quantityDisplay,
+      // requestedAmountCents, presentation, stockQuantity(+Display).
+      ...bulkLineView(this._quantity, this._bulk),
     };
   }
 }

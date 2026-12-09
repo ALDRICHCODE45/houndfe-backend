@@ -12,6 +12,7 @@
  * (HTTP layer translates to 404).
  */
 import { Injectable } from '@nestjs/common';
+import { bulkLineSnapshot } from '../../products/domain/bulk-line';
 import { Prisma } from '@prisma/client';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
@@ -233,6 +234,8 @@ export class PrismaQuotationRepository implements IQuotationRepository {
           taxableBaseCents: item.taxableBaseCents,
           ivaRateClassification: item.ivaRateClassification,
           chargeProductTaxesSnapshot: item.chargeProductTaxesSnapshot,
+          // bulk-selling / T2 (S9) — scale / presentation / amount snapshot.
+          ...item.bulkColumns,
           tenantId,
         })) as Prisma.QuotationItemCreateManyInput[],
       });
@@ -550,6 +553,8 @@ export class PrismaQuotationRepository implements IQuotationRepository {
         rewardDiscountPercent: item.rewardDiscountPercent,
         rewardUnitCount: item.rewardUnitCount,
         cappedUnits: item.cappedUnits,
+        // bulk-selling / T2 (S9) — scale / presentation / amount snapshot.
+        ...bulkLineSnapshot(item),
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
       })),

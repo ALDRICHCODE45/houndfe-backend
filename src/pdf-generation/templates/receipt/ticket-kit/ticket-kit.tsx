@@ -11,7 +11,10 @@ import { formatA4Money, formatA4Time } from '../../shared/a4-kit';
 import {
   formatTicketMethod,
   formatTicketQuantity,
+  perUnitSuffix,
   softBreakLongTokens,
+  ticketLineGrossCents,
+  ticketLineVariant,
 } from './ticket-format';
 import { TICKET_STYLES } from './ticket-styles';
 
@@ -94,6 +97,11 @@ export interface TicketItemProps {
   subtotalCents: number;
   /** zero-price-lines / T2 — approval note printed under the line. */
   note?: string | null;
+  /** bulk-selling / T2 (S6) — scale snapshot (1000 = grams per kg price). */
+  quantityScale?: number | null;
+  displayUnit?: string | null;
+  /** bulk-selling / T2 (S5) — presentation name, printed with the variant. */
+  presentationName?: string | null;
 }
 
 /**
@@ -120,19 +128,26 @@ export function TicketItem({
   discountAmountCents,
   subtotalCents,
   note,
+  quantityScale,
+  displayUnit,
+  presentationName,
 }: TicketItemProps) {
+  const scale = { quantityScale, displayUnit };
   const baseCents = baseUnitPriceCents ?? unitPriceCents;
-  const grossCents = Math.round(baseCents * quantity);
+  // bulk-selling / T2 (S3) — round(price per kg × g / 1000) by weight.
+  const grossCents = ticketLineGrossCents(baseCents, quantity, quantityScale);
   const lineDiscountCents = discountAmountCents
     ? Math.max(0, grossCents - subtotalCents)
     : 0;
   const hasDiscount = lineDiscountCents > 0;
-  const variant = variantName?.trim()
-    ? softBreakLongTokens(variantName.trim())
-    : null;
+  const subLine = ticketLineVariant(variantName, presentationName);
+  const variant = subLine ? softBreakLongTokens(subLine) : null;
   const detail = `${variant ? `${variant} · ` : ''}${formatTicketQuantity(
     quantity,
-  )} × ${formatA4Money(hasDiscount ? baseCents : unitPriceCents)}`;
+    scale,
+  )} × ${formatA4Money(hasDiscount ? baseCents : unitPriceCents)}${perUnitSuffix(
+    scale,
+  )}`;
 
   return (
     <View style={TICKET_STYLES.item} wrap={false}>

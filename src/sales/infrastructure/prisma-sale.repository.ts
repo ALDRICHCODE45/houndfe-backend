@@ -31,6 +31,12 @@ import {
   type SaleItemZeroPriceApproval,
 } from '../domain/sale-item.entity';
 import { toSaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
+import {
+  bulkLineSnapshot,
+  bulkLineView,
+  scaledLineCents,
+  stockQuantityOf,
+} from '../../products/domain/bulk-line';
 import type {
   PetSpecies,
   PetStatus,
@@ -297,6 +303,29 @@ function zeroPriceWriteColumns(item: SaleItem) {
   };
 }
 
+/**
+ * bulk-selling / T2 — the bulk columns of a loaded line, as
+ * `SaleItem.fromPersistence` takes them (missing on legacy selects → an
+ * ordinary scale-1 line).
+ */
+const bulkColumnsOf = bulkLineSnapshot;
+
+/** bulk-selling / T2 — the bulk write columns of a line. */
+function bulkWriteColumns(item: SaleItem) {
+  // Plain line snapshots (older callers) read as an ordinary scale-1 line.
+  const bulk = bulkLineSnapshot(
+    (item as Partial<SaleItem>).bulkColumns ?? null,
+  );
+  return {
+    quantityScale: bulk.quantityScale,
+    quantityUnit: bulk.quantityUnit,
+    presentationId: bulk.presentationId,
+    presentationName: bulk.presentationName,
+    presentationBaseQuantity: bulk.presentationBaseQuantity,
+    requestedAmountCents: bulk.requestedAmountCents,
+  };
+}
+
 /** The pet columns of a loaded line, as `SaleItem.fromPersistence` takes them. */
 function petColumnsOf(item: {
   petId?: string | null;
@@ -345,6 +374,12 @@ type PrismaSaleItemRow = Prisma.SaleItemGetPayload<{
     zeroPriceApproverUserId: true;
     zeroPriceApproverName: true;
     zeroPriceReason: true;
+    quantityScale: true;
+    quantityUnit: true;
+    presentationId: true;
+    presentationName: true;
+    presentationBaseQuantity: true;
+    requestedAmountCents: true;
     tenantId: true;
   };
 }>;
@@ -606,6 +641,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       ...this.petWriteColumns(item, livePets),
       ...priceFallbackWriteColumns(item),
       ...zeroPriceWriteColumns(item),
+      ...bulkWriteColumns(item),
       tenantId,
     };
   }
@@ -744,6 +780,12 @@ export class PrismaSaleRepository implements ISaleRepository {
           zeroPriceApproverUserId: true,
           zeroPriceApproverName: true,
           zeroPriceReason: true,
+          quantityScale: true,
+          quantityUnit: true,
+          presentationId: true,
+          presentationName: true,
+          presentationBaseQuantity: true,
+          requestedAmountCents: true,
           tenantId: true,
         },
       });
@@ -1052,6 +1094,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         ...petColumnsOf(item),
         priceFallback: priceFallbackOf(item),
         zeroPriceApproval: zeroPriceApprovalOf(item),
+        ...bulkColumnsOf(item),
       })),
       createdAt: persistedSale.createdAt,
       updatedAt: persistedSale.updatedAt,
@@ -1172,6 +1215,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         ...petColumnsOf(item),
         priceFallback: priceFallbackOf(item),
         zeroPriceApproval: zeroPriceApprovalOf(item),
+        ...bulkColumnsOf(item),
       })),
       createdAt: saleData.createdAt,
       updatedAt: saleData.updatedAt,
@@ -1396,6 +1440,7 @@ export class PrismaSaleRepository implements ISaleRepository {
           ...petColumnsOf(item),
           priceFallback: priceFallbackOf(item),
           zeroPriceApproval: zeroPriceApprovalOf(item),
+          ...bulkColumnsOf(item),
         })),
         confirmedAt: (saleData as any).confirmedAt,
         folio: (saleData as any).folio,
@@ -1581,6 +1626,7 @@ export class PrismaSaleRepository implements ISaleRepository {
         ...petColumnsOf(item),
         priceFallback: priceFallbackOf(item),
         zeroPriceApproval: zeroPriceApprovalOf(item),
+        ...bulkColumnsOf(item),
       })),
       createdAt: persistedSale.createdAt,
       updatedAt: persistedSale.updatedAt,
@@ -1877,6 +1923,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             ...this.petWriteColumns(item, livePets),
             ...priceFallbackWriteColumns(item),
             ...zeroPriceWriteColumns(item),
+            ...bulkWriteColumns(item),
             tenantId,
           })) as Prisma.SaleItemCreateManyInput[],
         });
@@ -3013,6 +3060,13 @@ export class PrismaSaleRepository implements ISaleRepository {
             zeroPriceApproverUserId: true,
             zeroPriceApproverName: true,
             zeroPriceReason: true,
+            // bulk-selling / T2 — scale / presentation snapshot of the line.
+            quantityScale: true,
+            quantityUnit: true,
+            presentationId: true,
+            presentationName: true,
+            presentationBaseQuantity: true,
+            requestedAmountCents: true,
           },
         },
         payments: {
@@ -3068,7 +3122,11 @@ export class PrismaSaleRepository implements ISaleRepository {
       tenantId,
       sale.id,
       sale.stockMode,
-      sale.items,
+      sale.items.map((item) => ({
+        productId: item.productId,
+        variantId: item.variantId,
+        quantity: stockQuantityOf(item.quantity, item),
+      })),
     );
 
     return {
@@ -3159,10 +3217,12 @@ export class PrismaSaleRepository implements ISaleRepository {
         const wireRewardKind =
           persistedRewardKind ?? (isBxgy ? 'buy_x_get_y' : null);
         return {
+          // bulk-selling / T2 — holds are in base units (packs × base on a
+          // presentation line).
           reservedQuantity: reservedOf(
             item.productId,
             item.variantId,
-            item.quantity,
+            stockQuantityOf(item.quantity, item),
           ),
           stockShortageQuantity: shortageByLine[lineIndex] ?? 0,
           productName: item.productName,
@@ -3177,7 +3237,12 @@ export class PrismaSaleRepository implements ISaleRepository {
           // NET. For every other line the per-unit path is already NET
           // (unitPrice was reduced by the discount), so `bxgyRewardCents`
           // is zero and the subtraction is a no-op.
-          subtotalCents: item.unitPriceCents * item.quantity - bxgyRewardCents,
+          subtotalCents:
+            scaledLineCents(
+              item.unitPriceCents,
+              item.quantity,
+              item.quantityScale,
+            ) - bxgyRewardCents,
           originalPriceCents: item.originalPriceCents,
           priceSource: item.priceSource?.toLowerCase() as
             | 'default'
@@ -3219,6 +3284,9 @@ export class PrismaSaleRepository implements ISaleRepository {
           }),
           // zero-price-lines / T2 — «Regalo» / «Sin precio» with who approved.
           zeroPriceApproval: zeroPriceApprovalOf(item),
+          // bulk-selling / T2 (S6) — quantityScale / displayUnit /
+          // quantityDisplay / presentation / stockQuantity of the line.
+          ...bulkLineView(item.quantity, bulkColumnsOf(item)),
         };
       }),
       payments: sale.payments.map((payment) => {

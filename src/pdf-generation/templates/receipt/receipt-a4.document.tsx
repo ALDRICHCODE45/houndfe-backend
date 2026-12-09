@@ -45,6 +45,12 @@ import {
 } from '../shared/a4-kit';
 import { PUBLIC_CUSTOMER_PLACEHOLDER } from '../shared';
 import type { Payment, TotalsBlockProps } from '../shared';
+import {
+  formatTicketQuantity,
+  perUnitSuffix,
+  ticketLineGrossCents,
+  ticketLineVariant,
+} from './ticket-kit/ticket-format';
 import type { ReceiptDocumentProps, ReceiptLineItem } from './receipt.types';
 
 const BRAND_SUBTITLE = 'Punto de Venta';
@@ -140,7 +146,12 @@ const ITEM_COLUMNS: readonly LedgerColumn[] = [
 function ItemsSection({ items }: { items: readonly ReceiptLineItem[] }) {
   const rows: LedgerRowData[] = items.map((item, index) => {
     const baseCents = item.baseUnitPriceCents ?? item.unitPriceCents;
-    const grossCents = Math.round(baseCents * item.quantity);
+    // bulk-selling / T2 (S3) — round(price per kg × g / 1000) by weight.
+    const grossCents = ticketLineGrossCents(
+      baseCents,
+      item.quantity,
+      item.quantityScale,
+    );
     const lineDiscountCents = item.discountAmountCents
       ? Math.max(0, grossCents - item.subtotalCents)
       : 0;
@@ -150,14 +161,19 @@ function ItemsSection({ items }: { items: readonly ReceiptLineItem[] }) {
       cells: {
         description: (() => {
           // zero-price-lines / T2 — the approval note rides the sub line.
-          const sub = [item.variantName, item.note?.trim()]
+          // bulk-selling / T2 (S5) — plus the presentation name.
+          const sub = [
+            ticketLineVariant(item.variantName, item.presentationName),
+            item.note?.trim(),
+          ]
             .filter((part): part is string => Boolean(part))
             .join('\n');
           return sub ? { text: item.productName, sub } : item.productName;
         })(),
-        qty: `${formatQuantity(item.quantity)} × ${formatA4Money(
+        // bulk-selling / T2 (S6) — «0.400 kg × $100.00/kg».
+        qty: `${formatTicketQuantity(item.quantity, item)} × ${formatA4Money(
           hasDiscount ? baseCents : item.unitPriceCents,
-        )}`,
+        )}${perUnitSuffix(item)}`,
         amount: {
           text: formatA4Money(hasDiscount ? grossCents : item.subtotalCents),
           bold: true,

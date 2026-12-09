@@ -45,7 +45,12 @@ import {
   type BulkFields,
 } from './bulk/bulk-display';
 import { loadPresentationViews } from './bulk/bulk-presentation-reads';
-import { isBulkUnit } from './domain/bulk-quantity';
+import {
+  displayUnitFor,
+  isBulkUnit,
+  type BulkDisplayUnit,
+} from './domain/bulk-quantity';
+import { presentationNotFound, unprocessable } from './bulk/bulk-http-errors';
 import {
   backorderStockFields,
   loadReservedStock,
@@ -4338,6 +4343,14 @@ export class ProductsService {
      * the add-item use cases refuse a NEW line with `PRODUCT_ARCHIVED`.
      */
     archived: boolean;
+    /**
+     * bulk-selling / T2 (S4) — bulk product: `unitPriceCents` is per kg / l,
+     * quantities are in base units (`quantityScale` 1000) and `displayUnit`
+     * is "kg" / "l". Ordinary products: false / 1 / null.
+     */
+    soldInBulk?: boolean;
+    quantityScale?: number;
+    displayUnit?: BulkDisplayUnit | null;
   }> {
     // Fetch product
     const tenantClient = this.tenantPrisma.getClient();
@@ -4349,6 +4362,11 @@ export class ProductsService {
     if (!product) {
       throw new EntityNotFoundError('Product', productId);
     }
+    const bulk = {
+      soldInBulk: product.soldInBulk === true,
+      quantityScale: product.quantityScale ?? 1,
+      displayUnit: displayUnitFor(product.unit, product.soldInBulk === true),
+    };
 
     // Validate POS enabled
     if (!product.sellInPos) {
@@ -4418,6 +4436,7 @@ export class ProductsService {
         ivaRate: product.ivaRate as QuotationIvaRateClassification,
         chargeProductTaxes: product.chargeProductTaxes,
         archived: product.archivedAt != null,
+        ...bulk,
       };
     }
 
@@ -4446,7 +4465,78 @@ export class ProductsService {
       ivaRate: product.ivaRate as QuotationIvaRateClassification,
       chargeProductTaxes: product.chargeProductTaxes,
       archived: product.archivedAt != null,
+      ...bulk,
     };
+  }
+
+  /**
+   * bulk-selling / T2 (S5) — the presentation a POS / quotation line sells:
+   * it must belong to `productId` (and to `variantId` when given; omitted =
+   * the presentation's own variant). Price per pack = `fixedPriceCents` ??
+   * round(PUBLICO price per kg × baseQuantity / 1000) (doc 73 §4.2).
+   * 404 PRESENTATION_NOT_FOUND / 422 PRESENTATION_ARCHIVED.
+   */
+  async getPresentationForSale(
+    productId: string,
+    variantId: string | null | undefined,
+    presentationId: string,
+  ): Promise<{
+    id: string;
+    name: string;
+    variantId: string | null;
+    baseQuantity: number;
+    priceCents: number;
+  }> {
+    const [view] = await loadPresentationViews(this.tenantPrisma, productId, {
+      archived: 'include',
+      ids: [presentationId],
+    });
+    if (
+      !view ||
+      (variantId !== undefined &&
+        variantId !== null &&
+        view.variantId !== variantId)
+    ) {
+      throw presentationNotFound();
+    }
+    if (view.archivedAt !== null) {
+      throw unprocessable(
+        'PRESENTATION_ARCHIVED',
+        'Archived presentations cannot be sold',
+      );
+    }
+    return {
+      id: view.id,
+      name: view.name,
+      variantId: view.variantId,
+      baseQuantity: view.baseQuantity,
+      priceCents: view.priceCents,
+    };
+  }
+
+  /**
+   * bulk-selling / T2 (S5) — current price per pack of each presentation
+   * (archived included: a line already in a draft keeps being priced).
+   * Missing ids are omitted.
+   */
+  async presentationPrices(
+    presentations: ReadonlyArray<{ productId: string; presentationId: string }>,
+  ): Promise<Map<string, number>> {
+    const byProduct = new Map<string, Set<string>>();
+    for (const entry of presentations) {
+      const ids = byProduct.get(entry.productId) ?? new Set<string>();
+      ids.add(entry.presentationId);
+      byProduct.set(entry.productId, ids);
+    }
+    const prices = new Map<string, number>();
+    for (const [productId, ids] of byProduct) {
+      const views = await loadPresentationViews(this.tenantPrisma, productId, {
+        archived: 'include',
+        ids: [...ids],
+      });
+      for (const view of views) prices.set(view.id, view.priceCents);
+    }
+    return prices;
   }
 
   /**

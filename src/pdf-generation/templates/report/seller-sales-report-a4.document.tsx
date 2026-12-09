@@ -13,6 +13,10 @@
  * The seller is always printed by name; every row prints its current customer
  * («Público en general» without one). Payment labels match the POS (R10).
  */
+import {
+  formatTicketQuantity,
+  ticketLineGrossCents,
+} from '../receipt/ticket-kit/ticket-format';
 import { Document, StyleSheet, Text, View } from '@react-pdf/renderer';
 import {
   A4_LOGO_PATH,
@@ -193,13 +197,20 @@ function zeroPriceRow(
     key: `${r.saleId}-${index}`,
     cells: {
       folio: formatFolio(r.folio),
-      product: `${product} (${r.quantity})`,
+      // bulk-selling / T2 (S6) — «0.400 kg» and a scaled value by weight.
+      product: `${product} (${formatTicketQuantity(r.quantity, r)})`,
       kind: r.reason ? { text: kind, sub: r.reason } : kind,
       approver: r.approverName || '—',
       value:
         r.listUnitPriceCents === null
           ? '—'
-          : formatA4Money(r.listUnitPriceCents * r.quantity),
+          : formatA4Money(
+              ticketLineGrossCents(
+                r.listUnitPriceCents,
+                r.quantity,
+                r.quantityScale,
+              ),
+            ),
     },
   };
 }

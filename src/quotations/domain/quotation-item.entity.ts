@@ -1,5 +1,13 @@
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
 import {
+  bulkLineSnapshot,
+  bulkLineView,
+  scaledLineCents,
+  stockQuantityOf,
+  type BulkLineColumns,
+  type BulkLineSnapshot,
+} from '../../products/domain/bulk-line';
+import {
   IVA_RATE_PERCENT,
   isQuotationIvaRateClassification,
   type QuotationIvaClassification,
@@ -38,7 +46,12 @@ export interface ApplyQuotationRewardInput {
   promotionId: string;
 }
 
-export interface QuotationItemProps {
+/**
+ * bulk-selling / T2 (S9) — `BulkLineColumns` exactly like `SaleItem`:
+ * `quantityScale` 1000 = `quantity` in grams / millilitres priced per kg / l;
+ * presentation lines keep `quantity` = packs.
+ */
+export interface QuotationItemProps extends BulkLineColumns {
   id: string;
   quotationId: string;
   productId: string;
@@ -126,6 +139,9 @@ export class QuotationItem {
   private _rewardUnitCount: number | null = null;
   private _cappedUnits: number | null = null;
 
+  /** bulk-selling / T2 — scale, unit, presentation and amount snapshot. */
+  private _bulk: BulkLineSnapshot = bulkLineSnapshot(null);
+
   private constructor(
     public readonly id: string,
     public readonly quotationId: string,
@@ -202,6 +218,7 @@ export class QuotationItem {
     item._rewardDiscountPercent = props.rewardDiscountPercent ?? null;
     item._rewardUnitCount = props.rewardUnitCount ?? null;
     item._cappedUnits = props.cappedUnits ?? null;
+    item._bulk = bulkLineSnapshot(props);
     return item;
   }
 
@@ -220,7 +237,76 @@ export class QuotationItem {
    * price stays full), the NET line for a per-unit discounted line.
    */
   get subtotalCents(): number {
-    return this._unitPriceCents * this._quantity;
+    return this.lineAmountCents(this._unitPriceCents);
+  }
+
+  /**
+   * bulk-selling / T2 (S3) — the line amount of `unitPriceCents`: `unit ×
+   * qty`, or round(unit × g / 1000) half-up on a by-weight line.
+   */
+  lineAmountCents(unitPriceCents: number): number {
+    return scaledLineCents(
+      unitPriceCents,
+      this._quantity,
+      this._bulk.quantityScale,
+    );
+  }
+
+  /** Gross (pre-discount) line amount. */
+  get grossLineCents(): number {
+    return this.lineAmountCents(this.grossUnitPriceCents);
+  }
+
+  get quantityScale(): number {
+    return this._bulk.quantityScale;
+  }
+
+  get presentationId(): string | null {
+    return this._bulk.presentationId;
+  }
+
+  get requestedAmountCents(): number | null {
+    return this._bulk.requestedAmountCents;
+  }
+
+  /** bulk-selling / T2 — the persisted bulk columns of the line. */
+  get bulkColumns(): BulkLineSnapshot {
+    return { ...this._bulk };
+  }
+
+  /** Base units the line would draw (packs × base on a presentation). */
+  get stockQuantity(): number {
+    return stockQuantityOf(this._quantity, this._bulk);
+  }
+
+  isPresentationLine(): boolean {
+    return this._bulk.presentationBaseQuantity !== null;
+  }
+
+  isScaledLine(): boolean {
+    return this._bulk.quantityScale !== 1;
+  }
+
+  /** bulk-selling / T2 (S4) — amount-based line (by-weight lines only). */
+  setRequestedAmount(amountCents: number | null): void {
+    if (amountCents !== null && !this.isScaledLine()) {
+      throw new InvalidArgumentError('REQUESTED_AMOUNT_NOT_BULK');
+    }
+    this._bulk = { ...this._bulk, requestedAmountCents: amountCents };
+  }
+
+  /**
+   * Stacking rule: same product + variant and — bulk-selling / T2 — same
+   * presentation and scale, never to or from an amount-based line.
+   */
+  canStackWith(other: QuotationItem): boolean {
+    return (
+      this.matches(other.productId, other.variantId) &&
+      this.presentationId === other.presentationId &&
+      this.quantityScale === other.quantityScale &&
+      this.requestedAmountCents === null &&
+      other.requestedAmountCents === null
+    );
   }
 
   /** audit-fixes D16 / D18 — true when the line carries a whole-line reward. */
@@ -239,7 +325,7 @@ export class QuotationItem {
   get lineDiscountCents(): number {
     return this.isReward
       ? this._discountAmountCents
-      : this._discountAmountCents * this._quantity;
+      : this.lineAmountCents(this.grossUnitPriceCents) - this.subtotalCents;
   }
 
   /** Pre-discount unit price. */
@@ -508,7 +594,7 @@ export class QuotationItem {
     if (
       !Number.isInteger(input.lineDiscountCents) ||
       input.lineDiscountCents <= 0 ||
-      input.lineDiscountCents > this._unitPriceCents * this._quantity
+      input.lineDiscountCents > this.lineAmountCents(this._unitPriceCents)
     ) {
       throw new InvalidArgumentError('QUOTATION_REWARD_INVALID');
     }
@@ -649,6 +735,9 @@ export class QuotationItem {
        *  per-line discount has been applied yet. WU3 widens this once the
        *  recompute path lands. */
       subtotalCents: this.lineNetCents,
+      // bulk-selling / T2 (S6, S9) — quantityScale, displayUnit,
+      // quantityDisplay, requestedAmountCents, presentation, stockQuantity.
+      ...bulkLineView(this._quantity, this._bulk),
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };

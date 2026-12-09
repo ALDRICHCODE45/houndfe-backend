@@ -30,6 +30,14 @@ export interface PosEvalLine {
   productId: string;
   variantId: string | null;
   quantity: number;
+  /**
+   * bulk-selling / T2 (S8) — 1000 = a by-weight line of a bulk product:
+   * `quantity` in grams / millilitres and `effectiveUnitPriceCents` per kg /
+   * l. The engine computes its line amounts with round(price × g / 1000),
+   * counts the line as ONE unit for promotion capacity (never partially
+   * capped) and never applies BUY_X_GET_Y / ADVANCED to it. Omitted = 1.
+   */
+  quantityScale?: number;
   /** Pre-promo per-unit price in cents (post price-list, pre discount). */
   effectiveUnitPriceCents: number;
   /** `PriceList.id` (per-product row) — raw, NOT used for membership. */

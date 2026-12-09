@@ -1,6 +1,9 @@
 import {
   formatTicketMethod,
   formatTicketQuantity,
+  perUnitSuffix,
+  ticketLineGrossCents,
+  ticketLineVariant,
   softBreakLongTokens,
 } from './ticket-format';
 
@@ -14,6 +17,54 @@ describe('ticket-format', () => {
       [0.25, '0.25'],
     ])('prints %p as %p', (quantity, expected) => {
       expect(formatTicketQuantity(quantity)).toBe(expected);
+    });
+
+    // bulk-selling / T2 (S6) — by-weight lines are grams with scale 1000.
+    it.each([
+      [400, 'kg', '0.400 kg'],
+      [1250, 'l', '1.250 l'],
+      [5, 'kg', '0.005 kg'],
+      [12000, 'kg', '12.000 kg'],
+    ])('prints %p g (scale 1000, %p) as %p', (quantity, unit, expected) => {
+      expect(
+        formatTicketQuantity(quantity, {
+          quantityScale: 1000,
+          displayUnit: unit,
+        }),
+      ).toBe(expected);
+    });
+
+    it('scale 1 (units, packs) keeps the plain integer', () => {
+      expect(
+        formatTicketQuantity(2, { quantityScale: 1, displayUnit: null }),
+      ).toBe('2');
+    });
+  });
+
+  describe('bulk line helpers (bulk-selling / T2)', () => {
+    it('gross amount: round(price per kg × g / 1000) half-up; unit × qty at scale 1', () => {
+      expect(ticketLineGrossCents(10000, 400, 1000)).toBe(4000);
+      expect(ticketLineGrossCents(12345, 333, 1000)).toBe(4111);
+      expect(ticketLineGrossCents(7000, 285, 1000)).toBe(1995);
+      expect(ticketLineGrossCents(1000, 3, 1)).toBe(3000);
+      expect(ticketLineGrossCents(1000, 3, undefined)).toBe(3000);
+    });
+
+    it('price suffix «/kg» only on by-weight lines', () => {
+      expect(perUnitSuffix({ quantityScale: 1000, displayUnit: 'kg' })).toBe(
+        '/kg',
+      );
+      expect(perUnitSuffix({ quantityScale: 1, displayUnit: 'kg' })).toBe('');
+      expect(perUnitSuffix(undefined)).toBe('');
+    });
+
+    it('variant slot carries the presentation name', () => {
+      expect(ticketLineVariant(null, 'Bolsa 400 g')).toBe('Bolsa 400 g');
+      expect(ticketLineVariant('Pollo', 'Bolsa 400 g')).toBe(
+        'Pollo · Bolsa 400 g',
+      );
+      expect(ticketLineVariant('Pollo', null)).toBe('Pollo');
+      expect(ticketLineVariant(null, null)).toBeNull();
     });
   });
 

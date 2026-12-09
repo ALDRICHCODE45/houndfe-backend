@@ -1,4 +1,14 @@
-import { IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import {
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  Max,
+  Min,
+} from 'class-validator';
+import { MAX_INT_QUANTITY } from '../../products/domain/bulk-quantity';
+import { KG_TEXT } from '../../sales/dto/add-item.dto';
 
 /**
  * Body for `POST /quotations/drafts/:id/items`.
@@ -11,6 +21,11 @@ import { IsNumber, IsOptional, IsString, Min } from 'class-validator';
  *
  * No stock check — the spec requirement "Stock Checks Bypassed" is
  * enforced by the service's absence of `checkStockAvailability`.
+ *
+ * bulk-selling / T2 (S9) — same rules as the POS add-item: exactly one of
+ * `quantity` (units, grams of a bulk product or packs of a presentation),
+ * `quantityKg` or `amountCents` (bulk products only); `presentationId`
+ * quotes packs of a presentation.
  */
 export class AddQuotationItemDto {
   @IsString()
@@ -20,7 +35,26 @@ export class AddQuotationItemDto {
   @IsString()
   variantId?: string | null;
 
-  @IsNumber()
+  @IsOptional()
+  @IsInt()
   @Min(1)
-  quantity!: number;
+  @Max(MAX_INT_QUANTITY)
+  quantity?: number;
+
+  @IsOptional()
+  @IsString()
+  @Matches(KG_TEXT, {
+    message: 'quantityKg must be a decimal with at most 3 decimals',
+  })
+  quantityKg?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(MAX_INT_QUANTITY)
+  amountCents?: number;
+
+  @IsOptional()
+  @IsUUID()
+  presentationId?: string;
 }

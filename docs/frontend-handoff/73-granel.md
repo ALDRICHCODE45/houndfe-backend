@@ -1,6 +1,6 @@
 # 73 — Venta a granel: productos por kg / l y presentaciones
 
-**Estado:** backend T1 implementado en la rama `feat/bulk-selling` (sin commit, sin merge). T1: marcar un producto como granel y regresarlo a unidades (conversión del stock), precio por kg / l, presentaciones («armar presentaciones») y campos de visualización en las lecturas de producto, POS e inventario. **En desarrollo:** venta en el POS y cotizaciones por kg o por monto, líneas de presentación, tickets y PDF (T2, §9); recepción y traspasos con decimales, catálogo público y chatbot (T3, §10). Migraciones: `20261227000000_bulk_selling_enums` y `20261227000100_bulk_selling_storage`.
+**Estado:** backend T1 y T2 implementados en la rama `feat/bulk-selling` (sin merge). T1: marcar un producto como granel y regresarlo a unidades (conversión del stock), precio por kg / l, presentaciones («armar presentaciones») y campos de visualización en las lecturas de producto, POS e inventario. T2: venta en el POS y cotizaciones por kg o por monto, líneas de presentación, tickets y PDF, guardia de «lleva X paga Y» y reporte del vendedor (§9). **En desarrollo:** recepción y traspasos con decimales, catálogo público y chatbot (T3, §10). Migraciones: `20261227000000_bulk_selling_enums`, `20261227000100_bulk_selling_storage` y `20261228000000_bulk_selling_lines` (T2).
 **Por qué:** IKAAN PETS vende croqueta a granel por kg fraccionado. En Pulpos se vende por peso.
 **Criterio del dueño:** muy configurable: «quiero que se puedan "armar" presentaciones y dejar también la opción de poner cuántos gramos se va a llevar el cliente porque hay clientes que llegan por 20 pesos o 400 gramos». Las decisiones marcadas *(agente)* en la §12 las tomó el agente y el dueño las confirma.
 
@@ -13,13 +13,13 @@
 | **`quantityScale`** | `1000` para un producto a granel (1 kg = 1000 g), `1` para todos los demás. |
 | **`displayUnit`** | `"kg"` o `"l"` para granel; `null` para los demás. |
 | **`*Display`** | Texto listo para mostrar: `"0.400"` (siempre 3 decimales) en granel, `"7"` (el entero de siempre) en los demás. |
-| **Presentación** | Paquete armado de un producto a granel: «Bolsa 400 g», «Costal 1 kg». Tiene cantidad base, precio fijo opcional, SKU y código de barras opcionales. Al venderla descuenta su cantidad del stock del producto padre (T2). |
+| **Presentación** | Paquete armado de un producto a granel: «Bolsa 400 g», «Costal 1 kg». Tiene cantidad base, precio fijo opcional, SKU y código de barras opcionales. Al venderla descuenta su cantidad del stock del producto padre (§9.3). |
 
 - **Los productos que no son a granel no cambian.** Siguen con `quantityScale: 1` y sus números son los mismos. Solo se agregan campos.
 - Un producto `GRAMO` **no** es granel: sigue vendiéndose por unidad entera (escala 1).
 - Las variantes heredan la escala del producto (no hay granel por variante).
 - **Regla para mostrar:** usar siempre los campos `*Display` con `displayUnit`. Ejemplo: `quantityDisplay: "12.400"` + `displayUnit: "kg"` → «12.400 kg». Para un producto normal `displayUnit` es `null` y se muestra solo el número.
-- **Regla para enviar (hasta T2/T3):** los endpoints existentes que reciben cantidades enteras (ajustes de inventario, alta de variantes, stock inicial, mínimos) las reciben **en unidad base** para un producto a granel: 12.4 kg = `12400`. T2 y T3 agregan entradas decimales en kg donde hace falta (§9, §10).
+- **Regla para enviar:** los endpoints existentes que reciben cantidades enteras (ajustes de inventario, alta de variantes, stock inicial, mínimos) las reciben **en unidad base** para un producto a granel: 12.4 kg = `12400`. El POS y las cotizaciones aceptan además kg decimales o un monto (§9); T3 agrega decimales en recepción, traspasos, catálogo y chatbot (§10).
 
 ## 2. Precio por kg / l
 
@@ -254,25 +254,120 @@ No hay permisos nuevos: convertir y editar presentaciones usa `update:Product`; 
 3. `POST /products/:id/presentations {"name":"Bolsa 400 g","baseQuantityKg":"0.4"}` → `priceCents: 3200`.
 4. (T2) En el POS el cajero vende 0.4 kg, $20 o una «Bolsa 400 g»; cada una descuenta gramos del producto.
 
-## 9. POS y cotizaciones por kg o por monto (T2, **en desarrollo**)
+## 9. POS y cotizaciones por kg o por monto (T2)
 
-Contrato previsto (puede ajustarse al implementarse):
+### 9.1 Agregar línea y cambiar cantidad
 
-- **Agregar línea / cambiar cantidad** de un producto a granel (`POST /sales/drafts/:id/items`, `PATCH .../items/:itemId`, y lo mismo en cotizaciones) acepta **uno** de:
-  - `quantityKg`: texto decimal en kg / l con hasta 3 decimales (`"0.4"`), o
-  - `amountCents`: monto en centavos («$20» = `2000`); el backend calcula los gramos (§2, hacia abajo) y devuelve la cantidad resultante y el total exacto.
-  - `quantity` entero sigue funcionando y, para granel, significa unidad base (gramos).
-  - Para productos normales `quantityKg` / `amountCents` se rechazan (400).
-- **Líneas de presentación:** `presentationId` en el alta de línea; la línea muestra el nombre de la presentación y su precio, y descuenta `baseQuantity × cantidad` del stock del producto padre.
-- Las líneas traen `quantityScale`, `displayUnit` y `quantityDisplay`; tickets y PDF imprimen «0.400 kg».
-- Promociones «lleva X paga Y» no pueden apuntar a productos a granel (400); descuentos por porcentaje o monto sí funcionan.
+| Método | Ruta | Cuerpo |
+|---|---|---|
+| POST | `/sales/drafts/:id/items` | `productId`, `variantId?`, `petId?` + cantidad (abajo) + `presentationId?` |
+| PATCH | `/sales/drafts/:id/items/:itemId` | cantidad (abajo) + `reason?` / `approval?` de siempre |
+| POST | `/quotations/drafts/:id/items` | `productId`, `variantId?` + cantidad + `presentationId?` |
+| PATCH | `/quotations/drafts/:id/items/:itemId/quantity` | cantidad |
+
+La cantidad va en **exactamente uno** de:
+
+| Campo | Qué es | Para quién |
+|---|---|---|
+| `quantity` | Entero ≥ 1. Unidades (producto normal), **gramos / mililitros** (granel por peso) o **paquetes** (línea de presentación) | Todos |
+| `quantityKg` | Texto decimal en kg / l, hasta 3 decimales: `"0.4"` = 400 g | Solo granel por peso |
+| `amountCents` | Monto en centavos («$20» = `2000`): gramos = piso(monto × 1000 ÷ precio por kg) (§2) | Solo granel por peso |
+
+```json
+POST /sales/drafts/:id/items
+{ "productId": "uuid", "quantityKg": "0.4" }
+
+POST /sales/drafts/:id/items
+{ "productId": "uuid", "amountCents": 2000 }
+
+POST /sales/drafts/:id/items
+{ "productId": "uuid", "presentationId": "uuid", "quantity": 2 }
+```
+
+- **Por monto:** los gramos se calculan con el precio por kg **vigente de la línea antes de descuentos** (lista / escalonado que le toque). Si el precio cambia al recalcular (escalonado), se recalculan los gramos (hasta 3 vueltas). El total de la línea nunca pasa del monto pedido. La línea guarda `requestedAmountCents`. Ejemplo: $20 a $100/kg = 200 g, total $20.00; $20 a $70/kg = 285 g, total $19.95. *(agente)* Un cambio posterior de lista de precios **no** recalcula los gramos (lo pesado ya está pesado): el total puede moverse.
+- **Juntar líneas:** dos líneas por peso del mismo producto se juntan (los gramos se suman). Una línea por monto **nunca** se junta con otra ni recibe otra (cada «$20» queda como su propia línea). Las líneas de presentación se juntan solo con la misma presentación. *(agente)*
+- Cambiar la cantidad con `quantityKg` o `quantity` convierte una línea por monto en línea por peso (`requestedAmountCents: null`); con `amountCents` vuelve a ser por monto.
+- El aviso de stock y el `422` por falta de stock del alta comparan **en unidad base** la suma de todas las líneas del producto / variante (peso + paquetes × cantidad base).
+- Productos normales: siguen con `quantity` entero. **Cambio forzado:** un `quantity` fraccionario (`1.5`) ahora responde `400` en el alta (antes pasaba la validación y fallaba después); `quantity` deja de ser obligatorio porque un granel puede mandar `quantityKg` / `amountCents` en su lugar (si no viene ninguno: `400 QUANTITY_REQUIRED`).
+
+### 9.2 Respuesta de cada línea (borrador, detalle, cotización)
+
+Se agregan a cada línea (en el detalle de venta `GET /sales/:id`, en los borradores y en cotizaciones):
+
+| Campo | Línea por peso | Línea de presentación | Producto normal |
+|---|---|---|---|
+| `quantity` | `400` (gramos) | `2` (paquetes) | `3` |
+| `quantityScale` | `1000` | `1` | `1` |
+| `displayUnit` | `"kg"` / `"l"` | `null` | `null` |
+| `quantityDisplay` | `"0.400"` | `"2"` | `"3"` |
+| `requestedAmountCents` | `2000` (por monto) o `null` | `null` | `null` |
+| `presentation` | `null` | `{ id, name, baseQuantity, baseQuantityDisplay, displayUnit }` | `null` |
+| `stockQuantity` / `stockQuantityDisplay` | `400` / `"0.400"` | `800` / `"0.800"` (paquetes × base) | `3` / `"3"` |
+| `unitPriceCents` | precio **por kg / l** | precio **por paquete** | precio por unidad |
+| `subtotalCents` | redondeo(precio × g ÷ 1000) | precio × paquetes | precio × cantidad |
+
+- Mostrar «0.400 kg × $100.00/kg = $40.00» o «2 × Bolsa 400 g $40.00».
+- `quantityScale` es una **foto** guardada en la línea: si después el producto regresa a unidades, las ventas viejas se siguen leyendo en kg.
+- En el detalle de una venta, `reservedQuantity` y `stockShortageQuantity` (doc 70) van **en unidad base** (gramos; paquetes × base en presentaciones), igual que `stockQuantity`.
+- El total de la venta / cotización (`subtotalCents`, `discountCents`, `totalCents`) ya usa el redondeo por kg.
+
+### 9.3 Líneas de presentación
+
+- `presentationId` en el alta: la presentación debe ser del producto (y de la variante si se manda `variantId`; si no, se usa la variante de la presentación). `quantity` = número de paquetes. `quantityKg` / `amountCents` → `400 PRESENTATION_QUANTITY_INVALID`.
+- Precio por paquete = `fixedPriceCents` o el precio PUBLICO por kg × cantidad base (doc §4.2). *(agente)* Las listas de precios y escalonados **no** aplican a las presentaciones; el precio se actualiza al recalcular si cambia la presentación o el PUBLICO. Se puede poner un precio personalizado por paquete (`PATCH …/price` con `customPriceCents`); con `priceListId` → `422 PRESENTATION_PRICE_LIST_NOT_SUPPORTED`. `GET /sales/drafts/:id/items/:itemId/available-prices` devuelve `prices: []` para estas líneas.
+- Al cobrar descuenta `paquetes × cantidad base` gramos del producto padre (lotes FEFO, kardex `SALE` en gramos con `quantityScale: 1000`); cancelar regresa los mismos gramos. Apartados (doc 70) igual, en gramos.
+- La línea guarda el nombre y la cantidad base como foto: editar o archivar la presentación después no cambia la venta.
+
+### 9.4 Errores nuevos
+
+Formato `{ statusCode, code, message }` (como §3.3):
+
+| Código | HTTP | Cuándo |
+|---|---|---|
+| `QUANTITY_REQUIRED` | 400 | No vino `quantity`, `quantityKg` ni `amountCents` |
+| `QUANTITY_AMBIGUOUS` | 400 | Vino más de uno |
+| `QUANTITY_INVALID` | 400 | `quantity` no es entero ≥ 1 |
+| `PRODUCT_NOT_BULK` | 400 | `quantityKg` / `amountCents` para un producto (o línea) que no es granel por peso |
+| `BULK_QUANTITY_INVALID` | 400 | `quantityKg` mal escrito, con más de 3 decimales o `0` |
+| `PRESENTATION_QUANTITY_INVALID` | 400 | `quantityKg` / `amountCents` en una línea de presentación |
+| `BULK_AMOUNT_TOO_SMALL` | 422 | El monto no alcanza ni 1 g / ml al precio actual (body: `amountCents`, `pricePerKgCents`) |
+| `BULK_AMOUNT_UNPRICED` | 422 | El producto no tiene precio por kg para vender por monto |
+| `PRESENTATION_NOT_FOUND` | 404 | No existe o es de otro producto / variante |
+| `PRESENTATION_ARCHIVED` | 422 | La presentación está archivada |
+| `PRESENTATION_PRICE_LIST_NOT_SUPPORTED` | 422 | Lista de precios en una línea de presentación |
+
+La validación del cuerpo (campos desconocidos, `amountCents` no entero, `quantityKg` con formato inválido) sigue respondiendo el `400` estándar del pipe.
+
+### 9.5 Promociones
+
+- **«Lleva X paga Y» (`BUY_X_GET_Y`)**: crearla o editarla con un objetivo `PRODUCTS` / `VARIANTS` de un producto a granel → `400` con `error: "PROMOTION_BULK_NOT_SUPPORTED"` (formato de errores de promociones). Si llega por categoría o marca, no se aplica a las líneas por peso. *(agente)* `ADVANCED` («compra X lleva Y») tampoco cuenta ni premia líneas por peso.
+- **Porcentaje y monto** sí funcionan. Un descuento por **monto** es por unidad como siempre; en una línea por peso la unidad es el kg / l («$5 menos por kg»). Igual el descuento manual y el global por monto. *(agente)*
+- Para el cupo de una promoción (`maxProductUnits`) una línea por peso cuenta como **1 unidad** y nunca se aplica parcial. *(agente)*
+- El mínimo de compra y el descuento al total usan los importes ya redondeados por kg.
+
+### 9.6 Cotizaciones
+
+- Mismas reglas que el POS (§9.1–§9.3), sin revisar stock. Respuesta de cada línea con los campos de §9.2.
+- **Convertir a venta** (`POST /quotations/:id/convert-to-sale`): las líneas pasan tal cual (gramos siguen en gramos, paquetes en paquetes, el monto pedido se conserva); la revisión de stock usa la unidad base. Convertir una venta en cotización (`POST /quotations/from-sale/:saleId`) también conserva las líneas.
+
+### 9.7 Tickets y PDF
+
+- Ticket y PDF A4 de la venta y PDF de la cotización imprimen «0.400 kg × $100.00/kg» y el importe redondeado por kg; las líneas de presentación imprimen el nombre de la presentación junto a la variante («Pollo · Bolsa 400 g»). Productos normales: sin cambios.
+- El PDF del reporte del vendedor imprime los regalos por peso como «(0.400 kg)» con su valor redondeado.
+
+### 9.8 Reporte del vendedor (`GET /analytics/sales/sellers/:sellerUserId/report`)
+
+*(agente)* Los gramos nunca se suman a unidades:
+
+- `topProducts` agrupa por producto, variante **y escala**: un producto que se vendió en unidades y luego a granel dentro del periodo sale en **dos filas**. En la fila de granel `quantity` va en gramos (líneas por peso + paquetes × cantidad base); el orden compara `quantity ÷ quantityScale` (1.25 kg cuenta como 1.25). `netSalesCents` ya usa el redondeo por kg.
+- **Cambio forzado del contrato v1** (solo se agregan campos): cada fila de `topProducts` y de `zeroPriceLines` trae `quantityScale`, `displayUnit` y `quantityDisplay`.
 
 ## 10. Recepción, traspasos, catálogo y chatbot (T3, **en desarrollo**)
 
 Contrato previsto:
 
 - **Recepción de compras (doc 69) y traspasos (doc 71):** para productos a granel aceptan cantidades decimales en kg / l (hasta 3 decimales) y las convierten a gramos; los productos normales siguen solo con enteros. Mientras T3 no esté, **no reciban ni traspasen productos a granel**: la cantidad entera se tomaría como gramos.
-- **Catálogo público y chatbot:** muestran el stock disponible en kg / l y aceptan cantidades decimales en kg para productos a granel.
+- **Catálogo público y chatbot:** muestran el stock disponible en kg / l y aceptan cantidades decimales en kg para productos a granel. Mientras T3 no esté, **no vendan granel por el chatbot**: su cantidad entera se tomaría como gramos.
 
 ## 11. Notas para el frontend
 
@@ -291,3 +386,7 @@ Contrato previsto:
 5. Los movimientos `UNIT_CONVERSION` guardan `delta` = valor nuevo − valor anterior (no es una entrada ni salida física).
 6. Presentaciones: precio fijo > 0 opcional, si no, calculado con el precio PUBLICO; archivar en vez de borrar; las archivadas siguen ocupando su SKU y código de barras.
 7. Solo `KILOGRAMO` y `LITRO`; `GRAMO` queda en escala 1.
+8. (T2) Por monto: piso de gramos al precio vigente antes de descuentos; un cambio posterior de lista no recalcula los gramos; cada línea por monto queda separada (§9.1).
+9. (T2) Presentaciones: precio fijo o PUBLICO × cantidad base, sin listas ni escalonados; precio personalizado por paquete permitido (§9.3).
+10. (T2) Descuentos por monto en líneas por peso son por kg / l; una línea por peso cuenta como 1 unidad del cupo de una promoción; `ADVANCED` también ignora las líneas por peso (§9.5).
+11. (T2) Reporte del vendedor: filas separadas por escala, cantidades de granel en gramos con `quantityDisplay` (§9.8).

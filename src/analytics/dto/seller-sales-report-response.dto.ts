@@ -54,6 +54,9 @@ export const SELLER_SALES_REPORT_TOP_PRODUCT_KEYS = [
   'productName',
   'variantName',
   'quantity',
+  'quantityScale',
+  'displayUnit',
+  'quantityDisplay',
   'netSalesCents',
 ] as const;
 
@@ -65,6 +68,9 @@ export const SELLER_SALES_REPORT_ZERO_PRICE_LINE_KEYS = [
   'productName',
   'variantName',
   'quantity',
+  'quantityScale',
+  'displayUnit',
+  'quantityDisplay',
   'kind',
   'approverUserId',
   'approverName',
@@ -142,7 +148,19 @@ export interface SellerSalesReportTopProductDto {
   /** From the most recent line of the group in the period. */
   productName: string;
   variantName: string | null;
+  /**
+   * bulk-selling / T2 — in the group's base unit: units (`quantityScale` 1)
+   * or grams / millilitres (1000; by-weight lines plus packs × base quantity
+   * of presentation lines). Groups are split by scale: grams never add to
+   * units.
+   */
   quantity: number;
+  /** Always sent (optional in the type for older in-memory fixtures). */
+  quantityScale?: number;
+  /** "kg" / "l" when `quantityScale` is 1000, else null. */
+  displayUnit?: 'kg' | 'l' | null;
+  /** "1.250" at scale 1000, the plain integer otherwise. */
+  quantityDisplay?: string;
   /** Line totals after line discounts/promotions; order discounts not distributed. */
   netSalesCents: number;
 }
@@ -162,6 +180,13 @@ export interface SellerSalesReportZeroPriceLineDto {
   productName: string;
   variantName: string | null;
   quantity: number;
+  /**
+   * bulk-selling / T2 — the line's scale (1000 = grams; packs / units = 1).
+   * Always sent (optional in the type for older in-memory fixtures).
+   */
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
+  quantityDisplay?: string;
   kind: 'gift' | 'unpriced_approved';
   approverUserId: string;
   approverName: string;

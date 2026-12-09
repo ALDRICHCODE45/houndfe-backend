@@ -53,6 +53,11 @@ interface LineSeed {
   zeroPriceApproverUserId?: string | null;
   zeroPriceApproverName?: string | null;
   zeroPriceReason?: string | null;
+  /** bulk-selling / T2 — line scale snapshot (default 1). */
+  quantityScale?: number;
+  quantityUnit?: string | null;
+  presentationName?: string | null;
+  presentationBaseQuantity?: number | null;
 }
 
 describeIfDb(
@@ -191,6 +196,10 @@ describeIfDb(
             zeroPriceApproverUserId: line.zeroPriceApproverUserId ?? null,
             zeroPriceApproverName: line.zeroPriceApproverName ?? null,
             zeroPriceReason: line.zeroPriceReason ?? null,
+            quantityScale: line.quantityScale ?? 1,
+            quantityUnit: line.quantityUnit ?? null,
+            presentationName: line.presentationName ?? null,
+            presentationBaseQuantity: line.presentationBaseQuantity ?? null,
           },
         });
       }
@@ -383,6 +392,9 @@ describeIfDb(
           productName: 'Arena',
           variantName: '5 kg',
           quantity: 5,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '5',
           netSalesCents: 500,
         },
         {
@@ -391,6 +403,9 @@ describeIfDb(
           productName: 'Croquetas Premium',
           variantName: null,
           quantity: 3,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '3',
           netSalesCents: 3_000,
         },
         {
@@ -399,6 +414,9 @@ describeIfDb(
           productName: 'Juguete',
           variantName: null,
           quantity: 3,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '3',
           netSalesCents: 2_000,
         },
         {
@@ -407,6 +425,9 @@ describeIfDb(
           productName: 'Arena',
           variantName: '2 kg',
           quantity: 2,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '2',
           netSalesCents: 800,
         },
         // Full tie (1 unit, 100 cents): the lower productId wins the 5th slot.
@@ -416,6 +437,9 @@ describeIfDb(
           productName: 'Collar A',
           variantName: null,
           quantity: 1,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '1',
           netSalesCents: 100,
         },
       ]);
@@ -428,6 +452,79 @@ describeIfDb(
       const foreignResult = await report('2026-01-01', '2026-01-04', foreign);
       expect(foreignResult.topProducts.map((p) => p.productId)).toEqual([
         foreignProduct,
+      ]);
+    });
+
+    // bulk-selling / T2 — grams never add to units: by-weight lines amount to
+    // round(price per kg × g / 1000), presentation lines count packs × base
+    // grams, and a product with unit lines from before its conversion shows
+    // one row per scale (ranked by quantity ÷ scale).
+    it('bulk lines: kg rows apart from unit rows, scaled NET, packs × base grams', async () => {
+      const croqueta = await seedProduct('Croqueta granel');
+      await seedSale({ at: '2026-01-02T12:00:00.000Z' }, [
+        {
+          productId: croqueta,
+          productName: 'Croqueta granel',
+          quantity: 1250,
+          unitPriceCents: 10_000,
+          quantityScale: 1000,
+          quantityUnit: 'kg',
+        },
+        {
+          productId: croqueta,
+          productName: 'Croqueta granel',
+          quantity: 2,
+          unitPriceCents: 4_000,
+          quantityUnit: 'kg',
+          presentationName: 'Bolsa 400 g',
+          presentationBaseQuantity: 400,
+        },
+        {
+          productId: croqueta,
+          productName: 'Croqueta granel',
+          quantity: 333,
+          unitPriceCents: 12_345,
+          quantityScale: 1000,
+          quantityUnit: 'kg',
+        },
+      ]);
+      // A units line of the same product, sold before it became bulk.
+      await seedSale({ at: '2026-01-01T12:00:00.000Z' }, [
+        {
+          productId: croqueta,
+          productName: 'Croqueta granel',
+          quantity: 2,
+          unitPriceCents: 5_000,
+        },
+      ]);
+
+      const result = await report('2026-01-01', '2026-01-04');
+
+      expect(result.topProducts).toEqual([
+        {
+          productId: croqueta,
+          variantId: null,
+          productName: 'Croqueta granel',
+          variantName: null,
+          // 1250 g + 2 × 400 g + 333 g
+          quantity: 2_383,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          quantityDisplay: '2.383',
+          // $125.00 + 2 × $40.00 + round($123.45 × 0.333) = $41.11
+          netSalesCents: 12_500 + 8_000 + 4_111,
+        },
+        {
+          productId: croqueta,
+          variantId: null,
+          productName: 'Croqueta granel',
+          variantName: null,
+          quantity: 2,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '2',
+          netSalesCents: 10_000,
+        },
       ]);
     });
 
@@ -621,6 +718,9 @@ describeIfDb(
           productName: 'Arnés',
           variantName: 'Mediano',
           quantity: 2,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '2',
           kind: 'gift',
           approverUserId: userId,
           approverName: 'Gerente Uno',
@@ -634,6 +734,9 @@ describeIfDb(
           productName: 'Arnés sin precio',
           variantName: null,
           quantity: 1,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '1',
           kind: 'unpriced_approved',
           approverUserId: userId,
           approverName: 'Gerente Uno',

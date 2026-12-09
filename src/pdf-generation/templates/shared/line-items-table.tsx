@@ -51,6 +51,16 @@ export interface LineItem {
   discountAmountCents?: number | null;
   /** Pre-tax line subtotal in cents (quantity * unitPrice - discount). */
   subtotalCents: number;
+  /**
+   * bulk-selling / T2 (S6) — 1000 = `quantity` in grams / millilitres with
+   * a price per kg / l (printed «0.400 kg × $100.00/kg»); absent / 1 =
+   * units or packs.
+   */
+  quantityScale?: number | null;
+  /** "kg" / "l" of a by-weight line. */
+  displayUnit?: string | null;
+  /** bulk-selling / T2 (S5) — «Bolsa 400 g» on a presentation line. */
+  presentationName?: string | null;
 }
 
 export type LineItemsTableVariant = 'a4' | 'ticket';

@@ -98,7 +98,11 @@ export interface SellerSalesReportTopProduct {
   variantId: string | null;
   productName: string;
   variantName: string | null;
+  /** bulk-selling / T2 — base units of the group (grams when scale 1000). */
   quantity: number;
+  /** bulk-selling / T2 — 1 = units, 1000 = grams / millilitres (absent = 1). */
+  quantityScale?: number;
+  quantityUnit?: 'kg' | 'l' | null;
   netSalesCents: number;
 }
 
@@ -116,6 +120,9 @@ export interface SellerSalesReportZeroPriceLine {
   productName: string;
   variantName: string | null;
   quantity: number;
+  /** bulk-selling / T2 — the line's scale snapshot (absent = 1). */
+  quantityScale?: number;
+  quantityUnit?: 'kg' | 'l' | null;
   kind: 'gift' | 'unpriced_approved';
   approverUserId: string;
   approverName: string;

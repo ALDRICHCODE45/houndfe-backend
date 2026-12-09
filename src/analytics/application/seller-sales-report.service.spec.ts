@@ -122,7 +122,14 @@ describe('SellerSalesReportService', () => {
       to: TO,
     });
     expect(result.zeroPriceLines).toEqual([
-      { ...line, confirmedAt: '2026-01-02T18:00:00.000Z' },
+      {
+        ...line,
+        confirmedAt: '2026-01-02T18:00:00.000Z',
+        // bulk-selling / T2 — an ordinary line: scale 1, plain integer.
+        quantityScale: 1,
+        displayUnit: null,
+        quantityDisplay: '2',
+      },
     ]);
 
     for (const bad of [
@@ -245,6 +252,9 @@ describe('SellerSalesReportService', () => {
           productName: 'Croquetas',
           variantName: null,
           quantity: 3,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '3',
           netSalesCents: 9_000,
         },
       ],

@@ -140,6 +140,29 @@ export interface QuotationItemResponseDto {
   promotionId: string | null;
   /** NET line amount (after the line's own discount / reward). */
   subtotalCents: number;
+  /**
+   * bulk-selling / T2 (S6, S9) — 1000 = `quantity` in grams / millilitres
+   * (a bulk product by weight, `unitPriceCents` per kg / l); 1 otherwise
+   * (units, or packs on a presentation line).
+   */
+  quantityScale: number;
+  /** "kg" / "l" on by-weight lines; null otherwise. */
+  displayUnit: 'kg' | 'l' | null;
+  /** "0.400" on by-weight lines; the plain integer otherwise. */
+  quantityDisplay: string;
+  /** The amount an amount-based line was quoted by («$20»); else null. */
+  requestedAmountCents: number | null;
+  /** Presentation line («Bolsa 400 g»); null otherwise. */
+  presentation: {
+    id: string | null;
+    name: string;
+    baseQuantity: number;
+    baseQuantityDisplay: string;
+    displayUnit: 'kg' | 'l' | null;
+  } | null;
+  /** Base units the line draws (packs × base quantity on presentations). */
+  stockQuantity: number;
+  stockQuantityDisplay: string;
   createdAt?: Date;
   updatedAt?: Date;
 }

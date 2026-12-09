@@ -139,6 +139,10 @@ export class PromotionsService extends BatchDeletableService {
       promotion.appliesTo,
       promotion.targetItems,
     );
+    await this.assertNoBulkBuyXGetYTargets(
+      promotion.type,
+      promotion.targetItems,
+    );
     this.assertAdvancedSideTargets(promotion.type, {
       buyTargetType: promotion.buyTargetType,
       getTargetType: promotion.getTargetType,
@@ -228,6 +232,7 @@ export class PromotionsService extends BatchDeletableService {
       mergedForValidation.appliesTo ?? null,
       targetItems,
     );
+    await this.assertNoBulkBuyXGetYTargets(existing.type, targetItems);
 
     existing.botEligible = mergedForValidation.botEligible ?? false;
     existing.title = mergedForValidation.title;
@@ -839,6 +844,51 @@ export class PromotionsService extends BatchDeletableService {
       throw new InvalidArgumentError(
         'BUY_X_GET_Y promotions require appliesTo and at least one matching target item',
         'INVALID_TARGET',
+      );
+    }
+  }
+
+  /**
+   * bulk-selling / T2 (S8) — «lleva X paga Y» cannot target a bulk product
+   * (its quantities are grams): a PRODUCTS / VARIANTS target of a product
+   * sold in bulk → 400 PROMOTION_BULK_NOT_SUPPORTED. Category / brand
+   * targets stay valid; the engine skips by-weight lines for BUY_X_GET_Y.
+   */
+  private async assertNoBulkBuyXGetYTargets(
+    type: Promotion['type'],
+    targetItems: PromotionTargetItemData[],
+  ): Promise<void> {
+    if (type !== 'BUY_X_GET_Y') return;
+    const productIds = targetItems
+      .filter((item) => item.targetType === 'PRODUCTS')
+      .map((item) => item.targetId);
+    const variantIds = targetItems
+      .filter((item) => item.targetType === 'VARIANTS')
+      .map((item) => item.targetId);
+    if (productIds.length === 0 && variantIds.length === 0) return;
+    // Tenant-scoped client (same as `validateTargetIds`).
+    const db = this.tenantPrisma.getClient();
+    const products =
+      productIds.length > 0
+        ? await db.product.findMany({
+            where: { id: { in: [...new Set(productIds)] } },
+            select: { id: true, soldInBulk: true },
+          })
+        : [];
+    const variants =
+      variantIds.length > 0
+        ? await db.variant.findMany({
+            where: { id: { in: [...new Set(variantIds)] } },
+            select: { id: true, product: { select: { soldInBulk: true } } },
+          })
+        : [];
+    const bulk =
+      products.some((row) => row.soldInBulk === true) ||
+      variants.some((row) => row.product?.soldInBulk === true);
+    if (bulk) {
+      throw new InvalidArgumentError(
+        'BUY_X_GET_Y promotions cannot target products sold in bulk',
+        'PROMOTION_BULK_NOT_SUPPORTED',
       );
     }
   }

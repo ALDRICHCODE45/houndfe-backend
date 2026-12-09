@@ -46,6 +46,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { createElement } from 'react';
+import { ticketLineGrossCents } from './templates/receipt/ticket-kit/ticket-format';
 import { Font, renderToStream } from '@react-pdf/renderer';
 import type { Readable } from 'node:stream';
 import { SalesService } from '../sales/sales.service';
@@ -110,6 +111,26 @@ export function zeroPriceNote(
   const label = approval.kind === 'gift' ? 'Regalo' : 'Sin precio';
   const approver = approval.approverName.trim();
   return approver ? `${label} · Aprobó: ${approver}` : label;
+}
+
+/**
+ * bulk-selling / T2 (S5, S6) — what a printed line needs to show «0.400 kg ×
+ * $100.00/kg» and the presentation name.
+ */
+function printedLineBulkFields(item: {
+  quantityScale?: number | null;
+  displayUnit?: string | null;
+  presentation?: { name: string } | null;
+}): Pick<LineItem, 'quantityScale' | 'displayUnit' | 'presentationName'> {
+  const scaled = (item.quantityScale ?? 1) !== 1;
+  const presentationName = item.presentation?.name ?? null;
+  // An ordinary line prints exactly as before (no extra fields).
+  if (!scaled && presentationName === null) return {};
+  return {
+    quantityScale: item.quantityScale ?? 1,
+    displayUnit: item.displayUnit ?? null,
+    presentationName,
+  };
 }
 
 function printedQuotationFolio(quotation: QuotationResponseDto): string {
@@ -344,6 +365,8 @@ export class PdfGenerationService implements OnModuleInit {
       // zero-price-lines / T2 — «Regalo» / «Sin precio» with who approved.
       // The approval reason is internal: never printed for the customer.
       note: zeroPriceNote(item.zeroPriceApproval),
+      // bulk-selling / T2 (S5, S6) — «0.400 kg» and presentation names.
+      ...printedLineBulkFields(item),
     }));
 
     // Custom Payment Methods (custom-payment-methods / WU2 — D10):
@@ -585,14 +608,26 @@ export class PdfGenerationService implements OnModuleInit {
     // to the printed Subtotal.
     const items: LineItem[] = quotation.items.map((item) => {
       const perUnitDiscount = item.discountAmountCents ?? 0;
+      // bulk-selling / T2 (S3, S6) — a by-weight line: grams with prices per
+      // kg; its amounts are the entity's scaled line amounts.
+      const scaled = (item.quantityScale ?? 1) !== 1;
       return {
         productName: item.productName,
         variantName: item.variantName,
         quantity: item.quantity,
         unitPriceCents: item.unitPriceCents + perUnitDiscount,
         discountTitle: item.discountTitle ?? null,
-        discountAmountCents: perUnitDiscount * item.quantity,
-        subtotalCents: item.unitPriceCents * item.quantity,
+        discountAmountCents: scaled
+          ? item.lineDiscountCents
+          : perUnitDiscount * item.quantity,
+        subtotalCents: scaled
+          ? ticketLineGrossCents(
+              item.unitPriceCents,
+              item.quantity,
+              item.quantityScale,
+            )
+          : item.unitPriceCents * item.quantity,
+        ...printedLineBulkFields(item),
       };
     });
 

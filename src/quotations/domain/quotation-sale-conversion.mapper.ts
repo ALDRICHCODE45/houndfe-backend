@@ -34,6 +34,11 @@
  *     application (`openDraftFromQuotation`), which is exact.
  */
 import type { SaleItemProps } from '../../sales/domain/sale-item.entity';
+import {
+  bulkLineSnapshot,
+  type BulkLineColumns,
+  type BulkLineSnapshot,
+} from '../../products/domain/bulk-line';
 
 /** The sale line fields the mapping reads (a `SaleItem` satisfies it). */
 export interface SaleLineSnapshot {
@@ -51,6 +56,8 @@ export interface SaleLineSnapshot {
   discountTitle: string | null;
   promotionId: string | null;
   rewardKind: 'buy_x_get_y' | 'advanced' | null;
+  /** bulk-selling / T2 — scale / presentation / amount snapshot. */
+  bulkColumns?: BulkLineColumns;
 }
 
 /** Quotation line seed produced from a sale line (ids added by the caller). */
@@ -62,6 +69,11 @@ export interface QuotationLineDraft {
   priceSource: 'PRICE_LIST' | 'CUSTOM';
   appliedPriceListId: string | null;
   customPriceCents: number | null;
+  /**
+   * bulk-selling / T2 — copied verbatim (grams stay grams, packs packs);
+   * absent on an ordinary line.
+   */
+  bulk?: BulkLineSnapshot;
 }
 
 /** An adjustment present on the sale that the quotation does not carry. */
@@ -92,10 +104,27 @@ export interface QuotedLineSnapshot {
   rewardKind?: 'BUY_X_GET_Y' | 'ADVANCED' | 'CAPPED_DISCOUNT' | null;
   /** audit D16 — units that got the reward (R = discountValue × units). */
   rewardUnitCount?: number | null;
+  /** bulk-selling / T2 — scale / presentation / amount snapshot. */
+  bulkColumns?: BulkLineColumns;
 }
 
 /** Fallback title for a quoted discount whose promotion no longer exists. */
 export const QUOTED_DISCOUNT_FALLBACK_TITLE = 'Descuento cotizado';
+
+/**
+ * bulk-selling / T2 — the bulk columns of a by-weight / presentation line;
+ * `{}` for an ordinary line (its rows keep the column defaults).
+ */
+function bulkFieldsOf(
+  columns: BulkLineColumns | null | undefined,
+): Partial<BulkLineSnapshot> {
+  const snap = bulkLineSnapshot(columns);
+  const ordinary =
+    snap.quantityScale === 1 &&
+    snap.presentationBaseQuantity === null &&
+    snap.quantityUnit === null;
+  return ordinary ? {} : snap;
+}
 
 /** Whole-line BXGY / ADVANCED reward (mirrors `SaleItem.isBuyXGetYReward`). */
 export function isRewardLine(line: SaleLineSnapshot): boolean {
@@ -120,6 +149,9 @@ export function mapSaleLineToQuotationLine(
     productId: line.productId,
     variantId: line.variantId,
     quantity: line.quantity,
+    ...(Object.keys(bulkFieldsOf(line.bulkColumns)).length > 0
+      ? { bulk: bulkLineSnapshot(line.bulkColumns) }
+      : {}),
   };
 
   if (hasManualDiscount(line)) {
@@ -263,6 +295,7 @@ export function mapQuotationLineToSaleLine(
   const hasDiscount = discountCents > 0;
 
   return {
+    ...bulkFieldsOf(line.bulkColumns),
     productId: line.productId,
     variantId: line.variantId,
     productName: ctx.productName,
@@ -318,6 +351,34 @@ export function mapQuotationLineToSaleLines(
   if ((line.rewardKind ?? null) === null) {
     return [mapQuotationLineToSaleLine(line, ctx)];
   }
+  const bulk = bulkLineSnapshot(line.bulkColumns);
+  if (bulk.quantityScale !== 1) {
+    // bulk-selling / T2 — grams cannot be split per unit: one line with the
+    // whole-line saving turned into a per-kg discount (round(R × 1000 / g),
+    // kept below the price per kg). Rewards never apply to by-weight lines;
+    // only a folded ORDER share reaches here.
+    const perKg = Math.min(
+      Math.max(0, line.unitPriceCents - 1),
+      Math.round(
+        (Math.max(0, line.discountAmountCents) * bulk.quantityScale) /
+          Math.max(1, line.quantity),
+      ),
+    );
+    return [
+      mapQuotationLineToSaleLine(
+        {
+          ...line,
+          unitPriceCents: line.unitPriceCents - perKg,
+          discountType: perKg > 0 ? 'amount' : null,
+          discountValue: perKg > 0 ? perKg : null,
+          discountAmountCents: perKg,
+          rewardKind: null,
+          rewardUnitCount: null,
+        },
+        ctx,
+      ),
+    ];
+  }
   const gross = line.unitPriceCents;
   const reward = Math.min(
     Math.max(0, line.discountAmountCents),
@@ -352,6 +413,7 @@ export function mapQuotationLineToSaleLines(
     .map((part) => {
       const hasDiscount = part.discount > 0;
       return {
+        ...bulkFieldsOf(bulk),
         productId: line.productId,
         variantId: line.variantId,
         productName: ctx.productName,
