@@ -31,12 +31,13 @@
  * return the row's own tenant.
  */
 import { randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { ShippingProviderCode } from '@prisma/client';
 import { PrismaService } from '../../../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../../../shared/prisma/tenant-prisma.service';
 import type { NormalizedTrackingEvent } from '../../../../shipping/pos-quotes/domain/shipping-label-provider.port';
+import { SaleStockService } from '../../../sale-stock.service';
 import type { ShipmentStatus } from '../shipment-view';
 import {
   planShipmentStatus,
@@ -189,6 +190,9 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
   constructor(
     private readonly tenantPrisma: TenantPrismaService,
     private readonly prisma: PrismaService,
+    // reserved-stock / T1 (S4) — carrier dispatch / delivery converts an
+    // AT_DELIVERY reservation. Optional only for narrow unit doubles.
+    @Optional() private readonly saleStock?: SaleStockService,
   ) {}
 
   private tenantId(): string {
@@ -459,6 +463,7 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
             : {}),
         },
       });
+      if (written.count === 1) await this.convertReservation(saleId);
       return written.count === 1;
     }
     if (target === 'DELIVERED') {
@@ -466,6 +471,7 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
         where: { ...base, deliveryStatus: { in: ['PENDING', 'SHIPPED'] } },
         data: { deliveryStatus: 'DELIVERED' },
       });
+      if (written.count === 1) await this.convertReservation(saleId);
       return written.count === 1;
     }
     const written = await sales.updateMany({
@@ -473,6 +479,19 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
       data: { deliveryStatus: 'PENDING' },
     });
     return written.count === 1;
+  }
+
+  /**
+   * reserved-stock / T1 (S4) — the parcel left (or arrived): an AT_DELIVERY
+   * reservation becomes a SALE, in this transaction (sale row locked by
+   * `ingest`, then the stock). Idempotent; no-op for AT_SALE sales. A label
+   * cancelled afterwards (SHIPPED → PENDING) does not re-reserve.
+   */
+  private async convertReservation(saleId: string): Promise<void> {
+    await this.saleStock?.convertReservation({
+      saleId,
+      actor: { kind: 'system', userId: '' },
+    });
   }
 
   findDue(

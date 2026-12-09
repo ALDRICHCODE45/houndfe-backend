@@ -238,9 +238,11 @@ function createService(
     // stock mock (args/order/rejections), `reverse` reports a pre-journal sale.
     {
       lockStock: jest.fn().mockResolvedValue(undefined),
-      charge: jest.fn(({ items }: { items: unknown[] }) =>
-        productsService.chargeStock(items),
-      ),
+      // reserved-stock / T1 — the charge answers its movements (none here).
+      charge: jest.fn(async ({ items }: { items: unknown[] }) => {
+        await productsService.chargeStock(items);
+        return [];
+      }),
       reverse: jest
         .fn()
         .mockResolvedValue({ status: 'NOTHING_TO_RESTORE', movements: [] }),
@@ -3291,7 +3293,7 @@ describe('SalesService', () => {
           undefined,
           {
             lockStock: jest.fn().mockResolvedValue(undefined),
-            charge: jest.fn().mockResolvedValue(undefined),
+            charge: jest.fn().mockResolvedValue([]),
             reverse: jest.fn(),
           } as never,
           undefined,
@@ -6373,6 +6375,8 @@ describe('SalesService', () => {
         saleId: result.saleId,
         items: [{ productId: 'prod-1', variantId: 'var-1', quantity: 2 }],
         actor: { kind: 'bot', userId: 'user-bot-cashier' },
+        // reserved-stock / T1 (S9) — a bot sale is always delivered later.
+        deferred: true,
       });
       expect(charge.mock.invocationCallOrder[0]).toBeLessThan(
         saleRepo.allocateNextFolio.mock.invocationCallOrder[0],
@@ -7639,6 +7643,8 @@ describe('SalesService', () => {
           actor: { kind: 'bot', userId: 'user-bot-cashier' },
           backorderIds: [BACKORDER],
           now: expect.any(Date),
+          // reserved-stock / T1 (S9) — a bot sale is always delivered later.
+          deferred: true,
         });
         const at = (mock: jest.Mock) => mock.mock.invocationCallOrder[0];
         expect(at(saleRepo.save)).toBeLessThan(

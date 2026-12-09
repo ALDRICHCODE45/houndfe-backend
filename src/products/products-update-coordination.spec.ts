@@ -175,6 +175,8 @@ function fixture(flags: Row = {}) {
       count: jest.fn(() => Promise.resolve(0)),
       groupBy: jest.fn(() => Promise.resolve([])),
     },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
     lot: {
       findMany: jest.fn(() => {
         record('lots response');

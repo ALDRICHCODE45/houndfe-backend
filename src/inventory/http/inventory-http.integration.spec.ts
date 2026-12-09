@@ -438,7 +438,15 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
       productBalanceAfter: 5,
     });
     expect(variantResult.body.stock.variants).toEqual([
-      { id: variant.id, label: 'Roja', quantity: 5, version: 1 },
+      {
+        id: variant.id,
+        label: 'Roja',
+        quantity: 5,
+        version: 1,
+        // reserved-stock / T1 — nothing reserved: physical = quantity.
+        stockOnHand: 5,
+        reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      },
     ]);
   });
 
@@ -599,6 +607,9 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
       quantity: 25,
       untracked: { quantity: 12, version: 0 },
       sellable: 20,
+      // reserved-stock / T1 — nothing reserved: physical = quantity.
+      stockOnHand: 25,
+      reserved: { total: 0, backorders: 0, deferredSales: 0 },
     });
     expect(stock.lots.map((l) => [l.lotNumber, l.expired])).toEqual([
       ['OLD', true],

@@ -44,6 +44,21 @@ export interface SaleStockActor {
 
 export const STOCK_INSUFFICIENT_AT_CONFIRM = 'STOCK_INSUFFICIENT_AT_CONFIRM';
 
+/** reserved-stock / T1 (S2, S8) — the stock mode a charge applied. */
+export type SaleStockMode = 'AT_SALE' | 'AT_DELIVERY';
+
+/**
+ * The stock mode a charge applied, read from what it wrote: AT_DELIVERY when
+ * it reserved (`SALE_RESERVE`), else AT_SALE (also when nothing tracked stock).
+ */
+export function stockModeOf(
+  movements: readonly AppliedStockMovement[],
+): SaleStockMode {
+  return movements.some((m) => m.type === 'SALE_RESERVE')
+    ? 'AT_DELIVERY'
+    : 'AT_SALE';
+}
+
 /**
  * Sale-side facade over the O1 stock journal (T4): FEFO charge on confirm,
  * exact reversal on cancel, each followed by the shared low-stock edge
@@ -92,13 +107,24 @@ export class SaleStockService {
     actor: SaleStockActor;
     now?: Date;
     reservedAware?: boolean;
+    /**
+     * reserved-stock / T1 (S2) — the sale is delivered later (deliveryStatus
+     * PENDING): under an AT_DELIVERY branch the FEFO buckets are reserved
+     * (`SALE_RESERVE`) instead of consumed (`SALE`). See `stockModeOf`.
+     */
+    deferred?: boolean;
   }): Promise<AppliedStockMovement[]> {
     const actor = await this.resolveActor(input.actor);
+    const reserve = await this.reservesAtCharge(input.deferred === true);
     let movements: AppliedStockMovement[];
     try {
       movements = await this.journal.charge(
         input.items,
-        { saleId: input.saleId, actor },
+        {
+          saleId: input.saleId,
+          actor,
+          ...(reserve ? { reserve: true } : {}),
+        },
         input.now,
       );
     } catch (error) {
@@ -137,8 +163,11 @@ export class SaleStockService {
     actor: SaleStockActor;
     backorderIds: string[];
     now?: Date;
+    /** reserved-stock / T1 — delivered later: see `charge`. */
+    deferred?: boolean;
   }): Promise<AppliedStockMovement[]> {
     const actor = await this.resolveActor(input.actor);
+    const reserve = await this.reservesAtCharge(input.deferred === true);
     const releaseAt = input.now ?? new Date();
     const released: AppliedStockMovement[] = [];
     for (const backorderId of input.backorderIds) {
@@ -155,7 +184,11 @@ export class SaleStockService {
     try {
       charged = await this.journal.charge(
         input.items,
-        { saleId: input.saleId, actor },
+        {
+          saleId: input.saleId,
+          actor,
+          ...(reserve ? { reserve: true } : {}),
+        },
         chargeAt,
       );
     } catch (error) {
@@ -176,9 +209,52 @@ export class SaleStockService {
   }
 
   /**
+   * reserved-stock / T1 (S2, S8) — whether a charge reserves: only when the
+   * branch opted in to AT_DELIVERY AND the sale is delivered later
+   * (`deliveryStatus` PENDING); a sale delivered at once always consumes.
+   * Read inside the charge transaction; the caller captures the applied mode
+   * on the sale (`stockModeOf`), so a later settings change never alters it.
+   */
+  private async reservesAtCharge(deliveredLater: boolean): Promise<boolean> {
+    if (!deliveredLater) return false;
+    const row = await this.tenantPrisma
+      .getClient()
+      .tenantPosSettings.findUnique({
+        where: { tenantId: this.tenantPrisma.getTenantId() },
+        select: { stockDeductionMode: true },
+      });
+    return row?.stockDeductionMode === 'AT_DELIVERY';
+  }
+
+  /**
+   * reserved-stock / T1 (S4) — the delivery of a deferred sale: what it holds
+   * becomes a definitive sale (`SALE_RELEASE` + `SALE`, same buckets, no
+   * backorder allocation in between). No-op (no rows, no locks beyond one
+   * read) for a sale that holds nothing — AT_SALE sales, or one already
+   * converted / cancelled — so every delivery point may call it. Must run in
+   * the delivery's transaction AFTER the sale row is locked or written (lock
+   * order sale row → products → lots → variants).
+   */
+  async convertReservation(input: {
+    saleId: string;
+    actor: SaleStockActor;
+    now?: Date;
+  }): Promise<AppliedStockMovement[]> {
+    const actor = await this.resolveActor(input.actor);
+    const movements = await this.journal.convertSaleReservation(
+      { saleId: input.saleId, actor },
+      input.now,
+    );
+    if (movements.length > 0) await this.crossing.record(movements);
+    return movements;
+  }
+
+  /**
    * Restores exactly what the sale consumed. A sale confirmed before the
    * journal (no `SALE` rows) is restored from its `lines` through the journal
    * as well; a post-journal sale without `SALE` rows restores nothing.
+   * reserved-stock / T1 (S5) — a deferred sale's hold is released first
+   * (`SALE_RELEASE`); the allocator then serves waiting backorders.
    */
   async reverse(input: {
     saleId: string;
@@ -217,6 +293,7 @@ export class SaleStockService {
     const reserved = await loadReservedStock(
       this.tenantPrisma,
       items.map((item) => item.productId),
+      { deferredSales: false },
     );
     for (const item of items) {
       const variantId = item.variantId ?? null;

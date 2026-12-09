@@ -31,6 +31,8 @@ function makePrisma() {
       count: jest.fn().mockResolvedValue(0),
       groupBy: jest.fn().mockResolvedValue([]),
     },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
   };
 }
 

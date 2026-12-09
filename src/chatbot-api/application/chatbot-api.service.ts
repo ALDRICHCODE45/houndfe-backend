@@ -905,32 +905,50 @@ export class ChatbotApiService {
    * preserved unchanged.
    */
   async setDeliveryMetadata(input: SetDeliveryMetadataInput): Promise<void> {
-    const prisma = this.tenantPrisma.getClient();
-    const tenantId = this.tenantPrisma.getTenantId();
+    // reserved-stock / T1 (S4) — one transaction: the SHIPPED write (it locks
+    // the sale row) and the conversion of an AT_DELIVERY reservation into a
+    // SALE (then the stock rows: journal lock order). No-op for AT_SALE.
+    await this.tenantPrisma.runInTransaction(async () => {
+      const prisma = this.tenantPrisma.getClient();
+      const tenantId = this.tenantPrisma.getTenantId();
 
-    const written = await prisma.sale.updateMany({
-      where: {
-        id: input.saleId,
-        tenantId,
-        status: 'CONFIRMED',
-        paymentStatus: 'PAID',
-        channel: 'ONLINE',
-        deliveryStatus: { not: 'DELIVERED' },
-      },
-      data: {
-        carrierName: input.carrierName,
-        trackingRef: input.trackingRef,
-        estimatedDeliveryAt: input.estimatedDeliveryAt,
-        deliveryStatus: 'SHIPPED',
-      },
+      const written = await prisma.sale.updateMany({
+        where: {
+          id: input.saleId,
+          tenantId,
+          status: 'CONFIRMED',
+          paymentStatus: 'PAID',
+          channel: 'ONLINE',
+          deliveryStatus: { not: 'DELIVERED' },
+        },
+        data: {
+          carrierName: input.carrierName,
+          trackingRef: input.trackingRef,
+          estimatedDeliveryAt: input.estimatedDeliveryAt,
+          deliveryStatus: 'SHIPPED',
+        },
+      });
+
+      if (written.count === 0) {
+        throw new BusinessRuleViolationError(
+          'Delivery metadata can only be set on paid confirmed ONLINE sales before delivery',
+          'SALE_DELIVERY_NOT_READY',
+        );
+      }
+
+      const sale = await prisma.sale.findFirst({
+        where: { id: input.saleId, tenantId },
+        select: { userId: true, stockMode: true },
+      });
+      if (sale?.stockMode === 'AT_DELIVERY') {
+        // The bot moves the stock on behalf of the sale's cashier, like its
+        // charge did.
+        await this.salesService.convertStockReservation(input.saleId, {
+          kind: 'bot',
+          userId: sale.userId,
+        });
+      }
     });
-
-    if (written.count === 0) {
-      throw new BusinessRuleViolationError(
-        'Delivery metadata can only be set on paid confirmed ONLINE sales before delivery',
-        'SALE_DELIVERY_NOT_READY',
-      );
-    }
   }
 
   /**

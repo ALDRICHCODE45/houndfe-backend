@@ -54,6 +54,12 @@ export interface StockSnapshot {
     untracked: { quantity: number; version: number };
     /** null when the product does not track stock. */
     sellable: number | null;
+    /**
+     * reserved-stock / T1 (S10) — physical units: `quantity` (available)
+     * plus every reservation. A physical count computes its delta against it.
+     */
+    stockOnHand: number;
+    reserved: StockReservedBreakdown;
   };
   lots: {
     id: string;
@@ -63,7 +69,21 @@ export interface StockSnapshot {
     expired: boolean;
     version: number;
   }[];
-  variants: { id: string; label: string; quantity: number; version: number }[];
+  variants: {
+    id: string;
+    label: string;
+    quantity: number;
+    version: number;
+    stockOnHand: number;
+    reserved: StockReservedBreakdown;
+  }[];
+}
+
+/** reserved-stock / T1 (S3) — `total = backorders + deferredSales`. */
+export interface StockReservedBreakdown {
+  total: number;
+  backorders: number;
+  deferredSales: number;
 }
 export interface MovementView {
   id: string;

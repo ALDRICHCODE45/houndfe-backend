@@ -490,6 +490,8 @@ export interface ISaleRepository {
     channel?: 'POS' | 'ONLINE';
     register?: string;
     deliveryStatus?: 'PENDING' | 'DELIVERED' | 'NOT_APPLICABLE' | 'SHIPPED';
+    /** reserved-stock / T1 (S8) — the stock mode the charge applied. */
+    stockMode?: 'AT_SALE' | 'AT_DELIVERY';
     /** Bot-only shipment snapshot; omitted for legacy and POS charges. */
     shippingChargeCents?: number;
     shippingApprovalId?: string;
@@ -759,6 +761,8 @@ export interface ISaleRepository {
     changeDueCents: number;
     paymentStatus: string | null;
     deliveryStatus: 'PENDING' | 'DELIVERED' | 'NOT_APPLICABLE' | 'SHIPPED';
+    /** reserved-stock / T1 (S8). Absent on older repository mocks. */
+    stockMode?: 'AT_SALE' | 'AT_DELIVERY';
     customer: { id: string; name: string } | null;
     cashier: { id: string; name: string };
     seller: { id: string; name: string } | null;
@@ -777,6 +781,8 @@ export interface ISaleRepository {
      */
     order?: OrderDetailFacts | null;
     items: Array<{
+      /** reserved-stock / T1 (S3). Absent on older repository mocks. */
+      reservedQuantity?: number;
       productName: string;
       variantName: string | null;
       imageUrl: string | null;

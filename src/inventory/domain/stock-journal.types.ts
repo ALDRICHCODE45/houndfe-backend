@@ -21,7 +21,11 @@ export type StockMovementType =
   // po-receiving / T1: goods receipt in (groupType PURCHASE_RECEIPT) and its
   // reversal (T2).
   | 'PURCHASE_RECEIPT'
-  | 'PURCHASE_RECEIPT_REVERSAL';
+  | 'PURCHASE_RECEIPT_REVERSAL'
+  // reserved-stock / T1: units an AT_DELIVERY sale holds until delivery and
+  // their hand-back (groupType SALE, groupId = saleId).
+  | 'SALE_RESERVE'
+  | 'SALE_RELEASE';
 
 export type StockAdjustmentReason =
   | 'PHYSICAL_COUNT'

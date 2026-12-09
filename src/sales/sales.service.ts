@@ -125,7 +125,12 @@ import type {
   PersistedSaleRefundRecord,
   PersistedSalePaymentRecord,
 } from './domain/sale.repository';
-import { SaleStockService, type SaleStockActor } from './sale-stock.service';
+import type { AppliedStockMovement } from '../inventory/domain/stock-journal.types';
+import {
+  SaleStockService,
+  stockModeOf,
+  type SaleStockActor,
+} from './sale-stock.service';
 import { reservedStockWarning, withStockWarning } from './stock-warning';
 import {
   publishSaleFullyPaidEvent,
@@ -3664,6 +3669,8 @@ export class SalesService {
       changeDueCents: sale.changeDueCents,
       paymentStatus: sale.paymentStatus,
       deliveryStatus: sale.deliveryStatus,
+      // reserved-stock / T1 (S8) — the stock mode captured at the charge.
+      stockMode: sale.stockMode ?? 'AT_SALE',
       customer: sale.customer,
       cashier: sale.cashier,
       seller: sale.seller,
@@ -5470,10 +5477,15 @@ export class SalesService {
         promotionCapacityDemands,
       );
 
+      // reserved-stock / T1 (S2, S8) — a sale delivered later (an order, or
+      // the legacy delivery flag) under an AT_DELIVERY branch reserves its
+      // units; the mode is captured on the sale below.
+      const deferred = (order ? 'PENDING' : sale.deliveryStatus) === 'PENDING';
+
       // O1 / T4 — FEFO charge through the stock journal, in this same
       // transaction. The low-stock `stock.low.detected` outbox rows are
       // written by `SaleStockService` with the same edge gate as before.
-      await this.requireSaleStock().charge({
+      const chargeMovements = await this.requireSaleStock().charge({
         saleId: sale.id,
         items: sale.items.map((item) => ({
           productId: item.productId,
@@ -5484,7 +5496,9 @@ export class SalesService {
         // restock-backorder / T5b — the counter charge explains a shortage
         // covered by backorder reservations (STOCK_RESERVED_FOR_BACKORDER).
         reservedAware: true,
+        ...(deferred ? { deferred: true } : {}),
       });
+      const stockMode = stockModeOf(chargeMovements);
 
       const confirmedAt = new Date();
       const folio = await this.saleRepo.allocateNextFolio(confirmedAt);
@@ -5522,6 +5536,8 @@ export class SalesService {
         // explicitly-provided fields`) never silently inherits a
         // stale `'DELIVERED'` on a flagged charge.
         deliveryStatus: order ? 'PENDING' : sale.deliveryStatus,
+        // Only an AT_DELIVERY charge writes it (the column defaults AT_SALE).
+        ...(stockMode === 'AT_DELIVERY' ? { stockMode } : {}),
         // pos-orders-shipping / T3 — the order's shipping charge, backed by
         // its POS quote record (the sales CHECKs), and its fulfillment mode.
         ...(order
@@ -6755,6 +6771,10 @@ export class SalesService {
       const paidCents = 0 as const;
       const debtCents = totalCents;
 
+      // reserved-stock / T1 (S9) — a bot sale is always delivered later
+      // (deliveryStatus PENDING): it follows the branch stock mode.
+      let chargeMovements: AppliedStockMovement[];
+
       if (backorderIds.length > 0) {
         // restock-backorder / T3 — stock locks first (every product of the
         // cart), then the backorder rows, after the promotion-capacity claim
@@ -6762,20 +6782,24 @@ export class SalesService {
         // release WITHOUT allocation plus the normal charge of the whole cart.
         const lockedAt = new Date();
         await input.backorders!.lockAndVerify(lockedAt);
-        await this.requireSaleStock().chargeConsumingBackorders({
-          saleId: sale.id,
-          items: chargeItems,
-          actor: { kind: 'bot', userId: input.cashierUserId },
-          backorderIds,
-          now: lockedAt,
-        });
+        chargeMovements =
+          await this.requireSaleStock().chargeConsumingBackorders({
+            saleId: sale.id,
+            items: chargeItems,
+            actor: { kind: 'bot', userId: input.cashierUserId },
+            backorderIds,
+            now: lockedAt,
+            deferred: true,
+          });
       } else {
-        await this.requireSaleStock().charge({
+        chargeMovements = await this.requireSaleStock().charge({
           saleId: sale.id,
           items: chargeItems,
           actor: { kind: 'bot', userId: input.cashierUserId },
+          deferred: true,
         });
       }
+      const stockMode = stockModeOf(chargeMovements);
 
       const confirmedAt = new Date();
       const folio = await this.saleRepo.allocateNextFolio(confirmedAt);
@@ -6816,6 +6840,7 @@ export class SalesService {
         paymentStatus: 'CREDIT',
         channel: 'ONLINE',
         deliveryStatus: 'PENDING',
+        ...(stockMode === 'AT_DELIVERY' ? { stockMode } : {}),
         customerId: input.customerId,
         shippingAddressSnapshot: sale.shippingAddressSnapshot,
         sellerUserId: input.cashierUserId,
@@ -7207,6 +7232,19 @@ export class SalesService {
   }
 
   /**
+   * reserved-stock / T1 (S4) — a delivery point outside this service (the
+   * bot dispatch) turns the sale's AT_DELIVERY reservation into a SALE. Must
+   * run in the caller's transaction after the sale row was written/locked.
+   * No-op for a sale that holds nothing.
+   */
+  async convertStockReservation(
+    saleId: string,
+    actor: SaleStockActor,
+  ): Promise<void> {
+    await this.requireSaleStock().convertReservation({ saleId, actor });
+  }
+
+  /**
    * pos-orders-shipping / T3 (contract §3.4, owner Q2) — `POST
    * /sales/:id/handover`: a STORE_PICKUP order (CONFIRMED, PENDING) is handed
    * over at the counter. Optional `payments[]` (the `POST /sales/:id/payments`
@@ -7351,6 +7389,13 @@ export class SalesService {
               },
             );
           }
+          // reserved-stock / T1 (S4) — the handover delivers: an AT_DELIVERY
+          // reservation becomes a SALE (no-op for an AT_SALE sale). Sale row
+          // locked above, then the stock (journal lock order).
+          await this.requireSaleStock().convertReservation({
+            saleId,
+            actor: { kind: 'user', userId: actorId },
+          });
           payload = { saleId, deliveryStatus: 'DELIVERED', ...balance };
         }
         await this.saleRepo.markHandoverIdempotencySucceeded(

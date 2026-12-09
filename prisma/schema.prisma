@@ -1686,6 +1686,27 @@ enum StockMovementType {
   // groupId = receiptId) and its reversal (T2).
   PURCHASE_RECEIPT
   PURCHASE_RECEIPT_REVERSAL
+  // reserved-stock / T1: units an AT_DELIVERY sale holds until delivery
+  // (taken out of the sellable buckets at the charge) and their hand-back
+  // (delivery conversion or cancellation). groupType SALE, groupId = saleId.
+  SALE_RESERVE
+  SALE_RELEASE
+}
+
+// reserved-stock / T1 (S2, S8) — when a sale takes its units out of stock.
+// AT_SALE: the charge writes SALE (historic behaviour). AT_DELIVERY: a charge
+// delivered later (deliveryStatus PENDING) writes SALE_RESERVE; the delivery
+// converts it into SALE; a cancellation releases it.
+enum StockDeductionMode {
+  AT_SALE
+  AT_DELIVERY
+}
+
+// reserved-stock (S6) — selling units held by deferred sales. Stored in T1,
+// enforced in T2.
+enum ReservedStockPolicy {
+  BLOCK
+  ALLOW_WITH_PIN
 }
 
 enum StockAdjustmentReason {
@@ -1741,6 +1762,9 @@ model StockMovement {
 
   @@index([tenantId, productId, createdAt(sort: Desc), id(sort: Desc)], map: "stock_movements_kardex_idx")
   @@index([tenantId, groupType, groupId], map: "stock_movements_group_idx")
+  // reserved-stock / T1 — partial index `stock_movements_sale_hold_idx`
+  // ("tenantId", "productId") WHERE type IN ('SALE_RESERVE','SALE_RELEASE')
+  // is migration-only (20261223000100): the deferred-sale reserved read.
   @@map("stock_movements")
 }
 
@@ -1990,6 +2014,12 @@ model Sale {
   // (20261220000000).
   paymentDueAt         DateTime?
   paymentReminderStage Int       @default(0)
+
+  // reserved-stock / T1 (S8) — the stock mode the charge applied. AT_DELIVERY
+  // only when the charge reserved (delivery later under an AT_DELIVERY
+  // branch); drafts and every other sale keep AT_SALE. Changing the branch
+  // setting never touches it.
+  stockMode StockDeductionMode @default(AT_SALE)
 
   // Relations
   tenant             Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -5896,6 +5926,10 @@ model ShipmentTrackingEvent {
 model TenantPosSettings {
   tenantId                          String   @id
   manualPriceManagerApprovalPercent Int?
+  // reserved-stock / T1 (S2, S6) — «cuándo descuenta» and selling reserved
+  // stock. Defaults keep the historic behaviour.
+  stockDeductionMode                StockDeductionMode  @default(AT_SALE)
+  reservedStockPolicy               ReservedStockPolicy @default(BLOCK)
   updatedById                       String?
   createdAt                         DateTime @default(now())
   updatedAt                         DateTime @updatedAt

@@ -46,6 +46,13 @@ import type {
  * the SAME transaction, still holding the journal locks above; it locks the
  * backorder rows only AFTER them. Global order for anything that touches both:
  * sale row → products (id asc) → lots → variants → backorder rows.
+ *
+ * Deferred sales (reserved-stock T1): an AT_DELIVERY charge takes its units
+ * out of `quantity` with `SALE_RESERVE` rows (groupType SALE, groupId =
+ * saleId), exactly like a backorder reservation. The delivery converts them
+ * (`SALE_RELEASE` for the held buckets + `SALE` for the same buckets, no
+ * listeners in between); a cancellation releases them (`SALE_RELEASE`, then
+ * the listeners).
  */
 /** Migration whose completion marks the moment the journal went live. */
 const JOURNAL_MIGRATION = '20261104020000_inventory_journal_storage';
@@ -225,7 +232,7 @@ export class StockJournalWriter {
    */
   async charge(
     items: StockChargeItem[],
-    sale: { saleId: string; actor: StockActor },
+    sale: { saleId: string; actor: StockActor; reserve?: boolean },
     now: Date = new Date(),
   ): Promise<AppliedStockMovement[]> {
     const plan = await this.lockAndPlan(
@@ -236,13 +243,144 @@ export class StockJournalWriter {
     return this.persist(
       plan,
       {
-        type: 'SALE',
+        // reserved-stock / T1 — an AT_DELIVERY charge reserves the very same
+        // FEFO buckets instead of consuming them.
+        type: sale.reserve ? 'SALE_RESERVE' : 'SALE',
         groupType: 'SALE',
         groupId: sale.saleId,
         actor: sale.actor,
       },
       now,
     );
+  }
+
+  /**
+   * reserved-stock / T1 (S4) — turns everything the sale still holds
+   * (`SALE_RESERVE` minus `SALE_RELEASE`) into a definitive sale: one
+   * `SALE_RELEASE` row per held bucket, then one `SALE` row for the same
+   * bucket, in this transaction and with NO stock-increase listeners in
+   * between (the released units are never offered to anyone else). Nothing
+   * held → nothing written, so converting twice is harmless. A lot deleted
+   * since the charge maps to the untracked portion (like a reversal).
+   */
+  async convertSaleReservation(
+    sale: { saleId: string; actor: StockActor },
+    now: Date = new Date(),
+  ): Promise<AppliedStockMovement[]> {
+    const productIds = await this.saleHeldProductIds(sale.saleId);
+    if (productIds.length === 0) return [];
+    const released = await this.releaseSaleHeld(sale, productIds, now);
+    if (released.length === 0) return [];
+    const plan = await this.lockAndPlan(productIds, now);
+    for (const row of released) {
+      plan.apply({
+        bucket: this.bucketOf(row),
+        delta: -row.delta,
+        skipIfNotStocked: true,
+      });
+    }
+    // Stamped after the release rows: the kardex orders by (createdAt, id).
+    const charged = await this.persist(
+      plan,
+      {
+        type: 'SALE',
+        groupType: 'SALE',
+        groupId: sale.saleId,
+        actor: sale.actor,
+      },
+      new Date(now.getTime() + plan.movements.length),
+    );
+    return [...released, ...charged];
+  }
+
+  /**
+   * reserved-stock / T1 (S5) — hands everything the sale still holds back
+   * to its buckets (`SALE_RELEASE`). No listeners: the caller (`reverseSale`)
+   * runs them once for the whole cancellation.
+   */
+  private async releaseSaleHeld(
+    sale: { saleId: string; actor: StockActor },
+    productIds: string[],
+    now: Date,
+  ): Promise<AppliedStockMovement[]> {
+    const plan = await this.lockAndPlan(productIds, now);
+    // Re-read under the product locks: a concurrent conversion / cancel
+    // committed first.
+    const held = await this.saleHeldBuckets(sale.saleId);
+    if (held.length === 0) return [];
+    const existingLotIds = new Set(
+      held
+        .filter(
+          (bucket) =>
+            bucket.lotId &&
+            plan.has({
+              kind: 'LOT',
+              productId: bucket.productId,
+              lotId: bucket.lotId,
+            }),
+        )
+        .map((bucket) => bucket.lotId as string),
+    );
+    const changes = mapBackorderRelease(held, existingLotIds).filter((change) =>
+      plan.has(change.bucket),
+    );
+    for (const change of changes)
+      plan.apply({ ...change, skipIfNotStocked: true });
+    return this.persist(
+      plan,
+      {
+        type: 'SALE_RELEASE',
+        groupType: 'SALE',
+        groupId: sale.saleId,
+        actor: sale.actor,
+      },
+      now,
+    );
+  }
+
+  /** Products of the sale's hold rows (no lock; callers re-read under locks). */
+  private async saleHeldProductIds(saleId: string): Promise<string[]> {
+    const tenantId = this.requireTx();
+    const rows = await this.tenantPrisma.getClient().stockMovement.findMany({
+      where: {
+        tenantId,
+        groupType: 'SALE',
+        groupId: saleId,
+        type: 'SALE_RESERVE',
+      },
+      select: { productId: true },
+      distinct: ['productId'],
+    });
+    return rows.map((row) => row.productId);
+  }
+
+  /** Units the sale holds per bucket (reserves minus releases), in journal order. */
+  private async saleHeldBuckets(saleId: string) {
+    const tenantId = this.requireTx();
+    const rows = await this.tenantPrisma.getClient().stockMovement.findMany({
+      where: {
+        tenantId,
+        groupType: 'SALE',
+        groupId: saleId,
+        type: { in: ['SALE_RESERVE', 'SALE_RELEASE'] },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    return foldHeldBuckets(rows);
+  }
+
+  private bucketOf(row: AppliedStockMovement): StockBucketRef {
+    if (row.bucketKind === 'VARIANT' && row.variantId) {
+      return {
+        kind: 'VARIANT',
+        productId: row.productId,
+        variantId: row.variantId,
+      };
+    }
+    if (row.bucketKind === 'LOT' && row.lotId) {
+      return { kind: 'LOT', productId: row.productId, lotId: row.lotId };
+    }
+    return { kind: 'PRODUCT_UNTRACKED', productId: row.productId };
   }
 
   /**
@@ -270,11 +408,33 @@ export class StockJournalWriter {
       groupType: 'SALE' as const,
       groupId: sale.saleId,
     };
+    // reserved-stock / T1 (S5) — a deferred sale's hold goes back first
+    // (`SALE_RELEASE`); the listeners run once, below, for everything.
     const consumed = await db.stockMovement.findMany({
       where: { ...group, type: 'SALE' },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
+    const heldProductIds = await this.saleHeldProductIds(sale.saleId);
+    let released: AppliedStockMovement[] = [];
+    if (heldProductIds.length > 0) {
+      // Every product of the sale in one ascending pass (journal lock order).
+      await this.lockRows([
+        ...heldProductIds,
+        ...consumed.map((m) => m.productId),
+      ]);
+      released = await this.releaseSaleHeld(sale, heldProductIds, now);
+    }
     if (consumed.length === 0) {
+      if (released.length > 0) {
+        return {
+          status: 'REVERSED',
+          movements: [
+            ...released,
+            ...(await this.afterIncrease(released, now)),
+          ],
+          skipped: 0,
+        };
+      }
       return this.reverseLegacySale(sale, group, now);
     }
 
@@ -319,9 +479,10 @@ export class StockJournalWriter {
     // Backorder allocation (same tx, journal locks still held): the restored
     // units may now cover waiting backorders. Its movements ride along so the
     // low-stock edge sees the net balance change.
+    const increased = [...released, ...restored];
     const movements = [
-      ...restored,
-      ...(await this.afterIncrease(restored, now)),
+      ...increased,
+      ...(await this.afterIncrease(increased, now)),
     ];
     return { status: 'REVERSED', movements, skipped };
   }

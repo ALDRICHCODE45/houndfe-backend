@@ -513,6 +513,9 @@ describe('restock-backorder journal enum migration drift guard (T2a)', () => {
       // Added later by 20261222000000_po_receiving_enums (O4).
       'PURCHASE_RECEIPT',
       'PURCHASE_RECEIPT_REVERSAL',
+      // Added later by 20261223000000_reserved_stock_enums (reserved-stock T1).
+      'SALE_RESERVE',
+      'SALE_RELEASE',
     ]);
     expect(enumMembers('StockMovementGroupType')).toEqual([
       'SALE',
@@ -667,5 +670,53 @@ describe('restock-backorder feed migration drift guard (T2b)', () => {
     );
     expect(new Set(altered)).toEqual(new Set(['chatbot_feed_items']));
     expect(ddlFlat).toContain("SET LOCAL lock_timeout = '5s'");
+  });
+});
+
+/**
+ * reserved-stock / T1 — the deferred-sale journal vocabulary: the enum-only
+ * migration `20261223000000_reserved_stock_enums` (ADD VALUE only; the values
+ * are first USED by the storage migration that sorts after it).
+ */
+describe('reserved-stock journal enum migration drift guard (T1)', () => {
+  const read = (name: string) => {
+    const file = path.join(
+      process.cwd(),
+      'prisma',
+      'migrations',
+      name,
+      'migration.sql',
+    );
+    return fs.existsSync(file)
+      ? fs
+          .readFileSync(file, 'utf8')
+          .replace(/^\s*--.*$/gm, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : '';
+  };
+  const enums = read('20261223000000_reserved_stock_enums');
+  const storage = read('20261223000100_reserved_stock_storage');
+
+  it('adds only the two SALE hold values', () => {
+    expect(enums).toBe(
+      [
+        `ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'SALE_RESERVE';`,
+        `ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'SALE_RELEASE';`,
+      ].join(' '),
+    );
+  });
+
+  it('uses the new values only in the later storage migration', () => {
+    expect(
+      '20261223000100_reserved_stock_storage' >
+        '20261223000000_reserved_stock_enums',
+    ).toBe(true);
+    expect(storage).toContain(
+      `CREATE INDEX "stock_movements_sale_hold_idx" ON "stock_movements" ("tenantId", "productId") WHERE "type" IN ('SALE_RESERVE', 'SALE_RELEASE');`,
+    );
+    expect(storage).toContain(
+      `ADD COLUMN "stockMode" "StockDeductionMode" NOT NULL DEFAULT 'AT_SALE'`,
+    );
   });
 });

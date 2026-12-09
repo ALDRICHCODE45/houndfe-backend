@@ -94,6 +94,8 @@ function harness(
     priceList: { findMany: jest.fn(() => Promise.resolve([])) },
     productImage: { findMany: jest.fn(() => Promise.resolve([])) },
     backorder: { groupBy: jest.fn(() => Promise.resolve([])) },
+    // reserved-stock / T1: deferred-sale holds.
+    stockMovement: { groupBy: jest.fn().mockResolvedValue([]) },
   };
   Object.assign(tx, {
     tenantCatalogPriceList: root.tenantCatalogPriceList,
@@ -101,6 +103,7 @@ function harness(
     priceList: root.priceList,
     productImage: root.productImage,
     backorder: root.backorder,
+    stockMovement: root.stockMovement,
   });
   const tenantPrisma = {
     getTenantId: jest.fn(() => TENANT),

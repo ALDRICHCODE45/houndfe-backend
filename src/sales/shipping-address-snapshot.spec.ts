@@ -74,7 +74,7 @@ function fixture() {
     },
     saleStock: {
       lockStock: jest.fn(),
-      charge: jest.fn(),
+      charge: jest.fn().mockResolvedValue([]),
       reverse: jest.fn(),
     },
     promotionUsageRepo: { claimForSale: jest.fn() },

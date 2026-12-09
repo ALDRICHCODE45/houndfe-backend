@@ -22,6 +22,8 @@ const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
     ? {
         manualPriceManagerApprovalPercent:
           row.manualPriceManagerApprovalPercent,
+        stockDeductionMode: row.stockDeductionMode,
+        reservedStockPolicy: row.reservedStockPolicy,
         updatedAt: row.updatedAt.toISOString(),
       }
     : { ...DEFAULT_POS_SETTINGS };
@@ -43,6 +45,12 @@ export class PosSettingsService {
     const data = {
       manualPriceManagerApprovalPercent:
         input.manualPriceManagerApprovalPercent,
+      ...(input.stockDeductionMode !== undefined
+        ? { stockDeductionMode: input.stockDeductionMode }
+        : {}),
+      ...(input.reservedStockPolicy !== undefined
+        ? { reservedStockPolicy: input.reservedStockPolicy }
+        : {}),
       updatedById: actorUserId,
     };
     const row = await this.prisma.tenantPosSettings.upsert({
