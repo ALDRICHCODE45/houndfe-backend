@@ -51,7 +51,7 @@ Se agregaron seis campos a la configuración del POS que ya existe (cuatro en T1
 | `creditRemindersEnabled` | `true` / `false` | `false` |
 | `creditReminderOffsetsDays` | lista de hasta 5 enteros distintos entre −30 y 90 (días respecto al vencimiento; negativo = antes). `[]` = ningún recordatorio | `[-3, 0, 7]` |
 
-- **PUT:** los seis son **opcionales**: si no vienen, se conserva lo guardado (`manualPriceManagerApprovalPercent` sigue siendo obligatorio, como antes). `defaultCreditLimitCents: null` quita el límite. Un valor fuera de rango responde `400` (`defaultCreditDays: null`, `creditRemindersEnabled: null` y `creditReminderOffsetsDays: null` también son `400`).
+- **PUT:** los seis son **opcionales**: si no vienen, se conserva lo guardado (`manualPriceManagerApprovalPercent` sigue siendo obligatorio, como antes). `defaultCreditLimitCents: null` quita el límite. Un valor fuera de rango responde `400` (`defaultCreditDays: null`, `creditRemindersEnabled: null` y `creditReminderOffsetsDays: null` también son `400`). Las políticas no aceptan `null`: `creditOverLimitPolicy: null`, `creditOverduePolicy: null`, `reservedStockPolicy: null` y `stockDeductionMode: null` responden `400` (para conservar el valor, omitir la clave).
 - `creditReminderOffsetsDays` se guarda **ordenado** (mandar `[7, -3, 0]` devuelve `[-3, 0, 7]`). Repetidos, decimales, más de 5 valores o fuera de −30…90 → `400`.
 - Qué hace cada política cuando el cobro pasa el límite (`creditOverLimitPolicy`) o el cliente ya tiene deuda vencida (`creditOverduePolicy`):
   - `ALLOW` / `OFF`: nada.
@@ -183,7 +183,7 @@ Sin autorización:
 - Lista de aprobadores: `GET /pos-settings/approvers?purpose=CREDIT_LIMIT` (misma respuesta que doc 44a).
 - El PIN propio (`GET`/`PUT /pos-settings/approval-pin`) ahora también abre con `approve:CreditLimitOverride`.
 - `creditApproval` **no** forma parte del `Idempotency-Key`. Se ignora si no hace falta (dentro del límite, `WARN`, `BLOCK`).
-- Errores del PIN / aprobador: los de doc 44 (`422 APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}`). En todos no cambia nada (el borrador sigue en `DRAFT`).
+- Errores del PIN / aprobador: los de doc 44 (`422 APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}`). En todos no se cobra nada (el borrador sigue en `DRAFT`, sin pago, folio ni auditoría); la única excepción es que un PIN incorrecto **sí suma un intento fallido** al contador del aprobador (al llegar al máximo, `APPROVAL_PIN_LOCKED` bloquea su PIN hasta `unlockAt`).
 - Con PIN válido el cobro pasa y queda una auditoría (quién cobró, quién autorizó, límite, deuda, deuda vencida y monto).
 
 Texto sugerido: modal «El cliente supera su límite de crédito (disponible $10.00, esta venta $20.00). Autorizar con PIN de gerente».
@@ -282,12 +282,13 @@ Texto sugerido: «La fecha elegida pasa el plazo de crédito del cliente (10 dí
 
 | HTTP | `error` | Cuándo |
 |---|---|---|
-| 400 | (validación) | Valores fuera de rango en pos-settings (incluidos `creditRemindersEnabled` y `creditReminderOffsetsDays`) o en el cliente |
+| 400 | (validación) | Valores fuera de rango en pos-settings (incluidos `creditRemindersEnabled`, `creditReminderOffsetsDays` y las políticas en `null`) o en el cliente |
 | 403 | `CUSTOMER_CREDIT_FORBIDDEN` | Campos de crédito sin `update:CustomerCredit` |
 | 422 | `CREDIT_DISABLED` | Cliente con `creditEnabled: false` y la venta deja deuda |
 | 422 | `CREDIT_LIMIT_EXCEEDED` | Sobre el límite con `ALLOW_WITH_PIN` (sin PIN) o `BLOCK` |
 | 422 | `CREDIT_OVERDUE` | Deuda vencida con `ALLOW_WITH_PIN` (sin PIN) o `BLOCK` |
 | 422 | `APPROVAL_*` | PIN / aprobador inválido (doc 44) |
+| 409 | `CONCURRENT_UPDATE_CONFLICT` | El cobro (o el borrado del cliente) chocó con otra operación sobre el mismo cliente al mismo tiempo, o el cliente del borrador cambió durante el cobro. No se guardó nada: reintentar con un `Idempotency-Key` nuevo |
 
 ## 11. Notas para el frontend
 

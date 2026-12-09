@@ -45,6 +45,10 @@ import { CustomerPetError } from '../customer-pets/domain/customer-pet-error';
 import { businessToday } from '../inventory/domain/fefo-allocator';
 import { shippingHttpError } from '../shipping/shipping-http-error';
 import {
+  ConcurrentLockConflictError,
+  mapDeadlockToConflict,
+} from '../customers/domain/concurrent-lock-conflict.error';
+import {
   resolveSaleLinePet,
   type SaleLinePetFacts,
   type SaleLinePetSnapshot,
@@ -981,11 +985,8 @@ export class SalesService {
   private canReadSaleComments(caller?: OrderCaller | null): boolean {
     const ability =
       caller ??
-      (
-        this.cls?.get(CLS_REQ) as
-          | { ability?: OrderCaller }
-          | undefined
-      )?.ability;
+      (this.cls?.get(CLS_REQ) as { ability?: OrderCaller } | undefined)
+        ?.ability;
     return ability?.can('read', 'SaleComment') === true;
   }
 
@@ -5135,31 +5136,36 @@ export class SalesService {
     idempotencyKey: string,
   ) {
     const cashSessionId = dto.cashSessionId;
-    if (cashSessionId === undefined) {
-      return this.executeChargeDraft(
-        saleId,
-        actorId,
-        dto,
-        idempotencyKey,
-        undefined,
-      );
-    }
+    // customer-credit / T3 (verify N1) — a lost lock race (deadlock victim)
+    // rolled everything back: answer the retryable 409
+    // CONCURRENT_UPDATE_CONFLICT instead of a 500.
+    return mapDeadlockToConflict(() => {
+      if (cashSessionId === undefined) {
+        return this.executeChargeDraft(
+          saleId,
+          actorId,
+          dto,
+          idempotencyKey,
+          undefined,
+        );
+      }
 
-    // Cash-register closing / T4 — bound path. Open the ambient transaction
-    // BEFORE the idempotency acquire so a rejected session fence (or any
-    // later failure) rolls the freshly acquired idempotency row back with
-    // the money writes; the nested `saleRepo.runInTransaction` joins it.
-    // Acquire/replay still happens BEFORE the session assertion so a
-    // completed same-key replay keeps working after the session is frozen.
-    return this.tenantPrisma.runInTransaction(() =>
-      this.executeChargeDraft(
-        saleId,
-        actorId,
-        dto,
-        idempotencyKey,
-        cashSessionId,
-      ),
-    );
+      // Cash-register closing / T4 — bound path. Open the ambient transaction
+      // BEFORE the idempotency acquire so a rejected session fence (or any
+      // later failure) rolls the freshly acquired idempotency row back with
+      // the money writes; the nested `saleRepo.runInTransaction` joins it.
+      // Acquire/replay still happens BEFORE the session assertion so a
+      // completed same-key replay keeps working after the session is frozen.
+      return this.tenantPrisma.runInTransaction(() =>
+        this.executeChargeDraft(
+          saleId,
+          actorId,
+          dto,
+          idempotencyKey,
+          cashSessionId,
+        ),
+      );
+    });
   }
 
   private async executeChargeDraft(
@@ -5247,6 +5253,21 @@ export class SalesService {
           actorId,
         );
       }
+      // customer-credit / T3 (verify N1) — lock order customer → sale row.
+      // A customer DELETE locks the customer, then its sales; the bot
+      // checkout locks the customer before its sale. The charge used to lock
+      // the sale row first and the customer later (credit check) and
+      // deadlocked with the DELETE. Moving this one lock (instead of making
+      // the DELETE lock sales first) keeps every other order unchanged:
+      // customer → sale row → donor sales → products …
+      // Whether the charge leaves debt is only known after the in-transaction
+      // recompute (under the sale lock), so every charge of a draft WITH a
+      // customer takes it (FOR NO KEY UPDATE: does not block the FK key-share
+      // of unrelated sale writes; only same-customer charges/edits/DELETE
+      // serialize). The id is read unlocked, so it is re-checked below.
+      const preLockedCustomerId = this.saleCredit
+        ? await this.saleCredit.lockDraftCustomer(saleId)
+        : null;
       const sale = await this.saleRepo.findByIdForUpdate(saleId);
       if (!sale) {
         throw new BusinessRuleViolationError(
@@ -5265,6 +5286,18 @@ export class SalesService {
           'SALE_ALREADY_CONFIRMED',
           'SALE_ALREADY_CONFIRMED',
         );
+      }
+      // The draft's customer changed between the unlocked read and the sale
+      // lock: locking the new customer now would invert the order again, so
+      // abort (nothing written yet) with the retryable 409 — the client
+      // re-sends the charge, which then locks the current customer first.
+      // A customer cleared meanwhile needs no lock (no credit check).
+      if (
+        this.saleCredit &&
+        sale.customerId &&
+        sale.customerId !== preLockedCustomerId
+      ) {
+        throw new ConcurrentLockConflictError();
       }
       // pos-orders-shipping / T3 (contract §3.1, §3.3) — an order draft
       // («Pasar a pedido»): the legacy `delivery` flag conflicts with its
@@ -5501,8 +5534,8 @@ export class SalesService {
         hasCash && paymentStatus === 'PAID' ? tenderedCents - totalCents : 0;
 
       // customer-credit / T1 (S4) — a charge that leaves debt locks the
-      // customer row (after this sale's row, BEFORE the reserved-stock donors
-      // and the stock: sale row → customer → donor sales → products …), sums
+      // customer row (already held since T3: customer → sale row → donor
+      // sales → products …; re-locking is a no-op), sums
       // the open debt and applies the branch policies. A refusal (or a bad
       // PIN) throws here, before any stock, folio or money write.
       const credit =

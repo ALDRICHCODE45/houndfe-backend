@@ -41,6 +41,41 @@ describe('UpdatePosSettingsDto (S1)', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  describe('customer-credit T3 (S1) — enum policies: omitted keeps, null is 400', () => {
+    const policyFields = [
+      'creditOverLimitPolicy',
+      'creditOverduePolicy',
+      'reservedStockPolicy',
+      'stockDeductionMode',
+    ] as const;
+
+    it.each(policyFields)('rejects %s: null', async (field) => {
+      await expect(
+        run({ manualPriceManagerApprovalPercent: null, [field]: null }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('accepts the omitted policies and valid values', async () => {
+      await expect(
+        run({ manualPriceManagerApprovalPercent: null }),
+      ).resolves.toEqual({ manualPriceManagerApprovalPercent: null });
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          creditOverLimitPolicy: 'BLOCK',
+          creditOverduePolicy: 'WARN',
+          reservedStockPolicy: 'ALLOW_WITH_PIN',
+          stockDeductionMode: 'AT_DELIVERY',
+        }),
+      ).resolves.toMatchObject({
+        creditOverLimitPolicy: 'BLOCK',
+        creditOverduePolicy: 'WARN',
+        reservedStockPolicy: 'ALLOW_WITH_PIN',
+        stockDeductionMode: 'AT_DELIVERY',
+      });
+    });
+  });
+
   describe('customer-credit T2 (S8) reminder fields', () => {
     it('accepts the switch and up to 5 unique integer offsets in -30..90', async () => {
       await expect(

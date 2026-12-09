@@ -5,6 +5,7 @@ import type { ICustomerRepository } from '../domain/customer.repository';
 import { Prisma, type Customer as PrismaCustomer } from '@prisma/client';
 import { CustomerHasActiveBackordersError } from '../domain/customer-has-active-backorders.error';
 import { CustomerHasOpenDebtError } from '../domain/customer-has-open-debt.error';
+import { mapDeadlockToConflict } from '../domain/concurrent-lock-conflict.error';
 
 /** Backorders that still hold a place in the queue or a reservation. */
 const ACTIVE_BACKORDER_STATUSES = ['WAITING', 'RESERVED'] as const;
@@ -124,48 +125,55 @@ export class PrismaCustomerRepository implements ICustomerRepository {
    * audit-fixes D14: refused first while the customer owes money (Σ
    * `openDebtCents` of its CONFIRMED sales, the listing metrics definition);
    * the sale rows are already locked, so a payment cannot race the check.
+   *
+   * customer-credit / T3 (verify N1): the POS charge now takes the same
+   * order (customer, then its draft sale row), so the two no longer
+   * deadlock; any remaining lock race (deadlock victim) answers the
+   * retryable 409 CONCURRENT_UPDATE_CONFLICT instead of a 500.
    */
   async delete(id: string): Promise<void> {
     const tenantId = this.tenantPrisma.getTenantId();
-    await this.tenantPrisma.runInTransaction(async () => {
-      const tx = this.tenantPrisma.getClient();
-      await tx.$queryRaw`
+    await mapDeadlockToConflict(() =>
+      this.tenantPrisma.runInTransaction(async () => {
+        const tx = this.tenantPrisma.getClient();
+        await tx.$queryRaw`
         SELECT id FROM customers WHERE id = ${id} AND "tenantId" = ${tenantId} FOR UPDATE
       `;
-      // customer-pets / T3 — the cascades below SET NULL the customer's sales
-      // and delete its pets (which SET NULL their sale lines). POS draft writes
-      // lock sales row → pets → lines, so take the same order up front instead
-      // of leaving it to the order the FK triggers happen to fire in:
-      // customer → its sale rows → its pets (each in id order).
-      await tx.$queryRaw`
+        // customer-pets / T3 — the cascades below SET NULL the customer's sales
+        // and delete its pets (which SET NULL their sale lines). POS draft writes
+        // lock sales row → pets → lines, so take the same order up front instead
+        // of leaving it to the order the FK triggers happen to fire in:
+        // customer → its sale rows → its pets (each in id order).
+        await tx.$queryRaw`
         SELECT id FROM sales WHERE "customerId" = ${id} AND "tenantId" = ${tenantId} ORDER BY id FOR UPDATE
       `;
-      await tx.$queryRaw`
+        await tx.$queryRaw`
         SELECT id FROM customer_pets WHERE "customerId" = ${id} AND "tenantId" = ${tenantId} ORDER BY id FOR UPDATE
       `;
-      const debt = await tx.sale.aggregate({
-        where: { customerId: id, status: 'CONFIRMED' },
-        _sum: { openDebtCents: true },
-      });
-      if ((debt._sum.openDebtCents ?? 0) > 0) {
-        throw new CustomerHasOpenDebtError();
-      }
-      const active = await tx.backorder.findFirst({
-        where: {
-          customerId: id,
-          status: { in: [...ACTIVE_BACKORDER_STATUSES] },
-        },
-        select: { id: true },
-      });
-      if (active) throw new CustomerHasActiveBackordersError();
-      await tx.backorder.deleteMany({
-        where: {
-          customerId: id,
-          status: { in: [...TERMINAL_BACKORDER_STATUSES] },
-        },
-      });
-      await tx.customer.delete({ where: { id } });
-    });
+        const debt = await tx.sale.aggregate({
+          where: { customerId: id, status: 'CONFIRMED' },
+          _sum: { openDebtCents: true },
+        });
+        if ((debt._sum.openDebtCents ?? 0) > 0) {
+          throw new CustomerHasOpenDebtError();
+        }
+        const active = await tx.backorder.findFirst({
+          where: {
+            customerId: id,
+            status: { in: [...ACTIVE_BACKORDER_STATUSES] },
+          },
+          select: { id: true },
+        });
+        if (active) throw new CustomerHasActiveBackordersError();
+        await tx.backorder.deleteMany({
+          where: {
+            customerId: id,
+            status: { in: [...TERMINAL_BACKORDER_STATUSES] },
+          },
+        });
+        await tx.customer.delete({ where: { id } });
+      }),
+    );
   }
 
   private toDomain(data: PrismaCustomer): Customer {

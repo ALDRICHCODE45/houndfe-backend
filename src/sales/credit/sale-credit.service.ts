@@ -37,12 +37,39 @@ export class SaleCreditService {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
 
   /**
+   * customer-credit / T3 (verify N1) — the first lock of a POS charge: reads
+   * the draft's `customerId` WITHOUT a lock and locks that customer row
+   * `FOR NO KEY UPDATE`, BEFORE the charge locks the sale row. A customer
+   * DELETE locks customer → its sales (and the bot checkout customer → sale),
+   * so the charge must take the customer first too; sale row → customer
+   * deadlocked with the DELETE. Returns the locked customer id (null = the
+   * draft has none, or the customer row is gone). The caller re-checks the
+   * id under the sale lock (a concurrent re-assignment answers a retryable
+   * 409). Must run inside the charge transaction.
+   */
+  async lockDraftCustomer(saleId: string): Promise<string | null> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT c."id"
+      FROM "customers" c
+      WHERE c."tenantId" = ${tenantId}
+        AND c."id" = (
+          SELECT s."customerId" FROM "sales" s
+          WHERE s."id" = ${saleId} AND s."tenantId" = ${tenantId}
+        )
+      FOR NO KEY UPDATE OF c`);
+    return rows[0]?.id ?? null;
+  }
+
+  /**
    * Locks the customer row `FOR NO KEY UPDATE` (two charges for the same
    * customer serialize here, while the FK key-share of unrelated sale writes
    * is not blocked), then reads the debt with `customerSalesMetricsSql` (the
    * numbers of the customer reads) and the branch settings. Must run inside
-   * the charge transaction, after the sale row lock and before any stock
-   * lock (sale row → customer → donor sales → products …).
+   * the charge transaction; on the POS charge the customer is already locked
+   * by `lockDraftCustomer` (re-locking is a no-op), so the order stays
+   * customer → sale row → donor sales → products …
    */
   async lockForCharge(
     customerId: string,

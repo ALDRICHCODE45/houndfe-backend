@@ -12,7 +12,6 @@ import {
   IsBoolean,
   IsIn,
   IsInt,
-  IsOptional,
   Max,
   Min,
   ValidateIf,
@@ -49,11 +48,14 @@ export class UpdatePosSettingsDto {
 
   // reserved-stock / T1 (S2, S6) — optional: an omitted key keeps the stored
   // value, so clients that only know the approval threshold keep working.
-  @IsOptional()
+  // customer-credit / T3 (verify N2) — the enum fields validate whenever the
+  // key is present, so `null` is 400 (`@IsOptional` let it through to the
+  // database, a 422/500).
+  @ValidateIf((_o: UpdatePosSettingsDto, value: unknown) => value !== undefined)
   @IsIn(STOCK_DEDUCTION_MODES)
   stockDeductionMode?: StockDeductionMode;
 
-  @IsOptional()
+  @ValidateIf((_o: UpdatePosSettingsDto, value: unknown) => value !== undefined)
   @IsIn(RESERVED_STOCK_POLICIES)
   reservedStockPolicy?: ReservedStockPolicy;
 
@@ -75,11 +77,11 @@ export class UpdatePosSettingsDto {
   @Max(CREDIT_LIMIT_CENTS_MAX)
   defaultCreditLimitCents?: number | null;
 
-  @IsOptional()
+  @ValidateIf((_o: UpdatePosSettingsDto, value: unknown) => value !== undefined)
   @IsIn(CREDIT_OVER_LIMIT_POLICIES)
   creditOverLimitPolicy?: CreditOverLimitPolicy;
 
-  @IsOptional()
+  @ValidateIf((_o: UpdatePosSettingsDto, value: unknown) => value !== undefined)
   @IsIn(CREDIT_OVERDUE_POLICIES)
   creditOverduePolicy?: CreditOverduePolicy;
 

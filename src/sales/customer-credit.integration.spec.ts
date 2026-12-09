@@ -339,6 +339,11 @@ describeIfDb(
         { defaultCreditLimitCents: -1 },
         { creditOverLimitPolicy: 'NEVER' },
         { creditOverduePolicy: 'ALLOW' },
+        // T3 verify N2 — null enum policies never reach the database.
+        { creditOverLimitPolicy: null },
+        { creditOverduePolicy: null },
+        { reservedStockPolicy: null },
+        { stockDeductionMode: null },
       ])('rejects %j with 400', async (body) => {
         const b = await branch();
         const res = await putSettings(b, body);
@@ -770,6 +775,69 @@ describeIfDb(
           _sum: { debtCents: true },
         });
         expect(open._sum.debtCents).toBe(2000);
+      });
+
+      // T3 verify N1 — a customer DELETE locks customer → its sales. A charge
+      // that may leave debt takes the same order (customer before the sale
+      // row), so a DELETE holding the customer and then asking for the sales
+      // never deadlocks with it (it used to: sale row → customer).
+      it('a credit charge waits on the customer BEFORE locking the sale (no deadlock with a customer DELETE)', async () => {
+        const b = await branch();
+        const saleId = await draft(b, 2);
+
+        let releaseHolder!: () => void;
+        const holderMayFinish = new Promise<void>((resolve) => {
+          releaseHolder = resolve;
+        });
+        let holderReady!: (pid: number) => void;
+        const holderPid = new Promise<number>((resolve) => {
+          holderReady = resolve;
+        });
+        // The DELETE's lock sequence (customer FOR UPDATE, then its sales FOR
+        // UPDATE), rolled back at the end so nothing is deleted.
+        const holder = prisma
+          .$transaction(
+            async (tx) => {
+              await tx.$executeRaw`SET LOCAL lock_timeout = '8s'`;
+              await tx.$queryRaw`SELECT id FROM customers WHERE id = ${b.customerId} FOR UPDATE`;
+              const [{ pid }] = await tx.$queryRaw<
+                Array<{ pid: number }>
+              >`SELECT pg_backend_pid() AS pid`;
+              holderReady(pid);
+              await holderMayFinish;
+              const locked = await tx.$queryRaw<Array<{ id: string }>>`
+                SELECT id FROM sales WHERE "customerId" = ${b.customerId} ORDER BY id FOR UPDATE`;
+              return locked.map((row) => row.id);
+            },
+            { timeout: 30_000, maxWait: 10_000 },
+          )
+          .then(
+            (ids) => ({ ok: true as const, ids }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+
+        const pid = await holderPid;
+        // `.then` starts the request now (supertest is lazy).
+        const response = charge(b, saleId, 0).then((res) => res);
+
+        // Wait until the charge is blocked behind the holder's customer lock.
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const [{ waiting }] = await prisma.$queryRaw<
+            Array<{ waiting: bigint }>
+          >`SELECT count(*)::bigint AS waiting FROM pg_stat_activity
+            WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
+          if (Number(waiting) > 0) break;
+          if (Date.now() > deadline) throw new Error('charge never blocked');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+
+        releaseHolder();
+        const held = await holder;
+        expect(held).toEqual({ ok: true, ids: [saleId] });
+        const res = await response;
+        expect(res.status).toBe(201);
+        expect((await saleRow(saleId)).status).toBe('CONFIRMED');
       });
     });
 
