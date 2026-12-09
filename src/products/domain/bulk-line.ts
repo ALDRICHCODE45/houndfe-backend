@@ -115,6 +115,22 @@ export function isBulkLine(columns: BulkLineColumns): boolean {
   );
 }
 
+/**
+ * bulk-read-gaps — display text of a quantity of the line in BASE units
+ * (`stockQuantity`, `reservedQuantity`, `stockShortageQuantity`): grams /
+ * millilitres with 3 decimals on by-weight and presentation lines (packs ×
+ * base are grams), the plain integer on ordinary lines.
+ */
+export function lineStockDisplay(
+  baseQuantity: number,
+  columns: BulkLineColumns | null | undefined,
+): string {
+  const snap = bulkLineSnapshot(columns);
+  const bulk =
+    snap.quantityScale === BULK_SCALE || snap.presentationBaseQuantity !== null;
+  return quantityDisplay(baseQuantity, bulk ? BULK_SCALE : 1);
+}
+
 /** Wire view of a presentation line's presentation (null otherwise). */
 export interface LinePresentationView {
   id: string | null;
@@ -152,7 +168,6 @@ export function bulkLineView(
           displayUnit: snap.quantityUnit,
         }
       : null;
-  const stockScale = scaled || presentation !== null ? BULK_SCALE : 1;
   return {
     quantityScale: snap.quantityScale,
     displayUnit: scaled ? snap.quantityUnit : null,
@@ -160,7 +175,7 @@ export function bulkLineView(
     requestedAmountCents: snap.requestedAmountCents,
     presentation,
     stockQuantity,
-    stockQuantityDisplay: quantityDisplay(stockQuantity, stockScale),
+    stockQuantityDisplay: lineStockDisplay(stockQuantity, snap),
   };
 }
 

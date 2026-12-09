@@ -378,10 +378,13 @@ describeIfDb('GET /search (PostgreSQL)', () => {
         title: 'Croquetas Premium Adulto',
         subtitle: 'CRQ-001',
         meta: {
+          kind: 'PRODUCT',
           productId: ids.croquetas,
           variantId: null,
+          presentationId: null,
           sellInPos: true,
           stock: 5,
+          stockDisplay: '5',
           addable: true,
           priceCents: 25000,
           sku: 'CRQ-001',
@@ -389,6 +392,11 @@ describeIfDb('GET /search (PostgreSQL)', () => {
           brand: null,
           isService: false,
           hasVariants: false,
+          // bulk-read-gaps — additive bulk flags (scale 1 here).
+          soldInBulk: false,
+          quantityScale: 1,
+          displayUnit: null,
+          presentation: null,
         },
       },
     ]);
@@ -802,6 +810,148 @@ describeIfDb('GET /search (PostgreSQL)', () => {
       hasMore: true,
     });
     expect(group(res.body, 'customers').items).toHaveLength(10);
+  });
+
+  // bulk-read-gaps (FE report 1-2) — presentation SKU / barcode hits and the
+  // bulk flags on every product row.
+  it('bulk: presentation barcode (UPC-A ↔ EAN-13) and SKU hit a PRESENTATION row; archived never; rows carry bulk flags', async () => {
+    const tenantG = await world.tenant('Search granel');
+    const member = await world.member(tenantG, 'Gerente G', ['Product:read']);
+    const list = await prisma.globalPriceList.findFirstOrThrow({
+      where: { isDefault: true },
+    });
+    const productId = randomUUID();
+    await prisma.product.create({
+      data: {
+        id: productId,
+        tenantId: tenantG,
+        name: 'Croqueta granel',
+        unit: 'KILOGRAMO',
+        soldInBulk: true,
+        quantityScale: 1000,
+        quantity: 5000,
+        priceLists: {
+          create: {
+            tenantId: tenantG,
+            globalPriceListId: list.id,
+            priceCents: 10000,
+          },
+        },
+      },
+    });
+    const bag = await prisma.bulkPresentation.create({
+      data: {
+        tenantId: tenantG,
+        productId,
+        name: 'Bolsa 400 g',
+        baseQuantity: 400,
+        sku: 'CROQ-400',
+        barcode: '0012345678912',
+      },
+    });
+    await prisma.bulkPresentation.create({
+      data: {
+        tenantId: tenantG,
+        productId,
+        name: 'Costal viejo',
+        baseQuantity: 1000,
+        fixedPriceCents: 9000,
+        sku: 'CROQ-OLD',
+        barcode: '7509999999994',
+        archivedAt: new Date(),
+      },
+    });
+
+    const scan = await search(member, { q: '012345678912' });
+    expect(scan.status).toBe(200);
+    expect(scan.body.exact).toEqual({
+      scope: 'products',
+      item: {
+        id: bag.id,
+        title: 'Croqueta granel — Bolsa 400 g',
+        subtitle: 'CROQ-400',
+        match: { field: 'barcode', value: '0012345678912' },
+        meta: expect.objectContaining({
+          kind: 'PRESENTATION',
+          productId,
+          variantId: null,
+          presentationId: bag.id,
+          stock: 5000,
+          stockDisplay: '5.000',
+          addable: true,
+          priceCents: 4000,
+          sku: 'CROQ-400',
+          barcode: '0012345678912',
+          soldInBulk: true,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          presentation: {
+            id: bag.id,
+            name: 'Bolsa 400 g',
+            baseQuantity: 400,
+            baseQuantityDisplay: '0.400',
+            displayUnit: 'kg',
+            priceCents: 4000,
+            priceSource: 'COMPUTED',
+          },
+        }),
+      },
+    });
+
+    const bySku = await search(member, { q: 'croq-400', scopes: 'products' });
+    expect(bySku.body.exact?.item.meta.presentationId).toBe(bag.id);
+    expect(group(bySku.body, 'products').items).toEqual([
+      expect.objectContaining({
+        id: bag.id,
+        match: { field: 'sku', value: 'CROQ-400' },
+      }),
+    ]);
+
+    // Archived presentations are never offered (exact or ranked).
+    const archived = await search(member, { q: '7509999999994' });
+    expect(archived.body.exact).toBeNull();
+    expect(group(archived.body, 'products').items).toEqual([]);
+    const archivedSku = await search(member, { q: 'croq-old' });
+    expect(group(archivedSku.body, 'products').items).toEqual([]);
+
+    // The product row carries the bulk flags (no extra GET before adding).
+    const byName = await search(member, { q: 'croqueta', scopes: 'products' });
+    expect(group(byName.body, 'products').items).toEqual([
+      expect.objectContaining({
+        id: productId,
+        meta: expect.objectContaining({
+          kind: 'PRODUCT',
+          presentationId: null,
+          presentation: null,
+          soldInBulk: true,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          stock: 5000,
+          stockDisplay: '5.000',
+          priceCents: 10000,
+        }),
+      }),
+    ]);
+  });
+
+  it('integer products and variants carry scale-1 bulk flags', async () => {
+    const res = await search(full, { q: 'arena 5kg', scopes: 'products' });
+    expect(group(res.body, 'products').items[0].meta).toMatchObject({
+      kind: 'VARIANT',
+      presentationId: null,
+      presentation: null,
+      soldInBulk: false,
+      quantityScale: 1,
+      displayUnit: null,
+      stockDisplay: '3',
+    });
+    const service = await search(full, { q: 'baño', scopes: 'products' });
+    expect(group(service.body, 'products').items[0].meta).toMatchObject({
+      kind: 'PRODUCT',
+      stock: null,
+      stockDisplay: null,
+      soldInBulk: false,
+    });
   });
 
   it('validates scopes and limit', async () => {

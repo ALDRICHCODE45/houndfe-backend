@@ -1,4 +1,4 @@
-import { scaledLineDiscountCents } from './bulk-line';
+import { lineStockDisplay, scaledLineDiscountCents } from './bulk-line';
 
 describe('bulk-selling / T4 — scaledLineDiscountCents (whole-line saving of a per-unit discount)', () => {
   it('scale 1: per-unit discount × quantity (ordinary lines unchanged)', () => {
@@ -12,5 +12,29 @@ describe('bulk-selling / T4 — scaledLineDiscountCents (whole-line saving of a 
     // $123.45 − $0.01 per kg on 333 g: round(41.1088…)=4111 − round(41.1055…)=4111 = 0
     expect(scaledLineDiscountCents(12344, 1, 333, 1000)).toBe(0);
     expect(scaledLineDiscountCents(9500, 0, 400, 1000)).toBe(0);
+  });
+});
+
+describe('bulk-read-gaps — lineStockDisplay (base-unit quantities of a line)', () => {
+  it('by-weight line: grams with 3 decimals', () => {
+    expect(
+      lineStockDisplay(400, { quantityScale: 1000, quantityUnit: 'kg' }),
+    ).toBe('0.400');
+  });
+
+  it('presentation line: packs × base are grams too (scale 1 snapshot)', () => {
+    expect(
+      lineStockDisplay(800, {
+        quantityScale: 1,
+        presentationBaseQuantity: 400,
+        presentationId: 'bp1',
+        presentationName: 'Bolsa 400 g',
+      }),
+    ).toBe('0.800');
+  });
+
+  it('ordinary line and legacy rows without bulk columns: the integer', () => {
+    expect(lineStockDisplay(3, { quantityScale: 1 })).toBe('3');
+    expect(lineStockDisplay(0, null)).toBe('0');
   });
 });

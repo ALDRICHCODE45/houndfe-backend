@@ -34,6 +34,7 @@ import { toSaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-
 import {
   bulkLineSnapshot,
   bulkLineView,
+  lineStockDisplay,
   scaledLineCents,
   stockQuantityOf,
 } from '../../products/domain/bulk-line';
@@ -3216,15 +3217,26 @@ export class PrismaSaleRepository implements ISaleRepository {
               : null;
         const wireRewardKind =
           persistedRewardKind ?? (isBxgy ? 'buy_x_get_y' : null);
+        const reservedQuantity = reservedOf(
+          item.productId,
+          item.variantId,
+          stockQuantityOf(item.quantity, item),
+        );
+        const stockShortageQuantity = shortageByLine[lineIndex] ?? 0;
+        const lineColumns = bulkColumnsOf(item);
         return {
           // bulk-selling / T2 — holds are in base units (packs × base on a
-          // presentation line).
-          reservedQuantity: reservedOf(
-            item.productId,
-            item.variantId,
-            stockQuantityOf(item.quantity, item),
+          // presentation line). bulk-read-gaps — plus their display texts.
+          reservedQuantity,
+          reservedQuantityDisplay: lineStockDisplay(
+            reservedQuantity,
+            lineColumns,
           ),
-          stockShortageQuantity: shortageByLine[lineIndex] ?? 0,
+          stockShortageQuantity,
+          stockShortageQuantityDisplay: lineStockDisplay(
+            stockShortageQuantity,
+            lineColumns,
+          ),
           productName: item.productName,
           variantName: item.variantName,
           imageUrl: item.imageUrl,
@@ -3286,7 +3298,7 @@ export class PrismaSaleRepository implements ISaleRepository {
           zeroPriceApproval: zeroPriceApprovalOf(item),
           // bulk-selling / T2 (S6) — quantityScale / displayUnit /
           // quantityDisplay / presentation / stockQuantity of the line.
-          ...bulkLineView(item.quantity, bulkColumnsOf(item)),
+          ...bulkLineView(item.quantity, lineColumns),
         };
       }),
       payments: sale.payments.map((payment) => {

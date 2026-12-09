@@ -809,6 +809,235 @@ describeIfDb(
     });
 
     // ---------------------------------------------------------------------------
+    // bulk-read-gaps (FE report 2-4)
+    // ---------------------------------------------------------------------------
+
+    describe('read gaps: POS catalog presentations, sale-line and kardex display texts', () => {
+      it('a cashier with only read:Sale gets the active presentations in the POS catalog and finds one by barcode (UPC-A ↔ EAN-13) or SKU', async () => {
+        const c = await ctx();
+        const cashier = await world.member(c.tenantId, 'Cajero sin productos', [
+          'Sale:read',
+        ]);
+        const asCashier = { Authorization: `Bearer ${cashier.token}` };
+        const productId = await bulkProduct(c);
+        const plainId = await unitProduct(c);
+        const bag = await prisma.bulkPresentation.create({
+          data: {
+            tenantId: c.tenantId,
+            productId,
+            name: 'Bolsa 400 g',
+            baseQuantity: 400,
+            sku: 'CROQ-400',
+            barcode: '0012345678912',
+            position: 1,
+          },
+        });
+        const sack = await prisma.bulkPresentation.create({
+          data: {
+            tenantId: c.tenantId,
+            productId,
+            name: 'Costal 1 kg',
+            baseQuantity: 1000,
+            fixedPriceCents: 9000,
+            position: 0,
+          },
+        });
+        await prisma.bulkPresentation.create({
+          data: {
+            tenantId: c.tenantId,
+            productId,
+            name: 'Costal viejo',
+            baseQuantity: 2000,
+            sku: 'CROQ-OLD',
+            barcode: '7509999999994',
+            archivedAt: new Date(),
+          },
+        });
+
+        const detail = await request(server())
+          .get(`/sales/pos-catalog/${productId}`)
+          .set(asCashier);
+        expect(detail.status).toBe(200);
+        expect(detail.body.soldInBulk).toBe(true);
+        expect(detail.body.matchedPresentation).toBeNull();
+        expect(detail.body.presentations).toEqual([
+          expect.objectContaining({
+            id: sack.id,
+            productId,
+            variantId: null,
+            name: 'Costal 1 kg',
+            baseQuantity: 1000,
+            baseQuantityDisplay: '1.000',
+            displayUnit: 'kg',
+            fixedPriceCents: 9000,
+            priceCents: 9000,
+            priceSource: 'FIXED',
+            sku: null,
+            barcode: null,
+          }),
+          expect.objectContaining({
+            id: bag.id,
+            name: 'Bolsa 400 g',
+            baseQuantity: 400,
+            baseQuantityDisplay: '0.400',
+            priceCents: 4000,
+            priceSource: 'COMPUTED',
+            sku: 'CROQ-400',
+            barcode: '0012345678912',
+          }),
+        ]);
+
+        for (const q of ['012345678912', '0012345678912', 'croq-400']) {
+          const scan = await request(server())
+            .get('/sales/pos-catalog')
+            .query({ q })
+            .set(asCashier);
+          expect(scan.status).toBe(200);
+          expect(scan.body.items).toHaveLength(1);
+          expect(scan.body.items[0]).toMatchObject({
+            id: productId,
+            soldInBulk: true,
+            quantityScale: 1000,
+            displayUnit: 'kg',
+            matchedPresentation: {
+              id: bag.id,
+              productId,
+              name: 'Bolsa 400 g',
+              baseQuantity: 400,
+              baseQuantityDisplay: '0.400',
+              priceCents: 4000,
+            },
+          });
+        }
+
+        // Archived presentations: neither listed nor found.
+        for (const q of ['7509999999994', 'croq-old']) {
+          const archived = await request(server())
+            .get('/sales/pos-catalog')
+            .query({ q })
+            .set(asCashier);
+          expect(archived.status).toBe(200);
+          expect(archived.body.items).toEqual([]);
+        }
+
+        // A name search lists the product without a matched presentation.
+        const byName = await request(server())
+          .get('/sales/pos-catalog')
+          .query({ q: 'croqueta' })
+          .set(asCashier);
+        expect(byName.body.items[0]).toMatchObject({
+          id: productId,
+          matchedPresentation: null,
+        });
+        expect(byName.body.items[0].presentations).toHaveLength(2);
+
+        const plain = await request(server())
+          .get(`/sales/pos-catalog/${plainId}`)
+          .set(asCashier);
+        expect(plain.body).toMatchObject({
+          soldInBulk: false,
+          presentations: [],
+          matchedPresentation: null,
+        });
+
+        // The presentations endpoint itself still needs read:Product.
+        const denied = await request(server())
+          .get(`/products/${productId}/presentations`)
+          .set(asCashier);
+        expect(denied.status).toBe(403);
+      });
+
+      it('sale lines carry reservedQuantityDisplay / stockShortageQuantityDisplay; kardex rows carry balanceAfterDisplay / productBalanceAfterDisplay', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const plainId = await unitProduct(c);
+        const presentationId = await presentation(c, productId);
+        const saleId = await openDraft(c);
+        await addItem(c, saleId, { productId, quantityKg: '0.4' });
+        await addItem(c, saleId, { productId, presentationId, quantity: 2 });
+        await addItem(c, saleId, { productId: plainId, quantity: 1 });
+        const charged = await charge(c, saleId, 4000 + 8000 + 1000);
+        expect(charged.status).toBe(201);
+
+        const detail = await request(server())
+          .get(`/sales/${saleId}`)
+          .set('Authorization', auth(c));
+        expect(detail.status).toBe(200);
+        const lines = detail.body.items.map(
+          (item: Record<string, unknown>) => ({
+            quantityDisplay: item.quantityDisplay,
+            reservedQuantity: item.reservedQuantity,
+            reservedQuantityDisplay: item.reservedQuantityDisplay,
+            stockShortageQuantity: item.stockShortageQuantity,
+            stockShortageQuantityDisplay: item.stockShortageQuantityDisplay,
+          }),
+        );
+        expect(lines).toEqual(
+          expect.arrayContaining([
+            {
+              quantityDisplay: '0.400',
+              reservedQuantity: 0,
+              reservedQuantityDisplay: '0.000',
+              stockShortageQuantity: 0,
+              stockShortageQuantityDisplay: '0.000',
+            },
+            {
+              quantityDisplay: '2',
+              reservedQuantity: 0,
+              reservedQuantityDisplay: '0.000',
+              stockShortageQuantity: 0,
+              stockShortageQuantityDisplay: '0.000',
+            },
+            {
+              quantityDisplay: '1',
+              reservedQuantity: 0,
+              reservedQuantityDisplay: '0',
+              stockShortageQuantity: 0,
+              stockShortageQuantityDisplay: '0',
+            },
+          ]),
+        );
+
+        const bulkKardex = await request(server())
+          .get(`/inventory/movements?productId=${productId}`)
+          .set('Authorization', auth(c));
+        expect(bulkKardex.status).toBe(200);
+        expect(bulkKardex.body.items.length).toBe(2);
+        for (const row of bulkKardex.body.items as Array<{
+          quantityScale: number;
+          balanceAfter: number;
+          balanceAfterDisplay: string;
+          productBalanceAfter: number;
+          productBalanceAfterDisplay: string;
+        }>) {
+          expect(row.quantityScale).toBe(1000);
+          expect(row.balanceAfterDisplay).toBe(
+            (row.balanceAfter / 1000).toFixed(3),
+          );
+          expect(row.productBalanceAfterDisplay).toBe(
+            (row.productBalanceAfter / 1000).toFixed(3),
+          );
+        }
+        // 5.000 kg − 0.400 kg − 2 × 0.400 kg = 3.800 kg after the last row.
+        expect(
+          bulkKardex.body.items.map(
+            (row: { balanceAfterDisplay: string }) => row.balanceAfterDisplay,
+          ),
+        ).toContain('3.800');
+
+        const plainKardex = await request(server())
+          .get(`/inventory/movements?productId=${plainId}`)
+          .set('Authorization', auth(c));
+        expect(plainKardex.body.items[0]).toMatchObject({
+          quantityScale: 1,
+          balanceAfter: 9,
+          balanceAfterDisplay: '9',
+          productBalanceAfterDisplay: '9',
+        });
+      });
+    });
+
+    // ---------------------------------------------------------------------------
     // Promotions guard (S8)
     // ---------------------------------------------------------------------------
 

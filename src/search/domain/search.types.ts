@@ -53,12 +53,38 @@ export interface SearchResponse {
   exact: { scope: SearchScope; item: SearchItem } | null;
 }
 
+/** bulk-read-gaps — the presentation behind a PRESENTATION row. */
+export interface ProductMetaPresentation {
+  id: string;
+  name: string;
+  /** Integer base units (grams / millilitres) per pack. */
+  baseQuantity: number;
+  baseQuantityDisplay: string;
+  displayUnit: 'kg' | 'l' | null;
+  /** Price per pack (fixed, or PUBLICO per kg / l × baseQuantity). */
+  priceCents: number;
+  priceSource: 'FIXED' | 'COMPUTED';
+}
+
 export interface ProductMeta {
+  /**
+   * bulk-read-gaps (additive) — PRODUCT (incl. a variant parent row),
+   * VARIANT or PRESENTATION (a pack of a bulk product).
+   */
+  kind: 'PRODUCT' | 'VARIANT' | 'PRESENTATION';
   productId: string;
   variantId: string | null;
+  /** bulk-read-gaps — set on PRESENTATION rows only. */
+  presentationId: string | null;
   sellInPos: boolean;
-  /** null for services and products that do not track stock. */
+  /**
+   * null for services and products that do not track stock. Base units
+   * (grams / millilitres) for a bulk product; on a PRESENTATION row, the
+   * parent bucket's stock.
+   */
   stock: number | null;
+  /** bulk-read-gaps — `stock` as text ("2.500" at scale 1000, "7" at 1). */
+  stockDisplay: string | null;
   addable: boolean;
   priceCents: number | null;
   sku: string | null;
@@ -67,6 +93,12 @@ export interface ProductMeta {
   isService: boolean;
   /** Additive: a variant parent row (pick a variant before adding). */
   hasVariants: boolean;
+  /** bulk-read-gaps — the product's bulk flags (S6). */
+  soldInBulk: boolean;
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
+  /** bulk-read-gaps — set on PRESENTATION rows only. */
+  presentation: ProductMetaPresentation | null;
 }
 
 export interface CustomerMeta {

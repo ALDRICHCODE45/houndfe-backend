@@ -62,6 +62,13 @@ export interface SaleDetailItemDto {
    * are re-reserved. 0 otherwise. Optional only so older fixtures type-check.
    */
   stockShortageQuantity?: number;
+  /**
+   * bulk-read-gaps — display texts of the two base-unit quantities above
+   * ("0.400" on by-weight / presentation lines, "2" otherwise). Optional only
+   * so older fixtures type-check.
+   */
+  reservedQuantityDisplay?: string;
+  stockShortageQuantityDisplay?: string;
   productName: string;
   variantName: string | null;
   imageUrl: string | null;

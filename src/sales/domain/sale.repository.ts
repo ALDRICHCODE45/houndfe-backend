@@ -789,6 +789,9 @@ export interface ISaleRepository {
       reservedQuantity?: number;
       /** reserved-stock / T2 (S7). Absent on older repository mocks. */
       stockShortageQuantity?: number;
+      /** bulk-read-gaps — display texts. Absent on older repository mocks. */
+      reservedQuantityDisplay?: string;
+      stockShortageQuantityDisplay?: string;
       productName: string;
       variantName: string | null;
       imageUrl: string | null;

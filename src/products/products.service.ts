@@ -44,7 +44,11 @@ import {
   withQuantityDisplays,
   type BulkFields,
 } from './bulk/bulk-display';
-import { loadPresentationViews } from './bulk/bulk-presentation-reads';
+import {
+  loadPresentationViews,
+  toPresentationView,
+  type PresentationView,
+} from './bulk/bulk-presentation-reads';
 import {
   displayUnitFor,
   isBulkUnit,
@@ -139,6 +143,12 @@ const POS_CATALOG_INCLUDE = Prisma.validator<Prisma.ProductInclude>()({
         take: 1,
       },
     },
+  },
+  // bulk-read-gaps (FE report 3) — active presentations, so a cashier with
+  // read:Sale (no read:Product) can sell packs.
+  bulkPresentations: {
+    where: { archivedAt: null },
+    orderBy: [{ position: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
   },
 });
 
@@ -3598,6 +3608,7 @@ export class ProductsService {
       this.mapPosCatalogItem(
         inStock ? this.withInStockVariants(product) : product,
         reserved,
+        dto.q,
       ),
     );
 
@@ -3636,7 +3647,7 @@ export class ProductsService {
     // fields. audit-fixes-backend / PRODUCTOS-11 — by words: every word must
     // match (kept under AND with the stock filter when there are several).
     const and: Prisma.ProductWhereInput[] = [];
-    const search = this.productWordSearchWhere(dto.q);
+    const search = this.productWordSearchWhere(dto.q, { presentations: true });
     if (search?.OR) where.OR = search.OR;
     else if (search?.AND)
       and.push(...(search.AND as Prisma.ProductWhereInput[]));
@@ -3680,6 +3691,7 @@ export class ProductsService {
    */
   private productWordSearchWhere(
     raw: string | null | undefined,
+    options: { presentations?: boolean } = {},
   ): Prisma.ProductWhereInput | undefined {
     const terms = productSearchTerms(raw);
     if (terms.length === 0) return undefined;
@@ -3695,6 +3707,24 @@ export class ProductsService {
             some: { OR: [{ name: ci }, { sku: ci }, { barcode: ci }] },
           },
         },
+        // bulk-read-gaps (POS catalog only) — an ACTIVE presentation's SKU or
+        // barcode, incl. the UPC-A ↔ EAN-13 twin of a scanned code.
+        ...(options.presentations
+          ? [
+              {
+                bulkPresentations: {
+                  some: {
+                    archivedAt: null,
+                    OR: [
+                      { sku: ci },
+                      { barcode: ci },
+                      { barcode: { in: barcodeTwins(term) } },
+                    ],
+                  },
+                },
+              },
+            ]
+          : []),
       ];
     };
     if (terms.length === 1) return { OR: fields(terms[0]) };
@@ -3788,6 +3818,7 @@ export class ProductsService {
   private mapPosCatalogItem(
     product: PosCatalogProduct,
     reserved: ReservedStockIndex,
+    query?: string,
   ) {
     // Resolve main image and images array
     const mainImage =
@@ -3873,7 +3904,57 @@ export class ProductsService {
       price,
       stock,
       variants,
+      ...this.posCatalogPresentations(product, bulk, query),
     };
+  }
+
+  /**
+   * bulk-read-gaps (FE report 1, 3) — the product's ACTIVE presentations
+   * (same shape as `GET /products/:id/presentations`; pack price = fixed, or
+   * the PUBLICO price per kg / l of the product — of the presentation's
+   * variant, D15 fallback to the product — × base quantity), and
+   * `matchedPresentation`: the one whose barcode (UPC-A ↔ EAN-13 twin) or
+   * SKU (trimmed, case-insensitive) equals the search query, else null.
+   * A variant presentation is listed only while its variant is (`inStock`).
+   */
+  private posCatalogPresentations(
+    product: PosCatalogProduct,
+    bulk: BulkFields,
+    query: string | undefined,
+  ): {
+    presentations: PresentationView[];
+    matchedPresentation: PresentationView | null;
+  } {
+    const productPrice = product.priceLists[0]?.priceCents ?? 0;
+    const presentations: PresentationView[] = [];
+    for (const row of product.bulkPresentations ?? []) {
+      const variant = row.variantId
+        ? product.variants.find((v) => v.id === row.variantId)
+        : undefined;
+      // A variant pack follows its variant (hidden with it by `inStock`).
+      if (row.variantId && !variant) continue;
+      const own = variant?.variantPrices[0]?.priceCents;
+      presentations.push(
+        toPresentationView(row, {
+          displayUnit: bulk.displayUnit,
+          quantityScale: bulk.quantityScale,
+          pricePerUnit: own !== undefined && own > 0 ? own : productPrice,
+        }),
+      );
+    }
+    const code = query?.trim() ?? '';
+    let matchedPresentation: PresentationView | null = null;
+    if (code.length > 0) {
+      const twins = new Set(barcodeTwins(code));
+      const lower = code.toLowerCase();
+      matchedPresentation =
+        presentations.find(
+          (p) =>
+            (p.barcode !== null && twins.has(p.barcode)) ||
+            p.sku?.trim().toLowerCase() === lower,
+        ) ?? null;
+    }
+    return { presentations, matchedPresentation };
   }
 
   /**

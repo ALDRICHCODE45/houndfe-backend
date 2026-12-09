@@ -1,6 +1,6 @@
 # 73 — Venta a granel: productos por kg / l y presentaciones
 
-**Estado:** backend T1, T2, T3 y los arreglos de T4 implementados en la rama `feat/bulk-selling` (sin merge). T1: marcar un producto como granel y regresarlo a unidades (conversión del stock), precio por kg / l, presentaciones («armar presentaciones») y campos de visualización en las lecturas de producto, POS e inventario. T2: venta en el POS y cotizaciones por kg o por monto, líneas de presentación, tickets y PDF, guardia de «lleva X paga Y» y reporte del vendedor (§9). T3: recepción de compras y traspasos con kg decimales, ajuste de inventario con `deltaKg`, catálogo público y chatbot en kg, envíos y resumen de entrega con el redondeo por kg (§10). Migraciones: `20261227000000_bulk_selling_enums`, `20261227000100_bulk_selling_storage`, `20261228000000_bulk_selling_lines` (T2) y `20261229000000_bulk_selling_receiving_transfers` (T3).
+**Estado:** backend T1, T2, T3 y los arreglos de T4 implementados en la rama `feat/bulk-selling` (sin merge). T1: marcar un producto como granel y regresarlo a unidades (conversión del stock), precio por kg / l, presentaciones («armar presentaciones») y campos de visualización en las lecturas de producto, POS e inventario. T2: venta en el POS y cotizaciones por kg o por monto, líneas de presentación, tickets y PDF, guardia de «lleva X paga Y» y reporte del vendedor (§9). T3: recepción de compras y traspasos con kg decimales, ajuste de inventario con `deltaKg`, catálogo público y chatbot en kg, envíos y resumen de entrega con el redondeo por kg (§10). **Huecos de lectura (rama `fix/bulk-read-gaps`, sin migraciones, solo se agregan campos):** presentaciones en el catálogo POS y en `GET /search` (§5.1, §5.2), banderas de granel en los resultados de búsqueda, textos `*Display` de apartado / faltante en las líneas de venta (§9.2) y de saldos en el kardex (§3.2). Migraciones: `20261227000000_bulk_selling_enums`, `20261227000100_bulk_selling_storage`, `20261228000000_bulk_selling_lines` (T2) y `20261229000000_bulk_selling_receiving_transfers` (T3).
 **Por qué:** IKAAN PETS vende croqueta a granel por kg fraccionado. En Pulpos se vende por peso.
 **Criterio del dueño:** muy configurable: «quiero que se puedan "armar" presentaciones y dejar también la opción de poner cuántos gramos se va a llevar el cliente porque hay clientes que llegan por 20 pesos o 400 gramos». Las decisiones marcadas *(agente)* en la §12 las tomó el agente y el dueño las confirma.
 
@@ -67,6 +67,7 @@ Cada cubeta con stock distinto de cero escribe un movimiento `UNIT_CONVERSION` (
 
 - **Todos los movimientos** del kardex (`GET /inventory/movements`) traen ahora `quantityScale`: la escala del producto cuando se escribió. Un `delta: -2` con `quantityScale: 1` son 2 unidades; un `delta: -400` con `quantityScale: 1000` son 0.400 kg. Para mostrar: `delta ÷ quantityScale` con 3 decimales si la escala es 1000.
 - Para un `UNIT_CONVERSION` conviene mostrar «Cambio de unidad» y el saldo nuevo (`balanceAfter`), no el `delta`.
+- **Textos de saldo (huecos de lectura):** cada movimiento trae además `balanceAfterDisplay` y `productBalanceAfterDisplay`, calculados con el `quantityScale` **del propio movimiento** (la foto, no la escala de hoy): `"4.600"` con escala 1000, `"9"` con escala 1 (siempre presentes, igual que los demás `*Display`). También en `movement` de la respuesta de `POST /inventory/adjustments`. El `delta` sigue sin texto (dividir entre `quantityScale`).
 
 ### 3.3 Cuándo se rechaza
 
@@ -233,13 +234,86 @@ Dónde aparecen:
 
 - `GET /products` (cada fila) y `GET /products/:id` (producto, cada variante y cada lote: `lots[].quantityDisplay`; más `presentations`).
 - `GET /products/:id/variants`: cada variante trae `quantityScale`, `displayUnit` y los textos.
-- `GET /sales/pos-catalog` y `GET /sales/pos-catalog/:productId`: `soldInBulk`, `quantityScale`, `displayUnit` en el producto; los textos dentro de cada bloque `stock` (del producto y de cada variante).
+- `GET /sales/pos-catalog` y `GET /sales/pos-catalog/:productId`: `soldInBulk`, `quantityScale`, `displayUnit` en el producto; los textos dentro de cada bloque `stock` (del producto y de cada variante); `presentations` y `matchedPresentation` (§5.1).
+- `GET /search` (grupo `products`): `kind`, `soldInBulk`, `quantityScale`, `displayUnit`, `stockDisplay` en cada fila, y filas de presentación (§5.2).
 - `GET /inventory/products/:id/stock`: `product` trae `soldInBulk`, `quantityScale`, `displayUnit` y los textos; también `untracked.quantityDisplay`, `lots[].quantityDisplay` y en cada variante `quantityDisplay`, `stockOnHandDisplay`, `reservedTotalDisplay`.
 - `GET /inventory/movements`: cada movimiento trae `quantityScale` (§3.2).
 
+### 5.1 Presentaciones en el catálogo POS (huecos de lectura)
+
+`GET /sales/pos-catalog` y `GET /sales/pos-catalog/:productId` piden **`read:Sale`** (no `read:Product`), así que un cajero sin permiso de productos puede vender por presentación leyendo de aquí en vez de `GET /products/:id/presentations`.
+
+Cada producto trae (todos los productos; `[]` / `null` si no aplica):
+
+| Campo | Qué es |
+|---|---|
+| `presentations` | Las presentaciones **activas**, en orden de `position`, con **el mismo formato que §4.2** (`id`, `productId`, `variantId`, `name`, `baseQuantity`, `baseQuantityDisplay`, `displayUnit`, `fixedPriceCents`, `priceCents` = precio por paquete, `priceSource`, `sku`, `barcode`, `position`, `archivedAt: null`, `createdAt`, `updatedAt`). Las archivadas nunca aparecen. Con `inStock=true`, la presentación de una variante sale solo si su variante sale |
+| `matchedPresentation` | Solo en la búsqueda (`q`): la presentación cuyo código de barras (incluido el gemelo UPC-A ↔ EAN-13) o SKU (sin espacios, sin distinguir mayúsculas) es **igual** a `q`. Mismo formato. `null` si `q` no es el código de una presentación, y siempre `null` en `GET /sales/pos-catalog/:productId` |
+
+- **Búsqueda:** `q` encuentra además el producto por el SKU o el código de barras (contiene, o el gemelo UPC-A ↔ EAN-13 exacto) de una presentación **activa**. Escanear «Bolsa 400 g» devuelve su producto con `matchedPresentation` lleno: el POS agrega directo `POST /sales/drafts/:id/items { productId, presentationId: matchedPresentation.id, quantity: 1 }` (más `variantId` si `matchedPresentation.variantId` no es `null`).
+- El precio por paquete usa el precio PUBLICO por kg del producto (o de la variante de la presentación, con el del producto si la variante no tiene uno propio), igual que §4.2.
+
+### 5.2 Presentaciones y banderas en `GET /search` (huecos de lectura)
+
+El grupo `products` (pide `read:Product`, sin cambios) agrega a **cada** fila en `meta`:
+
+| Campo | Producto / variante | Presentación |
+|---|---|---|
+| `kind` | `"PRODUCT"` (también la fila padre de variantes) / `"VARIANT"` | `"PRESENTATION"` |
+| `presentationId` | `null` | id de la presentación |
+| `soldInBulk`, `quantityScale`, `displayUnit` | Del producto (§5) | Del producto padre |
+| `stockDisplay` | Texto de `stock` (`"5.000"` / `"7"`; `null` si `stock` es `null`) | Igual, del stock del padre |
+| `presentation` | `null` | `{ id, name, baseQuantity, baseQuantityDisplay, displayUnit, priceCents, priceSource }` |
+
+Fila de presentación (`kind: "PRESENTATION"`):
+
+- `id` = id de la presentación; `title` = «Producto — Presentación» («Producto — Variante — Presentación» si descuenta de una variante); `subtitle` = marca · SKU de la presentación; `match` = `{ field: "barcode" | "sku", value }` cuando el acierto fue por código.
+- `meta.productId` = producto padre; `meta.variantId` = variante de la que descuenta (o `null`); `meta.priceCents` = **precio por paquete**; `meta.sku` / `meta.barcode` = los de la presentación; `meta.stock` = stock del padre (o de la variante) **en unidad base**; `meta.addable` = `true` solo si cabe al menos un paquete completo (`stock ≥ baseQuantity`) o el producto no lleva stock; `meta.hasVariants: false`.
+- Aparece cuando una presentación **activa** de un producto a granel del POS coincide por SKU o código de barras, o por «nombre del producto + nombre de la presentación» cuando el nombre del producto solo no coincide («croqueta» da el producto; «croqueta bolsa» da la presentación). Las archivadas nunca aparecen.
+- **`exact`:** escanear el código de barras de una presentación (UPC-A ↔ EAN-13 incluido) o su SKU exacto responde `exact: { scope: "products", item: <fila de presentación> }`.
+
+```json
+{
+  "id": "uuid-presentacion",
+  "title": "Croqueta granel — Bolsa 400 g",
+  "subtitle": "CROQ-400",
+  "match": { "field": "barcode", "value": "0012345678912" },
+  "meta": {
+    "kind": "PRESENTATION",
+    "productId": "uuid-producto",
+    "variantId": null,
+    "presentationId": "uuid-presentacion",
+    "sellInPos": true,
+    "stock": 5000,
+    "stockDisplay": "5.000",
+    "addable": true,
+    "priceCents": 4000,
+    "sku": "CROQ-400",
+    "barcode": "0012345678912",
+    "brand": null,
+    "isService": false,
+    "hasVariants": false,
+    "soldInBulk": true,
+    "quantityScale": 1000,
+    "displayUnit": "kg",
+    "presentation": {
+      "id": "uuid-presentacion",
+      "name": "Bolsa 400 g",
+      "baseQuantity": 400,
+      "baseQuantityDisplay": "0.400",
+      "displayUnit": "kg",
+      "priceCents": 4000,
+      "priceSource": "COMPUTED"
+    }
+  }
+}
+```
+
+Con `soldInBulk` en cada fila el POS ya no necesita `GET /products/:id` antes de agregar un escaneo: `soldInBulk: true` y `kind` distinto de `"PRESENTATION"` → abrir el diálogo Peso / Monto / Presentación; `kind: "PRESENTATION"` → agregar el paquete directo.
+
 ## 6. Permisos
 
-No hay permisos nuevos: convertir y editar presentaciones usa `update:Product`; leer, `read:Product`.
+No hay permisos nuevos: convertir y editar presentaciones usa `update:Product`; leer, `read:Product`. Para vender, el POS lee las presentaciones del catálogo POS con `read:Sale` (§5.1); `GET /products/:id/presentations` sigue pidiendo `read:Product`.
 
 ## 7. Lo que sigue igual
 
@@ -308,7 +382,7 @@ Se agregan a cada línea (en el detalle de venta `GET /sales/:id`, en los borrad
 
 - Mostrar «0.400 kg × $100.00/kg = $40.00» o «2 × Bolsa 400 g $40.00».
 - `quantityScale` es una **foto** guardada en la línea: si después el producto regresa a unidades, las ventas viejas se siguen leyendo en kg.
-- En el detalle de una venta, `reservedQuantity` y `stockShortageQuantity` (doc 70) van **en unidad base** (gramos; paquetes × base en presentaciones), igual que `stockQuantity`.
+- En el detalle de una venta, `reservedQuantity` y `stockShortageQuantity` (doc 70) van **en unidad base** (gramos; paquetes × base en presentaciones), igual que `stockQuantity`. **Huecos de lectura:** cada línea del detalle (`GET /sales/:id`) trae además `reservedQuantityDisplay` y `stockShortageQuantityDisplay`, con la misma regla que `stockQuantityDisplay`: 3 decimales en líneas por peso **y** de presentación (`"0.800"`), el entero en productos normales (`"2"`); siempre presentes (`"0.000"` / `"0"` sin apartado ni faltante). Mostrar con `displayUnit` del producto (en una línea de presentación, `presentation.displayUnit`).
 - El total de la venta / cotización (`subtotalCents`, `discountCents`, `totalCents`) ya usa el redondeo por kg.
 
 ### 9.3 Líneas de presentación
@@ -340,7 +414,10 @@ La validación del cuerpo (campos desconocidos, `amountCents` no entero, `quanti
 
 ### 9.5 Promociones
 
-- **«Lleva X paga Y» (`BUY_X_GET_Y`)**: crearla o editarla con un objetivo `PRODUCTS` / `VARIANTS` de un producto a granel → `400` con `error: "PROMOTION_BULK_NOT_SUPPORTED"` (formato de errores de promociones). Si llega por categoría o marca, no se aplica a las líneas por peso. *(agente)* `ADVANCED` («compra X lleva Y») tampoco cuenta ni premia líneas por peso.
+- **«Lleva X paga Y» (`BUY_X_GET_Y`)**: crearla o editarla con un objetivo `PRODUCTS` / `VARIANTS` de un producto a granel → `400` con `error: "PROMOTION_BULK_NOT_SUPPORTED"` (formato de errores de promociones). **Exactamente dos endpoints** lo devuelven:
+  - `POST /promotions` (`create:Promotion`; `src/promotions/promotions.controller.ts:48` → `PromotionsService.create`, revisión en `src/promotions/promotions.service.ts:142`);
+  - `PATCH /promotions/:id` (`update:Promotion`; `promotions.controller.ts:73` → `PromotionsService.update`, `promotions.service.ts:235`), revisando los `targetItems` resultantes (los enviados o, si no se mandan, los que ya tenía), solo si la promoción es `BUY_X_GET_Y`.
+  - La regla vive en `assertNoBulkBuyXGetYTargets` (`promotions.service.ts:857`, lanza en la línea 889). Cuerpo (`DomainExceptionFilter`): `{ "statusCode": 400, "error": "PROMOTION_BULK_NOT_SUPPORTED", "message": "BUY_X_GET_Y promotions cannot target products sold in bulk", "timestamp": "…" }` — el código va en `error`, no en `code`. Activar / terminar / borrar (`PATCH …/activate`, `…/end`, lotes) no lo revisan. Si llega por categoría o marca, no se aplica a las líneas por peso. *(agente)* `ADVANCED` («compra X lleva Y») tampoco cuenta ni premia líneas por peso.
 - **Porcentaje y monto** sí funcionan. Un descuento por **monto** es por unidad como siempre; en una línea por peso la unidad es el kg / l («$5 menos por kg»). Igual el descuento manual y el global por monto. *(agente)*
 - Para el cupo de una promoción (`maxProductUnits`) una línea por peso cuenta como **1 unidad** y nunca se aplica parcial. *(agente)*
 - El ahorro de una promoción por monto en una línea por peso (el que se compara al cobrar para detectar un cupo que cambió, y el `discountCents` de `droppedAdjustments` al pasar una venta a cotización, §9.6) es la diferencia de los dos importes redondeados por kg, nunca descuento × gramos: $5.00/kg menos en 0.400 kg = $2.00 (T4).
@@ -398,6 +475,7 @@ Regla común: para un producto a granel la cantidad **que se envía** en estas r
 | `deltaKg` | Texto decimal con signo, en kg / l, hasta 3 decimales, ≠ 0: `"-0.4"` = −400 g. Solo productos a granel |
 
 - `deltaKg` en un producto que no es a granel: `400` con `error: "PRODUCT_NOT_BULK"`. Ambos campos, ninguno, `"0"`, más de 3 decimales o formato inválido: `400 MALFORMED`.
+- **Ya implementado** (T3, en `main` desde el merge de granel): ruta `POST /inventory/adjustments` en `src/inventory/http/inventory.controller.ts:67` (`read:InventoryJournal` + `create:InventoryAdjustment`); lectura de `deltaKg` en `src/inventory/http/inventory-contract.ts:247-264`; rechazo `PRODUCT_NOT_BULK` en `src/inventory/http/inventory-commands.ts:231`. Cubierto por `src/inventory/http/inventory-http.integration.spec.ts:479`. Si dev no lo acepta, es un tema de despliegue, no de código.
 - El movimiento del kardex y el stock de la respuesta van en gramos (con `quantityScale`).
 
 ### 10.4 Catálogo público
@@ -464,3 +542,6 @@ Regla común: para un producto a granel la cantidad **que se envía** en estas r
 16. (T3) Presentaciones fuera del catálogo público y del chatbot en esta versión.
 17. (T4) El bot pide los pedidos por reposición de un producto a granel en kg / l y se guardan en gramos; precios por kg; lecturas con `quantityDisplay` (§10.7).
 18. (T4) La cantidad personalizada por defecto de la sucursal se lee en kg / l para un producto a granel que la hereda (§10.4).
+19. (huecos de lectura) Las presentaciones activas viajan en el catálogo POS (`read:Sale`) en vez de abrir `GET /products/:id/presentations` a `read:Sale`; el escaneo de una presentación regresa su producto con `matchedPresentation` (§5.1). En `GET /search` la presentación es una fila propia con `kind: "PRESENTATION"` y `meta.priceCents` = precio por paquete (§5.2).
+20. (huecos de lectura) `GET /search` también encuentra presentaciones por «producto + nombre de presentación»; una fila de presentación es `addable` solo si cabe un paquete completo.
+21. (huecos de lectura) Los textos `reservedQuantityDisplay` / `stockShortageQuantityDisplay` y los de saldo del kardex siempre se mandan (también `"9"` en escala 1), con la regla de §1; el kardex usa la escala guardada en cada movimiento.
