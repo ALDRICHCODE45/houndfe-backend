@@ -65,6 +65,8 @@ const ROW_KEYS = [
   'status',
   'channel',
   'cancelReason',
+  // reserved-stock / T2 (S7) — «falta stock» row flag.
+  'hasStockShortage',
   'paymentStatus',
   'deliveryStatus',
   'totalCents',

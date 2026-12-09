@@ -19,6 +19,11 @@ export interface SaleListRowDto {
    * canceled (HOLD_EXPIRED = «Apartado vencido»). Always present on the wire.
    */
   cancelReason?: SaleCancelReason | null;
+  /**
+   * reserved-stock / T2 (S7) — a deferred sale missing stock («falta stock»).
+   * Always present on the wire (optional only for typing).
+   */
+  hasStockShortage?: boolean;
   paymentStatus: string | null;
   deliveryStatus: string;
   totalCents: number;

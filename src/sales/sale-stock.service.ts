@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { StockJournalWriter } from '../inventory/infrastructure/stock-journal.writer';
 import {
   InsufficientStockError,
@@ -20,6 +20,11 @@ import {
 import { LowStockCrossing } from '../stock-alerts/infrastructure/low-stock-crossing.service';
 import { loadReservedStock } from '../inventory/infrastructure/backorder-reserved-stock';
 import { StockReservedForBackorderError } from './stock-reserved-for-backorder.error';
+import { StockReservedForDeferredSaleError } from './stock-reserved-for-deferred-sale.error';
+import {
+  SaleStockShortageError,
+  type SaleStockShortageDetail,
+} from './sale-stock-shortage.error';
 
 /** Journal actor name for bot-originated sale movements. */
 export const BOT_STOCK_ACTOR_NAME = 'Bot';
@@ -44,6 +49,28 @@ export interface SaleStockActor {
 
 export const STOCK_INSUFFICIENT_AT_CONFIRM = 'STOCK_INSUFFICIENT_AT_CONFIRM';
 
+/**
+ * reserved-stock / T2 (S6) — a manager approval to sell units deferred sales
+ * hold (branch policy ALLOW_WITH_PIN). `donorSaleIds` are the candidate
+ * deferred sales the caller already locked (`lockOverrideDonors`, before the
+ * stock locks); `verify` checks the approval (PIN) and runs only when the
+ * charge really needs the deferred units.
+ */
+export interface ReservedStockOverride {
+  donorSaleIds: string[];
+  actorUserId: string;
+  approverUserId: string;
+  verify: () => Promise<void>;
+}
+
+/** One line taken from a deferred sale by an approved override. */
+export interface ReservedStockTake {
+  donorSaleId: string;
+  productId: string;
+  variantId: string | null;
+  quantity: number;
+}
+
 /** reserved-stock / T1 (S2, S8) — the stock mode a charge applied. */
 export type SaleStockMode = 'AT_SALE' | 'AT_DELIVERY';
 
@@ -66,6 +93,7 @@ export function stockModeOf(
  */
 @Injectable()
 export class SaleStockService {
+  private readonly logger = new Logger(SaleStockService.name);
   private readonly crossing: LowStockCrossing;
 
   constructor(
@@ -113,21 +141,45 @@ export class SaleStockService {
      * (`SALE_RESERVE`) instead of consumed (`SALE`). See `stockModeOf`.
      */
     deferred?: boolean;
+    /**
+     * reserved-stock / T2 (S6) — a manager approval under ALLOW_WITH_PIN:
+     * when the sellable stock falls short and deferred-sale holds of the
+     * locked donors cover it, those units are taken (see `takeFromDeferredSales`).
+     */
+    override?: ReservedStockOverride | null;
   }): Promise<AppliedStockMovement[]> {
     const actor = await this.resolveActor(input.actor);
     const reserve = await this.reservesAtCharge(input.deferred === true);
+    const context = {
+      saleId: input.saleId,
+      actor,
+      ...(reserve ? { reserve: true } : {}),
+    };
     let movements: AppliedStockMovement[];
     try {
-      movements = await this.journal.charge(
-        input.items,
-        {
-          saleId: input.saleId,
-          actor,
-          ...(reserve ? { reserve: true } : {}),
-        },
-        input.now,
-      );
+      movements = await this.journal.charge(input.items, context, input.now);
     } catch (error) {
+      // The journal writes nothing before it refuses a line, so the charge
+      // may be retried in this transaction once the units are freed.
+      if (input.override && error instanceof InsufficientStockError) {
+        const taken = await this.takeFromDeferredSales(
+          input.saleId,
+          input.items,
+          input.override,
+          actor,
+          input.now,
+        );
+        if (taken) {
+          const charged = await this.retryCharge(
+            input.items,
+            context,
+            taken.chargeAt,
+          );
+          const all = [...taken.released, ...charged];
+          await this.crossing.record(all);
+          return charged;
+        }
+      }
       if (input.reservedAware && error instanceof InsufficientStockError) {
         await this.throwIfCoveredByReservations(input.items, input.now);
       }
@@ -208,6 +260,296 @@ export class SaleStockService {
     return movements;
   }
 
+  /** Second charge attempt after an override freed units (same contract). */
+  private async retryCharge(
+    items: StockChargeItem[],
+    context: { saleId: string; actor: StockActor; reserve?: boolean },
+    now: Date,
+  ): Promise<AppliedStockMovement[]> {
+    try {
+      return await this.journal.charge(items, context, now);
+    } catch (error) {
+      if (
+        error instanceof InsufficientStockError ||
+        error instanceof StockBucketNotFoundError
+      ) {
+        throw new BusinessRuleViolationError(
+          STOCK_INSUFFICIENT_AT_CONFIRM,
+          STOCK_INSUFFICIENT_AT_CONFIRM,
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * reserved-stock / T2 (S6) — candidate donors of an override: CONFIRMED
+   * AT_DELIVERY sales (not `excludeSaleId`) that still hold units of these
+   * products, locked `FOR UPDATE` in id order. Must run BEFORE the stock
+   * locks (global order: sale rows → products → lots → variants → backorder
+   * rows); the selling sale row is already locked by the charge. A deferred
+   * sale that starts holding after this read is simply not a donor.
+   */
+  async lockOverrideDonors(
+    excludeSaleId: string,
+    productIds: string[],
+  ): Promise<string[]> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const db = this.tenantPrisma.getClient();
+    const holds = await db.stockMovement.groupBy({
+      by: ['groupId'],
+      where: {
+        tenantId,
+        groupType: 'SALE',
+        productId: { in: [...new Set(productIds)] },
+        type: { in: ['SALE_RESERVE', 'SALE_RELEASE'] },
+        groupId: { not: excludeSaleId },
+      },
+      _sum: { delta: true },
+    });
+    const ids = holds
+      .filter((row) => (row._sum.delta ?? 0) < 0)
+      .map((row) => row.groupId)
+      .sort();
+    const locked: string[] = [];
+    for (const id of ids) {
+      const rows = await db.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "sales"
+        WHERE "id" = ${id} AND "tenantId" = ${tenantId}
+          AND "status" = 'CONFIRMED' AND "stockMode" = 'AT_DELIVERY'
+        FOR UPDATE`;
+      if (rows.length > 0) locked.push(id);
+    }
+    return locked;
+  }
+
+  /**
+   * reserved-stock / T2 (S6) — frees, from deferred-sale holds only (never
+   * backorders), the units the charge is missing. Per line (product /
+   * variant, demand summed over the cart): missing = demand − sellable; the
+   * donors are taken NEWEST first (latest `confirmedAt`, then id desc): the
+   * oldest commitments are protected. Returns null — nothing written, the
+   * approval not verified — when no line is short or the donors cannot cover
+   * every short line (the caller answers the usual 409). Otherwise verifies
+   * the approval, writes `SALE_RELEASE` on each donor, adds the donor's
+   * shortage and one audit row per donor + line, all in this transaction.
+   */
+  private async takeFromDeferredSales(
+    sellingSaleId: string,
+    items: StockChargeItem[],
+    override: ReservedStockOverride,
+    actor: StockActor,
+    now: Date = new Date(),
+  ): Promise<{ released: AppliedStockMovement[]; chargeAt: Date } | null> {
+    if (override.donorSaleIds.length === 0) return null;
+    const tenantId = this.tenantPrisma.getTenantId();
+    const db = this.tenantPrisma.getClient();
+
+    const demand = new Map<
+      string,
+      { productId: string; variantId: string | null; quantity: number }
+    >();
+    for (const item of items) {
+      const variantId = item.variantId ?? null;
+      const key = `${item.productId}:${variantId ?? ''}`;
+      const entry = demand.get(key);
+      if (entry) entry.quantity += item.quantity;
+      else
+        demand.set(key, {
+          productId: item.productId,
+          variantId,
+          quantity: item.quantity,
+        });
+    }
+
+    const donors = await db.sale.findMany({
+      where: { tenantId, id: { in: override.donorSaleIds } },
+      select: { id: true, confirmedAt: true },
+    });
+    donors.sort(
+      (a, b) =>
+        (b.confirmedAt?.getTime() ?? 0) - (a.confirmedAt?.getTime() ?? 0) ||
+        b.id.localeCompare(a.id),
+    );
+
+    const takes: ReservedStockTake[] = [];
+    for (const line of demand.values()) {
+      const sellable = await this.journal.lockSellable(
+        line.productId,
+        line.variantId,
+        now,
+      );
+      if (sellable === null || sellable >= line.quantity) continue;
+      let missing = line.quantity - sellable;
+      for (const donor of donors) {
+        if (missing <= 0) break;
+        const held = await this.journal.saleHeldSellable(
+          {
+            saleId: donor.id,
+            productId: line.productId,
+            variantId: line.variantId,
+          },
+          now,
+        );
+        const take = Math.min(held, missing);
+        if (take <= 0) continue;
+        takes.push({
+          donorSaleId: donor.id,
+          productId: line.productId,
+          variantId: line.variantId,
+          quantity: take,
+        });
+        missing -= take;
+      }
+      if (missing > 0) return null;
+    }
+    if (takes.length === 0) return null;
+
+    await override.verify();
+
+    const released: AppliedStockMovement[] = [];
+    let at = now.getTime();
+    for (const take of takes) {
+      const rows = await this.journal.releaseSaleHoldUnits(
+        { ...take, saleId: take.donorSaleId, actor },
+        new Date(at),
+      );
+      released.push(...rows);
+      at += Math.max(rows.length, 1);
+      await this.addShortage(take);
+    }
+    await db.saleReservedStockOverride.createMany({
+      data: takes.map((take) => ({
+        tenantId,
+        saleId: sellingSaleId,
+        donorSaleId: take.donorSaleId,
+        productId: take.productId,
+        variantId: take.variantId,
+        quantity: take.quantity,
+        actorUserId: override.actorUserId,
+        approverUserId: override.approverUserId,
+      })),
+    });
+    // The sale rows are stamped after the release rows (kardex order).
+    return { released, chargeAt: new Date(Math.max(Date.now(), at + 1)) };
+  }
+
+  /** Adds `quantity` to the donor's shortage of one line (donor row locked). */
+  private async addShortage(take: ReservedStockTake): Promise<void> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const db = this.tenantPrisma.getClient();
+    const existing = await db.saleStockShortage.findFirst({
+      where: {
+        tenantId,
+        saleId: take.donorSaleId,
+        productId: take.productId,
+        variantId: take.variantId,
+      },
+      select: { id: true },
+    });
+    if (existing) {
+      await db.saleStockShortage.update({
+        where: { id: existing.id },
+        data: { quantity: { increment: take.quantity } },
+      });
+    } else {
+      await db.saleStockShortage.create({
+        data: {
+          tenantId,
+          saleId: take.donorSaleId,
+          productId: take.productId,
+          variantId: take.variantId,
+          quantity: take.quantity,
+        },
+      });
+    }
+  }
+
+  /** reserved-stock / T2 (S7) — the sale's shortage lines (empty = none). */
+  async shortageOf(
+    saleId: string,
+  ): Promise<
+    Array<{ productId: string; variantId: string | null; quantity: number }>
+  > {
+    return this.tenantPrisma.getClient().saleStockShortage.findMany({
+      where: { tenantId: this.tenantPrisma.getTenantId(), saleId },
+      select: { productId: true, variantId: true, quantity: true },
+      orderBy: [{ productId: 'asc' }, { variantId: 'asc' }],
+    });
+  }
+
+  /**
+   * reserved-stock / T2 (S7) — re-reserves from the AVAILABLE stock (FEFO,
+   * `SALE_RESERVE` on the sale) every unit the sale is missing and clears its
+   * shortage. All or nothing: when the available stock cannot cover every
+   * line, throws 409 `SALE_STOCK_SHORTAGE` with one detail per shortage line
+   * and writes nothing. No shortage → returns [] without writing. Must run in
+   * the caller's transaction after the sale row is locked (then the stock).
+   */
+  async reReserveShortage(input: {
+    saleId: string;
+    actor: SaleStockActor;
+    now?: Date;
+  }): Promise<
+    Array<{ productId: string; variantId: string | null; quantity: number }>
+  > {
+    const shortage = await this.shortageOf(input.saleId);
+    if (shortage.length === 0) return [];
+    const actor = await this.resolveActor(input.actor);
+    let movements: AppliedStockMovement[];
+    try {
+      movements = await this.journal.charge(
+        shortage,
+        { saleId: input.saleId, actor, reserve: true },
+        input.now,
+      );
+    } catch (error) {
+      if (
+        error instanceof InsufficientStockError ||
+        error instanceof StockBucketNotFoundError
+      ) {
+        throw new SaleStockShortageError(
+          await this.shortageDetails(shortage, input.now),
+        );
+      }
+      throw error;
+    }
+    await this.clearShortage(input.saleId);
+    await this.crossing.record(movements);
+    return shortage;
+  }
+
+  private async shortageDetails(
+    shortage: Array<{
+      productId: string;
+      variantId: string | null;
+      quantity: number;
+    }>,
+    now?: Date,
+  ): Promise<SaleStockShortageDetail[]> {
+    const details: SaleStockShortageDetail[] = [];
+    for (const line of shortage) {
+      const sellable = await this.journal.lockSellable(
+        line.productId,
+        line.variantId,
+        now,
+      );
+      details.push({
+        productId: line.productId,
+        variantId: line.variantId,
+        missing: line.quantity,
+        available: Math.max(sellable ?? 0, 0),
+      });
+    }
+    return details;
+  }
+
+  private async clearShortage(saleId: string): Promise<void> {
+    await this.tenantPrisma.getClient().saleStockShortage.deleteMany({
+      where: { tenantId: this.tenantPrisma.getTenantId(), saleId },
+    });
+  }
+
   /**
    * reserved-stock / T1 (S2, S8) — whether a charge reserves: only when the
    * branch opted in to AT_DELIVERY AND the sale is delivered later
@@ -239,7 +581,25 @@ export class SaleStockService {
     saleId: string;
     actor: SaleStockActor;
     now?: Date;
+    /**
+     * reserved-stock / T2 (S7) — a sale with a shortage first re-reserves
+     * the missing units from the available stock. `throw` (default: counter
+     * handover, route check-in, bot dispatch): when that is not possible, 409
+     * `SALE_STOCK_SHORTAGE` and nothing changes. `keep` (carrier tracking:
+     * the parcel already left, a carrier fact cannot be refused): converts
+     * what is held and keeps the shortage flagged for staff.
+     */
+    onShortage?: 'throw' | 'keep';
   }): Promise<AppliedStockMovement[]> {
+    try {
+      await this.reReserveShortage(input);
+    } catch (error) {
+      if (!(error instanceof SaleStockShortageError)) throw error;
+      if (input.onShortage !== 'keep') throw error;
+      this.logger.warn(
+        `Sale ${input.saleId} left with a stock shortage (carrier event); converting what it holds`,
+      );
+    }
     const actor = await this.resolveActor(input.actor);
     const movements = await this.journal.convertSaleReservation(
       { saleId: input.saleId, actor },
@@ -275,6 +635,8 @@ export class SaleStockService {
     );
     if (outcome.status === 'REVERSED')
       await this.crossing.record(outcome.movements);
+    // reserved-stock / T2 (S7) — a cancelled sale is missing nothing.
+    await this.clearShortage(input.saleId);
     return outcome;
   }
 
@@ -293,7 +655,6 @@ export class SaleStockService {
     const reserved = await loadReservedStock(
       this.tenantPrisma,
       items.map((item) => item.productId),
-      { deferredSales: false },
     );
     for (const item of items) {
       const variantId = item.variantId ?? null;
@@ -303,12 +664,33 @@ export class SaleStockService {
         now,
       );
       if (sellable === null || sellable >= item.quantity) continue;
+      // reserved-stock / T2 (S6) — deferred-sale holds first: the only
+      // reservation a manager approval can release (ALLOW_WITH_PIN).
+      const deferred = reserved.deferredForLine(item.productId, variantId);
+      if (deferred > 0 && sellable + deferred >= item.quantity) {
+        throw new StockReservedForDeferredSaleError(
+          sellable,
+          deferred,
+          (await this.reservedStockPolicy()) === 'ALLOW_WITH_PIN',
+        );
+      }
       const held = reserved.forLine(item.productId, variantId);
       if (held > 0 && sellable + held >= item.quantity) {
         throw new StockReservedForBackorderError(sellable, held);
       }
       return;
     }
+  }
+
+  /** reserved-stock / T2 (S6) — the branch policy for reserved stock. */
+  async reservedStockPolicy(): Promise<'BLOCK' | 'ALLOW_WITH_PIN'> {
+    const row = await this.tenantPrisma
+      .getClient()
+      .tenantPosSettings.findUnique({
+        where: { tenantId: this.tenantPrisma.getTenantId() },
+        select: { reservedStockPolicy: true },
+      });
+    return row?.reservedStockPolicy ?? 'BLOCK';
   }
 
   private async resolveActor(actor: SaleStockActor): Promise<StockActor> {

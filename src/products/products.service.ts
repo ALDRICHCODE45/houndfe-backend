@@ -4372,6 +4372,11 @@ export class ProductsService {
      * path stays one query lighter); absent otherwise.
      */
     reservedForBackorders?: number;
+    /**
+     * reserved-stock / T2 (S6) — units deferred (AT_DELIVERY) sales hold on
+     * this line. Same rule: read only when the quantity is not available.
+     */
+    reservedForDeferredSales?: number;
   }> {
     // Fetch product
     const tenantClient = this.tenantPrisma.getClient();
@@ -4426,21 +4431,21 @@ export class ProductsService {
     );
   }
 
-  /** Adds `reservedForBackorders` to an unavailable stock check (one read). */
+  /**
+   * Adds `reservedForBackorders` and (reserved-stock T2) `reservedForDeferredSales`
+   * to an unavailable stock check (one batched read).
+   */
   private async withReservedUnits(
     availability: { available: boolean; currentStock: number | null },
     productId: string,
     variantId: string | null,
   ) {
     if (availability.available) return availability;
-    // Backorders only: the add-item warning explains backorder holds (the
-    // deferred-sale override is reserved-stock T2).
-    const reserved = await loadReservedStock(this.tenantPrisma, [productId], {
-      deferredSales: false,
-    });
+    const reserved = await loadReservedStock(this.tenantPrisma, [productId]);
     return {
       ...availability,
       reservedForBackorders: reserved.forLine(productId, variantId),
+      reservedForDeferredSales: reserved.deferredForLine(productId, variantId),
     };
   }
 

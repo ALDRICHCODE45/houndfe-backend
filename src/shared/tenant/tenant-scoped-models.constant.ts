@@ -10,6 +10,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   'ProcurementGoodsReceiptLot',
   'ProcurementReceivingSettings',
   'ProcurementReceivingCommand',
+  // Reserved stock: per-sale shortages and PIN override audit rows.
+  'SaleStockShortage',
+  'SaleReservedStockOverride',
   // Supplier state and durable evidence must all receive tenant injection.
   'ProcurementSupplier',
   'ProcurementSupplierAudit',

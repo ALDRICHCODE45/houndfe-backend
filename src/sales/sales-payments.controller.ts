@@ -75,6 +75,21 @@ export class SalesPaymentsController {
     );
   }
 
+  /**
+   * reserved-stock / T2 (S7) — re-reserve from the available stock what a
+   * deferred sale lost to a manager-approved sale (409 SALE_STOCK_SHORTAGE
+   * when it does not cover it). Any staff member with `update:Sale`.
+   */
+  @Post(':id/stock/re-reserve')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(['update', 'Sale'])
+  reReserveStock(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.salesService.reReserveSaleStock(id, user.userId);
+  }
+
   @Patch(':saleId/payments/:paymentId/reference')
   @RequirePermissions(['update', 'Sale'])
   updatePaymentReference(

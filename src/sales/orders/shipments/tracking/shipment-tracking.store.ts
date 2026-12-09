@@ -491,6 +491,10 @@ export class PrismaShipmentTrackingStore implements ShipmentTrackingStore {
     await this.saleStock?.convertReservation({
       saleId,
       actor: { kind: 'system', userId: '' },
+      // reserved-stock / T2 (S7) — a carrier fact cannot be refused: a sale
+      // with a shortage re-reserves when it can, else converts what it holds
+      // and keeps the shortage flagged (re-reserve endpoint).
+      onShortage: 'keep',
     });
   }
 

@@ -609,6 +609,10 @@ model Tenant {
   // pos-manager-approval / T1 — POS settings and the manual price audit.
   posSettings               TenantPosSettings?
   saleManualPriceAudits     SaleManualPriceAudit[]
+  // reserved-stock / T2 (S6, S7) — deferred-sale shortages and the audit of
+  // the manager-approved sales that caused them.
+  saleStockShortages         SaleStockShortage[]
+  saleReservedStockOverrides SaleReservedStockOverride[]
   // audit-fixes D17 — quotation manual price audit.
   quotationManualPriceAudits QuotationManualPriceAudit[]
   // pos-manager-approval / T2 — audit of removed / re-applied promotions.
@@ -1702,8 +1706,9 @@ enum StockDeductionMode {
   AT_DELIVERY
 }
 
-// reserved-stock (S6) — selling units held by deferred sales. Stored in T1,
-// enforced in T2.
+// reserved-stock (S6) — selling units held by deferred sales: BLOCK refuses
+// (409 STOCK_RESERVED_FOR_DEFERRED_SALE); ALLOW_WITH_PIN lets a manager
+// approval (approve:ReservedStockOverride) take them (reserved-stock T2).
 enum ReservedStockPolicy {
   BLOCK
   ALLOW_WITH_PIN
@@ -2057,6 +2062,12 @@ model Sale {
       deliveryRouteStops    DeliveryRouteStop[]
       // audit-decisions-r2 / T7 (S9) — driver cash collected for this sale.
       driverCashCustody     DriverCashCustody[]
+      // reserved-stock / T2 (S6, S7) — units this deferred sale lost to a
+      // manager-approved sale (one row per product/variant) and the audit of
+      // those overrides, from the selling and from the donor side.
+      stockShortages             SaleStockShortage[]
+      reservedStockOverridesSold SaleReservedStockOverride[] @relation("ReservedStockOverrideSale")
+      reservedStockOverridesLost SaleReservedStockOverride[] @relation("ReservedStockOverrideDonor")
 
       @@index([tenantId])
   @@index([tenantId, createdAt])
@@ -5985,6 +5996,58 @@ enum SaleItemZeroPriceKind {
 // No FK to the sale/line on purpose: drafts are hard-deleted and the audit
 // must outlive them. `referencePriceCents` / `reductionPercent` are null when
 // no list could price the line; `thresholdPercent` is the setting at the time.
+// reserved-stock / T2 (S6, S7) — units an AT_DELIVERY sale is missing
+// because a manager-approved sale (ALLOW_WITH_PIN) took them from its
+// reservation. One row per sale + product + variant (NULL variant = product
+// level); the row is deleted once the units are re-reserved, delivered or the
+// sale is cancelled. Kept apart from `sale_items` on purpose: a confirmed
+// sale's lines are re-created by the generic save, which would drop a column.
+// Not in TENANT_SCOPED_MODELS: every query passes `tenantId` explicitly.
+model SaleStockShortage {
+  id        String   @id @default(uuid())
+  tenantId  String
+  saleId    String
+  productId String
+  variantId String?
+  quantity  Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale   Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, saleId])
+  // Migration-only (20261223000200): unique index `sale_stock_shortages_line_key`
+  // ("saleId", "productId", COALESCE("variantId", '')) — one row per line key.
+  @@map("sale_stock_shortages")
+}
+
+// reserved-stock / T2 (S6) — audit of one manager-approved override: the
+// selling sale `saleId` took `quantity` units of a product/variant from the
+// reservation of the deferred sale `donorSaleId`. Append-only. User ids carry
+// no FK (like the stock journal actors) so the history survives user deletes.
+// Not in TENANT_SCOPED_MODELS: every query passes `tenantId` explicitly.
+model SaleReservedStockOverride {
+  id             String   @id @default(uuid())
+  tenantId       String
+  saleId         String
+  donorSaleId    String
+  productId      String
+  variantId      String?
+  quantity       Int
+  actorUserId    String
+  approverUserId String
+  createdAt      DateTime @default(now())
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale      Sale   @relation("ReservedStockOverrideSale", fields: [saleId], references: [id], onDelete: Cascade)
+  donorSale Sale   @relation("ReservedStockOverrideDonor", fields: [donorSaleId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, saleId])
+  @@index([tenantId, donorSaleId])
+  @@map("sale_reserved_stock_overrides")
+}
+
 model SaleManualPriceAudit {
   id                   String                    @id @default(uuid())
   tenantId             String

@@ -612,6 +612,8 @@ export interface ISaleRepository {
       channel?: 'POS' | 'ONLINE';
       /** pay-in-store-pickup / T5 (S7) — null unless canceled. Absent on older repository mocks. */
       cancelReason?: SaleCancelReason | null;
+      /** reserved-stock / T2 (S7). Absent on older repository mocks. */
+      hasStockShortage?: boolean;
       paymentStatus: string | null;
       deliveryStatus: string;
       totalCents: number;
@@ -763,6 +765,8 @@ export interface ISaleRepository {
     deliveryStatus: 'PENDING' | 'DELIVERED' | 'NOT_APPLICABLE' | 'SHIPPED';
     /** reserved-stock / T1 (S8). Absent on older repository mocks. */
     stockMode?: 'AT_SALE' | 'AT_DELIVERY';
+    /** reserved-stock / T2 (S7). Absent on older repository mocks. */
+    hasStockShortage?: boolean;
     customer: { id: string; name: string } | null;
     cashier: { id: string; name: string };
     seller: { id: string; name: string } | null;
@@ -783,6 +787,8 @@ export interface ISaleRepository {
     items: Array<{
       /** reserved-stock / T1 (S3). Absent on older repository mocks. */
       reservedQuantity?: number;
+      /** reserved-stock / T2 (S7). Absent on older repository mocks. */
+      stockShortageQuantity?: number;
       productName: string;
       variantName: string | null;
       imageUrl: string | null;

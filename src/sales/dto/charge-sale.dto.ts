@@ -144,6 +144,17 @@ export class ChargeSaleDto {
   // an entry for a priced or unknown line is 422
   // UNPRICED_LINE_APPROVAL_NOT_APPLICABLE. Not part of the idempotency hash
   // (same rule as `approval` / `reason`).
+  // reserved-stock / T2 (S6) — manager approval `{ approverUserId, pin }`
+  // (`approve:ReservedStockOverride` + PIN with lockout) to sell units held by
+  // deferred sales when the branch policy is ALLOW_WITH_PIN. Read only when
+  // the charge is short and deferred-sale holds cover it; ignored otherwise
+  // (and always under BLOCK). Not part of the idempotency hash.
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => ManagerApprovalDto)
+  reservedStockApproval?: ManagerApprovalDto;
+
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(MAX_UNPRICED_LINE_APPROVALS)

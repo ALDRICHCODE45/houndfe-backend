@@ -471,6 +471,8 @@ describe('ProductsService.checkStockAvailability — reserved units (add-item wa
       available: false,
       currentStock: 2,
       reservedForBackorders: 4,
+      // reserved-stock / T2 — deferred-sale holds ride along.
+      reservedForDeferredSales: 0,
     });
     expect(groupBy).toHaveBeenCalledTimes(1);
   });
@@ -513,6 +515,8 @@ describe('ProductsService.checkStockAvailability — reserved units (add-item wa
       available: false,
       currentStock: 1,
       reservedForBackorders: 3,
+      // reserved-stock / T2 — deferred-sale holds ride along.
+      reservedForDeferredSales: 0,
     });
   });
 

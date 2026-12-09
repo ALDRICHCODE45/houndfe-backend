@@ -56,6 +56,12 @@ export interface SaleDetailItemDto {
    * every AT_SALE sale. Optional only so older fixtures type-check.
    */
   reservedQuantity?: number;
+  /**
+   * reserved-stock / T2 (S7) — units of this line the deferred sale lost to a
+   * manager-approved sale («falta stock»); it cannot be delivered until they
+   * are re-reserved. 0 otherwise. Optional only so older fixtures type-check.
+   */
+  stockShortageQuantity?: number;
   productName: string;
   variantName: string | null;
   imageUrl: string | null;
@@ -178,6 +184,11 @@ export interface SaleDetailResponseDto {
    * = deducted at the charge. Optional only so older fixtures type-check.
    */
   stockMode?: 'AT_SALE' | 'AT_DELIVERY';
+  /**
+   * reserved-stock / T2 (S7) — some line has `stockShortageQuantity > 0`.
+   * Optional only so older fixtures type-check.
+   */
+  hasStockShortage?: boolean;
   customer: { id: string; name: string } | null;
   cashier: { id: string; name: string };
   seller: { id: string; name: string } | null;

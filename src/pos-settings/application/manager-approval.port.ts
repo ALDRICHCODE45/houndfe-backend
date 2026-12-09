@@ -3,6 +3,8 @@
  * to gate manual price reductions. Bound to `ManagerApprovalService` by
  * `PosSettingsModule` and injected (optionally) into `SalesService`.
  */
+import type { ApprovalPurpose } from '../domain/approver-rule';
+
 export const MANAGER_APPROVAL = Symbol('MANAGER_APPROVAL');
 
 export interface ManagerApprovalPort {
@@ -17,5 +19,11 @@ export interface ManagerApprovalPort {
     tenantId: string;
     approverUserId: string;
     pin: string;
+    /**
+     * reserved-stock / T2 (S6) — the permission the approver needs:
+     * `PRICE_OVERRIDE` (default, `validate:PriceOverride`) or
+     * `RESERVED_STOCK` (`approve:ReservedStockOverride`).
+     */
+    purpose?: ApprovalPurpose;
   }): Promise<void>;
 }

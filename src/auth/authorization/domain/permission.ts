@@ -31,6 +31,9 @@ export type AppActions =
   // asignadas». Only ever matches the caller's own routes
   // (casl-ability.factory.ts); managing routes stays under create.
   | 'start'
+  // reserved-stock / T2 (S6) — `approve:ReservedStockOverride`: approve, with
+  // a personal PIN, selling units deferred sales hold. An explicit row only.
+  | 'approve'
   | 'manage';
 
 /** All possible subjects (resources) in the application. */
@@ -135,6 +138,8 @@ export type AppSubjects =
   // pos-manager-approval / T2 (S4, S5) — removing (and re-applying) an
   // AUTOMATIC promotion on a POS draft.
   | 'SalePromotion'
+  // reserved-stock / T2 (S6) — manager approval to sell reserved stock.
+  | 'ReservedStockOverride'
   | 'all';
 
 /**
@@ -1220,5 +1225,18 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'delete',
     description:
       'Remove (and re-apply) an automatic promotion on a POS sale, with a reason',
+  },
+
+  // Selling reserved stock (reserved-stock / T2, S6).
+  //   approve:ReservedStockOverride — approve, with the user's own PIN, a
+  //                                   counter sale that takes units held by
+  //                                   deferred sales (branch policy
+  //                                   ALLOW_WITH_PIN); also lets the user set
+  //                                   that PIN. No default role grant.
+  {
+    subject: 'ReservedStockOverride',
+    action: 'approve',
+    description:
+      'Approve with a personal PIN selling stock reserved for deferred sales',
   },
 ];

@@ -16,6 +16,17 @@
  *  - cancel releases (SALE_RELEASE) and the allocator serves a waiting
  *    backorder; the bot checkout follows the branch policy;
  *  - changing the setting never alters an open sale (S8).
+ *
+ * reserved-stock / T2 (S6, S7 + gaps):
+ *  - charge / add-item explain a shortfall covered by deferred-sale holds
+ *    (409 / stockWarning STOCK_RESERVED_FOR_DEFERRED_SALE);
+ *  - ALLOW_WITH_PIN: a manager approval takes the missing units from the
+ *    newest deferred sale (never from backorders), audits it and flags the
+ *    donor with a shortage; invalid PIN / approver changes nothing;
+ *  - a sale with a shortage re-reserves on delivery or answers 409
+ *    SALE_STOCK_SHORTAGE; POST /sales/:id/stock/re-reserve; `hasStockShortage`
+ *    on the detail and as a list filter;
+ *  - a bot PICKUP sale is handed over at the counter and converts.
  */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -36,6 +47,8 @@ import {
   ZoneWorld,
   type SeededMember,
 } from '../delivery-zones/test-support/delivery-zone-world';
+import { HashedPin } from '../auth/domain/value-objects/hashed-pin.value-object';
+import { StockJournalWriter } from '../inventory/infrastructure/stock-journal.writer';
 import { PrismaService } from '../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface';
@@ -434,9 +447,16 @@ describeIfDb('reserved stock: AT_DELIVERY reservations (PostgreSQL)', () => {
         reservedQuantity: 3,
       });
 
+      // reserved-stock / T2 — the shortfall is covered by the deferred sale's
+      // reservation: the specific 409 (BLOCK policy, no override offered).
       const blocked = await charge(b, other, 8000);
       expect(blocked.status).toBe(409);
-      expect(blocked.body.error).toBe('STOCK_INSUFFICIENT_AT_CONFIRM');
+      expect(blocked.body).toMatchObject({
+        error: 'STOCK_RESERVED_FOR_DEFERRED_SALE',
+        available: 7,
+        reservedForDeferredSales: 3,
+        pinOverrideAllowed: false,
+      });
       expect(await quantityOf(p.id)).toBe(7);
     });
 
@@ -826,6 +846,673 @@ describeIfDb('reserved stock: AT_DELIVERY reservations (PostgreSQL)', () => {
           .stockMode,
       ).toBe('AT_SALE');
       expect(await quantityOf(p.id)).toBe(7);
+    });
+  });
+  // ---------------------------------------------------------------------------
+  // T2 — selling reserved stock (S6) and shortage resolution (S7)
+  // ---------------------------------------------------------------------------
+
+  const PIN = '4321';
+
+  /** A manager of the branch with an approval PIN; `grant` false = no permission. */
+  async function approver(b: Branch, grant = true): Promise<string> {
+    const member = await world.member(
+      b.tenantId,
+      grant ? 'Gerente Apartado' : 'Ayudante',
+      grant ? ['ReservedStockOverride:approve'] : ['Sale:read'],
+    );
+    await prisma.userApprovalPin.create({
+      data: {
+        userId: member.userId,
+        pinHash: (await HashedPin.fromPlain(PIN)).value,
+      },
+    });
+    return member.userId;
+  }
+
+  /** A charged deferred (pickup) sale holding `quantity` units. */
+  async function deferredSale(
+    b: Branch,
+    productId: string,
+    quantity: number,
+  ): Promise<string> {
+    const saleId = await draft(b, productId, quantity, 'pickup');
+    const res = await charge(b, saleId, quantity * 1000);
+    expect(res.status).toBe(201);
+    return saleId;
+  }
+
+  /** Units added to the product's untracked portion (stock arrives). */
+  async function restock(b: Branch, productId: string, quantity: number) {
+    await run(b, () =>
+      app.get(TenantPrismaService, { strict: false }).runInTransaction(() =>
+        app.get(StockJournalWriter, { strict: false }).apply(
+          [
+            {
+              bucket: { kind: 'PRODUCT_UNTRACKED', productId },
+              delta: quantity,
+            },
+          ],
+          {
+            type: 'ADJUSTMENT',
+            groupType: 'ADJUSTMENT',
+            groupId: randomUUID(),
+            actor: { id: b.member.userId, displayName: 'Cajera' },
+            reason: 'OTHER',
+          },
+        ),
+      ),
+    );
+  }
+
+  /** A RESERVED backorder holding `quantity` units of the product. */
+  async function reservedBackorder(
+    b: Branch,
+    productId: string,
+    quantity: number,
+  ): Promise<string> {
+    const decision = await prisma.humanDecision.create({
+      data: {
+        tenantId: b.tenantId,
+        source: 'houndfe-chatbot',
+        sourceRequestId: randomUUID(),
+        type: 'RESTOCK',
+        canonicalRequestHash: 'h'.repeat(64),
+        submittedCredentialId: 'cred',
+        branchId: b.tenantId,
+        branchName: 'Apartado',
+        productId,
+        productName: 'Croquetas',
+        variantId: null,
+        status: 'RESOLVED',
+        version: 2,
+        resolutionAction: 'PROVIDE_RESTOCK_ESTIMATE',
+        restockDays: 7,
+        resolutionRequestId: randomUUID(),
+        resolvedAt: new Date(Date.now() - DAY),
+        resolvedByActorId: 'actor',
+        resolvedByDisplayName: 'Gerente',
+      },
+    });
+    const backorder = await prisma.backorder.create({
+      data: {
+        tenantId: b.tenantId,
+        folio: `BO-${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`,
+        customerId: b.customerId,
+        productId,
+        quantity,
+        status: 'RESERVED',
+        reservedAt: new Date(),
+        reservedUntil: new Date(Date.now() + 2 * DAY),
+        currentPriceCents: 1000,
+        finalPriceCents: 1000,
+        referencePriceCents: 1000,
+        scheduledAt: new Date(Date.now() - 1000),
+        estimatedArrivalDays: 7,
+        estimatedAt: new Date(Date.now() + 7 * DAY),
+        sourceDecisionId: decision.id,
+        idempotencyKey: randomUUID(),
+        requestHash: 'a'.repeat(64),
+      },
+    });
+    await run(b, () =>
+      app.get(TenantPrismaService, { strict: false }).runInTransaction(() =>
+        app.get(StockJournalWriter, { strict: false }).reserveBackorder({
+          backorderId: backorder.id,
+          productId,
+          variantId: null,
+          quantity,
+          actor: { id: null, displayName: 'Sistema' },
+        }),
+      ),
+    );
+    return backorder.id;
+  }
+
+  const reReserve = (b: Branch, saleId: string) =>
+    request(server())
+      .post(`/sales/${saleId}/stock/re-reserve`)
+      .set('Authorization', auth(b))
+      .send({});
+
+  describe('T2: charge and add-item explain deferred-sale reservations', () => {
+    it('BLOCK: add-item warns, the charge answers 409 STOCK_RESERVED_FOR_DEFERRED_SALE and nothing is written', async () => {
+      const b = await branch('AT_DELIVERY');
+      const p = await product(b, { quantity: 10 });
+      await deferredSale(b, p.id, 8);
+
+      const created = await request(server())
+        .post('/sales/drafts')
+        .set('Authorization', auth(b));
+      const saleId = created.body.id as string;
+      const added = await request(server())
+        .post(`/sales/drafts/${saleId}/items`)
+        .set('Authorization', auth(b))
+        .send({ productId: p.id, quantity: 4 });
+      expect(added.status).toBe(200);
+      expect(added.body.items[0].stockWarning).toEqual({
+        code: 'STOCK_RESERVED_FOR_DEFERRED_SALE',
+        available: 2,
+        reservedForDeferredSales: 8,
+      });
+
+      const res = await charge(b, saleId, 4000, {
+        // BLOCK ignores an approval.
+        reservedStockApproval: {
+          approverUserId: await approver(b),
+          pin: PIN,
+        },
+      });
+
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({
+        error: 'STOCK_RESERVED_FOR_DEFERRED_SALE',
+        available: 2,
+        reservedForDeferredSales: 8,
+        pinOverrideAllowed: false,
+      });
+      expect(await kardex(saleId)).toEqual([]);
+      expect(await quantityOf(p.id)).toBe(2);
+      expect(
+        await prisma.sale.findUniqueOrThrow({ where: { id: saleId } }),
+      ).toMatchObject({ status: 'DRAFT' });
+    });
+  });
+
+  describe('T2: ALLOW_WITH_PIN override (S6)', () => {
+    it('takes the missing units from the newest deferred sale, audits and flags it', async () => {
+      const b = await branch('AT_DELIVERY');
+      expect(
+        (await putSettings(b, { reservedStockPolicy: 'ALLOW_WITH_PIN' }))
+          .status,
+      ).toBe(200);
+      const p = await product(b, { quantity: 10 });
+      const older = await deferredSale(b, p.id, 3);
+      const newer = await deferredSale(b, p.id, 3);
+      const managerId = await approver(b);
+      const saleId = await draft(b, p.id, 6);
+
+      const refused = await charge(b, saleId, 6000);
+      expect(refused.status).toBe(409);
+      expect(refused.body).toMatchObject({
+        error: 'STOCK_RESERVED_FOR_DEFERRED_SALE',
+        available: 4,
+        reservedForDeferredSales: 6,
+        pinOverrideAllowed: true,
+      });
+
+      const res = await charge(b, saleId, 6000, {
+        reservedStockApproval: { approverUserId: managerId, pin: PIN },
+      });
+
+      expect(res.status).toBe(201);
+      expect(await kardex(saleId)).toEqual([
+        { type: 'SALE', delta: -6, lotId: null },
+      ]);
+      expect(await kardex(newer)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+      ]);
+      expect(await kardex(older)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(0);
+
+      const audit = await prisma.saleReservedStockOverride.findMany({
+        where: { saleId },
+      });
+      expect(audit).toEqual([
+        expect.objectContaining({
+          tenantId: b.tenantId,
+          donorSaleId: newer,
+          productId: p.id,
+          variantId: null,
+          quantity: 2,
+          actorUserId: b.member.userId,
+          approverUserId: managerId,
+        }),
+      ]);
+
+      const donor = await get(b, `/sales/${newer}`);
+      expect(donor.status).toBe(200);
+      expect(donor.body.hasStockShortage).toBe(true);
+      expect(donor.body.items[0]).toMatchObject({
+        quantity: 3,
+        reservedQuantity: 1,
+        stockShortageQuantity: 2,
+      });
+      const untouched = await get(b, `/sales/${older}`);
+      expect(untouched.body.hasStockShortage).toBe(false);
+      expect(untouched.body.items[0]).toMatchObject({
+        reservedQuantity: 3,
+        stockShortageQuantity: 0,
+      });
+
+      const list = await get(b, '/sales?hasStockShortage=true');
+      expect(list.status).toBe(200);
+      expect(list.body.data.map((row: { id: string }) => row.id)).toEqual([
+        newer,
+      ]);
+      expect(list.body.data[0].hasStockShortage).toBe(true);
+    });
+
+    it('invalid PIN or an approver without the permission is refused and nothing changes', async () => {
+      const b = await branch('AT_DELIVERY');
+      await putSettings(b, { reservedStockPolicy: 'ALLOW_WITH_PIN' });
+      const p = await product(b, { quantity: 5 });
+      const donor = await deferredSale(b, p.id, 3);
+      const managerId = await approver(b);
+      const helperId = await approver(b, false);
+      const saleId = await draft(b, p.id, 4);
+
+      const wrongPin = await charge(b, saleId, 4000, {
+        reservedStockApproval: { approverUserId: managerId, pin: '9999' },
+      });
+      expect(wrongPin.status).toBe(422);
+      expect(wrongPin.body.error).toBe('APPROVAL_PIN_INVALID');
+
+      const notAllowed = await charge(b, saleId, 4000, {
+        reservedStockApproval: { approverUserId: helperId, pin: PIN },
+      });
+      expect(notAllowed.status).toBe(422);
+      expect(notAllowed.body.error).toBe('APPROVAL_NOT_ALLOWED');
+
+      expect(await kardex(saleId)).toEqual([]);
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(2);
+      expect(
+        await prisma.saleReservedStockOverride.count({ where: { saleId } }),
+      ).toBe(0);
+      expect((await get(b, `/sales/${donor}`)).body.hasStockShortage).toBe(
+        false,
+      );
+    });
+
+    it('never takes units held for backorders', async () => {
+      const b = await branch('AT_DELIVERY');
+      await putSettings(b, { reservedStockPolicy: 'ALLOW_WITH_PIN' });
+      const p = await product(b, { quantity: 5 });
+      const backorderId = await reservedBackorder(b, p.id, 3);
+      const donor = await deferredSale(b, p.id, 1);
+      const managerId = await approver(b);
+      expect(await quantityOf(p.id)).toBe(1);
+      const approval = {
+        reservedStockApproval: { approverUserId: managerId, pin: PIN },
+      };
+
+      // 1 available + 1 deferred < 3: the backorder's units are not offered.
+      const tooMany = await draft(b, p.id, 3);
+      const refused = await charge(b, tooMany, 3000, approval);
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('STOCK_RESERVED_FOR_BACKORDER');
+      expect(await kardex(donor)).toHaveLength(1);
+
+      const fits = await draft(b, p.id, 2);
+      const res = await charge(b, fits, 2000, approval);
+      expect(res.status).toBe(201);
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -1, lotId: null },
+        { type: 'SALE_RELEASE', delta: 1, lotId: null },
+      ]);
+      const held = await prisma.stockMovement.aggregate({
+        where: { groupType: 'BACKORDER', groupId: backorderId },
+        _sum: { delta: true },
+      });
+      expect(held._sum.delta).toBe(-3);
+      expect(
+        await prisma.backorder.findUniqueOrThrow({
+          where: { id: backorderId },
+        }),
+      ).toMatchObject({ status: 'RESERVED' });
+    });
+  });
+
+  describe('T2: shortage resolution (S7)', () => {
+    /** A deferred sale of 3 that lost 2 units to a PIN sale (0 available). */
+    async function shortageSale(b: Branch) {
+      await putSettings(b, { reservedStockPolicy: 'ALLOW_WITH_PIN' });
+      const p = await product(b, { quantity: 3 });
+      const donor = await deferredSale(b, p.id, 3);
+      const managerId = await approver(b);
+      const thief = await draft(b, p.id, 2);
+      expect(
+        (
+          await charge(b, thief, 2000, {
+            reservedStockApproval: { approverUserId: managerId, pin: PIN },
+          })
+        ).status,
+      ).toBe(201);
+      expect(await quantityOf(p.id)).toBe(0);
+      return { p, donor };
+    }
+
+    it('delivery answers 409 SALE_STOCK_SHORTAGE and changes nothing; once stock arrives it re-reserves and converts', async () => {
+      const b = await branch('AT_DELIVERY');
+      const { p, donor } = await shortageSale(b);
+
+      const blocked = await handover(b, donor);
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.error).toBe('SALE_STOCK_SHORTAGE');
+      expect(blocked.body.details).toEqual([
+        { productId: p.id, variantId: null, missing: 2, available: 0 },
+      ]);
+      expect(
+        await prisma.sale.findUniqueOrThrow({ where: { id: donor } }),
+      ).toMatchObject({ deliveryStatus: 'PENDING' });
+      expect(await kardex(donor)).toHaveLength(2);
+
+      await restock(b, p.id, 5);
+      const res = await handover(b, donor);
+
+      expect(res.status).toBe(200);
+      expect(res.body.deliveryStatus).toBe('DELIVERED');
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+        { type: 'SALE_RESERVE', delta: -2, lotId: null },
+        { type: 'SALE_RELEASE', delta: 3, lotId: null },
+        { type: 'SALE', delta: -3, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(3);
+      const detail = await get(b, `/sales/${donor}`);
+      expect(detail.body.hasStockShortage).toBe(false);
+      expect(detail.body.items[0]).toMatchObject({
+        reservedQuantity: 0,
+        stockShortageQuantity: 0,
+      });
+    });
+
+    it('POST /sales/:id/stock/re-reserve: 409 without stock, re-reserves and clears the flag when covered', async () => {
+      const b = await branch('AT_DELIVERY');
+      const { p, donor } = await shortageSale(b);
+
+      const blocked = await reReserve(b, donor);
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.error).toBe('SALE_STOCK_SHORTAGE');
+      expect(blocked.body.details).toEqual([
+        { productId: p.id, variantId: null, missing: 2, available: 0 },
+      ]);
+
+      await restock(b, p.id, 2);
+      const res = await reReserve(b, donor);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        saleId: donor,
+        hasStockShortage: false,
+        reReserved: [{ productId: p.id, variantId: null, quantity: 2 }],
+      });
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+        { type: 'SALE_RESERVE', delta: -2, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(0);
+      const detail = await get(b, `/sales/${donor}`);
+      expect(detail.body.hasStockShortage).toBe(false);
+      expect(detail.body.items[0]).toMatchObject({
+        reservedQuantity: 3,
+        stockShortageQuantity: 0,
+      });
+
+      // Nothing missing: a repeat is a no-op.
+      const again = await reReserve(b, donor);
+      expect(again.status).toBe(200);
+      expect(again.body.reReserved).toEqual([]);
+      expect(await kardex(donor)).toHaveLength(3);
+    });
+
+    it('own-route check-in of a delivery sale with a shortage answers 409 and changes nothing', async () => {
+      const b = await branch('AT_DELIVERY');
+      await putSettings(b, { reservedStockPolicy: 'ALLOW_WITH_PIN' });
+      const p = await product(b, { quantity: 3 });
+      const donor = await draft(b, p.id, 3, 'delivery');
+      expect((await charge(b, donor, 3000, { delivery: true })).status).toBe(
+        201,
+      );
+      const managerId = await approver(b);
+      const thief = await draft(b, p.id, 1);
+      expect(
+        (
+          await charge(b, thief, 1000, {
+            reservedStockApproval: { approverUserId: managerId, pin: PIN },
+          })
+        ).status,
+      ).toBe(201);
+      const routeId = randomUUID();
+      await prisma.deliveryRoute.create({
+        data: {
+          id: routeId,
+          tenantId: b.tenantId,
+          driverUserId: b.member.userId,
+          status: 'ACTIVE',
+          startedAt: new Date(),
+        },
+      });
+      const stopId = randomUUID();
+      await prisma.deliveryRouteStop.create({
+        data: {
+          id: stopId,
+          tenantId: b.tenantId,
+          routeId,
+          saleId: donor,
+          sortOrder: 0,
+          status: 'PENDING',
+          activeRouteId: routeId,
+        },
+      });
+
+      const res = await request(server())
+        .post(`/delivery-routes/${routeId}/stops/${stopId}/check-in`)
+        .set('Authorization', auth(b))
+        .send({});
+
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe('SALE_STOCK_SHORTAGE');
+      expect(res.body.details).toEqual([
+        { productId: p.id, variantId: null, missing: 1, available: 0 },
+      ]);
+      expect(
+        await prisma.sale.findUniqueOrThrow({ where: { id: donor } }),
+      ).toMatchObject({ deliveryStatus: 'PENDING' });
+      expect(
+        await prisma.deliveryRouteStop.findUniqueOrThrow({
+          where: { id: stopId },
+        }),
+      ).toMatchObject({ status: 'PENDING' });
+      expect(await kardex(donor)).toHaveLength(2);
+    });
+
+    it('carrier tracking never refuses a parcel that left: converts what is held and keeps the flag; re-reserve then deducts', async () => {
+      const b = await branch('AT_DELIVERY');
+      await putSettings(b, { reservedStockPolicy: 'ALLOW_WITH_PIN' });
+      const p = await product(b, { quantity: 3 });
+      const donor = await draft(b, p.id, 3, 'delivery');
+      expect((await charge(b, donor, 3000, { delivery: true })).status).toBe(
+        201,
+      );
+      const managerId = await approver(b);
+      const thief = await draft(b, p.id, 1);
+      expect(
+        (
+          await charge(b, thief, 1000, {
+            reservedStockApproval: { approverUserId: managerId, pin: PIN },
+          })
+        ).status,
+      ).toBe(201);
+      await prisma.sale.update({
+        where: { id: donor },
+        data: { deliveryMethod: 'CARRIER', fulfillmentMode: 'DELIVERY' },
+      });
+      const shipment = await prisma.shipment.create({
+        data: {
+          tenantId: b.tenantId,
+          saleId: donor,
+          provider: 'SKYDROPX',
+          providerShipmentId: `sky-${randomUUID()}`,
+          carrier: 'FedEx',
+          service: 'Express',
+          trackingNumber: `TN-${randomUUID().slice(0, 12)}`,
+          status: 'PURCHASED',
+          quotedCostCents: 15000,
+          costCents: 14800,
+          labelFormat: 'thermal_4x6',
+          cartaPorte: {},
+          package: {},
+          providerRef: {},
+          purchasedAt: new Date(),
+          createdByUserId: b.member.userId,
+        },
+      });
+      const store = new PrismaShipmentTrackingStore(
+        app.get(TenantPrismaService, { strict: false }),
+        app.get(PrismaService, { strict: false }),
+        app.get(SaleStockService, { strict: false }),
+      );
+
+      await run(b, () =>
+        store.ingest(shipment.id, {
+          events: [
+            {
+              occurredAt: new Date('2026-12-02T10:00:00Z'),
+              status: 'IN_TRANSIT' as never,
+              rawStatus: 'in_transit',
+              description: 'IN_TRANSIT',
+              location: 'CDMX',
+            },
+          ],
+          estimatedDeliveryAt: null,
+          source: 'POLL',
+          receivedAt: new Date(),
+        }),
+      );
+
+      expect(
+        await prisma.sale.findUniqueOrThrow({ where: { id: donor } }),
+      ).toMatchObject({ deliveryStatus: 'SHIPPED' });
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+        { type: 'SALE_RELEASE', delta: 1, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+        { type: 'SALE', delta: -2, lotId: null },
+      ]);
+      expect((await get(b, `/sales/${donor}`)).body.hasStockShortage).toBe(
+        true,
+      );
+
+      await restock(b, p.id, 1);
+      const res = await reReserve(b, donor);
+      expect(res.status).toBe(200);
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+        { type: 'SALE_RELEASE', delta: 1, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+        { type: 'SALE', delta: -2, lotId: null },
+        { type: 'SALE_RESERVE', delta: -1, lotId: null },
+        { type: 'SALE_RELEASE', delta: 1, lotId: null },
+        { type: 'SALE', delta: -1, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(0);
+      expect((await get(b, `/sales/${donor}`)).body.hasStockShortage).toBe(
+        false,
+      );
+      await prisma.shipmentTrackingEvent.deleteMany({
+        where: { shipmentId: shipment.id },
+      });
+      await prisma.shipment.delete({ where: { id: shipment.id } });
+    });
+
+    it('cancelling a sale with a shortage releases what it holds and clears the flag', async () => {
+      const b = await branch('AT_DELIVERY');
+      const { p, donor } = await shortageSale(b);
+
+      expect((await cancel(b, donor)).status).toBe(200);
+
+      expect(await kardex(donor)).toEqual([
+        { type: 'SALE_RESERVE', delta: -3, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+        { type: 'SALE_RELEASE', delta: 1, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(1);
+      expect((await get(b, `/sales/${donor}`)).body.hasStockShortage).toBe(
+        false,
+      );
+    });
+  });
+
+  describe('T2: bot PICKUP sales are handed over at the counter', () => {
+    async function botPickup(b: Branch, productId: string, paid: boolean) {
+      const confirmed = await run(b, () =>
+        app.get(SalesService, { strict: false }).confirmBotSale({
+          cashierUserId: b.member.userId,
+          customerId: b.customerId,
+          fulfillmentMode: 'PICKUP',
+          items: [
+            {
+              productId,
+              productName: 'Croquetas',
+              quantity: 2,
+              unitPriceCents: 1000,
+            },
+          ],
+        }),
+      );
+      if (paid) {
+        await prisma.sale.update({
+          where: { id: confirmed.saleId },
+          data: { paymentStatus: 'PAID', paidCents: 2000, debtCents: 0 },
+        });
+      }
+      return confirmed.saleId;
+    }
+
+    it('AT_DELIVERY: the handover delivers and converts the reservation', async () => {
+      const b = await branch('AT_DELIVERY');
+      const p = await product(b, { quantity: 10 });
+      const saleId = await botPickup(b, p.id, true);
+      expect(await kardex(saleId)).toEqual([
+        { type: 'SALE_RESERVE', delta: -2, lotId: null },
+      ]);
+
+      const res = await handover(b, saleId);
+
+      expect(res.status).toBe(200);
+      expect(res.body.deliveryStatus).toBe('DELIVERED');
+      expect(await kardex(saleId)).toEqual([
+        { type: 'SALE_RESERVE', delta: -2, lotId: null },
+        { type: 'SALE_RELEASE', delta: 2, lotId: null },
+        { type: 'SALE', delta: -2, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(8);
+    });
+
+    it('a balance due is collected or refused like a POS pickup order', async () => {
+      const b = await branch('AT_DELIVERY');
+      const p = await product(b, { quantity: 10 });
+      const saleId = await botPickup(b, p.id, false);
+
+      const res = await handover(b, saleId);
+
+      expect(res.status).toBe(422);
+      expect(res.body.error ?? res.body.code).toBe('ORDER_BALANCE_DUE');
+      expect(await kardex(saleId)).toHaveLength(1);
+    });
+
+    it('AT_SALE: the handover only marks it delivered (stock already deducted)', async () => {
+      const b = await branch();
+      const p = await product(b, { quantity: 10 });
+      const saleId = await botPickup(b, p.id, true);
+
+      const res = await handover(b, saleId);
+
+      expect(res.status).toBe(200);
+      expect(res.body.deliveryStatus).toBe('DELIVERED');
+      expect(await kardex(saleId)).toEqual([
+        { type: 'SALE', delta: -2, lotId: null },
+      ]);
+      expect(await quantityOf(p.id)).toBe(8);
     });
   });
 });

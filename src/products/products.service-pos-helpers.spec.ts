@@ -463,6 +463,7 @@ describe('ProductsService — POS Helpers', () => {
         available: false,
         currentStock: 18,
         reservedForBackorders: 0,
+        reservedForDeferredSales: 0,
       });
       expect(journal.expiredLotQuantity).toHaveBeenCalledWith('prod-lots');
     });
@@ -484,6 +485,7 @@ describe('ProductsService — POS Helpers', () => {
         available: false,
         currentStock: 0,
         reservedForBackorders: 0,
+        reservedForDeferredSales: 0,
       });
     });
 
@@ -554,6 +556,7 @@ describe('ProductsService — POS Helpers', () => {
         available: false,
         currentStock: 5,
         reservedForBackorders: 0,
+        reservedForDeferredSales: 0,
       });
     });
 
@@ -609,6 +612,7 @@ describe('ProductsService — POS Helpers', () => {
         available: false,
         currentStock: 5,
         reservedForBackorders: 0,
+        reservedForDeferredSales: 0,
       });
     });
 

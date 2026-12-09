@@ -294,6 +294,98 @@ export class StockJournalWriter {
   }
 
   /**
+   * reserved-stock / T2 (S6) — units a deferred sale holds for one line
+   * (`variantId` null = product level) in SELLABLE buckets: its variant, the
+   * untracked portion, or NON-expired lots that still exist. Locks the
+   * product (journal order). What a manager-approved sale may take from it.
+   */
+  async saleHeldSellable(
+    input: { saleId: string; productId: string; variantId: string | null },
+    now: Date = new Date(),
+  ): Promise<number> {
+    const plan = await this.lockAndPlan([input.productId], now);
+    const held = await this.sellableSaleHeld(plan, input);
+    return held.reduce((sum, entry) => sum + entry.held, 0);
+  }
+
+  /**
+   * reserved-stock / T2 (S6) — hands back up to `quantity` units of ONE line
+   * the deferred sale holds (`SALE_RELEASE`, groupId = the donor sale), from
+   * its sellable buckets, most recently reserved bucket first. No listeners:
+   * the released units are for the manager-approved sale charged next in the
+   * same transaction (callers hold the product locks), never for a waiting
+   * backorder. Returns the rows written (their deltas sum to what was freed).
+   */
+  async releaseSaleHoldUnits(
+    input: {
+      saleId: string;
+      productId: string;
+      variantId: string | null;
+      quantity: number;
+      actor: StockActor;
+    },
+    now: Date = new Date(),
+  ): Promise<AppliedStockMovement[]> {
+    const plan = await this.lockAndPlan([input.productId], now);
+    const held = await this.sellableSaleHeld(plan, input);
+    let remaining = input.quantity;
+    for (const entry of [...held].reverse()) {
+      if (remaining <= 0) break;
+      const take = Math.min(entry.held, remaining);
+      plan.apply({ bucket: entry.bucket, delta: take });
+      remaining -= take;
+    }
+    return this.persist(
+      plan,
+      {
+        type: 'SALE_RELEASE',
+        groupType: 'SALE',
+        groupId: input.saleId,
+        actor: input.actor,
+      },
+      now,
+    );
+  }
+
+  /** Held buckets of one sale line that a charge could sell (see `saleHeldSellable`). */
+  private async sellableSaleHeld(
+    plan: StockPlan,
+    input: { saleId: string; productId: string; variantId: string | null },
+  ): Promise<Array<{ bucket: StockBucketRef; held: number }>> {
+    const held = await this.saleHeldBuckets(input.saleId);
+    const result: Array<{ bucket: StockBucketRef; held: number }> = [];
+    for (const entry of held) {
+      if (entry.productId !== input.productId) continue;
+      if ((entry.variantId ?? null) !== input.variantId) continue;
+      let bucket: StockBucketRef;
+      if (entry.bucketKind === 'VARIANT' && entry.variantId) {
+        bucket = {
+          kind: 'VARIANT',
+          productId: entry.productId,
+          variantId: entry.variantId,
+        };
+      } else if (entry.bucketKind === 'LOT' && entry.lotId) {
+        bucket = {
+          kind: 'LOT',
+          productId: entry.productId,
+          lotId: entry.lotId,
+        };
+        // Expired lots are not sellable; a deleted lot cannot be released to.
+        if (
+          !plan.has(bucket) ||
+          plan.isLotExpired(entry.productId, entry.lotId)
+        )
+          continue;
+      } else {
+        bucket = { kind: 'PRODUCT_UNTRACKED', productId: entry.productId };
+      }
+      if (!plan.has(bucket)) continue;
+      result.push({ bucket, held: entry.held });
+    }
+    return result;
+  }
+
+  /**
    * reserved-stock / T1 (S5) — hands everything the sale still holds back
    * to its buckets (`SALE_RELEASE`). No listeners: the caller (`reverseSale`)
    * runs them once for the whole cancellation.
