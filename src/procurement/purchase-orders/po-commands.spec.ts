@@ -75,6 +75,7 @@ function harness() {
     casLost: false,
     failAudit: false,
     failReceipt: false,
+    activeReceipts: 0,
     tenantName: 'Branch',
   };
   const sqls: string[] = [];
@@ -183,6 +184,9 @@ function harness() {
             | 'confirmedByDisplayName'
             | 'cancelledAt'
             | 'cancelledByDisplayName'
+            | 'closedAt'
+            | 'closedByDisplayName'
+            | 'closeReason'
             | 'lineSubtotalsSnapshot'
           >;
         }) => {
@@ -193,6 +197,9 @@ function harness() {
             confirmedByDisplayName: null,
             cancelledAt: null,
             cancelledByDisplayName: null,
+            closedAt: null,
+            closedByDisplayName: null,
+            closeReason: null,
             lineSubtotalsSnapshot: null,
             createdAt: time,
             updatedAt: time,
@@ -275,6 +282,10 @@ function harness() {
         lines.push(...data);
         return { count: data.length };
       }),
+    },
+    // po-receiving: the cancel guard counts ACTIVE goods receipts (read only).
+    procurementGoodsReceipt: {
+      count: jest.fn(async () => flags.activeReceipts),
     },
     procurementPurchaseOrderAudit: {
       findFirstOrThrow: jest.fn(
@@ -1362,13 +1373,18 @@ describe('PurchaseOrderCommands cancel (S5)', () => {
       'receipt',
       'order',
       'supplier',
+      // po-receiving: lock-free read of the lines' live lot flag.
+      'products',
     ]);
-    // The only reference read is the lock-free supplier version for the response.
+    // Reference reads are lock-free: the supplier version and the lot flag.
     const supplierRead = h.sqls.find((sql) =>
       sql.includes('FROM "procurement_suppliers"'),
     );
     expect(supplierRead).not.toMatch(/FOR (UPDATE|SHARE|NO KEY)/);
-    expect(h.sqls.filter((sql) => /products|variants/.test(sql))).toEqual([]);
+    const productReads = h.sqls.filter((sql) => /products|variants/.test(sql));
+    expect(productReads).toHaveLength(1);
+    expect(productReads[0]).toContain('"useLotsAndExpirations"');
+    expect(productReads[0]).not.toMatch(/FOR (UPDATE|SHARE|NO KEY)|variants/);
     expect(result.statusCode).toBe(200);
     expect(result.body).toMatchObject({
       id,
@@ -1450,6 +1466,16 @@ describe('PurchaseOrderCommands cancel (S5)', () => {
       beforeSnapshot: confirmed.body,
       afterSnapshot: result.body,
     });
+  });
+  it('po-receiving: a CONFIRMED order with ACTIVE goods receipts is ORDER_HAS_RECEIPTS, after the CAS', async () => {
+    const h = harness();
+    const created = await h.service.createDraft('c', selected);
+    await confirm(h, confirmBodyOf(created.body));
+    h.flags.activeReceipts = 1;
+    await rejected(h, () => cancel(h, 9), 409, 'ORDER_VERSION_CONFLICT');
+    await rejected(h, () => cancel(h, 2), 409, 'ORDER_HAS_RECEIPTS');
+    h.flags.activeReceipts = 0;
+    expect((await cancel(h, 2, 'after')).body.status).toBe('CANCELLED');
   });
   it('ORDER_VERSION_CONFLICT first, then ORDER_STATE_CONFLICT for CANCELLED', async () => {
     const h = harness();
@@ -1589,6 +1615,7 @@ describe('PurchaseOrderCommands S1 invariant: procurement tables only', () => {
       [
         '$executeRaw',
         '$queryRaw',
+        'procurementGoodsReceipt',
         'procurementPurchaseOrder',
         'procurementPurchaseOrderAudit',
         'procurementPurchaseOrderLine',

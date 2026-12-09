@@ -47,6 +47,13 @@ export type AppSubjects =
   | 'ProcurementPurchaseOrder'
   | 'ProcurementOrderConfirmation'
   | 'ProcurementOrderCancellation'
+  // po-receiving / T1 (S11, doc 69 §6) — goods receipts (read/create, update =
+  // payment status), their reversal, closing an order short and the
+  // per-sucursal receiving settings. Separate grants; no default role.
+  | 'ProcurementGoodsReceipt'
+  | 'ProcurementGoodsReceiptReversal'
+  | 'ProcurementOrderClosure'
+  | 'ProcurementReceivingSettings'
   | 'InventoryJournal'
   | 'InventoryAdjustment'
   | 'ProductEditorialDraft'
@@ -223,6 +230,45 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     subject: 'ProcurementOrderCancellation',
     action: 'create',
     description: 'Cancel purchase orders',
+  },
+
+  // po-receiving / T1 (S11, doc 69 §6): receive, read and reverse are
+  // separate grants; no default role assignment (r2) and no manage row.
+  {
+    subject: 'ProcurementGoodsReceipt',
+    action: 'read',
+    description: 'Ver recepciones de compra y sus costos',
+  },
+  {
+    subject: 'ProcurementGoodsReceipt',
+    action: 'create',
+    description: 'Recibir mercancía y registrar compras directas',
+  },
+  {
+    subject: 'ProcurementGoodsReceipt',
+    action: 'update',
+    description: 'Cambiar el estado de pago de una recepción de compra',
+  },
+  {
+    subject: 'ProcurementGoodsReceiptReversal',
+    action: 'create',
+    description: 'Revertir una recepción de compra',
+  },
+  {
+    subject: 'ProcurementOrderClosure',
+    action: 'create',
+    description: 'Cerrar una orden de compra con faltante',
+  },
+  {
+    subject: 'ProcurementReceivingSettings',
+    action: 'read',
+    description: 'Ver la configuración de recepción de compras de la sucursal',
+  },
+  {
+    subject: 'ProcurementReceivingSettings',
+    action: 'update',
+    description:
+      'Cambiar la configuración de recepción de compras de la sucursal',
   },
 
   // Inventory journal (O1): granular, no inheritance from Product/Sale and no

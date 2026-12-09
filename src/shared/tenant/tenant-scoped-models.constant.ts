@@ -4,6 +4,12 @@ export const TENANT_SCOPED_MODELS = new Set([
   'ProcurementPurchaseOrderLine',
   'ProcurementPurchaseOrderAudit',
   'ProcurementPurchaseOrderReceipt',
+  // Goods receipts, their lines/lots, receiving settings and command records.
+  'ProcurementGoodsReceipt',
+  'ProcurementGoodsReceiptLine',
+  'ProcurementGoodsReceiptLot',
+  'ProcurementReceivingSettings',
+  'ProcurementReceivingCommand',
   // Supplier state and durable evidence must all receive tenant injection.
   'ProcurementSupplier',
   'ProcurementSupplierAudit',

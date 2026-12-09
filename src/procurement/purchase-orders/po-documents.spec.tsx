@@ -32,6 +32,10 @@ function order(overrides: Partial<PurchaseOrder> = {}): PurchaseOrder {
         productId: 'p1',
         variantId: null,
         orderedQuantity: '10',
+        receivedQuantity: '0',
+        pendingQuantity: '10',
+        closedQuantity: '0',
+        useLotsAndExpirations: false,
         informedUnitCost: {
           amount: '70.50',
           currency: 'MXN',
@@ -44,6 +48,10 @@ function order(overrides: Partial<PurchaseOrder> = {}): PurchaseOrder {
         productId: 'p2',
         variantId: null,
         orderedQuantity: '3',
+        receivedQuantity: '0',
+        pendingQuantity: '3',
+        closedQuantity: '0',
+        useLotsAndExpirations: false,
         informedUnitCost: {
           amount: '28.3333',
           currency: 'MXN',
@@ -102,6 +110,9 @@ function order(overrides: Partial<PurchaseOrder> = {}): PurchaseOrder {
     confirmedBy: { displayName: 'Audit Compras Total' },
     cancelledAt: null,
     cancelledBy: null,
+    closedAt: null,
+    closedBy: null,
+    closeReason: null,
     ...overrides,
   };
 }

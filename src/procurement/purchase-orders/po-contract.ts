@@ -62,6 +62,10 @@ export const PURCHASE_ORDER_STATUSES = [
   'DRAFT',
   'CONFIRMED',
   'CANCELLED',
+  // po-receiving (doc 69 §2): goods receipts and close-short.
+  'PARTIALLY_RECEIVED',
+  'RECEIVED',
+  'CLOSED',
 ] as const;
 export type PurchaseOrderStatus = (typeof PURCHASE_ORDER_STATUSES)[number];
 export interface PurchaseOrderListQuery {
@@ -99,7 +103,23 @@ export interface PurchaseOrderIssue {
   path: string;
   code: PurchaseOrderIssueCode;
 }
-export interface PurchaseOrder extends OrderInput {
+/**
+ * po-receiving (doc 69 §2): each line of the PO detail adds its progress as
+ * canonical decimal strings, like `orderedQuantity`. Pending is
+ * `max(0, ordered - received - closed)`; null while `orderedQuantity` is null.
+ */
+export interface PurchaseOrderLineView extends OrderLine {
+  receivedQuantity: string;
+  pendingQuantity: string | null;
+  closedQuantity: string;
+  /**
+   * Always present: true when receiving this line requires lots (stocked
+   * PRODUCT with lots and expirations, no variant). Read live.
+   */
+  useLotsAndExpirations: boolean;
+}
+export interface PurchaseOrder extends Omit<OrderInput, 'lines'> {
+  lines: PurchaseOrderLineView[];
   id: string;
   version: number;
   status: PurchaseOrderStatus;
@@ -132,6 +152,10 @@ export interface PurchaseOrder extends OrderInput {
   confirmedBy: { displayName: string } | null;
   cancelledAt: string | null;
   cancelledBy: { displayName: string } | null;
+  /** po-receiving: set only when the order was closed short (CLOSED). */
+  closedAt: string | null;
+  closedBy: { displayName: string } | null;
+  closeReason: string | null;
 }
 export interface PurchaseOrderTotal {
   amount: string;
@@ -195,6 +219,9 @@ const ERROR_STATUS = {
   ELIGIBILITY_CHANGED: 409,
   SUPPLIER_VERSION_CONFLICT: 409,
   ORDER_STATE_CONFLICT: 409,
+  // po-receiving (doc 69 §7): an order with goods received is closed short,
+  // never cancelled.
+  ORDER_HAS_RECEIPTS: 409,
   IDEMPOTENCY_KEY_CONFLICT: 409,
   IDEMPOTENCY_KEY_IN_FLIGHT: 409,
   // D29: sending the PO needs a recipient (supplier email or explicit `to`).

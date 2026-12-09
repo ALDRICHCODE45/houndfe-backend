@@ -38,6 +38,7 @@ function harness() {
     failReceipt: false,
     casLost: false,
     referenced: false,
+    purchased: false,
     fkRestrict: false,
   };
   let permissions = ['create', 'read', 'update', 'delete'].map((action) => ({
@@ -157,6 +158,12 @@ function harness() {
         flags.referenced ? { id: 'referencing-order' } : null,
       ),
     },
+    // po-receiving: purchases (goods receipts) also keep their supplier.
+    procurementGoodsReceipt: {
+      findFirst: jest.fn(async () =>
+        flags.purchased ? { id: 'referencing-receipt' } : null,
+      ),
+    },
     procurementSupplierReceipt: {
       findFirst: jest.fn(
         async ({ where }: { where: Record<string, unknown> }) => {
@@ -219,7 +226,7 @@ function harness() {
 }
 
 describe('SupplierCommands purchase-order restrict guard', () => {
-  it.each(['referenced', 'fkRestrict'] as const)(
+  it.each(['referenced', 'purchased', 'fkRestrict'] as const)(
     'maps %s to exact 409 and keeps supplier/evidence unchanged',
     async (flag) => {
       const h = harness();
@@ -456,6 +463,7 @@ describe('SupplierCommands public interface', () => {
     expect(Object.keys(h.tx).sort()).toEqual([
       '$executeRaw',
       '$queryRaw',
+      'procurementGoodsReceipt',
       'procurementPurchaseOrder',
       'procurementSupplier',
       'procurementSupplierAudit',

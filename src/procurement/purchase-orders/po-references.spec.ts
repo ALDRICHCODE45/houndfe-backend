@@ -114,6 +114,7 @@ describe('tenant-qualified purchase-order reference observation', () => {
     expect(result).toEqual({
       tenantName: 'Branch',
       facts: { supplier: 'missing', lines: {} },
+      lotTracking: new Map(),
       supplierVersion: null,
       supplierDisplaySnapshot: null,
       lineDisplaySnapshots: [],

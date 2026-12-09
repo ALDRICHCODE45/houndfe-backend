@@ -26,6 +26,14 @@ import {
 } from './po-pdf.document';
 import { PurchaseOrderQueries } from './po-queries';
 
+/** po-receiving: every status that comes from a confirmation stays printable. */
+const PRINTABLE_STATUSES: ReadonlySet<PurchaseOrder['status']> = new Set([
+  'CONFIRMED',
+  'PARTIALLY_RECEIVED',
+  'RECEIVED',
+  'CLOSED',
+]);
+
 export interface PurchaseOrderDocumentSource {
   order: PurchaseOrder;
   supplierContact: PurchaseOrderSupplierContact | null;
@@ -85,7 +93,7 @@ export class PurchaseOrderDocuments {
   async pdf(value: unknown): Promise<PurchaseOrderPdf> {
     const id = parsePurchaseOrderId(value);
     const source = await this.queries.documentSource(id);
-    if (source.order.status !== 'CONFIRMED')
+    if (!PRINTABLE_STATUSES.has(source.order.status))
       throw new PurchaseOrderContractError('ORDER_STATE_CONFLICT');
     let buffer: Buffer;
     try {

@@ -39,6 +39,9 @@ const header = (
   confirmedByDisplayName: null,
   cancelledAt: null,
   cancelledByDisplayName: null,
+  closedAt: null,
+  closedByDisplayName: null,
+  closeReason: null,
   lineSubtotalsSnapshot: null,
   createdAt: time,
   updatedAt: time,
@@ -60,6 +63,9 @@ const stored = (): ProcurementPurchaseOrderLine => ({
   productName: 'Stored boxes',
   variantName: null,
   unitSnapshot: 'CAJA',
+  receivedQuantity: '0',
+  closedQuantity: '0',
+  lineCloseReason: null,
 });
 const order = (): OrderInput => storedOrderInput(header(), [stored()]);
 const facts = (
@@ -271,7 +277,13 @@ describe('shared purchase-order response builder (closed orders)', () => {
       location: { detail: null },
       createdAt: time.toISOString(),
       updatedAt: later.toISOString(),
-      lines: order().lines,
+      lines: order().lines.map((line) => ({
+        ...line,
+        receivedQuantity: '0',
+        pendingQuantity: '2',
+        closedQuantity: '0',
+        useLotsAndExpirations: false,
+      })),
       supplierDisplaySnapshot: {
         id: supplierId,
         displayName: 'Stored supplier',
@@ -310,6 +322,9 @@ describe('shared purchase-order response builder (closed orders)', () => {
       confirmedBy: { displayName: 'Ana Compras' },
       cancelledAt: null,
       cancelledBy: null,
+      closedAt: null,
+      closedBy: null,
+      closeReason: null,
     });
   });
   it('keeps confirmed subtotals and snapshots after a later cancel', () => {
@@ -371,6 +386,81 @@ describe('shared purchase-order response builder (closed orders)', () => {
       lineDisplaySnapshots: [],
       supplierCurrentVersion: null,
     });
+  });
+});
+
+describe('po-receiving line progress and close-short fields', () => {
+  it('reads received/closed from the stored line and derives pending', () => {
+    const row = header({
+      status: 'CLOSED',
+      confirmedAt: time,
+      confirmedByDisplayName: 'Ana Compras',
+      closedAt: later,
+      closedByDisplayName: 'Rita Recibe',
+      closeReason: 'Cerrar con faltante',
+      lineSubtotalsSnapshot: [],
+    });
+    const line = {
+      ...stored(),
+      orderedQuantity: '5',
+      receivedQuantity: '2',
+      closedQuantity: '3',
+    };
+    const result = buildPurchaseOrder(row, 1, { lines: [line] });
+    expect(result.lines[0]).toMatchObject({
+      orderedQuantity: '5',
+      receivedQuantity: '2',
+      pendingQuantity: '0',
+      closedQuantity: '3',
+    });
+    expect(result).toMatchObject({
+      status: 'CLOSED',
+      closedAt: later.toISOString(),
+      closedBy: { displayName: 'Rita Recibe' },
+      closeReason: 'Cerrar con faltante',
+      canConfirm: false,
+    });
+  });
+  it('flags lot capture only for non-variant lines of lot-tracked products', () => {
+    const row = header({
+      status: 'CONFIRMED',
+      confirmedAt: time,
+      confirmedByDisplayName: 'Ana Compras',
+      lineSubtotalsSnapshot: [],
+    });
+    const tracking = new Map([[productId, true]]);
+    expect(
+      buildPurchaseOrder(row, 1, { lines: [stored()] }, tracking).lines[0]
+        .useLotsAndExpirations,
+    ).toBe(true);
+    expect(
+      buildPurchaseOrder(
+        row,
+        1,
+        {
+          lines: [
+            { ...stored(), variantId: '40000000-0000-4000-8000-000000000009' },
+          ],
+        },
+        tracking,
+      ).lines[0].useLotsAndExpirations,
+    ).toBe(false);
+    expect(
+      buildPurchaseOrder(row, 1, { lines: [stored()] }).lines[0]
+        .useLotsAndExpirations,
+    ).toBe(false);
+  });
+  it('never reports a negative pending after an over-receipt', () => {
+    const row = header({
+      status: 'RECEIVED',
+      confirmedAt: time,
+      confirmedByDisplayName: 'Ana Compras',
+      lineSubtotalsSnapshot: [],
+    });
+    const line = { ...stored(), orderedQuantity: '10', receivedQuantity: '12' };
+    expect(
+      buildPurchaseOrder(row, 1, { lines: [line] }).lines[0].pendingQuantity,
+    ).toBe('0');
   });
 });
 

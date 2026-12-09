@@ -183,3 +183,15 @@ describe('TENANT_SCOPED_MODELS — multi-axis-variants registration (T1)', () =>
     },
   );
 });
+
+describe('TENANT_SCOPED_MODELS — purchase receiving registration (O4)', () => {
+  it.each([
+    'ProcurementGoodsReceipt',
+    'ProcurementGoodsReceiptLine',
+    'ProcurementGoodsReceiptLot',
+    'ProcurementReceivingSettings',
+    'ProcurementReceivingCommand',
+  ])('registers %s so tenant-scoped reads inject where.tenantId', (model) => {
+    expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);
+  });
+});

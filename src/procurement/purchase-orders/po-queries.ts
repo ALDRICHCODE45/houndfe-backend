@@ -27,6 +27,7 @@ import {
 } from './po-contract';
 import {
   deriveReferenceFacts,
+  lotTrackingOf,
   type ReferenceProduct,
   type ReferenceVariant,
 } from './po-references';
@@ -65,9 +66,11 @@ async function resolvePage(
   const supplierIds = [
     ...new Set(rows.flatMap((row) => (row.supplierId ? [row.supplierId] : []))),
   ].sort();
+  // po-receiving: every order needs the live lot flag of its products, so
+  // products are batched for all rows (variants stay DRAFT-only).
   const productIds = [
     ...new Set(
-      drafts.flatMap((row) =>
+      rows.flatMap((row) =>
         row.lines.flatMap((line) => (line.productId ? [line.productId] : [])),
       ),
     ),
@@ -86,7 +89,8 @@ async function resolvePage(
     : [];
   const products = productIds.length
     ? await tx.$queryRaw<ReferenceProduct[]>(Prisma.sql`
-    SELECT p."id", p."name", p."type", p."unit", p."hasVariants" FROM "products" p
+    SELECT p."id", p."name", p."type", p."unit", p."hasVariants",
+      p."useStock", p."useLotsAndExpirations" FROM "products" p
     WHERE p."tenantId" = ${tenantId} AND p."id" IN (${Prisma.join(productIds)})`)
     : [];
   const variants = variantIds.length
@@ -96,54 +100,65 @@ async function resolvePage(
     : [];
   const supplierById = new Map(suppliers.map((value) => [value.id, value]));
   const productById = new Map(products.map((value) => [value.id, value]));
+  const lotTracking = lotTrackingOf(products);
   const variantById = new Map(variants.map((value) => [value.id, value]));
   return rows.map((row) => {
     const supplier = supplierById.get(row.supplierId ?? '');
     const supplierVersion = supplier?.version ?? null;
     if (row.status !== 'DRAFT')
-      return buildPurchaseOrder(row, supplierVersion, { lines: row.lines });
+      return buildPurchaseOrder(
+        row,
+        supplierVersion,
+        { lines: row.lines },
+        lotTracking,
+      );
     const order = storedOrderInput(row, row.lines);
-    return buildPurchaseOrder(row, supplierVersion, {
-      order,
-      facts: deriveReferenceFacts(
+    return buildPurchaseOrder(
+      row,
+      supplierVersion,
+      {
         order,
-        supplier?.status,
-        productById,
-        variantById,
-      ),
-      tenantName,
-      displays: (invalidLines) => ({
-        supplierDisplaySnapshot: supplier
-          ? {
-              id: supplier.id,
-              displayName: supplier.displayName,
-              status: supplier.status,
-            }
-          : (row.supplierDisplaySnapshot as SupplierDisplaySnapshot | null),
-        lineDisplaySnapshots: row.lines.map((line, index) => {
-          if (invalidLines.has(index))
+        facts: deriveReferenceFacts(
+          order,
+          supplier?.status,
+          productById,
+          variantById,
+        ),
+        tenantName,
+        displays: (invalidLines) => ({
+          supplierDisplaySnapshot: supplier
+            ? {
+                id: supplier.id,
+                displayName: supplier.displayName,
+                status: supplier.status,
+              }
+            : (row.supplierDisplaySnapshot as SupplierDisplaySnapshot | null),
+          lineDisplaySnapshots: row.lines.map((line, index) => {
+            if (invalidLines.has(index))
+              return {
+                lineId: line.lineId,
+                productName: line.productName,
+                variantName: line.variantName,
+                unit: line.unitSnapshot,
+              };
+            const product = productById.get(line.productId ?? '');
+            const variant = variantById.get(line.variantId ?? '');
             return {
               lineId: line.lineId,
-              productName: line.productName,
-              variantName: line.variantName,
-              unit: line.unitSnapshot,
+              productName: product?.type === 'PRODUCT' ? product.name : null,
+              unit: product?.type === 'PRODUCT' ? product.unit : null,
+              variantName:
+                product?.type === 'PRODUCT' &&
+                product.hasVariants &&
+                variant?.productId === product.id
+                  ? variant.name
+                  : null,
             };
-          const product = productById.get(line.productId ?? '');
-          const variant = variantById.get(line.variantId ?? '');
-          return {
-            lineId: line.lineId,
-            productName: product?.type === 'PRODUCT' ? product.name : null,
-            unit: product?.type === 'PRODUCT' ? product.unit : null,
-            variantName:
-              product?.type === 'PRODUCT' &&
-              product.hasVariants &&
-              variant?.productId === product.id
-                ? variant.name
-                : null,
-          };
+          }),
         }),
-      }),
-    });
+      },
+      lotTracking,
+    );
   });
 }
 

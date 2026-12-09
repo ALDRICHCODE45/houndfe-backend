@@ -29,6 +29,9 @@ const line = {
   productName: 'Saved product',
   variantName: 'Saved variant',
   unitSnapshot: 'KILOGRAMO',
+  receivedQuantity: '0',
+  closedQuantity: '0',
+  lineCloseReason: null,
 };
 const row = {
   id,
@@ -48,6 +51,9 @@ const row = {
   confirmedByDisplayName: null as string | null,
   cancelledAt: null as Date | null,
   cancelledByDisplayName: null as string | null,
+  closedAt: null as Date | null,
+  closedByDisplayName: null as string | null,
+  closeReason: null as string | null,
   lineSubtotalsSnapshot: null as unknown,
   createdAt: time,
   updatedAt: time,
@@ -166,6 +172,11 @@ describe('purchase-order read boundary', () => {
             unit: 'KILOGRAMO',
             taxBasis: 'EXCLUDES_TAX',
           },
+          // po-receiving: line progress (a DRAFT received nothing).
+          receivedQuantity: '0',
+          pendingQuantity: '2.5',
+          closedQuantity: '0',
+          useLotsAndExpirations: false,
         },
       ],
       supplierDisplaySnapshot: {
@@ -202,6 +213,9 @@ describe('purchase-order read boundary', () => {
       confirmedBy: null,
       cancelledAt: null,
       cancelledBy: null,
+      closedAt: null,
+      closedBy: null,
+      closeReason: null,
     });
     expect(h.sqls[0].sql).toContain('FOR SHARE');
     expect(h.sqls[3].values).toEqual(['tenant-a', id]);
@@ -574,7 +588,12 @@ describe('purchase-order read boundary', () => {
     });
     // Only the order and the supplier version are read for a closed order.
     const business = h.sqls.slice(3).map((sql) => sql.sql);
-    expect(business.some((sql) => sql.includes('FROM "products"'))).toBe(false);
+    // po-receiving: products are read lock-free only for the live lot flag.
+    expect(
+      business
+        .filter((sql) => sql.includes('FROM "products"'))
+        .every((sql) => !/FOR (UPDATE|SHARE)/.test(sql)),
+    ).toBe(true);
     expect(business.some((sql) => sql.includes('FROM "variants"'))).toBe(false);
   });
   it('reads CANCELLED-from-DRAFT with null subtotals and no supplier read when none is set', async () => {
@@ -749,9 +768,13 @@ describe('purchase-order read boundary', () => {
         ],
       ]);
       const business = h.sqls.slice(3).map((sql) => sql.sql);
-      expect(business.some((sql) => sql.includes('FROM "products"'))).toBe(
-        false,
-      );
+      // po-receiving: products are read lock-free only for the lot flag; the
+      // totals above still come from the frozen snapshot.
+      expect(
+        business
+          .filter((sql) => sql.includes('FROM "products"'))
+          .every((sql) => !/FOR (UPDATE|SHARE)/.test(sql)),
+      ).toBe(true);
     });
     it('CANCELLED-from-CONFIRMED keeps the snapshot total; CANCELLED-from-DRAFT is null', async () => {
       const h = harness();
@@ -818,6 +841,9 @@ describe('purchase-order read boundary', () => {
           'confirmedBy',
           'cancelledAt',
           'cancelledBy',
+          'closedAt',
+          'closedBy',
+          'closeReason',
         ].sort(),
       );
     });

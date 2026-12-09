@@ -125,6 +125,7 @@ import { CatalogEditorialVocabularyModule } from './catalog-editorial/catalog-ed
 import { SuppliersModule } from './procurement/suppliers/suppliers.module';
 import { InventoryModule } from './inventory/inventory.module';
 import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-orders.module';
+import { ReceivingModule } from './procurement/receiving/receiving.module';
 
 @Module({
   imports: [
@@ -257,6 +258,8 @@ import { PurchaseOrdersModule } from './procurement/purchase-orders/purchase-ord
     CatalogEditorialVocabularyModule,
     SuppliersModule,
     PurchaseOrdersModule,
+    // po-receiving / T1 — goods receipts, close-short, receiving settings.
+    ReceivingModule,
     InventoryModule,
     // shipping-zones / T1 (S3) — dedicated poller/dispatcher for the
     // delivery_zone.validation.requested outbox rows. The generic poller

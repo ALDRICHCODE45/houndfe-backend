@@ -17,7 +17,11 @@ export type StockMovementType =
   | 'SALE_CANCELLATION'
   | 'REMOVAL'
   | 'BACKORDER_RESERVE'
-  | 'BACKORDER_RELEASE';
+  | 'BACKORDER_RELEASE'
+  // po-receiving / T1: goods receipt in (groupType PURCHASE_RECEIPT) and its
+  // reversal (T2).
+  | 'PURCHASE_RECEIPT'
+  | 'PURCHASE_RECEIPT_REVERSAL';
 
 export type StockAdjustmentReason =
   | 'PHYSICAL_COUNT'
@@ -37,7 +41,9 @@ export type StockMovementGroupType =
   | 'SALE'
   | 'ADJUSTMENT'
   | 'PRODUCT'
-  | 'BACKORDER';
+  | 'BACKORDER'
+  // po-receiving / T1: groupId = goods receipt id.
+  | 'PURCHASE_RECEIPT';
 
 export type StockBucketRef =
   | { kind: 'PRODUCT_UNTRACKED'; productId: string }
