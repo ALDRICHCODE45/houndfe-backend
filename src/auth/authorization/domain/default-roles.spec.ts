@@ -15,6 +15,7 @@ import {
   DRIVER_DEFAULT_GRANTS,
   MANAGER_DEFAULT_GRANTS,
   OBSOLETE_ROLE_GRANTS,
+  PROCUREMENT_RECEIVING_GRANTS,
   SELLER_DEFAULT_GRANTS,
   grantKey,
   type RoleGrant,
@@ -184,15 +185,17 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
 
   // audit-decisions-r2 — the wave-1 script creates the WAVE-1 defaults for a
   // roleless sucursal; grant-audit-r2-permissions.cjs then adds the r2 delta
-  // and grant-barcode-permissions.cjs the barcode-assignment delta (run
-  // order: wave 1, r2, barcode). New sucursales get the current defaults
-  // from TenantsService.create.
-  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2 and barcode deltas (roleless sucursales)', () => {
+  // grant-barcode-permissions.cjs the barcode-assignment delta and
+  // grant-procurement-receiving-permissions.cjs the receiving delta (run
+  // order: wave 1, r2, barcode, receiving). New sucursales get the current
+  // defaults from TenantsService.create.
+  it('DEFAULT_ROLES equals DEFAULT_TENANT_ROLES minus the r2, barcode and receiving deltas (roleless sucursales)', () => {
     expect(script.DEFAULT_ROLES).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
         const r2 = new Set([
           ...keys(AUDIT_R2_GRANTS[r.name] ?? []),
           ...keys(BARCODE_ASSIGNMENT_GRANTS[r.name] ?? []),
+          ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -323,7 +326,7 @@ describe('D-1 rank — Manager ⊋ every other factory role in DEFAULT_TENANT_RO
   });
 });
 
-describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta = new defaults', () => {
+describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode delta + receiving delta = new defaults', () => {
   const obsolete = new Set(keys(OBSOLETE_ROLE_GRANTS));
   it.each(DEFAULT_TENANT_ROLES.map((r) => [r.name, r] as const))(
     '%s',
@@ -333,6 +336,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode de
         ...keys(AUDIT_WAVE1_GRANTS[name] ?? []),
         ...keys(AUDIT_R2_GRANTS[name] ?? []),
         ...keys(BARCODE_ASSIGNMENT_GRANTS[name] ?? []),
+        ...keys(PROCUREMENT_RECEIVING_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -506,6 +510,98 @@ describe('barcode-assignment — update:ProductBarcode grants', () => {
           v.map(({ subject, action }) => ({ subject, action })),
         ]),
       ),
+    );
+  });
+});
+
+/**
+ * po-receiving grants — owner: «¿A quién se los preparo en el script de
+ * despliegue? — Solo Manager (todos los de recepción)». The seven receiving
+ * permissions go to the factory Manager only (it stays the top role: no rank
+ * propagation). Existing databases:
+ * scripts/ops/grant-procurement-receiving-permissions.cjs.
+ */
+describe('po-receiving — procurement receiving grants', () => {
+  const receivingScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-procurement-receiving-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+      FACTORY_PRE_RECEIVING_ROLES: Array<{
+        name: string;
+        grants: Array<{ subject: string; action: string }>;
+      }>;
+    };
+  const RECEIVING_KEYS = [
+    'ProcurementGoodsReceipt:read',
+    'ProcurementGoodsReceipt:create',
+    'ProcurementGoodsReceipt:update',
+    'ProcurementGoodsReceiptReversal:create',
+    'ProcurementOrderClosure:create',
+    'ProcurementReceivingSettings:read',
+    'ProcurementReceivingSettings:update',
+  ];
+
+  it('the receiving delta is exactly the seven receiving permissions, Manager only', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(PROCUREMENT_RECEIVING_GRANTS).map(([k, v]) => [
+          k,
+          keys(v),
+        ]),
+      ),
+    ).toEqual({ Manager: RECEIVING_KEYS });
+  });
+
+  it('they are every registered receiving permission', () => {
+    expect(
+      PERMISSION_REGISTRY.filter((p) =>
+        [
+          'ProcurementGoodsReceipt',
+          'ProcurementGoodsReceiptReversal',
+          'ProcurementOrderClosure',
+          'ProcurementReceivingSettings',
+        ].includes(String(p.subject)),
+      )
+        .map(grantKey)
+        .sort(),
+    ).toEqual([...RECEIVING_KEYS].sort());
+  });
+
+  it('only the factory Manager holds them; Cashier, Vendedor and Repartidor do not', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of RECEIVING_KEYS) {
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+      }
+    }
+  });
+
+  it('the receiving ops script mirrors PROCUREMENT_RECEIVING_GRANTS', () => {
+    expect(receivingScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(PROCUREMENT_RECEIVING_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+
+  it('the script pre-receiving baseline = DEFAULT_TENANT_ROLES minus the receiving delta (run order wave 1, r2, barcode, receiving)', () => {
+    const toSorted = (list: string[]) => [...new Set(list)].sort();
+    expect(
+      receivingScript.FACTORY_PRE_RECEIVING_ROLES.map((r) => ({
+        name: r.name,
+        grants: toSorted(r.grants.map((gr) => `${gr.subject}:${gr.action}`)),
+      })),
+    ).toEqual(
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const delta = new Set(keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []));
+        return {
+          name: r.name,
+          grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
+        };
+      }),
     );
   });
 });

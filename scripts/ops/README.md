@@ -95,6 +95,21 @@ node scripts/ops/grant-barcode-permissions.cjs [--tenant <slug>] --apply
 - Never revokes, never creates roles, never touches Super Admin. Fails closed if the Permission row is missing. Idempotent; `--apply` writes in one transaction.
 - Offline planning test: `node --test scripts/ops/grant-barcode-permissions.test.cjs`.
 
+## grant-procurement-receiving-permissions.cjs
+
+Purchase receiving (po-receiving, doc 69 §6) for databases whose factory roles predate it. Owner: «Solo Manager (todos los de recepción)». Same definitions as `prisma/seed.ts` and new sucursales (`PROCUREMENT_RECEIVING_GRANTS` in `src/auth/authorization/domain/default-roles.ts`, pinned by `default-roles.spec.ts`). Run it after the API booted once with this release (the PermissionSeeder creates the rows) and after `grant-audit-wave1-permissions.cjs`, `grant-audit-r2-permissions.cjs` and `grant-barcode-permissions.cjs`.
+
+```sh
+node scripts/ops/grant-procurement-receiving-permissions.cjs [--tenant <slug>]          # dry run
+node scripts/ops/grant-procurement-receiving-permissions.cjs [--tenant <slug>] --apply
+```
+
+- It only adds grants, to the Manager only: `read`/`create`/`update:ProcurementGoodsReceipt`, `create:ProcurementGoodsReceiptReversal`, `create:ProcurementOrderClosure`, `read`/`update:ProcurementReceivingSettings`. The Cashier and every other role get nothing (assign from Admin → Roles).
+- Role matching: the system role (`isSystem`) with the exact name. Without one, a case-insensitive name match is used only when it is unique; several matches are printed as `AMBIGUOUS` and skipped.
+- No rank propagation (the Manager is the top factory role): custom roles that held every pre-receiving Manager permission (the factory pre-receiving Manager set = wave-1 defaults + the r2 and barcode deltas, plus what the tenant's Manager holds) are only reported with a `WARNING`. `manage:<Subject>` and `manage:all` count as holding a row.
+- Never revokes, never creates roles, never touches Super Admin. Fails closed (`PERMISSION_MISSING`) if any Permission row is missing. Idempotent; `--apply` writes in one transaction.
+- Offline planning test: `node --test scripts/ops/grant-procurement-receiving-permissions.test.cjs`.
+
 ## check-barcode-duplicates.cjs
 
 Barcode assignment (odd/tasks/barcode-assignment.md T1, S2). **Run it in production BEFORE deploying this release**: migration `20261219000000_product_barcode_assignment` makes a barcode unique per tenant and its pre-flight aborts the deploy (`BARCODE_DUPLICATES`) when a barcode is repeated inside `products` or inside `variants`. READ ONLY: it never writes and has no `--apply`. Contract: `docs/frontend-handoff/65-codigos-de-barras.md`.

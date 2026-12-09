@@ -1450,6 +1450,14 @@ async function main() {
       permissionKey('SaleComment', 'delete'),
       // barcode-assignment (S1) — «Asignar códigos de barras».
       permissionKey('ProductBarcode', 'update'),
+      // po-receiving (owner: «Solo Manager (todos los de recepción)»).
+      permissionKey('ProcurementGoodsReceipt', 'read'),
+      permissionKey('ProcurementGoodsReceipt', 'create'),
+      permissionKey('ProcurementGoodsReceipt', 'update'),
+      permissionKey('ProcurementGoodsReceiptReversal', 'create'),
+      permissionKey('ProcurementOrderClosure', 'create'),
+      permissionKey('ProcurementReceivingSettings', 'read'),
+      permissionKey('ProcurementReceivingSettings', 'update'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special
