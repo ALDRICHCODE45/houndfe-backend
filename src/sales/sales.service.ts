@@ -192,6 +192,7 @@ import {
 import {
   ApprovalReasonRequiredError,
   ApprovalRequiredError,
+  withApprovalTarget,
 } from '../pos-settings/domain/manager-approval.errors';
 import {
   exceedsApprovalThreshold,
@@ -6158,11 +6159,24 @@ export class SalesService {
         entry.approval.pin,
       ]);
       if (verified.has(pair)) continue;
-      await managerApproval.verify({
-        tenantId,
-        approverUserId: entry.approval.approverUserId,
-        pin: entry.approval.pin,
-      });
+      // fix/charge-approval-target — a failure names the line (and every
+      // line sharing these credentials, verified once).
+      const lineIds = approvals
+        .filter(
+          (other) =>
+            other.approval.approverUserId === entry.approval.approverUserId &&
+            other.approval.pin === entry.approval.pin,
+        )
+        .map((other) => other.itemId);
+      await withApprovalTarget(
+        { approvalTarget: 'LINE', lineId: entry.itemId, lineIds },
+        () =>
+          managerApproval.verify({
+            tenantId,
+            approverUserId: entry.approval.approverUserId,
+            pin: entry.approval.pin,
+          }),
+      );
       verified.add(pair);
     }
 
@@ -6215,12 +6229,14 @@ export class SalesService {
       actorUserId: actorId,
       approverUserId: approval.approverUserId,
       verify: () =>
-        this.requireManagerApproval().verify({
-          tenantId,
-          approverUserId: approval.approverUserId,
-          pin: approval.pin,
-          purpose: 'RESERVED_STOCK',
-        }),
+        withApprovalTarget({ approvalTarget: 'RESERVED_STOCK' }, () =>
+          this.requireManagerApproval().verify({
+            tenantId,
+            approverUserId: approval.approverUserId,
+            pin: approval.pin,
+            purpose: 'RESERVED_STOCK',
+          }),
+        ),
     };
   }
 
@@ -6249,12 +6265,14 @@ export class SalesService {
     if (decision.pinReasons.length > 0) {
       const approval = dto.creditApproval;
       if (!approval) throw creditPinRequired(decision.pinReasons, input);
-      await this.requireManagerApproval().verify({
-        tenantId: this.tenantPrisma.getTenantId(),
-        approverUserId: approval.approverUserId,
-        pin: approval.pin,
-        purpose: 'CREDIT_LIMIT',
-      });
+      await withApprovalTarget({ approvalTarget: 'CREDIT_LIMIT' }, () =>
+        this.requireManagerApproval().verify({
+          tenantId: this.tenantPrisma.getTenantId(),
+          approverUserId: approval.approverUserId,
+          pin: approval.pin,
+          purpose: 'CREDIT_LIMIT',
+        }),
+      );
       override = {
         customerId,
         overLimit: decision.pinReasons.includes('OVER_LIMIT'),
@@ -6325,12 +6343,16 @@ export class SalesService {
         'MANAGER_APPROVAL_UNAVAILABLE',
       );
     }
-    await this.managerApproval.verify({
-      tenantId: this.tenantPrisma.getTenantId(),
-      approverUserId: dto.approval.approverUserId,
-      pin: dto.approval.pin,
-    });
-    return { approverUserId: dto.approval.approverUserId, reason };
+    const managerApproval = this.managerApproval;
+    const approval = dto.approval;
+    await withApprovalTarget({ approvalTarget: 'ZERO_TOTAL' }, () =>
+      managerApproval.verify({
+        tenantId: this.tenantPrisma.getTenantId(),
+        approverUserId: approval.approverUserId,
+        pin: approval.pin,
+      }),
+    );
+    return { approverUserId: approval.approverUserId, reason };
   }
 
   async cancelSale(

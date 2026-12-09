@@ -3,6 +3,7 @@
 **Estado:** backend T1 y T2 implementados en la rama `feat/customer-credit` (sin merge). T1: valores por sucursal, crédito propio del cliente, bloque `credit` en las lecturas del cliente, revisión de crédito al cobrar (aviso, PIN de gerente o bloqueo), fecha de vencimiento con el plazo efectivo, ventas del bot y permisos. T2: aviso diario de deuda vencida al personal, aviso en la bandeja cuando una venta del bot deja al cliente fuera de su crédito y recordatorios de deuda al cliente por el bot (apagados por defecto) (§9). Migraciones: `20261225000000_customer_credit_storage` (T1) y `20261226000000_customer_credit_reminders` (T2).
 **Por qué:** CEDIS vende a crédito a 15 días y cada cliente tiene un crédito asignado (en Pulpos: $299k por cobrar, 55 clientes con deuda).
 **Criterio del dueño:** configurable y flexible. Con los valores por defecto **nada cambia** hasta que la sucursal lo configure.
+**Actualización (rama `fix/charge-approval-target`, sin merge):** valores propios del cliente en las lecturas (§4), regla de permisos de la edición (§3), orden de las revisiones al cobrar (§13) y `approvalTarget` en los errores de PIN del cobro (§14).
 
 ## 1. Conceptos
 
@@ -83,6 +84,7 @@ Textos sugeridos: «Plazo de crédito (días)», «Límite de crédito por defec
 
 - Ausente = sin cambio; `null` = vuelve al valor de la sucursal.
 - **Permiso:** mandar **cualquiera** de los cuatro campos (aunque sea `null`) requiere **`update:CustomerCredit`**. Sin él: `403` con `error: "CUSTOMER_CREDIT_FORBIDDEN"` y no se guarda nada (tampoco los demás campos del cuerpo). Ocultar estos campos en el formulario si el usuario no tiene el permiso.
+- **Los dos permisos son necesarios** (no basta `update:CustomerCredit`): la ruta en sí exige el permiso de siempre, `update:Customer` en `PATCH /customers/:id` (`create:Customer` en `POST /customers`); sin él responde `403` estándar antes de mirar el cuerpo. Encima, si el cuerpo trae algún campo de crédito, se exige `update:CustomerCredit` (`403 CUSTOMER_CREDIT_FORBIDDEN`). Regla para el formulario: editar el crédito = `update:Customer` **y** `update:CustomerCredit` (alta con crédito = `create:Customer` **y** `update:CustomerCredit`). Un usuario con solo `update:CustomerCredit` no puede usar la ruta.
 - `creditLimitCents: 0` = no puede deber nada más allá de cero (con `WARN` solo avisa; con `BLOCK` impide toda deuda). Para prohibir el crédito usar `creditEnabled: false`.
 
 ## 4. Crédito visible: bloque `credit`
@@ -108,6 +110,19 @@ Textos sugeridos: «Plazo de crédito (días)», «Límite de crédito por defec
 - `availableCents`: `limitCents − openDebtCents` (mínimo 0); `null` sin límite; `0` si `enabled` es `false`.
 - `source`: de dónde sale el **límite**: `CUSTOMER` (el cliente tiene `creditLimitCents`) o `BRANCH`.
 - `note`: la nota del cliente (campo extra, no estaba en el borrador del contrato).
+- **Valores propios del cliente** (tal como están guardados, sin resolver): junto al bloque vienen, en la raíz, `creditEnabled`, `creditLimitCents`, `creditDays` y `creditNote` (los cuatro campos de §3; `null` = sigue a la sucursal). Sirven para el formulario de edición: «plazo del cliente» (`creditDays` no nulo) frente a «de la sucursal» (`creditDays: null`, el efectivo está en `credit.days`). Vienen en `GET /customers/:id` y en las respuestas de `POST` / `PATCH /customers`, con la **misma visibilidad** que el bloque (si no viene `credit`, tampoco vienen estos cuatro). `GET /customers/listing` no los trae (solo `credit`).
+
+```json
+{
+  "id": "…",
+  "firstName": "Ana",
+  "creditEnabled": null,
+  "creditLimitCents": 2000,
+  "creditDays": null,
+  "creditNote": null,
+  "credit": { "enabled": true, "limitCents": 2000, "days": 15, "source": "CUSTOMER", "…": "…" }
+}
+```
 - **Visibilidad:** el bloque aparece si el usuario tiene `read:Sale` **o** `read:CustomerCredit`; si no, la clave **no viene** (como `metrics` del listado). `read:CustomerCredit` solo no desbloquea `metrics`.
 - `GET /customers` (lista del selector del POS) **no** cambia: para mostrar el crédito al elegir cliente, pedir `GET /customers/:id`.
 
@@ -123,6 +138,8 @@ Orden:
 2. **Sobre el límite** si `deuda abierta + deuda de esta venta > límite` (exactamente igual al límite pasa) → `creditOverLimitPolicy`.
 3. **Deuda vencida** si `overdueDebtCents > 0` → `creditOverduePolicy`.
 4. Si alguna política es `BLOCK` gana el bloqueo; luego `ALLOW_WITH_PIN`; las de `WARN` solo avisan.
+
+Dónde cae esta revisión respecto a las demás del cobro (líneas sin precio, total en $0.00, stock apartado): §13. Qué aprobación falló cuando hay varias: §14.
 
 La revisión bloquea la fila del cliente, así que **dos cobros en paralelo del mismo cliente no pueden pasar el límite los dos**: el segundo ve la deuda del primero.
 
@@ -183,7 +200,7 @@ Sin autorización:
 - Lista de aprobadores: `GET /pos-settings/approvers?purpose=CREDIT_LIMIT` (misma respuesta que doc 44a).
 - El PIN propio (`GET`/`PUT /pos-settings/approval-pin`) ahora también abre con `approve:CreditLimitOverride`.
 - `creditApproval` **no** forma parte del `Idempotency-Key`. Se ignora si no hace falta (dentro del límite, `WARN`, `BLOCK`).
-- Errores del PIN / aprobador: los de doc 44 (`422 APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}`). En todos no se cobra nada (el borrador sigue en `DRAFT`, sin pago, folio ni auditoría); la única excepción es que un PIN incorrecto **sí suma un intento fallido** al contador del aprobador (al llegar al máximo, `APPROVAL_PIN_LOCKED` bloquea su PIN hasta `unlockAt`).
+- Errores del PIN / aprobador: los de doc 44 (`422 APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}`), con `approvalTarget: "CREDIT_LIMIT"` (§14). En todos no se cobra nada (el borrador sigue en `DRAFT`, sin pago, folio ni auditoría); la única excepción es que un PIN incorrecto **sí suma un intento fallido** al contador del aprobador (al llegar al máximo, `APPROVAL_PIN_LOCKED` bloquea su PIN hasta `unlockAt`).
 - Con PIN válido el cobro pasa y queda una auditoría (quién cobró, quién autorizó, límite, deuda, deuda vencida y monto).
 
 Texto sugerido: modal «El cliente supera su límite de crédito (disponible $10.00, esta venta $20.00). Autorizar con PIN de gerente».
@@ -287,7 +304,7 @@ Texto sugerido: «La fecha elegida pasa el plazo de crédito del cliente (10 dí
 | 422 | `CREDIT_DISABLED` | Cliente con `creditEnabled: false` y la venta deja deuda |
 | 422 | `CREDIT_LIMIT_EXCEEDED` | Sobre el límite con `ALLOW_WITH_PIN` (sin PIN) o `BLOCK` |
 | 422 | `CREDIT_OVERDUE` | Deuda vencida con `ALLOW_WITH_PIN` (sin PIN) o `BLOCK` |
-| 422 | `APPROVAL_*` | PIN / aprobador inválido (doc 44) |
+| 422 | `APPROVAL_*` | PIN / aprobador inválido (doc 44). En el cobro traen `approvalTarget` (§14) |
 | 409 | `CONCURRENT_UPDATE_CONFLICT` | El cobro (o el borrado del cliente) chocó con otra operación sobre el mismo cliente al mismo tiempo, o el cliente del borrador cambió durante el cobro. No se guardó nada: reintentar con un `Idempotency-Key` nuevo |
 
 ## 11. Notas para el frontend
@@ -312,3 +329,51 @@ Texto sugerido: «La fecha elegida pasa el plazo de crédito del cliente (10 dí
 10. **Un aviso de deuda vencida por cliente y día**, siempre activo para quien tenga `read:CustomerCredit` (con 55 clientes en deuda son hasta 55 avisos diarios al Manager; si molesta, se puede agregar un interruptor o un resumen).
 11. **Recordatorios: solo la etapa más reciente**, con hasta 2 días de retraso, nunca el día de la venta ni antes; sin teléfono se salta y no se reintenta; clientes archivados no reciben.
 12. **El aviso del bot muestra la deuda después de la venta** (`openDebtCents` del aviso incluye esta venta, a diferencia de `creditWarning` del POS, que muestra la deuda previa).
+
+## 13. Orden de las revisiones al cobrar (`POST /sales/drafts/:id/charge`)
+
+Cuando aplican varias revisiones, el cobro responde **la primera** que falla, en este orden fijo (el mismo para cotizaciones convertidas). Ninguna escribe nada: el borrador sigue en `DRAFT`; lo único que persiste es el intento de PIN fallido.
+
+1. **Validación del cuerpo** (`400`) y forma de los pagos; `Idempotency-Key` (`IDEMPOTENCY_KEY_CONFLICT` / `IDEMPOTENCY_KEY_IN_FLIGHT`); caja (`cashSessionId`); borrador (`SALE_NOT_FOUND`, `SALE_ALREADY_CONFIRMED`, `409 CONCURRENT_UPDATE_CONFLICT`); pedido (`DELIVERY_FLAG_CONFLICT`, cotización de envío).
+2. **Precios por línea:** `409 PRICE_OUT_OF_DATE` (la primera línea con precio cambiado; gana sobre las líneas sin precio).
+3. **Líneas sin precio** (doc 67): `422 UNPRICED_LINE_APPROVAL_NOT_APPLICABLE` → `422 LINE_PRICE_MISSING` → **PIN de cada línea** (`approvalTarget: "LINE"` + `lineId`).
+4. Recálculo: `PROMO_CAPACITY_RE_QUOTE`, cotización de envío vencida, `TOTAL_OUT_OF_RANGE`.
+5. **Total en $0.00:** `422 ZERO_TOTAL_APPROVAL_REQUIRED` → `422 APPROVAL_REASON_REQUIRED` → **PIN** (`approvalTarget: "ZERO_TOTAL"`).
+6. **Pagos** (`400`): `INVALID_CREDIT_CHARGE`, `PAYMENT_AMOUNT_INVALID`, `CHANGE_EXCEEDS_CASH_TENDERED`, `CUSTOMER_REQUIRED_FOR_CREDIT`.
+7. **Crédito** (solo si la venta deja deuda, §5): `422 CREDIT_DISABLED` → `422 CREDIT_LIMIT_EXCEEDED` / `CREDIT_OVERDUE` (`BLOCK`, o `ALLOW_WITH_PIN` sin `creditApproval`) → **PIN** (`approvalTarget: "CREDIT_LIMIT"`).
+8. **Stock** (doc 70 §8): si el disponible no alcanza y viene `reservedStockApproval` con la sucursal en `ALLOW_WITH_PIN` y las ventas diferidas cubren todo lo que falta → **PIN** (`approvalTarget: "RESERVED_STOCK"`). Si no: `409 STOCK_RESERVED_FOR_DEFERRED_SALE` → `409 STOCK_RESERVED_FOR_BACKORDER` → `409 STOCK_INSUFFICIENT_AT_CONFIRM`.
+
+Respuestas a las dudas concretas:
+
+- `LINE_PRICE_MISSING` va **antes** que `ZERO_TOTAL_APPROVAL_REQUIRED`, y ambos antes que crédito y stock.
+- Los `422 CREDIT_*` van **antes** que el `409 STOCK_RESERVED_FOR_DEFERRED_SALE`. Un cobro con los dos problemas responde primero `CREDIT_LIMIT_EXCEEDED`; con `creditApproval` válido, el siguiente intento responde `STOCK_RESERVED_FOR_DEFERRED_SALE`; con las dos aprobaciones, pasa. Se pueden mandar todas las aprobaciones juntas desde el primer reintento: cada una se usa solo cuando su revisión la necesita.
+- Total en $0.00 y crédito nunca coinciden (una venta de $0.00 no deja deuda).
+- Cada PIN se valida **en su paso**, nunca antes: un PIN de crédito incorrecto no se descubre si el cobro ya falló en `LINE_PRICE_MISSING`, y un PIN de stock apartado no se valida si el disponible alcanza (o si las ventas diferidas no cubren lo que falta).
+
+## 14. ¿Qué aprobación falló? `approvalTarget`
+
+En el cobro, los cuatro errores de aprobador / PIN (`APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID`, `APPROVAL_PIN_LOCKED`) traen dos claves más en la raíz. Código, HTTP (`422`), `remainingAttempts` y `unlockAt` no cambian.
+
+| `approvalTarget` | Aprobación del cuerpo | Extra |
+|---|---|---|
+| `ZERO_TOTAL` | `approval` + `reason` (total en $0.00) | — |
+| `RESERVED_STOCK` | `reservedStockApproval` (doc 70 §8.2) | — |
+| `CREDIT_LIMIT` | `creditApproval` (§5.2) | — |
+| `LINE` | una entrada de `unpricedLineApprovals` (doc 67) | `lineId`: la línea (`items[].id`) cuya aprobación se estaba validando. `lineIds`: todas las líneas que usan el mismo aprobador + PIN (se validan una sola vez), así que todas fallan juntas |
+
+```json
+{
+  "statusCode": 422,
+  "error": "APPROVAL_PIN_INVALID",
+  "message": "APPROVAL_PIN_INVALID",
+  "timestamp": "…",
+  "remainingAttempts": 3,
+  "approvalTarget": "LINE",
+  "lineId": "f6231455-…",
+  "lineIds": ["f6231455-…"]
+}
+```
+
+- `lineId` / `lineIds` solo vienen con `LINE`.
+- Fuera del cobro (rutas de precio manual de doc 44, «Regalar» de doc 67) hay una sola aprobación por petición y los errores **no** traen `approvalTarget`.
+- `APPROVAL_REASON_REQUIRED` (falta `reason` del total en $0.00) no es un fallo de PIN y no lo trae: solo puede venir del total en $0.00.

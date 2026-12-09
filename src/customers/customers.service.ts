@@ -549,8 +549,17 @@ export class CustomersService {
         ? { activePetsCount: data._count?.pets ?? 0 }
         : {}),
       // customer-credit / T1 (S3): absent (not null) without the read grant.
+      // fix/charge-approval-target — the customer's own (override) values ride
+      // with the block, same visibility (null = follows the branch), so the
+      // edit form can tell «del cliente» from «de la sucursal».
       ...(options.withCredit
-        ? { credit: await this.creditBlock(customerId) }
+        ? {
+            creditEnabled: data.creditEnabled,
+            creditLimitCents: data.creditLimitCents,
+            creditDays: data.creditDays,
+            creditNote: data.creditNote,
+            credit: await this.creditBlock(customerId),
+          }
         : {}),
     };
   }

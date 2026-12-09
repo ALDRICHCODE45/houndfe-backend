@@ -199,7 +199,8 @@ Con la sucursal en `reservedStockPolicy: "ALLOW_WITH_PIN"`, el cobro acepta un c
 - Lista de aprobadores: `GET /pos-settings/approvers?purpose=RESERVED_STOCK` (misma respuesta que doc 44a; sin `purpose`, o `PRICE_OVERRIDE`, es la lista de precios de siempre; otro valor → `400`).
 - El PIN propio: `GET`/`PUT /pos-settings/approval-pin` ahora abren con `validate:PriceOverride` **o** `approve:ReservedStockOverride`.
 - `reservedStockApproval` **no** forma parte del `Idempotency-Key` (como `approval`). Con política `BLOCK` se ignora (sigue el `409` de §8.1). Si el cobro alcanza sin tocar lo apartado, se ignora también y el PIN **no** se verifica.
-- Errores del PIN / aprobador: los de doc 44 (`422 APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}`). En todos no cambia nada (el borrador sigue en `DRAFT`; el intento fallido sí cuenta para el bloqueo).
+- Errores del PIN / aprobador: los de doc 44 (`422 APPROVAL_NOT_ALLOWED`, `APPROVAL_PIN_NOT_SET`, `APPROVAL_PIN_INVALID {remainingAttempts}`, `APPROVAL_PIN_LOCKED {unlockAt}`), con `approvalTarget: "RESERVED_STOCK"` para distinguirlos de las otras aprobaciones del mismo cobro (doc 72 §14). En todos no cambia nada (el borrador sigue en `DRAFT`; el intento fallido sí cuenta para el bloqueo).
+- **Orden respecto a las demás revisiones del cobro** (doc 72 §13): el stock es la **última**. Antes van `PRICE_OUT_OF_DATE`, las líneas sin precio (`LINE_PRICE_MISSING` y sus PIN), el total en $0.00 (`ZERO_TOTAL_APPROVAL_REQUIRED` y su PIN), los pagos y el crédito (`422 CREDIT_*` y su PIN). Es decir, un cobro que pasa el límite de crédito **y** toca stock apartado responde primero `422 CREDIT_LIMIT_EXCEEDED`, y el `409 STOCK_RESERVED_FOR_DEFERRED_SALE` llega en el siguiente intento (o se mandan las dos aprobaciones juntas).
 
 Qué hace el backend con una autorización válida:
 

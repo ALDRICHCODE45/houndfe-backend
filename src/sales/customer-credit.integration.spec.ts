@@ -396,6 +396,13 @@ describeIfDb(
             creditNote: 'Paga los viernes',
           });
         expect(created.status).toBe(201);
+        // fix/charge-approval-target — the customer's own values ride along.
+        expect(created.body).toMatchObject({
+          creditEnabled: true,
+          creditLimitCents: 250_000,
+          creditDays: 30,
+          creditNote: 'Paga los viernes',
+        });
         expect(created.body.credit).toMatchObject({
           enabled: true,
           limitCents: 250_000,
@@ -459,6 +466,14 @@ describeIfDb(
           .get(`/customers/${b.customerId}`)
           .set('Authorization', auth(b));
         expect(detail.status).toBe(200);
+        // fix/charge-approval-target — the customer's own (override) values,
+        // null = follows the branch.
+        expect(detail.body).toMatchObject({
+          creditEnabled: null,
+          creditLimitCents: null,
+          creditDays: null,
+          creditNote: null,
+        });
         expect(detail.body.credit).toEqual({
           enabled: true,
           limitCents: 10_000,
@@ -479,10 +494,26 @@ describeIfDb(
         );
         expect(row.credit).toEqual(detail.body.credit);
 
-        await setCustomerCredit(b, { creditLimitCents: 2000, creditDays: 7 });
+        const patched = await patchCustomer(b, {
+          creditLimitCents: 2000,
+          creditDays: 7,
+        });
+        expect(patched.status).toBe(200);
+        expect(patched.body).toMatchObject({
+          creditEnabled: null,
+          creditLimitCents: 2000,
+          creditDays: 7,
+          creditNote: null,
+        });
         const custom = await request(server())
           .get(`/customers/${b.customerId}`)
           .set('Authorization', auth(b));
+        expect(custom.body).toMatchObject({
+          creditEnabled: null,
+          creditLimitCents: 2000,
+          creditDays: 7,
+          creditNote: null,
+        });
         expect(custom.body.credit).toMatchObject({
           limitCents: 2000,
           days: 7,
@@ -520,6 +551,14 @@ describeIfDb(
           .set('Authorization', `Bearer ${reader.token}`);
         expect(hidden.status).toBe(200);
         expect(hidden.body).not.toHaveProperty('credit');
+        for (const key of [
+          'creditEnabled',
+          'creditLimitCents',
+          'creditDays',
+          'creditNote',
+        ]) {
+          expect(hidden.body).not.toHaveProperty(key);
+        }
         const hiddenList = await request(server())
           .get('/customers/listing')
           .set('Authorization', `Bearer ${reader.token}`);
@@ -534,6 +573,12 @@ describeIfDb(
           .get(`/customers/${b.customerId}`)
           .set('Authorization', `Bearer ${creditReader.token}`);
         expect(shown.body.credit).toMatchObject({ enabled: true });
+        expect(shown.body).toMatchObject({
+          creditEnabled: null,
+          creditLimitCents: null,
+          creditDays: null,
+          creditNote: null,
+        });
       });
     });
 
@@ -648,12 +693,16 @@ describeIfDb(
         });
         expect(wrongPin.status).toBe(422);
         expect(wrongPin.body.error).toBe('APPROVAL_PIN_INVALID');
+        // fix/charge-approval-target — which approval of the charge failed.
+        expect(wrongPin.body.approvalTarget).toBe('CREDIT_LIMIT');
+        expect(wrongPin.body).not.toHaveProperty('lineId');
 
         const notAllowed = await charge(b, saleId, 0, {
           creditApproval: { approverUserId: helperId, pin: PIN },
         });
         expect(notAllowed.status).toBe(422);
         expect(notAllowed.body.error).toBe('APPROVAL_NOT_ALLOWED');
+        expect(notAllowed.body.approvalTarget).toBe('CREDIT_LIMIT');
 
         expect((await saleRow(saleId)).status).toBe('DRAFT');
         expect(await kardexCount(saleId)).toBe(0);

@@ -473,6 +473,10 @@ describeIfDb(
         expect(wrong.body).toMatchObject({
           error: 'APPROVAL_PIN_INVALID',
           remainingAttempts: 4,
+          // fix/charge-approval-target — the line approval that failed.
+          approvalTarget: 'LINE',
+          lineId: itemId,
+          lineIds: [itemId],
         });
         expect((await pinRow(s.manager.userId)).failedAttempts).toBe(1);
         expect(await audits(s, saleId)).toEqual([]);
@@ -484,7 +488,11 @@ describeIfDb(
         // Locked: even the right PIN is refused.
         const locked = await charge(s, saleId, body(MANAGER_PIN));
         expect(locked.status).toBe(422);
-        expect(locked.body.error).toBe('APPROVAL_PIN_LOCKED');
+        expect(locked.body).toMatchObject({
+          error: 'APPROVAL_PIN_LOCKED',
+          approvalTarget: 'LINE',
+          lineId: itemId,
+        });
         await expectUntouchedDraft(saleId);
       });
 
@@ -507,6 +515,10 @@ describeIfDb(
         });
         expect(res.status).toBe(422);
         expect(res.body.error).toBe('APPROVAL_NOT_ALLOWED');
+        expect(res.body).toMatchObject({
+          approvalTarget: 'LINE',
+          lineId: itemId,
+        });
         expect((await pinRow(s.cashier.userId)).failedAttempts).toBe(0);
         await expectUntouchedDraft(saleId);
       });
@@ -576,6 +588,22 @@ describeIfDb(
         expect(refused.status).toBe(422);
         expect(refused.body.error).toBe('ZERO_TOTAL_APPROVAL_REQUIRED');
         expect(await audits(s, saleId)).toEqual([]);
+        await expectUntouchedDraft(saleId);
+
+        // fix/charge-approval-target — the line PIN passes, the zero-total
+        // PIN fails: the error names the zero-total approval (no lineId).
+        const zeroPinBad = await charge(s, saleId, {
+          ...cash(0),
+          unpricedLineApprovals: lineApprovals,
+          approval: managerApproval(s, WRONG_PIN),
+          reason: 'Cortesía',
+        });
+        expect(zeroPinBad.status).toBe(422);
+        expect(zeroPinBad.body).toMatchObject({
+          error: 'APPROVAL_PIN_INVALID',
+          approvalTarget: 'ZERO_TOTAL',
+        });
+        expect(zeroPinBad.body).not.toHaveProperty('lineId');
         await expectUntouchedDraft(saleId);
 
         const approved = await charge(s, saleId, {
