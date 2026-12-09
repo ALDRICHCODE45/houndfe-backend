@@ -522,7 +522,10 @@ export function parseReceivingSettingsInput(
       'expectedVersion',
     ]);
     const prefix = text(data.folioPrefix, 10).trim();
-    if (!/^[A-Za-z0-9-]{0,10}$/.test(prefix)) malformed();
+    // folio = prefix + number with no separator: a trailing digit would make
+    // two prefixes compose the same folio ("C3" + 1 = "C" + 31).
+    if (!/^[A-Za-z0-9-]{0,10}$/.test(prefix) || /[0-9]$/.test(prefix))
+      malformed();
     const tolerance = data.overReceiptTolerancePercent;
     if (
       typeof tolerance !== 'number' ||

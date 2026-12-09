@@ -182,7 +182,10 @@ POST /procurement/goods-receipts
 - Con `KEEP`, `newCostNetCents` es igual a `previousCostNetCents`.
 - `lotCreated: true` indica que la recepción creó el lote; `false`, que sumó a uno existente.
 - `payment.amountCents` es siempre `totals.totalCents`.
-- `taxCents` se calcula con el IVA e IEPS del producto. Con `INCLUDES_TAX` es el bruto de la línea menos el neto.
+- **Importes de la línea:** se calculan con el costo unitario exacto (hasta 4 decimales) × cantidad y se redondean una sola vez, a centavos y hacia arriba en la mitad. Ejemplo: `0.125` × 100 da `subtotalCents: 1250`.
+  - `taxCents` se calcula con el IVA e IEPS del producto sobre el importe exacto. Con `EXCLUDES_TAX`, es el impuesto del neto exacto de la línea. Con `INCLUDES_TAX`, es el bruto de la línea redondeado menos el neto redondeado, así que subtotal + impuesto = bruto facturado.
+  - `unitCostNetCents` es el costo neto por unidad redondeado a centavos; es el que se usa para actualizar el costo del producto (§4). Por eso `unitCostNetCents × receivedQuantity` puede diferir de `subtotalCents`.
+  - Los totales de la recepción son la suma de los importes redondeados de sus líneas.
 
 ### 3.2 Revertir
 
@@ -255,16 +258,18 @@ PUT /procurement/receiving-settings   (header Idempotency-Key)
 
 - El PUT lleva `expectedVersion` (la `version` que devolvió el GET), como los demás comandos. Si no coincide: `409 VERSION_CONFLICT`. Responde `200` con la configuración (`version` + 1).
 - Todos los campos del PUT son obligatorios.
-  - `folioPrefix`: de 0 a 10 caracteres, solo letras, números y guiones.
+  - `folioPrefix`: de 0 a 10 caracteres, solo letras, números y guiones, y **no puede terminar en número** (`400 MALFORMED`). Así un folio nunca coincide con el de otro prefijo: con `C3` + 1 saldría `C31`, igual que `C` + 31.
   - `nextFolioNumber`: entero mayor que 0.
   - `overReceiptTolerancePercent`: entero de 0 a 1000.
 - Una sucursal sin configuración guardada lee los valores por defecto con `version: 1`.
 - Emitir un folio no cambia `version`: solo avanza `nextFolioNumber`.
 
 - **Valores por defecto:** `folioPrefix: "C"`, `nextFolioNumber: 1`, `overReceiptPolicy: ALLOW_WITH_NOTE`, `defaultCostPolicy: LAST_COST` (decisión del dueño).
-- `nextFolioNumber` no puede bajar por debajo del último folio emitido (`409 FOLIO_NUMBER_IN_USE`).
-  - La regla es por prefijo: con un prefijo nuevo la numeración puede empezar en 1.
-  - El folio es el prefijo seguido del número, sin separador: `C3036`.
+- El folio es el prefijo seguido del número, sin separador: `C3036`.
+- **El PUT no acepta una numeración que vuelva a emitir un folio existente** (`409 FOLIO_NUMBER_IN_USE`): ningún folio ya emitido puede ser `folioPrefix` + un número mayor o igual que `nextFolioNumber`.
+  - Se compara el folio completo, sin importar con qué prefijo se emitió. Por ejemplo, si existe `C31` (emitido con un prefijo viejo `C3`), `C` desde 31, o desde 2, responde 409; `C` desde 32 se acepta.
+  - En la práctica, `nextFolioNumber` no puede bajar por debajo del último folio emitido con ese prefijo. Con un prefijo nuevo la numeración puede empezar en 1.
+- Si aun así una recepción fuera a usar un folio ya emitido (por ejemplo, una configuración guardada antes de esta regla), el POST responde `409 FOLIO_NUMBER_IN_USE` y no guarda nada. Hay que corregir la numeración en la configuración.
 - **Sobre-recepción** (recibir más de lo pendiente de una línea de OC). Ya está implementada con las tres políticas:
   - `BLOCK` → `409 OVER_RECEIPT_BLOCKED`.
   - `ALLOW_WITH_NOTE` → exige `overReceiptNote` (`400 OVER_RECEIPT_NOTE_REQUIRED`).
@@ -329,7 +334,7 @@ Ningún rol los tiene por defecto; se asignan como el resto (r2).
 | `RECEIPT_ALREADY_REVERSED` | 409 | La recepción ya está revertida |
 | `ORDER_HAS_RECEIPTS` | 409 | Se intentó cancelar una OC con recepciones; hay que cerrarla con faltante |
 | `ORDER_STATE_CONFLICT` | 409 | Cerrar una OC que no está `CONFIRMED` ni `PARTIALLY_RECEIVED`, o cancelar una `CLOSED` |
-| `FOLIO_NUMBER_IN_USE` | 409 | `nextFolioNumber` reutilizaría un folio ya emitido con ese prefijo |
+| `FOLIO_NUMBER_IN_USE` | 409 | La configuración volvería a emitir un folio que ya existe (con cualquier prefijo), o la recepción caería en uno |
 | `VERSION_CONFLICT` | 409 | `expectedVersion` desactualizada |
 | `IDEMPOTENCY_KEY_REUSED` | 409 | Mismo key con otro cuerpo |
 | `IDEMPOTENCY_KEY_IN_FLIGHT` | 409 | El mismo key se está procesando en otra petición; reintentar |
@@ -345,7 +350,7 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
   - Para productos que se agregan en el formulario (compra directa o fuera de la OC), `GET /products` ya devuelve `useLotsAndExpirations` y `useStock` en cada item. El mapper actual del picker (`purchase-order-products.api.ts`) los descarta: hay que conservarlos.
   - Las variantes no llevan lotes.
 
-## 9. Cambios al implementar (T1 y T2)
+## 9. Cambios al implementar (T1, T2 y T3)
 
 1. **Cerrar con faltante por línea:** el cuerpo admite `lineIds` opcional (§2). Sin `lineIds` se cierra toda la OC, como estaba acordado.
 2. **Errores nuevos:** `RECEIPT_VARIANT_REQUIRED`, `SUPPLIER_ARCHIVED` (solo compra directa), `ORDER_STATE_CONFLICT` (cerrar fuera de estado) e `IDEMPOTENCY_KEY_IN_FLIGHT`. Además se documentan `MALFORMED`, `FORBIDDEN` y `NOT_FOUND` (§7).
@@ -369,3 +374,8 @@ El cuerpo de error es `{ statusCode, error }`, más `details` solo en `RECEIPT_S
    - Una OC `CLOSED` sigue `CLOSED`; lo que volvería a quedar pendiente se cierra.
    - Una OC sin recepciones activas vuelve a `CONFIRMED`.
 9. **Etiquetas del kardex:** `PURCHASE_RECEIPT` «Entrada por compra» y `PURCHASE_RECEIPT_REVERSAL` «Reversa de compra». El backend no traduce tipos de movimiento: las etiquetas viven en el frontend, como las demás del doc 01.
+10. **T3 — folios sin choques entre prefijos** (§3.4):
+    - `folioPrefix` ya no puede terminar en número (`400 MALFORMED`).
+    - El PUT compara el folio completo contra todas las recepciones existentes, no solo las del mismo prefijo (`409 FOLIO_NUMBER_IN_USE`).
+    - El POST de recepción responde `409 FOLIO_NUMBER_IN_USE` en lugar de `500` si el folio ya existe.
+11. **T3 — redondeo de importes** (§3.1): `subtotalCents` y `taxCents` de cada línea salen del costo exacto × cantidad, redondeados una vez por línea. Antes se redondeaba el costo unitario y luego se multiplicaba (`0.125` × 100 daba 1300 en vez de 1250). `unitCostNetCents` sigue siendo el costo por unidad redondeado a centavos.

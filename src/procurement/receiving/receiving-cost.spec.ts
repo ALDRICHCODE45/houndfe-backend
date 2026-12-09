@@ -49,6 +49,49 @@ describe('receiving cost arithmetic (doc 69 §4)', () => {
   });
 
   it.each([
+    // [amount, tenths, qty, unitCostNetCents, subtotalCents, taxCents]
+    // The line is exact amount × quantity, rounded once (not unit-rounded × qty).
+    ['0.125', 0, 100, 13, 1250, 0],
+    ['0.125', 160, 100, 13, 1250, 200],
+    // 3.0147 → 301; tax 0.482352 → 48.
+    ['1.0049', 160, 3, 100, 301, 48],
+    // 0.9999 → 100; tax 0.159984 → 16.
+    ['0.3333', 160, 3, 33, 100, 16],
+  ] as const)(
+    'EXCLUDES_TAX %s × %i (tenths %i): line rounded once',
+    (amount, tenths, quantity, unit, subtotal, tax) => {
+      expect(
+        receiptLineAmounts(amount, 'EXCLUDES_TAX', BigInt(tenths), quantity),
+      ).toEqual({
+        unitCostNetCents: BigInt(unit),
+        subtotalCents: BigInt(subtotal),
+        taxCents: BigInt(tax),
+      });
+    },
+  );
+
+  it.each([
+    // gross 1.00, net 0.86207 → 86, tax 14 (unit-rounded math gave tax 0).
+    ['0.01', 160, 100, 1, 86, 14],
+    // gross 21.1104 → 2111, net 18.1986 → 1820, tax 291.
+    ['2.3456', 160, 9, 202, 1820, 291],
+    // IVA 16 % + IEPS 8 %: gross 8.1585 → 816, net 6.5794 → 658.
+    ['1.1655', 240, 7, 94, 658, 158],
+    ['0.0116', 160, 1, 1, 1, 0],
+  ] as const)(
+    'INCLUDES_TAX %s × %i (tenths %i): net and tax from the exact line gross',
+    (amount, tenths, quantity, unit, subtotal, tax) => {
+      expect(
+        receiptLineAmounts(amount, 'INCLUDES_TAX', BigInt(tenths), quantity),
+      ).toEqual({
+        unitCostNetCents: BigInt(unit),
+        subtotalCents: BigInt(subtotal),
+        taxCents: BigInt(tax),
+      });
+    },
+  );
+
+  it.each([
     ['LAST_COST', 10000, 10, 10, 12000, 12000],
     ['KEEP', 10000, 10, 10, 12000, 10000],
     ['WEIGHTED_AVERAGE', 10000, 10, 10, 12000, 11000],

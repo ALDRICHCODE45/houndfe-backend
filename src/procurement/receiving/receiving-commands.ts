@@ -707,7 +707,7 @@ export class ReceivingCommands {
 
     const receiptId = randomUUID();
     const folio = `${settings.folioPrefix}${settings.nextFolioNumber}`;
-    await tx.procurementGoodsReceipt.create({
+    await createReceiptRow(tx, {
       data: {
         id: receiptId,
         tenantId,
@@ -1353,16 +1353,20 @@ export class ReceivingCommands {
       current.version >= MAX_RECEIPT_INT
     )
       throw new ReceivingContractError('VERSION_CONFLICT');
-    // The next folio may never re-issue a folio already used under the prefix.
-    const clash = await tx.procurementGoodsReceipt.findFirst({
-      where: {
-        tenantId,
-        folioPrefix: input.folioPrefix,
-        folioNumber: { gte: input.nextFolioNumber },
-      },
-      select: { id: true },
-    });
-    if (clash) throw new ReceivingContractError('FOLIO_NUMBER_IN_USE');
+    // The sequence prefix + n (n >= nextFolioNumber) may never re-issue an
+    // existing folio string, whatever prefix issued it (gr_folio_key is on
+    // the composed folio; legacy prefixes may end in a digit). The prefix is
+    // [A-Za-z0-9-] only, so it is safe inside LIKE.
+    const start = input.folioPrefix.length + 1;
+    const clash = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT r."id" FROM "procurement_goods_receipts" r
+      WHERE r."tenantId" = ${tenantId}
+        AND r."folio" LIKE ${`${input.folioPrefix}%`}
+        AND substring(r."folio" FROM ${start}::int) ~ '^[1-9][0-9]*$'
+        AND substring(r."folio" FROM ${start}::int)::numeric
+          >= ${input.nextFolioNumber}
+      LIMIT 1`);
+    if (clash.length) throw new ReceivingContractError('FOLIO_NUMBER_IN_USE');
     const row = await tx.procurementReceivingSettings.update({
       where: { tenantId },
       data: {
@@ -1449,6 +1453,27 @@ export class ReceivingCommands {
       },
     });
     return body;
+  }
+}
+
+/**
+ * Inserts the receipt header. A stored setting can still point at a folio
+ * another prefix already issued (legacy prefix ending in a digit): the
+ * gr_folio_key violation is a 409 FOLIO_NUMBER_IN_USE, not a 500 (T3 M1).
+ */
+async function createReceiptRow(
+  tx: Tx,
+  args: { data: Prisma.ProcurementGoodsReceiptUncheckedCreateInput },
+): Promise<void> {
+  try {
+    await tx.procurementGoodsReceipt.create({ ...args, select: { id: true } });
+  } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002'
+    )
+      throw new ReceivingContractError('FOLIO_NUMBER_IN_USE');
+    throw error;
   }
 }
 

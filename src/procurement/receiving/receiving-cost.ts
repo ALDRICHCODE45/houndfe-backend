@@ -6,6 +6,7 @@
  * 265) so INCLUDES_TAX → net is exact: `net = gross / (1 + iva + ieps)`, the
  * same additive multiplier as the product PurchaseCost value object.
  */
+import { multiplyDecimals } from '../purchase-orders/po-decimal';
 import type { CostPolicy, ReceiptTaxBasis } from './receiving-contract';
 
 const TEN = BigInt(10);
@@ -34,9 +35,13 @@ export interface ReceiptLineAmounts {
 }
 
 /**
- * Unit net cost and the line subtotal/tax. EXCLUDES_TAX: tax is computed on
- * the net subtotal. INCLUDES_TAX: the gross line amount is exact, so
- * `tax = gross - net subtotal` (never negative).
+ * Unit net cost and the line subtotal/tax (T3 M2). The line works on the
+ * exact `amount × quantity` and rounds once, half up, to cents; only the
+ * stored per-unit net cost (used for product cost updates) is rounded per
+ * unit. EXCLUDES_TAX: tax is computed on the exact net line. INCLUDES_TAX:
+ * the net line is the exact gross line without IVA + IEPS, and
+ * `tax = rounded gross - rounded net` (never negative), so the line total
+ * equals the invoiced gross.
  */
 export function receiptLineAmounts(
   amount: string,
@@ -45,21 +50,22 @@ export function receiptLineAmounts(
   quantity: number,
 ): ReceiptLineAmounts {
   const e4 = amountToTenThousandths(amount);
-  const qty = BigInt(quantity);
+  // Integer quantity: the exact product keeps at most the amount's 4 decimals.
+  const lineE4 = amountToTenThousandths(
+    multiplyDecimals(amount, String(quantity)),
+  );
   if (taxBasis === 'EXCLUDES_TAX') {
-    const unitCostNetCents = roundHalfUp(e4, BigInt(100));
-    const subtotalCents = unitCostNetCents * qty;
     return {
-      unitCostNetCents,
-      subtotalCents,
-      taxCents: roundHalfUp(subtotalCents * tenths, BigInt(1000)),
+      unitCostNetCents: roundHalfUp(e4, BigInt(100)),
+      subtotalCents: roundHalfUp(lineE4, BigInt(100)),
+      taxCents: roundHalfUp(lineE4 * tenths, BigInt(100_000)),
     };
   }
-  const unitCostNetCents = roundHalfUp(e4 * TEN, BigInt(1000) + tenths);
-  const subtotalCents = unitCostNetCents * qty;
-  const gross = roundHalfUp(e4 * qty, BigInt(100));
+  const divisor = BigInt(1000) + tenths;
+  const subtotalCents = roundHalfUp(lineE4 * TEN, divisor);
+  const gross = roundHalfUp(lineE4, BigInt(100));
   return {
-    unitCostNetCents,
+    unitCostNetCents: roundHalfUp(e4 * TEN, divisor),
     subtotalCents,
     taxCents: gross > subtotalCents ? gross - subtotalCents : ZERO,
   };

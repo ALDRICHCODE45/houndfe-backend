@@ -229,6 +229,16 @@ describe('receiving contract parsers (doc 69 §3)', () => {
         parseReceivingSettingsInput({ ...settings, folioPrefix: 'C 1' }),
       ),
     ).toBe('MALFORMED');
+    // folio = prefix + number: a trailing digit would make folios ambiguous
+    // ("C3" + 1 = "C" + 31).
+    for (const folioPrefix of ['C3', '3', 'A-0', 'C3 '])
+      expect(
+        code(() => parseReceivingSettingsInput({ ...settings, folioPrefix })),
+      ).toBe('MALFORMED');
+    for (const folioPrefix of ['', 'C', 'C3-', 'A1B'])
+      expect(
+        parseReceivingSettingsInput({ ...settings, folioPrefix }).folioPrefix,
+      ).toBe(folioPrefix);
   });
 
   it('parses the reverse body strictly (doc 69 §3.2)', () => {

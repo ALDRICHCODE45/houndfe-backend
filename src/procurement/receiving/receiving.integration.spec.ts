@@ -855,6 +855,108 @@ describeDb('purchase receiving (PostgreSQL + HTTP)', () => {
     expect(next.body.lines[0].costPolicyApplied).toBe('LAST_COST');
   });
 
+  it('S3 — folios never collide across prefixes: no trailing-digit prefix, the composed sequence is checked, P2002 → 409', async () => {
+    const f = await seed();
+    const p = await f.product({ quantity: 5 });
+    const settings = async (changes: Json) => {
+      const current = await f.call('get', '/procurement/receiving-settings');
+      return f.call('put', '/procurement/receiving-settings', {
+        folioPrefix: 'C',
+        nextFolioNumber: 1,
+        overReceiptPolicy: 'ALLOW_WITH_NOTE',
+        overReceiptTolerancePercent: 0,
+        defaultCostPolicy: 'LAST_COST',
+        expectedVersion: current.body.version,
+        ...changes,
+      });
+    };
+    // "C3" + 1 = "C31" = "C" + 31: a prefix may not end in a digit.
+    const digit = await settings({ folioPrefix: 'C3' });
+    expect([digit.status, digit.body.error]).toEqual([400, 'MALFORMED']);
+
+    // A stored legacy prefix ending in a digit still issues its folio.
+    await db.procurementReceivingSettings.upsert({
+      where: { tenantId: f.tenantId },
+      create: { tenantId: f.tenantId, folioPrefix: 'C3', nextFolioNumber: 1 },
+      update: { folioPrefix: 'C3', nextFolioNumber: 1 },
+    });
+    const legacy = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 1)]),
+    );
+    expect([legacy.status, legacy.body.folio]).toEqual([201, 'C31']);
+
+    // "C" from 31 (or from any number whose sequence reaches 31) would
+    // re-issue "C31", although no receipt uses prefix "C".
+    for (const nextFolioNumber of [31, 2]) {
+      const clash = await settings({ nextFolioNumber });
+      expect([clash.status, clash.body.error]).toEqual([
+        409,
+        'FOLIO_NUMBER_IN_USE',
+      ]);
+    }
+    const free = await settings({ nextFolioNumber: 32 });
+    expect(free.status).toBe(200);
+
+    // If a stored setting still points at a used folio, the unique index
+    // answers 409 FOLIO_NUMBER_IN_USE (not 500) and nothing is written.
+    await db.procurementReceivingSettings.update({
+      where: { tenantId: f.tenantId },
+      data: { nextFolioNumber: 31 },
+    });
+    const before = await evidence(f.tenantId);
+    const collided = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [line(p.id, 1)]),
+    );
+    expect([collided.status, collided.body.error]).toEqual([
+      409,
+      'FOLIO_NUMBER_IN_USE',
+    ]);
+    expect(await evidence(f.tenantId)).toEqual(before);
+  });
+
+  it('S6 — line totals use the exact unit cost × quantity, rounded once per line', async () => {
+    const f = await seed();
+    const plain = await f.product({ ivaRate: 'IVA_16' });
+    const other = await f.product({ ivaRate: 'IVA_16' });
+    const res = await f.call(
+      'post',
+      '/procurement/goods-receipts',
+      receiptBody(f, [
+        line(plain.id, 100, {
+          unitCost: { amount: '0.125', taxBasis: 'EXCLUDES_TAX' },
+        }),
+        line(other.id, 100, {
+          unitCost: { amount: '0.01', taxBasis: 'INCLUDES_TAX' },
+        }),
+      ]),
+    );
+    expect(res.status).toBe(201);
+    expect(
+      res.body.lines.map((l: Json) => [
+        l.unitCostNetCents,
+        l.subtotalCents,
+        l.taxCents,
+      ]),
+    ).toEqual([
+      [13, 1250, 200],
+      [1, 86, 14],
+    ]);
+    expect(res.body.totals).toEqual({
+      subtotalCents: 1336,
+      taxCents: 214,
+      totalCents: 1550,
+    });
+    // The product cost keeps the per-unit net cost rounded to cents.
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: plain.id } }))
+        .purchaseNetCostCents,
+    ).toBe(13);
+  });
+
   it('S4 (T1 minimum) — over-receipt: note required by default, BLOCK and tolerance', async () => {
     const f = await seed();
     const p = await f.product();
