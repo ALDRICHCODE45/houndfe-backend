@@ -18,6 +18,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   // active`), never through this injection.
   'BranchTransferSettings',
   'BranchTransferCommand',
+  // branch-transfers / T2 (S3) — saved source → destination product links,
+  // owned by the destination (`tenantId` = destination).
+  'BranchTransferProductLink',
   // Reserved stock: per-sale shortages and PIN override audit rows.
   'SaleStockShortage',
   'SaleReservedStockOverride',

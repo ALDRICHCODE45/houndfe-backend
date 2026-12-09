@@ -30,11 +30,15 @@ import {
   parseTransferDraftUpdateInput,
   parseTransferId,
   parseTransferIdempotencyKey,
+  parseTransferReceiveInput,
+  parseTransferResolveInput,
   parseTransferSettingsInput,
   parseTransferVersionInput,
   TransferContractError,
   type Transfer,
   type TransferCancelInput,
+  type TransferReceiveInput,
+  type TransferResolveInput,
   type TransferDraftInput,
   type TransferDraftUpdateInput,
   type TransferErrorDetails,
@@ -55,6 +59,7 @@ import {
   type LockedTransfer,
   type TransferLineData,
 } from './transfer-scope';
+import { TransferReceiver } from './transfer-receive';
 import { presentTransfers } from './transfer-view';
 
 type Tx = Prisma.TransactionClient;
@@ -92,7 +97,9 @@ function json(value: object): Prisma.InputJsonObject {
  * transfer settings row FOR UPDATE (folio) → destination tenant FOR SHARE →
  * products FOR UPDATE (id asc) → lots → variants (`StockJournalWriter.
  * lockStock`) → backorder rows (the allocator, inside `apply`). T2's receive
- * takes the same transfer row first, so send / cancel / receive serialize.
+ * takes the same transfer row first, so send / cancel / receive serialize:
+ * transfer row (DESTINATION) → destination settings → copies → destination
+ * stock (transfer-receive.ts).
  */
 @Injectable()
 export class TransferCommands {
@@ -104,6 +111,7 @@ export class TransferCommands {
     private readonly cls: ClsService<TenantClsStore>,
     private readonly writer: StockJournalWriter,
     private readonly crossing: LowStockCrossing,
+    private readonly receiver: TransferReceiver,
     config: ConfigService,
   ) {
     this.businessTimezone = config.get<string>(
@@ -216,6 +224,52 @@ export class TransferCommands {
           grants: [['cancel', 'BranchTransfer']],
         },
         (ctx) => this.recall(ctx, id, input),
+      );
+    });
+  }
+
+  /** T2 — doc 71 §10.2, DESTINATION only. */
+  receive(
+    rawId: unknown,
+    rawKey: unknown,
+    body: unknown,
+  ): Promise<TransferCommandResult<Transfer>> {
+    return this.sanitized(() => {
+      const id = parseTransferId(rawId);
+      const input = parseTransferReceiveInput(body);
+      return this.execute(
+        {
+          operation: 'RECEIVE',
+          target: id,
+          rawKey,
+          input,
+          statusCode: 200,
+          grants: [['receive', 'BranchTransfer']],
+        },
+        (ctx) => this.acceptReceipt(ctx, id, input),
+      );
+    });
+  }
+
+  /** T2 — doc 71 §10.3, SOURCE only. */
+  resolveShortage(
+    rawId: unknown,
+    rawKey: unknown,
+    body: unknown,
+  ): Promise<TransferCommandResult<Transfer>> {
+    return this.sanitized(() => {
+      const id = parseTransferId(rawId);
+      const input = parseTransferResolveInput(body);
+      return this.execute(
+        {
+          operation: 'RESOLVE_SHORTAGE',
+          target: id,
+          rawKey,
+          input,
+          statusCode: 200,
+          grants: [['resolve', 'BranchTransfer']],
+        },
+        (ctx) => this.settleShortage(ctx, id, input),
       );
     });
   }
@@ -811,6 +865,53 @@ export class TransferCommands {
       sentByActorId: ctx.actorId,
       sentByDisplayName: ctx.actorName,
     });
+    // T2 (S10): the destination holders of receive:BranchTransfer are told.
+    const source = await tx.tenant.findFirst({
+      where: { id: tenantId },
+      select: { name: true },
+    });
+    await this.receiver.noticeSent(
+      tx,
+      row,
+      source?.name ?? '',
+      lines.reduce((sum, line) => sum + line.quantity, 0),
+    );
+    return { body: await this.present(ctx, id), resourceId: id };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Receive / resolve (doc 71 §10, T2)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * DESTINATION only, from SENT, once: transfer row lock → destination
+   * settings lock (copy / cost policies) → transfer-receive.ts.
+   */
+  private async acceptReceipt(
+    ctx: CommandContext,
+    id: string,
+    input: TransferReceiveInput,
+  ): Promise<{ body: Transfer; resourceId: string }> {
+    const { tx, tenantId } = ctx;
+    const row = await lockTransfer(tx, tenantId, id, 'DESTINATION');
+    if (row.status !== 'SENT')
+      throw new TransferContractError('TRANSFER_STATE_CONFLICT');
+    if (
+      row.version !== input.expectedVersion ||
+      row.version >= MAX_TRANSFER_INT
+    )
+      throw new TransferContractError('VERSION_CONFLICT');
+    const settings = await lockSettings(tx, tenantId);
+    await this.receiver.receive(ctx, id, input, settings, row);
+    return { body: await this.present(ctx, id), resourceId: id };
+  }
+
+  private async settleShortage(
+    ctx: CommandContext,
+    id: string,
+    input: TransferResolveInput,
+  ): Promise<{ body: Transfer; resourceId: string }> {
+    await this.receiver.resolve(ctx, id, input);
     return { body: await this.present(ctx, id), resourceId: id };
   }
 

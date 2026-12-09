@@ -1,5 +1,6 @@
 import type { BranchTransferSettings } from '@prisma/client';
 import type {
+  ReceiveWarning,
   Transfer,
   TransferLotInput,
   TransferSentLot,
@@ -146,6 +147,31 @@ export function buildTransfer(
             )
           : null,
         untrackedQuantity: snapshot ? snapshot.untrackedQuantity : null,
+        receivedQuantity: line.receivedQuantity,
+        shortageQuantity:
+          line.receivedQuantity === null
+            ? null
+            : Math.max(line.quantity - line.receivedQuantity, 0),
+        surplusQuantity:
+          line.receivedQuantity === null
+            ? null
+            : Math.max(line.receivedQuantity - line.quantity, 0),
+        surplusNote: line.surplusNote,
+        destinationProductId: line.destinationProductId,
+        destinationVariantId: line.destinationVariantId,
+        shortageResolution:
+          line.shortageResolution === null
+            ? null
+            : {
+                action: line.shortageResolution,
+                reason: line.shortageReason ?? '',
+                resolvedAt: line.shortageResolvedAt?.toISOString() ?? '',
+                resolvedBy: {
+                  displayName: line.shortageResolvedByDisplayName ?? '',
+                },
+              },
+        // SAFETY: written by the receive command from ReceiveWarning values.
+        warnings: (line.receiveWarnings ?? []) as ReceiveWarning[],
       };
     }),
     createdBy: { displayName: row.createdByDisplayName },

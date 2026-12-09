@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return -- supertest bodies are untyped JSON. */
+/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument -- supertest bodies are untyped JSON. */
 /**
  * branch-transfers / T1 — PostgreSQL + HTTP integration of branch transfers
  * (doc 71). Real controllers, `TenantContextGuard`, `PermissionsGuard`,
@@ -31,10 +31,20 @@ import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface
 import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
 import { LowStockCrossing } from '../stock-alerts/infrastructure/low-stock-crossing.service';
 import { PrismaStockAlertStateRepository } from '../stock-alerts/infrastructure/prisma-stock-alert-state.repository';
+import { FilesService } from '../files/files.service';
+import { PRODUCT_REPOSITORY } from '../products/domain/product.repository';
+import { PrismaProductRepository } from '../products/infrastructure/prisma-product.repository';
+import { ProductStockJournal } from '../products/infrastructure/product-stock-journal';
+import { ProductsService } from '../products/products.service';
+import { SAT_KEY_REPOSITORY } from '../sat-catalog/domain/sat-key.repository';
+import { PrismaSatKeyRepository } from '../sat-catalog/infrastructure/prisma-sat-key.repository';
+import { SatCatalogService } from '../sat-catalog/sat-catalog.service';
+import { STOCK_ALERT_STATE_REPOSITORY } from '../stock-alerts/domain/stock-alert-state.repository';
 import { normalizeTestDatabaseUrl } from '../../test/integration/setup/test-database-url';
 import { BranchesController } from './branches.controller';
 import { TransferCommands } from './transfer-commands';
 import { TransferQueries } from './transfer-queries';
+import { TransferReceiver } from './transfer-receive';
 import { TransferSettingsController } from './transfer-settings.controller';
 import { TransfersController } from './transfers.controller';
 
@@ -112,6 +122,18 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
         },
         TransferCommands,
         TransferQueries,
+        // T2 — the copy goes through the real product create use case.
+        TransferReceiver,
+        ProductsService,
+        ProductStockJournal,
+        SatCatalogService,
+        { provide: SAT_KEY_REPOSITORY, useClass: PrismaSatKeyRepository },
+        { provide: PRODUCT_REPOSITORY, useClass: PrismaProductRepository },
+        {
+          provide: STOCK_ALERT_STATE_REPOSITORY,
+          useClass: PrismaStockAlertStateRepository,
+        },
+        { provide: FilesService, useValue: {} },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -1128,6 +1150,28 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
           }),
       ],
       [
+        'receive:BranchTransfer',
+        (c) => c('get', `/inventory/transfers/${id}/receive-preview`),
+      ],
+      [
+        'receive:BranchTransfer',
+        (c) =>
+          c('post', `/inventory/transfers/${id}/receive`, {
+            expectedVersion: 1,
+            lines: [],
+          }),
+      ],
+      [
+        'resolve:BranchTransfer',
+        (c) =>
+          c('post', `/inventory/transfers/${id}/resolve-shortage`, {
+            expectedVersion: 1,
+            lineId: id,
+            action: 'WRITE_OFF',
+            reason: 'x',
+          }),
+      ],
+      [
         'read:BranchTransferSettings',
         (c) => c('get', '/inventory/transfer-settings'),
       ],
@@ -1208,5 +1252,892 @@ describeDb('branch transfers (PostgreSQL + HTTP)', () => {
     ).toBe(3);
     const noKey = await source.call('post', path, { expectedVersion: 2 }, null);
     expect([noKey.status, noKey.body.error]).toEqual([400, 'MALFORMED']);
+  });
+
+  // ===========================================================================
+  // T2 — receipt in the destination (doc 71 §10)
+  // ===========================================================================
+
+  /** A valid GS1 code: `base` + its mod-10 check digit. */
+  const gs1 = (base: string): string => {
+    let sum = 0;
+    for (let i = base.length - 1, w = 3; i >= 0; i -= 1, w = 4 - w)
+      sum += Number(base[i]) * w;
+    return `${base}${(10 - (sum % 10)) % 10}`;
+  };
+  /** A fresh 11-digit UPC body, unique per call. */
+  let upcSeq = 0;
+  const upcBody = () =>
+    `${Date.now() % 1_000_000_000}${String(++upcSeq).padStart(2, '0')}`
+      .padStart(11, '0')
+      .slice(-11);
+  const code = () => randomUUID().slice(0, 8).toUpperCase();
+
+  let publicListId: string;
+  beforeAll(async () => {
+    const existing = await db.globalPriceList.findFirst({
+      where: { isDefault: true },
+    });
+    publicListId =
+      existing?.id ??
+      (
+        await db.globalPriceList.create({
+          data: { name: `PUBLICO-bt-${randomUUID()}`, isDefault: true },
+        })
+      ).id;
+  });
+
+  /** Creates, sends and returns a transfer (SENT, version 2). */
+  async function sendTransfer(source: Branch, dest: Branch, lines: Json[]) {
+    const created = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, lines),
+    );
+    expect(created.status).toBe(201);
+    const sent = await source.call(
+      'post',
+      `/inventory/transfers/${created.body.id}/send`,
+      { expectedVersion: 1 },
+    );
+    expect(sent.status).toBe(200);
+    return sent.body as Json;
+  }
+  const settings = async (b: Branch, patch: Json) => {
+    const current = await b.call('get', '/inventory/transfer-settings');
+    const { version, ...rest } = current.body;
+    const res = await b.call('put', '/inventory/transfer-settings', {
+      ...rest,
+      ...patch,
+      expectedVersion: version,
+    });
+    expect(res.status).toBe(200);
+  };
+  const receiveLine = (
+    lineId: string,
+    receivedQuantity: number,
+    destination?: Json,
+    extra: Json = {},
+  ) => ({
+    lineId,
+    receivedQuantity,
+    ...(destination ? { destination } : {}),
+    ...extra,
+  });
+  /** A source product with two axes and two variants, with prices. */
+  async function variantProduct(source: Branch, sku: string) {
+    const p = await source.product({
+      hasVariants: true,
+      description: 'Collar de nylon',
+      purchaseNetCostCents: 5000,
+    });
+    const size = await db.productAxis.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: p.id,
+        name: 'Tamaño',
+        position: 0,
+      },
+    });
+    const color = await db.productAxis.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: p.id,
+        name: 'Color',
+        position: 1,
+      },
+    });
+    const list = await db.priceList.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: p.id,
+        globalPriceListId: publicListId,
+        priceCents: 9900,
+      },
+    });
+    const variants = [];
+    for (const [s, c, qty] of [
+      ['Chico', 'Azul', 5],
+      ['Grande', 'Rojo', 4],
+    ] as const) {
+      const v = await db.variant.create({
+        data: {
+          tenantId: source.tenantId,
+          productId: p.id,
+          name: `${s} / ${c}`,
+          option: 'Tamaño',
+          value: s,
+          combinationKey: `${s.toLowerCase()}\u001f${c.toLowerCase()}`,
+          quantity: qty,
+          sku: `${sku}-${s[0]}`,
+          purchaseNetCostCents: 6000,
+          optionValues: {
+            create: [
+              { tenantId: source.tenantId, axisId: size.id, value: s },
+              { tenantId: source.tenantId, axisId: color.id, value: c },
+            ],
+          },
+        },
+      });
+      await db.variantPrice.create({
+        data: {
+          tenantId: source.tenantId,
+          variantId: v.id,
+          priceListId: list.id,
+          priceCents: s === 'Chico' ? 11000 : 13000,
+        },
+      });
+      variants.push(v);
+    }
+    await db.productImage.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: p.id,
+        url: 'https://cdn.example.com/collar.jpg',
+        isMain: true,
+      },
+    });
+    return { product: p, chico: variants[0], grande: variants[1] };
+  }
+
+  it('T2 S3 — receive-preview proposes LINK → BARCODE (UPC/EAN twin) → SKU → NONE; destination only', async () => {
+    const { source, dest, third } = await trio();
+    const upc = gs1(upcBody());
+    const byBarcode = await source.product({ quantity: 5, barcode: upc });
+    const skuText = `SKU-${code()}`;
+    const bySku = await source.product({ quantity: 5, sku: skuText });
+    const linked = await source.product({ quantity: 5, sku: `L-${code()}` });
+    const none = await source.product({ quantity: 5, sku: `N-${code()}` });
+    const { product: withVariants, chico } = await variantProduct(
+      source,
+      `COL${code()}`,
+    );
+
+    // Destination catalog: the EAN-13 twin, the SKU in lower case on a
+    // variant-less product, a linked product, and the variant by its SKU.
+    const twin = await dest.product({ barcode: `0${upc}`, name: 'Gemelo' });
+    const skuMatch = await dest.product({ sku: skuText.toLowerCase() });
+    const linkTarget = await dest.product({ name: 'Vinculado' });
+    const destCollar = await dest.product({ hasVariants: true });
+    const destChico = await db.variant.create({
+      data: {
+        tenantId: dest.tenantId,
+        productId: destCollar.id,
+        name: 'Chico',
+        sku: chico.sku,
+      },
+    });
+    await db.branchTransferProductLink.create({
+      data: {
+        tenantId: dest.tenantId,
+        sourceTenantId: source.tenantId,
+        sourceProductId: linked.id,
+        sourceVariantKey: '',
+        destProductId: linkTarget.id,
+      },
+    });
+
+    const sent = await sendTransfer(source, dest, [
+      line(byBarcode.id, 1),
+      line(bySku.id, 1),
+      line(linked.id, 1),
+      line(none.id, 2),
+      line(withVariants.id, 1, { variantId: chico.id }),
+    ]);
+    const path = `/inventory/transfers/${sent.id}/receive-preview`;
+    const res = await dest.call('get', path);
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toMatchObject({
+      transferId: sent.id,
+      version: 2,
+      copyPolicy: 'ASK',
+    });
+    const proposals = res.body.lines.map((l: Json) => [
+      l.lineId,
+      l.quantity,
+      l.proposal.mode,
+      l.proposal.matchedBy,
+      l.proposal.productId,
+      l.proposal.variantId,
+    ]);
+    const ids = sent.lines.map((l: Json) => l.id);
+    expect(proposals).toEqual([
+      [ids[0], 1, 'MATCH', 'BARCODE', twin.id, null],
+      [ids[1], 1, 'MATCH', 'SKU', skuMatch.id, null],
+      [ids[2], 1, 'MATCH', 'LINK', linkTarget.id, null],
+      [ids[3], 2, 'COPY', 'NONE', null, null],
+      [ids[4], 1, 'MATCH', 'SKU', destCollar.id, destChico.id],
+    ]);
+    expect(res.body.lines[0].proposal.productName).toBe('Gemelo');
+    expect(res.body.lines[3].proposal.productName).toBe(none.name);
+
+    const fromSource = await source.call('get', path);
+    expect([fromSource.status, fromSource.body.error]).toEqual([
+      403,
+      'TRANSFER_NOT_DESTINATION',
+    ]);
+    const fromThird = await third.call('get', path);
+    expect([fromThird.status, fromThird.body.error]).toEqual([
+      404,
+      'NOT_FOUND',
+    ]);
+  });
+
+  it('T2 S3/S4 — ASK: MATCH, COPY (axes, variants, prices, images) and PICK; links saved and reused', async () => {
+    const { source, dest } = await trio();
+    const upc = gs1(upcBody());
+    const matched = await source.product({ quantity: 6, barcode: upc });
+    const {
+      product: collar,
+      chico,
+      grande,
+    } = await variantProduct(source, `COL${code()}`);
+    const picked = await source.product({ quantity: 3 });
+    const destMatch = await dest.product({ barcode: upc, quantity: 2 });
+    const destPick = await dest.product({ name: 'Elegido', quantity: 1 });
+
+    const sent = await sendTransfer(source, dest, [
+      line(matched.id, 4),
+      line(collar.id, 3, { variantId: chico.id }),
+      line(picked.id, 2),
+    ]);
+    const ids: string[] = sent.lines.map((l: Json) => l.id);
+    const path = `/inventory/transfers/${sent.id}/receive`;
+
+    // ASK: every line must name its destination.
+    const missing = await dest.call('post', path, {
+      expectedVersion: 2,
+      lines: [
+        receiveLine(ids[0], 4),
+        receiveLine(ids[1], 3, { mode: 'COPY' }),
+        receiveLine(ids[2], 2, { mode: 'PICK', productId: destPick.id }),
+      ],
+    });
+    expect([missing.status, missing.body.error]).toEqual([
+      400,
+      'TRANSFER_DESTINATION_REQUIRED',
+    ]);
+    // Every line of the transfer, exactly once.
+    const partial = await dest.call('post', path, {
+      expectedVersion: 2,
+      lines: [receiveLine(ids[0], 4, { mode: 'MATCH' })],
+    });
+    expect([partial.status, partial.body.error]).toEqual([
+      400,
+      'TRANSFER_LINE_NOT_FOUND',
+    ]);
+    // A product of another sucursal cannot be picked.
+    const foreign = await dest.call('post', path, {
+      expectedVersion: 2,
+      lines: [
+        receiveLine(ids[0], 4, { mode: 'MATCH' }),
+        receiveLine(ids[1], 3, { mode: 'COPY' }),
+        receiveLine(ids[2], 2, { mode: 'PICK', productId: picked.id }),
+      ],
+    });
+    expect([foreign.status, foreign.body.error]).toEqual([
+      400,
+      'TRANSFER_DESTINATION_PRODUCT_INVALID',
+    ]);
+    expect(await db.product.count({ where: { tenantId: dest.tenantId } })).toBe(
+      2,
+    );
+
+    const received = await dest.call('post', path, {
+      expectedVersion: 2,
+      lines: [
+        receiveLine(ids[0], 4, { mode: 'MATCH', productId: destMatch.id }),
+        receiveLine(ids[1], 3, { mode: 'COPY' }),
+        receiveLine(ids[2], 2, { mode: 'PICK', productId: destPick.id }),
+      ],
+    });
+    expect(received.status).toBe(200);
+    expect(received.body).toMatchObject({
+      status: 'RECEIVED',
+      version: 3,
+      direction: 'INCOMING',
+      receivedBy: { displayName: 'Usuario IKAAN PETS' },
+    });
+    expect(typeof received.body.receivedAt).toBe('string');
+    expect(received.body.lines[0]).toMatchObject({
+      receivedQuantity: 4,
+      shortageQuantity: 0,
+      surplusQuantity: 0,
+      surplusNote: null,
+      destinationProductId: destMatch.id,
+      destinationVariantId: null,
+      shortageResolution: null,
+      warnings: [],
+    });
+
+    // The copy: same data, axes and both variants, prices, image by URL.
+    const copyId = received.body.lines[1].destinationProductId as string;
+    const copy = await db.product.findUniqueOrThrow({
+      where: { id: copyId },
+      include: {
+        axes: { orderBy: { position: 'asc' } },
+        variants: {
+          orderBy: { name: 'asc' },
+          include: { variantPrices: { include: { priceList: true } } },
+        },
+        priceLists: true,
+        images: true,
+      },
+    });
+    expect(copy).toMatchObject({
+      tenantId: dest.tenantId,
+      name: collar.name,
+      description: 'Collar de nylon',
+      hasVariants: true,
+      useStock: true,
+      sellInPos: collar.sellInPos,
+      includeInOnlineCatalog: collar.includeInOnlineCatalog,
+    });
+    expect(copy.axes.map((a) => a.name)).toEqual(['Tamaño', 'Color']);
+    expect(copy.variants.map((v) => [v.name, v.sku, v.quantity])).toEqual([
+      ['Chico / Azul', chico.sku, 3],
+      ['Grande / Rojo', grande.sku, 0],
+    ]);
+    expect(received.body.lines[1].destinationVariantId).toBe(
+      copy.variants[0].id,
+    );
+    expect(
+      copy.priceLists.find((l) => l.globalPriceListId === publicListId)
+        ?.priceCents,
+    ).toBe(9900);
+    expect(
+      copy.variants.map(
+        (v) =>
+          v.variantPrices.find(
+            (vp) => vp.priceList.globalPriceListId === publicListId,
+          )?.priceCents,
+      ),
+    ).toEqual([11000, 13000]);
+    expect(copy.images.map((i) => [i.url, i.isMain])).toEqual([
+      ['https://cdn.example.com/collar.jpg', true],
+    ]);
+
+    const [m, pk] = await Promise.all([
+      db.product.findUniqueOrThrow({ where: { id: destMatch.id } }),
+      db.product.findUniqueOrThrow({ where: { id: destPick.id } }),
+    ]);
+    expect([m.quantity, pk.quantity]).toEqual([6, 3]);
+    const kardex = await db.stockMovement.findMany({
+      where: { tenantId: dest.tenantId, groupId: sent.id },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    expect(
+      kardex.map((k) => [k.type, k.groupType, k.bucketKind, k.delta, k.note]),
+    ).toEqual([
+      ['TRANSFER_IN', 'TRANSFER', 'PRODUCT_UNTRACKED', 4, sent.folio],
+      ['TRANSFER_IN', 'TRANSFER', 'VARIANT', 3, sent.folio],
+      ['TRANSFER_IN', 'TRANSFER', 'PRODUCT_UNTRACKED', 2, sent.folio],
+    ]);
+    // Nothing is written in the source on receipt (S1).
+    expect(
+      await db.stockMovement.count({
+        where: { tenantId: source.tenantId, type: 'TRANSFER_IN' },
+      }),
+    ).toBe(0);
+
+    // Next transfer: every line proposes its saved link, the sibling variant
+    // of the copied product included (product link + combination).
+    const next = await sendTransfer(source, dest, [
+      line(matched.id, 1),
+      line(collar.id, 1, { variantId: grande.id }),
+      line(picked.id, 1),
+    ]);
+    const preview = await dest.call(
+      'get',
+      `/inventory/transfers/${next.id}/receive-preview`,
+    );
+    expect(
+      preview.body.lines.map((l: Json) => [
+        l.proposal.matchedBy,
+        l.proposal.productId,
+        l.proposal.variantId,
+      ]),
+    ).toEqual([
+      ['LINK', destMatch.id, null],
+      ['LINK', copyId, copy.variants[1].id],
+      ['LINK', destPick.id, null],
+    ]);
+  });
+
+  it('T2 S4 — AUTO applies the proposal (NONE → COPY); copyPrices=false leaves the copy without prices', async () => {
+    const { source, dest } = await trio();
+    await settings(dest, { copyPolicy: 'AUTO', copyPrices: false });
+    const skuText = `AUTO-${code()}`;
+    const known = await source.product({ quantity: 5, sku: skuText });
+    const fresh = await source.product({
+      quantity: 5,
+      sku: `NEW-${code()}`,
+      purchaseNetCostCents: 4321,
+    });
+    await db.priceList.create({
+      data: {
+        tenantId: source.tenantId,
+        productId: fresh.id,
+        globalPriceListId: publicListId,
+        priceCents: 15000,
+      },
+    });
+    const destKnown = await dest.product({ sku: skuText });
+    const sent = await sendTransfer(source, dest, [
+      line(known.id, 2),
+      line(fresh.id, 3),
+    ]);
+    const ids: string[] = sent.lines.map((l: Json) => l.id);
+    const res = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [receiveLine(ids[0], 2), receiveLine(ids[1], 3)],
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.lines[0].destinationProductId).toBe(destKnown.id);
+    const copy = await db.product.findUniqueOrThrow({
+      where: { id: res.body.lines[1].destinationProductId },
+      include: { priceLists: true },
+    });
+    expect(copy).toMatchObject({
+      tenantId: dest.tenantId,
+      sku: fresh.sku,
+      quantity: 3,
+      purchaseNetCostCents: 4321,
+    });
+    expect(
+      copy.priceLists.find((l) => l.globalPriceListId === publicListId)
+        ?.priceCents,
+    ).toBe(0);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: destKnown.id } }))
+        .quantity,
+    ).toBe(2);
+  });
+
+  it('T2 S3 — COPY of a product whose SKU already exists in the destination receives into the match (no 409)', async () => {
+    const { source, dest } = await trio();
+    const skuText = `DUP-${code()}`;
+    const p = await source.product({ quantity: 4, sku: skuText });
+    const existing = await dest.product({ sku: skuText });
+    const sent = await sendTransfer(source, dest, [line(p.id, 4)]);
+    const res = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [receiveLine(sent.lines[0].id, 4, { mode: 'COPY' })],
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.lines[0].destinationProductId).toBe(existing.id);
+    expect(await db.product.count({ where: { tenantId: dest.tenantId } })).toBe(
+      1,
+    );
+  });
+
+  it('T2 S5 — lots add to the same lot number or are created; a destination without lots gets untracked units and a warning', async () => {
+    const { source, dest } = await trio();
+    const lotted = await source.product({
+      useLotsAndExpirations: true,
+      quantity: 5,
+      sku: `LOT-${code()}`,
+    });
+    await source.lot(lotted.id, 'L-A', 3, '2099-01-31');
+    await source.lot(lotted.id, 'L-B', 2, '2099-06-30');
+    const plain = await source.product({
+      useLotsAndExpirations: true,
+      quantity: 2,
+      sku: `LOTP-${code()}`,
+    });
+    await source.lot(plain.id, 'L-C', 2, '2099-03-31');
+
+    const destLotted = await dest.product({
+      useLotsAndExpirations: true,
+      quantity: 1,
+      sku: lotted.sku,
+    });
+    const destA = await dest.lot(destLotted.id, 'L-A', 1, '2099-01-31');
+    const destPlain = await dest.product({ quantity: 0, sku: plain.sku });
+
+    const sent = await sendTransfer(source, dest, [
+      line(lotted.id, 5),
+      line(plain.id, 2),
+    ]);
+    const preview = await dest.call(
+      'get',
+      `/inventory/transfers/${sent.id}/receive-preview`,
+    );
+    expect(preview.body.lines[0]).toMatchObject({
+      lots: [
+        { lotNumber: 'L-A', expirationDate: '2099-01-31', quantity: 3 },
+        { lotNumber: 'L-B', expirationDate: '2099-06-30', quantity: 2 },
+      ],
+      warnings: [],
+    });
+    expect(preview.body.lines[1].warnings).toEqual([
+      'DESTINATION_WITHOUT_LOTS',
+    ]);
+
+    const ids: string[] = sent.lines.map((l: Json) => l.id);
+    const res = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [
+          receiveLine(ids[0], 5, { mode: 'MATCH' }),
+          receiveLine(ids[1], 2, { mode: 'MATCH' }),
+        ],
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.lines[1].warnings).toEqual(['DESTINATION_WITHOUT_LOTS']);
+    const lots = await db.lot.findMany({
+      where: { productId: destLotted.id },
+      orderBy: { lotNumber: 'asc' },
+    });
+    expect(
+      lots.map((l) => [
+        l.id === destA.id,
+        l.lotNumber,
+        l.quantity,
+        l.expirationDate.toISOString().slice(0, 10),
+      ]),
+    ).toEqual([
+      [true, 'L-A', 4, '2099-01-31'],
+      [false, 'L-B', 2, '2099-06-30'],
+    ]);
+    const [pl, pp] = await Promise.all([
+      db.product.findUniqueOrThrow({ where: { id: destLotted.id } }),
+      db.product.findUniqueOrThrow({ where: { id: destPlain.id } }),
+    ]);
+    expect([pl.quantity, pp.quantity]).toEqual([6, 2]);
+    expect(await db.lot.count({ where: { productId: destPlain.id } })).toBe(0);
+  });
+
+  it('T2 S7 — destination cost: LAST_COST takes the source net cost, WEIGHTED_AVERAGE averages it, KEEP keeps it', async () => {
+    const { source, dest } = await trio();
+    const run = async (policy: string) => {
+      await settings(dest, { costPolicy: policy });
+      const skuText = `COST-${code()}`;
+      const p = await source.product({
+        quantity: 10,
+        sku: skuText,
+        purchaseNetCostCents: 200,
+      });
+      const target = await dest.product({
+        quantity: 10,
+        sku: skuText,
+        purchaseNetCostCents: 100,
+      });
+      const sent = await sendTransfer(source, dest, [line(p.id, 10)]);
+      const res = await dest.call(
+        'post',
+        `/inventory/transfers/${sent.id}/receive`,
+        {
+          expectedVersion: 2,
+          lines: [receiveLine(sent.lines[0].id, 10, { mode: 'MATCH' })],
+        },
+      );
+      expect(res.status).toBe(200);
+      return (await db.product.findUniqueOrThrow({ where: { id: target.id } }))
+        .purchaseNetCostCents;
+    };
+    expect(await run('LAST_COST')).toBe(200);
+    expect(await run('WEIGHTED_AVERAGE')).toBe(150);
+    expect(await run('KEEP')).toBe(100);
+  });
+
+  it('T2 S6 — surplus needs a note; shortage → RECEIVED_WITH_DIFFERENCES → RETURN_TO_SOURCE and WRITE_OFF → RECEIVED; notices', async () => {
+    const { source, dest } = await trio();
+    const lotted = await source.product({
+      useLotsAndExpirations: true,
+      quantity: 5,
+      sku: `SH-${code()}`,
+    });
+    const lotA = await source.lot(lotted.id, 'L-A', 3, '2099-01-31');
+    const lotB = await source.lot(lotted.id, 'L-B', 2, '2099-06-30');
+    const lost = await source.product({ quantity: 4, sku: `LOST-${code()}` });
+    const extra = await source.product({ quantity: 2, sku: `EXTRA-${code()}` });
+    const destLotted = await dest.product({
+      useLotsAndExpirations: true,
+      sku: lotted.sku,
+    });
+    const destLost = await dest.product({ sku: lost.sku });
+    const destExtra = await dest.product({ sku: extra.sku });
+
+    const sent = await sendTransfer(source, dest, [
+      line(lotted.id, 5),
+      line(lost.id, 4),
+      line(extra.id, 2),
+    ]);
+    // S10: the destination holders of receive are notified on send.
+    const sentNotices = await db.outboxEvent.findMany({
+      where: { tenantId: dest.tenantId, aggregateId: sent.id },
+    });
+    expect(
+      sentNotices.map((n) => [n.eventType, (n.payload as Json).type]),
+    ).toEqual([['chatbot_request.notify', 'TRANSFER_SENT']]);
+    expect(sentNotices[0].payload).toMatchObject({
+      transferId: sent.id,
+      folio: sent.folio,
+    });
+
+    const ids: string[] = sent.lines.map((l: Json) => l.id);
+    const path = `/inventory/transfers/${sent.id}/receive`;
+    const body = (note: string | null) => ({
+      expectedVersion: 2,
+      lines: [
+        receiveLine(ids[0], 4, { mode: 'MATCH' }),
+        receiveLine(ids[1], 1, { mode: 'MATCH' }),
+        receiveLine(ids[2], 3, { mode: 'MATCH' }, { surplusNote: note }),
+      ],
+    });
+    const noNote = await dest.call('post', path, body(null));
+    expect([noNote.status, noNote.body.error]).toEqual([
+      400,
+      'TRANSFER_SURPLUS_NOTE_REQUIRED',
+    ]);
+    const received = await dest.call('post', path, body('Vino uno de más'));
+    expect(received.status).toBe(200);
+    expect(received.body.status).toBe('RECEIVED_WITH_DIFFERENCES');
+    expect(
+      received.body.lines.map((l: Json) => [
+        l.receivedQuantity,
+        l.shortageQuantity,
+        l.surplusQuantity,
+        l.surplusNote,
+      ]),
+    ).toEqual([
+      [4, 1, 0, null],
+      [1, 3, 0, null],
+      [3, 0, 1, 'Vino uno de más'],
+    ]);
+    // Received units fill the sent lots in order (L-A 3, then L-B 1).
+    const destLots = await db.lot.findMany({
+      where: { productId: destLotted.id },
+      orderBy: { lotNumber: 'asc' },
+    });
+    expect(destLots.map((l) => [l.lotNumber, l.quantity])).toEqual([
+      ['L-A', 3],
+      ['L-B', 1],
+    ]);
+    const [dl, de] = await Promise.all([
+      db.product.findUniqueOrThrow({ where: { id: destLost.id } }),
+      db.product.findUniqueOrThrow({ where: { id: destExtra.id } }),
+    ]);
+    expect([dl.quantity, de.quantity]).toEqual([1, 3]);
+    // S10: the source holders of send are notified of the differences.
+    const diffNotices = await db.outboxEvent.findMany({
+      where: { tenantId: source.tenantId, aggregateId: sent.id },
+    });
+    expect(diffNotices.map((n) => (n.payload as Json).type)).toEqual([
+      'TRANSFER_RECEIVED_WITH_DIFFERENCES',
+    ]);
+
+    const resolve = (b: Branch, extraBody: Json, version: number) =>
+      b.call('post', `/inventory/transfers/${sent.id}/resolve-shortage`, {
+        expectedVersion: version,
+        reason: 'Se quedó en el camión',
+        ...extraBody,
+      });
+    const byDest = await resolve(
+      dest,
+      { lineId: ids[0], action: 'RETURN_TO_SOURCE' },
+      3,
+    );
+    expect([byDest.status, byDest.body.error]).toEqual([
+      403,
+      'TRANSFER_NOT_SOURCE',
+    ]);
+    const noShortage = await resolve(
+      source,
+      { lineId: ids[2], action: 'WRITE_OFF' },
+      3,
+    );
+    expect([noShortage.status, noShortage.body.error]).toEqual([
+      409,
+      'TRANSFER_NO_SHORTAGE',
+    ]);
+
+    const returned = await resolve(
+      source,
+      { lineId: ids[0], action: 'RETURN_TO_SOURCE' },
+      3,
+    );
+    expect(returned.status).toBe(200);
+    expect(returned.body).toMatchObject({
+      status: 'RECEIVED_WITH_DIFFERENCES',
+      version: 4,
+    });
+    expect(returned.body.lines[0].shortageResolution).toMatchObject({
+      action: 'RETURN_TO_SOURCE',
+      reason: 'Se quedó en el camión',
+      resolvedBy: { displayName: 'Usuario CEDIS' },
+    });
+    // The missing unit returns to the lot it left from (L-B).
+    const [a, b, p] = await Promise.all([
+      db.lot.findUniqueOrThrow({ where: { id: lotA.id } }),
+      db.lot.findUniqueOrThrow({ where: { id: lotB.id } }),
+      db.product.findUniqueOrThrow({ where: { id: lotted.id } }),
+    ]);
+    expect([a.quantity, b.quantity, p.quantity]).toEqual([0, 1, 1]);
+    const back = await db.stockMovement.findMany({
+      where: { tenantId: source.tenantId, type: 'TRANSFER_SHORTAGE_RETURN' },
+    });
+    expect(
+      back.map((m) => [m.bucketKind, m.lotId, m.delta, m.groupId]),
+    ).toEqual([['LOT', lotB.id, 1, sent.id]]);
+
+    const lostBefore = await evidence(source.tenantId);
+    const written = await resolve(
+      source,
+      { lineId: ids[1], action: 'WRITE_OFF' },
+      4,
+    );
+    expect(written.status).toBe(200);
+    expect(written.body.status).toBe('RECEIVED');
+    expect(written.body.lines[1].shortageResolution).toMatchObject({
+      action: 'WRITE_OFF',
+      reason: 'Se quedó en el camión',
+    });
+    const lostAfter = await evidence(source.tenantId);
+    // No stock change in the source (the units already left at send).
+    expect(lostAfter.slice(0, 4)).toEqual(lostBefore.slice(0, 4));
+
+    const again = await resolve(
+      source,
+      { lineId: ids[1], action: 'WRITE_OFF' },
+      5,
+    );
+    expect([again.status, again.body.error]).toEqual([
+      409,
+      'TRANSFER_STATE_CONFLICT',
+    ]);
+    const detail = await dest.call('get', `/inventory/transfers/${sent.id}`);
+    expect(detail.body).toMatchObject({ status: 'RECEIVED', version: 5 });
+  });
+
+  it('T2 S6 — nothing arrived (0) and the sent lot was deleted: RETURN_TO_SOURCE puts the units in untracked stock', async () => {
+    const { source, dest } = await trio();
+    const lotted = await source.product({
+      useLotsAndExpirations: true,
+      quantity: 2,
+      sku: `DEL-${code()}`,
+    });
+    const lot = await source.lot(lotted.id, 'L-X', 2, '2099-02-28');
+    const target = await dest.product({ sku: lotted.sku });
+    const sent = await sendTransfer(source, dest, [line(lotted.id, 2)]);
+    await db.lot.delete({ where: { id: lot.id } });
+    const received = await dest.call(
+      'post',
+      `/inventory/transfers/${sent.id}/receive`,
+      {
+        expectedVersion: 2,
+        lines: [receiveLine(sent.lines[0].id, 0, { mode: 'MATCH' })],
+      },
+    );
+    expect(received.status).toBe(200);
+    expect(received.body).toMatchObject({
+      status: 'RECEIVED_WITH_DIFFERENCES',
+    });
+    expect(received.body.lines[0]).toMatchObject({
+      receivedQuantity: 0,
+      shortageQuantity: 2,
+      destinationProductId: target.id,
+    });
+    expect(
+      await db.stockMovement.count({ where: { tenantId: dest.tenantId } }),
+    ).toBe(0);
+    const res = await source.call(
+      'post',
+      `/inventory/transfers/${sent.id}/resolve-shortage`,
+      {
+        expectedVersion: 3,
+        lineId: sent.lines[0].id,
+        action: 'RETURN_TO_SOURCE',
+        reason: 'No salió del almacén',
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('RECEIVED');
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: lotted.id } }))
+        .quantity,
+    ).toBe(2);
+    const back = await db.stockMovement.findMany({
+      where: { tenantId: source.tenantId, type: 'TRANSFER_SHORTAGE_RETURN' },
+    });
+    expect(back.map((m) => [m.bucketKind, m.delta])).toEqual([
+      ['PRODUCT_UNTRACKED', 2],
+    ]);
+  });
+
+  it('T2 S1 — only the destination receives (source 403, third 404), once, from SENT; idempotent replay', async () => {
+    const { source, dest, third } = await trio();
+    const p = await source.product({ quantity: 5, sku: `ONE-${code()}` });
+    const target = await dest.product({ sku: p.sku });
+    const sent = await sendTransfer(source, dest, [line(p.id, 2)]);
+    const path = `/inventory/transfers/${sent.id}/receive`;
+    const body = {
+      expectedVersion: 2,
+      lines: [receiveLine(sent.lines[0].id, 2, { mode: 'MATCH' })],
+    };
+    const bySource = await source.call('post', path, body);
+    expect([bySource.status, bySource.body.error]).toEqual([
+      403,
+      'TRANSFER_NOT_DESTINATION',
+    ]);
+    const byThird = await third.call('post', path, body);
+    expect([byThird.status, byThird.body.error]).toEqual([404, 'NOT_FOUND']);
+    const stale = await dest.call('post', path, {
+      ...body,
+      expectedVersion: 1,
+    });
+    expect([stale.status, stale.body.error]).toEqual([409, 'VERSION_CONFLICT']);
+
+    const first = await dest.call('post', path, body, 'r');
+    const replay = await dest.call('post', path, body, 'r');
+    expect(first.status).toBe(200);
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(first.body);
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: target.id } }))
+        .quantity,
+    ).toBe(2);
+    const twice = await dest.call('post', path, {
+      ...body,
+      expectedVersion: 3,
+    });
+    expect([twice.status, twice.body.error]).toEqual([
+      409,
+      'TRANSFER_STATE_CONFLICT',
+    ]);
+    // A received transfer cannot be recalled by the source.
+    const recall = await source.call(
+      'post',
+      `/inventory/transfers/${sent.id}/cancel`,
+      { expectedVersion: 3, reason: 'tarde' },
+    );
+    expect([recall.status, recall.body.error]).toEqual([
+      409,
+      'TRANSFER_ALREADY_RECEIVED',
+    ]);
+    // A draft is never receivable (the destination cannot even see it).
+    const draftOnly = await source.call(
+      'post',
+      '/inventory/transfers',
+      draft(dest, [line(p.id, 1)]),
+    );
+    const hidden = await dest.call(
+      'get',
+      `/inventory/transfers/${draftOnly.body.id}/receive-preview`,
+    );
+    expect([hidden.status, hidden.body.error]).toEqual([404, 'NOT_FOUND']);
   });
 });

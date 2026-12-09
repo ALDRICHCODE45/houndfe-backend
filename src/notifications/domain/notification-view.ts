@@ -26,6 +26,11 @@ import {
   type BackorderNoticePayload,
 } from './backorder-notice';
 import {
+  isTransferNoticeType,
+  transferNoticeText,
+  type TransferNoticePayload,
+} from './transfer-notice';
+import {
   SALE_HOLD_REVIEW_NOTICE,
   saleHoldReviewText,
   type SaleHoldReviewPayload,
@@ -48,6 +53,11 @@ export interface NotificationView {
    * points at; `null` for every request and sale notice.
    */
   backorderId: string | null;
+  /**
+   * branch-transfers / T2: the transfer a transfer notice (`TRANSFER_SENT`,
+   * `TRANSFER_RECEIVED_WITH_DIFFERENCES`) points at; `null` otherwise.
+   */
+  transferId: string | null;
   createdAt: string;
   readAt: string | null;
   /**
@@ -93,6 +103,8 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
   if (row.type === SALE_HOLD_REVIEW_NOTICE) return toSaleNoticeView(row);
   if (isBackorderNoticeType(row.type))
     return toBackorderNoticeView(row, row.type);
+  if (isTransferNoticeType(row.type))
+    return toTransferNoticeView(row, row.type);
   const payload = payloadOf(row.payload);
   const reason = (NOTICE_REASONS as readonly unknown[]).includes(
     payload?.reason,
@@ -106,6 +118,7 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
     requestId: row.requestId,
     saleId: null,
     backorderId: null,
+    transferId: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio:
@@ -136,6 +149,7 @@ function toSaleNoticeView(row: NotificationViewRow): NotificationView {
     requestId: null,
     saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
     backorderId: null,
+    transferId: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
@@ -162,6 +176,34 @@ function toBackorderNoticeView(
     saleId: null,
     backorderId:
       typeof payload.backorderId === 'string' ? payload.backorderId : null,
+    transferId: null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: typeof payload.folio === 'string' ? payload.folio : null,
+    subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/** A transfer notice: the transfer and its folio (`T12`) from the payload. */
+function toTransferNoticeView(
+  row: NotificationViewRow,
+  type: Parameters<typeof transferNoticeText>[0],
+): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<TransferNoticePayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...transferNoticeText(type, payload),
+    requestId: null,
+    saleId: null,
+    backorderId: null,
+    transferId:
+      typeof payload.transferId === 'string' ? payload.transferId : null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.folio === 'string' ? payload.folio : null,

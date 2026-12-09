@@ -698,6 +698,10 @@ model Tenant {
   branchTransfersIncoming         BranchTransfer[] @relation("BranchTransferDestination")
   branchTransferSettings          BranchTransferSettings?
   branchTransferCommands          BranchTransferCommand[]
+  // branch-transfers / T2 (S3) — saved source → destination product links
+  // owned by this sucursal as destination, and the links naming it as source.
+  branchTransferProductLinks      BranchTransferProductLink[] @relation("BranchTransferLinkDestination")
+  branchTransferProductLinksFrom  BranchTransferProductLink[] @relation("BranchTransferLinkSource")
 
   @@index([isActive, catalogPublished, name])
       @@map("tenants")
@@ -1330,6 +1334,20 @@ model BranchTransferLine {
   quantity        Int
   requestedLots   Json?
   snapshot        Json?
+  // T2 receipt (written by the destination): where the units went (ids of
+  // the DESTINATION), how many arrived, the surplus note and the warnings
+  // shown to the receiver (e.g. DESTINATION_WITHOUT_LOTS).
+  destinationProductId String?
+  destinationVariantId String?
+  receivedQuantity     Int?
+  surplusNote          String?
+  receiveWarnings      String[] @default([])
+  // T2 shortage resolution (written by the source).
+  shortageResolution            BranchTransferShortageResolution?
+  shortageReason                String?
+  shortageResolvedAt            DateTime?
+  shortageResolvedByActorId     String?
+  shortageResolvedByDisplayName String?
   transfer BranchTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "bt_line_transfer_fk")
 
   @@unique([transferId, position], map: "bt_line_position_key")
@@ -1353,6 +1371,33 @@ model BranchTransferSettings {
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_settings_tenant_fk")
 
   @@map("branch_transfer_settings")
+}
+
+// T2 (S6): how the source settled a line received short.
+enum BranchTransferShortageResolution {
+  RETURN_TO_SOURCE
+  WRITE_OFF
+}
+
+// T2 (S3): the destination's saved choice for a source product / variant
+// (`sourceVariantKey` = source variant id, or '' for the product itself).
+// Tenant-scoped on `tenantId` = the DESTINATION. Destination ids are scalars
+// (re-validated on every use; a stale link is ignored and overwritten).
+model BranchTransferProductLink {
+  tenantId         String
+  sourceTenantId   String
+  sourceProductId  String
+  sourceVariantKey String
+  destProductId    String
+  destVariantId    String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  tenant       Tenant @relation("BranchTransferLinkDestination", fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_link_tenant_fk")
+  sourceTenant Tenant @relation("BranchTransferLinkSource", fields: [sourceTenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "bt_link_source_tenant_fk")
+
+  @@id([tenantId, sourceTenantId, sourceProductId, sourceVariantKey], map: "bt_link_pk")
+  @@index([tenantId, destProductId])
+  @@map("branch_transfer_product_links")
 }
 
 // Applied responses only, per acting sucursal (receiving command precedent).

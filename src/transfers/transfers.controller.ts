@@ -22,6 +22,8 @@ import {
   parseTransferId,
   parseTransferIdempotencyKey,
   parseTransferListQuery,
+  parseTransferReceiveInput,
+  parseTransferResolveInput,
   parseTransferVersionInput,
 } from './transfer-contract';
 import { TransferCommands } from './transfer-commands';
@@ -31,7 +33,8 @@ import { TransferQueries } from './transfer-queries';
 
 /**
  * Doc 71 §3 — branch transfers of the session's sucursal: drafts, send,
- * cancel / recall, list and detail. Receive / resolve arrive with T2.
+ * cancel / recall, list and detail; T2 receipt preview, receive and the
+ * source's shortage resolution (§10).
  */
 @Controller('inventory/transfers')
 @UseFilters(TransferHttpFilter)
@@ -49,6 +52,51 @@ export class TransfersController {
     noBody(request);
     parseTransferListQuery(request.query);
     return this.queries.listTransfers(request.query);
+  }
+
+  @Get(':transferId/receive-preview')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['receive', 'BranchTransfer'])
+  receivePreview(@Req() request: Request) {
+    noQuery(request);
+    noBody(request);
+    return this.queries.receivePreview(
+      parseTransferId(request.params.transferId),
+    );
+  }
+
+  @Post(':transferId/receive')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['receive', 'BranchTransfer'])
+  async receive(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    noQuery(request);
+    jsonBody(request);
+    const id = parseTransferId(request.params.transferId);
+    const key = parseTransferIdempotencyKey(request.rawHeaders);
+    parseTransferReceiveInput(request.body);
+    const result = await this.commands.receive(id, key, request.body);
+    response.status(result.statusCode);
+    return result.body;
+  }
+
+  @Post(':transferId/resolve-shortage')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['resolve', 'BranchTransfer'])
+  async resolveShortage(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    noQuery(request);
+    jsonBody(request);
+    const id = parseTransferId(request.params.transferId);
+    const key = parseTransferIdempotencyKey(request.rawHeaders);
+    parseTransferResolveInput(request.body);
+    const result = await this.commands.resolveShortage(id, key, request.body);
+    response.status(result.statusCode);
+    return result.body;
   }
 
   @Get(':transferId')

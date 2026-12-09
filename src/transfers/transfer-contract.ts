@@ -85,6 +85,71 @@ export interface TransferSentLot {
   expirationDate: string;
   quantity: number;
 }
+
+// ---------------------------------------------------------------------------
+// T2 — receipt in the destination and shortage resolution (doc 71 §10)
+// ---------------------------------------------------------------------------
+
+export const DESTINATION_MODES = ['MATCH', 'COPY', 'PICK'] as const;
+export type DestinationMode = (typeof DESTINATION_MODES)[number];
+export const SHORTAGE_ACTIONS = ['RETURN_TO_SOURCE', 'WRITE_OFF'] as const;
+export type ShortageAction = (typeof SHORTAGE_ACTIONS)[number];
+export type MatchedBy = 'LINK' | 'BARCODE' | 'SKU' | 'NONE';
+/** Receipt warnings shown on the preview and stored on the line. */
+export type ReceiveWarning =
+  | 'DESTINATION_WITHOUT_LOTS'
+  | 'LOT_EXPIRATION_DIFFERS'
+  | 'COPY_CODE_DROPPED';
+
+export interface ReceiveDestinationInput {
+  mode: DestinationMode;
+  productId: string | null;
+  variantId: string | null;
+}
+export interface ReceiveLineInput {
+  lineId: string;
+  receivedQuantity: number;
+  surplusNote: string | null;
+  /** null = take the preview proposal (copyPolicy AUTO only). */
+  destination: ReceiveDestinationInput | null;
+}
+export interface TransferReceiveInput {
+  expectedVersion: number;
+  lines: ReceiveLineInput[];
+}
+export interface TransferResolveInput {
+  expectedVersion: number;
+  lineId: string;
+  action: ShortageAction;
+  reason: string;
+}
+export interface ReceivePreviewLine {
+  lineId: string;
+  quantity: number;
+  proposal: {
+    mode: 'MATCH' | 'COPY';
+    matchedBy: MatchedBy;
+    productId: string | null;
+    variantId: string | null;
+    productName: string;
+    variantName: string | null;
+  };
+  lots: Array<{ lotNumber: string; expirationDate: string; quantity: number }>;
+  untrackedQuantity: number;
+  warnings: ReceiveWarning[];
+}
+export interface ReceivePreview {
+  transferId: string;
+  version: number;
+  copyPolicy: CopyPolicy;
+  lines: ReceivePreviewLine[];
+}
+export interface ShortageResolutionView {
+  action: ShortageAction;
+  reason: string;
+  resolvedAt: string;
+  resolvedBy: { displayName: string };
+}
 export interface TransferLine {
   id: string;
   position: number;
@@ -100,6 +165,16 @@ export interface TransferLine {
   sentLots: TransferSentLot[] | null;
   /** Units that left the untracked portion (or the variant) at send. */
   untrackedQuantity: number | null;
+  // T2 receipt fields: null until received (`warnings` = []).
+  receivedQuantity: number | null;
+  shortageQuantity: number | null;
+  surplusQuantity: number | null;
+  surplusNote: string | null;
+  /** Ids of the DESTINATION product / variant the units entered. */
+  destinationProductId: string | null;
+  destinationVariantId: string | null;
+  shortageResolution: ShortageResolutionView | null;
+  warnings: ReceiveWarning[];
 }
 export interface TransferBranchRef {
   tenantId: string;
@@ -157,6 +232,13 @@ const ERROR_STATUS = {
   LOTS_QUANTITY_MISMATCH: 400,
   TRANSFER_CANCEL_REASON_REQUIRED: 400,
   TRANSFER_NOT_SOURCE: 403,
+  TRANSFER_NOT_DESTINATION: 403,
+  TRANSFER_LINE_NOT_FOUND: 400,
+  TRANSFER_SURPLUS_NOTE_REQUIRED: 400,
+  TRANSFER_DESTINATION_REQUIRED: 400,
+  TRANSFER_DESTINATION_PRODUCT_INVALID: 400,
+  TRANSFER_NO_SHORTAGE: 409,
+  TRANSFER_COPY_FAILED: 409,
   TRANSFER_LOT_EXPIRED: 409,
   TRANSFER_INSUFFICIENT_STOCK: 409,
   TRANSFER_STATE_CONFLICT: 409,
@@ -434,6 +516,70 @@ export function parseTransferSettingsInput(
     };
   });
 }
+/** Received quantity: whole, ≥ 0 (0 = nothing arrived). */
+function receivedQuantity(value: unknown): number {
+  if (value === 0 || value === '0') return 0;
+  return quantity(value);
+}
+function destination(value: unknown): ReceiveDestinationInput | null {
+  if (value === undefined || value === null) return null;
+  const data = fields(value, ['mode', 'productId', 'variantId'], ['mode']);
+  const mode = choice(data.mode, DESTINATION_MODES);
+  const productId = optionalId(data.productId);
+  const variantId = optionalId(data.variantId);
+  if (mode === 'COPY' && (productId !== null || variantId !== null))
+    malformed();
+  if (mode === 'PICK' && productId === null) malformed();
+  if (productId === null && variantId !== null) malformed();
+  return { mode, productId, variantId };
+}
+function receiveLine(value: unknown): ReceiveLineInput {
+  const data = fields(
+    value,
+    ['lineId', 'receivedQuantity', 'surplusNote', 'destination'],
+    ['lineId', 'receivedQuantity'],
+  );
+  return {
+    lineId: id(data.lineId),
+    receivedQuantity: receivedQuantity(data.receivedQuantity),
+    surplusNote: optionalText(data.surplusNote, 500),
+    destination: destination(data.destination),
+  };
+}
+/** `POST /inventory/transfers/:id/receive` (doc 71 §10.2). */
+export function parseTransferReceiveInput(
+  value: unknown,
+): TransferReceiveInput {
+  return parse(() => {
+    const data = fields(value, ['expectedVersion', 'lines']);
+    const lines = array(data.lines, 200).map(receiveLine);
+    if (new Set(lines.map((entry) => entry.lineId)).size !== lines.length)
+      malformed();
+    return { expectedVersion: version(data.expectedVersion), lines };
+  });
+}
+/** `POST /inventory/transfers/:id/resolve-shortage` (doc 71 §10.3). */
+export function parseTransferResolveInput(
+  value: unknown,
+): TransferResolveInput {
+  return parse(() => {
+    const data = fields(value, [
+      'expectedVersion',
+      'lineId',
+      'action',
+      'reason',
+    ]);
+    const reason = optionalText(data.reason, 500);
+    if (reason === null) malformed();
+    return {
+      expectedVersion: version(data.expectedVersion),
+      lineId: id(data.lineId),
+      action: choice(data.action, SHORTAGE_ACTIONS),
+      reason,
+    };
+  });
+}
+
 /** `GET /inventory/transfers` query (single values; arrays rejected). */
 export function parseTransferListQuery(value: unknown): TransferListQuery {
   return parse(() => {

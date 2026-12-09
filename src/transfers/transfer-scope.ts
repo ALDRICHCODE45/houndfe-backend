@@ -11,9 +11,9 @@
  *              OR (destTenantId = active AND sentAt IS NOT NULL)
  *
  * (the destination never sees a draft, nor a draft cancelled before sending).
- * Writes name the side allowed to make them (`asSource`; the destination side
- * arrives with T2's receive) and always repeat the tenant predicate, so a
- * third sucursal can neither read nor change a transfer: it gets NOT_FOUND.
+ * Writes name the side allowed to make them (`asSource`, and `asDestination`
+ * for T2's receipt) and always repeat the tenant predicate, so a third
+ * sucursal can neither read nor change a transfer: it gets NOT_FOUND.
  * `transfer-scope.spec.ts` fails if any other file of the feature touches the
  * models directly.
  */
@@ -92,11 +92,20 @@ export async function lockTransfer(
     FOR UPDATE OF t`);
   const row = rows[0];
   if (!row) throw new TransferContractError('NOT_FOUND');
+  requireSide(row, tenantId, side);
+  return row;
+}
+
+/** TRANSFER_NOT_SOURCE / TRANSFER_NOT_DESTINATION when the viewer is the other side. */
+export function requireSide(
+  row: Pick<LockedTransfer, 'sourceTenantId' | 'destTenantId'>,
+  tenantId: string,
+  side: TransferSide,
+): void {
   if (sideOf(row, tenantId) !== side)
     throw new TransferContractError(
-      side === 'SOURCE' ? 'TRANSFER_NOT_SOURCE' : 'FORBIDDEN',
+      side === 'SOURCE' ? 'TRANSFER_NOT_SOURCE' : 'TRANSFER_NOT_DESTINATION',
     );
-  return row;
 }
 
 export async function findTransfer(
@@ -262,6 +271,39 @@ export const asSource = {
     if (changed.count !== 1) throw new TransferContractError('INTERNAL_ERROR');
   },
 
+  /** T2 (S6): the source settles a line received short (audit columns). */
+  async resolveLine(
+    tx: Tx,
+    tenantId: string,
+    row: LockedTransfer,
+    line: {
+      id: string;
+      resolution: 'RETURN_TO_SOURCE' | 'WRITE_OFF';
+      reason: string;
+      at: Date;
+      actorId: string;
+      actorName: string;
+    },
+  ): Promise<void> {
+    const changed = await tx.branchTransferLine.updateMany({
+      where: {
+        id: line.id,
+        transferId: row.id,
+        shortageResolution: null,
+        transfer: { sourceTenantId: tenantId },
+      },
+      data: {
+        shortageResolution: line.resolution,
+        shortageReason: line.reason,
+        shortageResolvedAt: line.at,
+        shortageResolvedByActorId: line.actorId,
+        shortageResolvedByDisplayName: line.actorName,
+      },
+    });
+    if (changed.count !== 1)
+      throw new TransferContractError('TRANSFER_NO_SHORTAGE');
+  },
+
   async delete(tx: Tx, tenantId: string, row: LockedTransfer): Promise<void> {
     const removed = await tx.branchTransfer.deleteMany({
       where: {
@@ -272,6 +314,64 @@ export const asSource = {
       },
     });
     if (removed.count !== 1)
+      throw new TransferContractError('VERSION_CONFLICT');
+  },
+};
+
+/**
+ * Destination-side writes (T2 receipt): the destination tenant is forced
+ * from the session and only a SENT transfer (sentAt set) is reachable.
+ */
+export const asDestination = {
+  /** Records where one line's units went and how many arrived. */
+  async receiveLine(
+    tx: Tx,
+    tenantId: string,
+    row: LockedTransfer,
+    line: {
+      id: string;
+      destinationProductId: string;
+      destinationVariantId: string | null;
+      receivedQuantity: number;
+      surplusNote: string | null;
+      warnings: string[];
+    },
+  ): Promise<void> {
+    const changed = await tx.branchTransferLine.updateMany({
+      where: {
+        id: line.id,
+        transferId: row.id,
+        receivedQuantity: null,
+        transfer: { destTenantId: tenantId, sentAt: { not: null } },
+      },
+      data: {
+        destinationProductId: line.destinationProductId,
+        destinationVariantId: line.destinationVariantId,
+        receivedQuantity: line.receivedQuantity,
+        surplusNote: line.surplusNote,
+        receiveWarnings: line.warnings,
+      },
+    });
+    if (changed.count !== 1) throw new TransferContractError('INTERNAL_ERROR');
+  },
+
+  /** CAS on version under the row lock; bumps it. */
+  async update(
+    tx: Tx,
+    tenantId: string,
+    row: LockedTransfer,
+    data: Prisma.BranchTransferUncheckedUpdateManyInput,
+  ): Promise<void> {
+    const changed = await tx.branchTransfer.updateMany({
+      where: {
+        id: row.id,
+        destTenantId: tenantId,
+        sentAt: { not: null },
+        version: row.version,
+      },
+      data: { ...data, version: { increment: 1 } },
+    });
+    if (changed.count !== 1)
       throw new TransferContractError('VERSION_CONFLICT');
   },
 };

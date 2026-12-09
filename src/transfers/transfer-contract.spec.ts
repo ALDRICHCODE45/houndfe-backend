@@ -2,6 +2,8 @@ import {
   parseTransferCancelInput,
   parseTransferDraftInput,
   parseTransferListQuery,
+  parseTransferReceiveInput,
+  parseTransferResolveInput,
   parseTransferSettingsInput,
   transferErrorEnvelope,
   TransferContractError,
@@ -190,5 +192,138 @@ describe('transfer contract parsers (doc 71)', () => {
       statusCode: 500,
       error: 'INTERNAL_ERROR',
     });
+  });
+  it('T2 — parses a receipt: quantities ≥ 0, optional note and destination', () => {
+    expect(
+      parseTransferReceiveInput({
+        expectedVersion: 2,
+        lines: [
+          { lineId: L, receivedQuantity: 0 },
+          {
+            lineId: P,
+            receivedQuantity: '3',
+            surplusNote: '  extra ',
+            destination: { mode: 'PICK', productId: D, variantId: V },
+          },
+        ],
+      }),
+    ).toEqual({
+      expectedVersion: 2,
+      lines: [
+        {
+          lineId: L,
+          receivedQuantity: 0,
+          surplusNote: null,
+          destination: null,
+        },
+        {
+          lineId: P,
+          receivedQuantity: 3,
+          surplusNote: 'extra',
+          destination: { mode: 'PICK', productId: D, variantId: V },
+        },
+      ],
+    });
+  });
+
+  it.each([
+    [
+      { expectedVersion: 2, lines: [{ lineId: L, receivedQuantity: -1 }] },
+      'TRANSFER_QUANTITY_INVALID',
+    ],
+    [
+      { expectedVersion: 2, lines: [{ lineId: L, receivedQuantity: 1.5 }] },
+      'TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED',
+    ],
+    [
+      {
+        expectedVersion: 2,
+        lines: [
+          { lineId: L, receivedQuantity: 1 },
+          { lineId: L, receivedQuantity: 1 },
+        ],
+      },
+      'MALFORMED',
+    ],
+    [
+      {
+        expectedVersion: 2,
+        lines: [
+          {
+            lineId: L,
+            receivedQuantity: 1,
+            destination: { mode: 'COPY', productId: P },
+          },
+        ],
+      },
+      'MALFORMED',
+    ],
+    [
+      {
+        expectedVersion: 2,
+        lines: [
+          { lineId: L, receivedQuantity: 1, destination: { mode: 'PICK' } },
+        ],
+      },
+      'MALFORMED',
+    ],
+    [
+      {
+        expectedVersion: 2,
+        lines: [
+          { lineId: L, receivedQuantity: 1, destination: { mode: 'OTHER' } },
+        ],
+      },
+      'MALFORMED',
+    ],
+    [
+      {
+        expectedVersion: 2,
+        lines: [{ lineId: L, receivedQuantity: 1, extra: 1 }],
+      },
+      'MALFORMED',
+    ],
+  ])('T2 — rejects receipt %j with %s', (body, expected) => {
+    expect(code(() => parseTransferReceiveInput(body))).toBe(expected);
+  });
+
+  it('T2 — resolve-shortage needs an action and a reason', () => {
+    expect(
+      parseTransferResolveInput({
+        expectedVersion: 3,
+        lineId: L,
+        action: 'WRITE_OFF',
+        reason: ' Se perdió ',
+      }),
+    ).toEqual({
+      expectedVersion: 3,
+      lineId: L,
+      action: 'WRITE_OFF',
+      reason: 'Se perdió',
+    });
+    for (const body of [
+      { expectedVersion: 3, lineId: L, action: 'WRITE_OFF', reason: '  ' },
+      { expectedVersion: 3, lineId: L, action: 'LOSE', reason: 'x' },
+      { expectedVersion: 3, lineId: L, action: 'WRITE_OFF' },
+    ])
+      expect(code(() => parseTransferResolveInput(body))).toBe('MALFORMED');
+  });
+
+  it('T2 — new error codes map to their HTTP status', () => {
+    expect(
+      [
+        'TRANSFER_NOT_DESTINATION',
+        'TRANSFER_LINE_NOT_FOUND',
+        'TRANSFER_SURPLUS_NOTE_REQUIRED',
+        'TRANSFER_DESTINATION_REQUIRED',
+        'TRANSFER_DESTINATION_PRODUCT_INVALID',
+        'TRANSFER_NO_SHORTAGE',
+        'TRANSFER_COPY_FAILED',
+      ].map(
+        (c) =>
+          transferErrorEnvelope(new TransferContractError(c as never))
+            .statusCode,
+      ),
+    ).toEqual([403, 400, 400, 400, 400, 409, 409]);
   });
 });

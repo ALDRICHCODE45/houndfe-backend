@@ -23,6 +23,7 @@ describe('toNotificationView (S10)', () => {
       requestId: 'r-1',
       saleId: null,
       backorderId: null,
+      transferId: null,
       createdAt: '2026-11-12T10:00:00.000Z',
       readAt: null,
       folio: 'S-000123',
@@ -231,6 +232,7 @@ describe('toNotificationView (S10)', () => {
         requestId: null,
         saleId: 's-1',
         backorderId: null,
+        transferId: null,
         createdAt: '2026-11-12T10:00:00.000Z',
         readAt: null,
         folio: 'V-000042',
@@ -288,6 +290,7 @@ describe('toNotificationView (S10)', () => {
           requestId: null,
           saleId: null,
           backorderId: 'b-1',
+          transferId: null,
           createdAt: '2026-11-12T10:00:00.000Z',
           readAt: null,
           folio: 'BO-000012',
@@ -306,6 +309,57 @@ describe('toNotificationView (S10)', () => {
           row({ type: 'BACKORDER_EXPIRED', requestId: null, payload: null }),
         ),
       ).toMatchObject({ backorderId: null, folio: null, body: '' });
+    });
+  });
+  describe('transfer notice (branch-transfers T2, S10)', () => {
+    it.each([
+      ['TRANSFER_SENT', 'Traspaso por recibir', 'De CEDIS · 9 unidades'],
+      [
+        'TRANSFER_RECEIVED_WITH_DIFFERENCES',
+        'Traspaso recibido con diferencias',
+        'En CEDIS · Faltan 9 unidades',
+      ],
+    ])('a %s row names the transfer and its folio', (type, title, tail) => {
+      expect(
+        toNotificationView(
+          row({
+            type,
+            requestId: null,
+            requestStatus: null,
+            payload: {
+              transferId: 't-1',
+              folio: 'T12',
+              branchName: 'CEDIS',
+              quantity: 9,
+            },
+          }),
+        ),
+      ).toEqual({
+        id: 'n-1',
+        type,
+        title,
+        body: `Traspaso T12 · ${tail}`,
+        requestId: null,
+        saleId: null,
+        backorderId: null,
+        transferId: 't-1',
+        createdAt: '2026-11-12T10:00:00.000Z',
+        readAt: null,
+        folio: 'T12',
+        subtype: null,
+        cause: null,
+        reason: null,
+        requestOpen: null,
+        level: null,
+      });
+    });
+
+    it('reads an odd payload with nulls instead of failing', () => {
+      expect(
+        toNotificationView(
+          row({ type: 'TRANSFER_SENT', requestId: null, payload: null }),
+        ),
+      ).toMatchObject({ transferId: null, folio: null, body: '' });
     });
   });
 });

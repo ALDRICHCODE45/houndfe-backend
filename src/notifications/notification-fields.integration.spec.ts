@@ -124,6 +124,8 @@ const ITEM_KEYS = [
   'saleId',
   'subtype',
   'title',
+  // branch-transfers / T2: additive, null on every non-transfer notice.
+  'transferId',
   'type',
 ];
 

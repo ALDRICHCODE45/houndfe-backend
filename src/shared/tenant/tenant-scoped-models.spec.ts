@@ -206,7 +206,12 @@ describe('TENANT_SCOPED_MODELS — reserved stock registration (T2)', () => {
 });
 
 describe('TENANT_SCOPED_MODELS — branch transfers registration (branch-transfers T1)', () => {
-  it.each(['BranchTransferSettings', 'BranchTransferCommand'] as const)(
+  it.each([
+    'BranchTransferSettings',
+    'BranchTransferCommand',
+    // T2 (S3): links owned by the destination.
+    'BranchTransferProductLink',
+  ] as const)(
     'registers per-sucursal %s so tenant-scoped reads inject where.tenantId',
     (model) => {
       expect(TENANT_SCOPED_MODELS.has(model)).toBe(true);

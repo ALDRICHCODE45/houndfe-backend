@@ -13,11 +13,13 @@ import {
   parseTransferListQuery,
   TransferContractError,
   type BranchDirectoryEntry,
+  type ReceivePreview,
   type Transfer,
   type TransferPage,
   type TransferSettings,
 } from './transfer-contract';
 import { buildTransferSettings, staleBefore } from './transfer-response';
+import { TransferReceiver } from './transfer-receive';
 import { findTransfer, listTransfers } from './transfer-scope';
 import { presentTransfers } from './transfer-view';
 
@@ -34,7 +36,33 @@ export class TransferQueries {
   constructor(
     private readonly db: TenantPrismaService,
     private readonly cls: ClsService<TenantClsStore>,
+    private readonly receiver: TransferReceiver,
   ) {}
+
+  /**
+   * T2 — doc 71 §10.1: per line, the destination product proposed (link →
+   * barcode → SKU → copy). DESTINATION only, SENT only; writes nothing.
+   */
+  receivePreview(rawId: unknown): Promise<ReceivePreview> {
+    return this.sanitized(() => {
+      const id = parseTransferId(rawId);
+      return this.read(
+        [['receive', 'BranchTransfer']],
+        async (tx, tenantId) => {
+          const settings = await tx.branchTransferSettings.findFirst({
+            where: { tenantId },
+            select: { copyPolicy: true },
+          });
+          return this.receiver.preview(
+            tx,
+            tenantId,
+            id,
+            settings?.copyPolicy ?? 'ASK',
+          );
+        },
+      );
+    });
+  }
 
   /**
    * Newest first; `role` sent | incoming | all (default), `status`, `stale`

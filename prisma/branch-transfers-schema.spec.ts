@@ -73,3 +73,40 @@ describe('branch-transfers migrations (T1)', () => {
     expect(model('BranchTransferCommand')).toMatch(/^\s*tenantId\s+String/m);
   });
 });
+
+describe('branch-transfers migrations (T2)', () => {
+  const receive = read('20261224000200_branch_transfer_receive');
+
+  it('runs after the T1 storage and is additive only', () => {
+    expect(
+      '20261224000200_branch_transfer_receive' >
+        '20261224000100_branch_transfer_storage',
+    ).toBe(true);
+    expect(receive).not.toMatch(/\bDROP\b|\bUPDATE "|\bDELETE FROM\b/);
+  });
+
+  it('adds the receipt / resolution columns with their guards and the link table', () => {
+    for (const column of [
+      'destinationProductId',
+      'destinationVariantId',
+      'receivedQuantity',
+      'surplusNote',
+      'receiveWarnings',
+      'shortageResolution',
+      'shortageReason',
+      'shortageResolvedAt',
+      'shortageResolvedByActorId',
+      'shortageResolvedByDisplayName',
+    ])
+      expect(receive).toContain(`ADD COLUMN "${column}"`);
+    expect(receive).toContain('CONSTRAINT "bt_line_received_check"');
+    expect(receive).toContain('CONSTRAINT "bt_line_resolution_check"');
+    expect(receive).toContain('CREATE TABLE "branch_transfer_product_links"');
+    expect(receive).toContain(
+      'CONSTRAINT "bt_link_pk" PRIMARY KEY ("tenantId","sourceTenantId","sourceProductId","sourceVariantKey")',
+    );
+    expect(model('BranchTransferProductLink')).toMatch(
+      /^\s*tenantId\s+String/m,
+    );
+  });
+});
