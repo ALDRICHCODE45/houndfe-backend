@@ -56,6 +56,7 @@ import {
   type ReverseReceiptInput,
 } from './receiving-contract';
 import { nextNetCost, receiptLineAmounts, taxTenths } from './receiving-cost';
+import { toDisplay } from '../../products/domain/bulk-quantity';
 import {
   buildGoodsReceipt,
   buildReceivingSettings,
@@ -94,6 +95,24 @@ const isWhole = (value: string): boolean =>
 function json(value: object): Prisma.InputJsonObject {
   // SAFETY: only server-built JSON wire objects cross this boundary.
   return value as unknown as Prisma.InputJsonObject;
+}
+
+/**
+ * bulk-selling / T3 (S7): a parsed receipt quantity (≤ 3 decimals) in base
+ * units — grams / millilitres at scale 1000 (exact decimal maths), the same
+ * whole number at scale 1, where a fraction is
+ * RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED.
+ */
+function baseQuantity(value: number, scale: number): number {
+  if (scale === 1) {
+    if (!Number.isInteger(value))
+      throw new ReceivingContractError('RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED');
+    return value;
+  }
+  const base = Number(multiplyDecimals(String(value), String(scale)));
+  if (!Number.isSafeInteger(base) || base < 1 || base > MAX_RECEIPT_INT)
+    throw new ReceivingContractError('MALFORMED');
+  return base;
 }
 
 function checkedInt(value: bigint | number): number {
@@ -404,10 +423,6 @@ export class ReceivingCommands {
         orderLine.variantId !== line.variantId
       )
         throw new ReceivingContractError('RECEIPT_LINE_PRODUCT_MISMATCH');
-      if (!isWhole(orderLine.orderedQuantity ?? '0'))
-        throw new ReceivingContractError(
-          'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED',
-        );
     }
 
     // 5. Stock locks in journal order, then read the locked state.
@@ -433,6 +448,7 @@ export class ReceivingCommands {
           ivaRate: true,
           iepsRate: true,
           purchaseNetCostCents: true,
+          quantityScale: true,
         },
       }),
       tx.variant.findMany({
@@ -476,6 +492,12 @@ export class ReceivingCommands {
       id: string;
       position: number;
       input: ReceiptInput['lines'][number];
+      /** bulk-selling / T3 (S7): 1000 = `quantity` / lots in grams. */
+      quantityScale: number;
+      /** Base units received (grams / millilitres on a bulk line). */
+      quantity: number;
+      /** The received quantity in the order's unit (kg / l on bulk). */
+      orderQuantity: string;
       product: (typeof products)[number];
       variant: (typeof variants)[number] | null;
       stockApplied: boolean;
@@ -525,11 +547,20 @@ export class ReceivingCommands {
         product.useLotsAndExpirations &&
         !product.hasVariants &&
         variant === null;
+      // bulk-selling / T3 (S7): a bulk product receives kg / l (≤ 3
+      // decimals, parsed by the contract) stored as grams / millilitres;
+      // every other product still takes whole units only.
+      const quantityScale = product.quantityScale === 1000 ? 1000 : 1;
+      const toBase = (value: number) => baseQuantity(value, quantityScale);
+      const lineQuantity = toBase(line.quantity);
+      const lotQuantities = (line.lots ?? []).map((lot) =>
+        toBase(lot.quantity),
+      );
       if (lotsEnabled) {
         if (line.lots === null)
           throw new ReceivingContractError('LOTS_REQUIRED');
-        const sum = line.lots.reduce((total, lot) => total + lot.quantity, 0);
-        if (sum !== line.quantity)
+        const sum = lotQuantities.reduce((total, lot) => total + lot, 0);
+        if (sum !== lineQuantity)
           throw new ReceivingContractError('LOTS_QUANTITY_MISMATCH');
       } else if (line.lots !== null) {
         throw new ReceivingContractError('LOTS_NOT_ENABLED');
@@ -537,18 +568,24 @@ export class ReceivingCommands {
 
       // Over-receipt against the pending quantity of the order line (S4).
       let overReceiptQuantity = 0;
+      const orderQuantity = toDisplay(lineQuantity, quantityScale);
       if (line.orderLineId !== null) {
         const orderLine = orderLineById.get(line.orderLineId)!;
         const ordered = orderLine.orderedQuantity ?? '0';
+        if (quantityScale === 1 && !isWhole(ordered))
+          throw new ReceivingContractError(
+            'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED',
+          );
         const done = addDecimals(
           orderLine.receivedQuantity,
           orderLine.closedQuantity,
         );
         const pending = subtractDecimalsFloor(ordered, done);
-        const quantity = String(line.quantity);
+        const quantity = orderQuantity;
         if (compareDecimals(quantity, pending) > 0) {
-          overReceiptQuantity = Number(
-            subtractDecimalsFloor(quantity, pending),
+          overReceiptQuantity = baseQuantity(
+            Number(subtractDecimalsFloor(quantity, pending)),
+            quantityScale,
           );
           if (settings.overReceiptPolicy === 'BLOCK')
             throw new ReceivingContractError('OVER_RECEIPT_BLOCKED');
@@ -579,6 +616,7 @@ export class ReceivingCommands {
       // Lots: an existing lot number adds to that lot; its expiry must match.
       const plannedLots: PlannedLot[] = (line.lots ?? []).map(
         (lot, lotPosition) => {
+          const lotQuantity = lotQuantities[lotPosition];
           const key = `${product.id}\n${lot.lotNumber}`;
           const existing = lotByKey.get(key);
           if (
@@ -596,19 +634,21 @@ export class ReceivingCommands {
             lotNumber: lot.lotNumber,
             expirationDate: lot.expirationDate,
             manufactureDate: lot.manufactureDate,
-            quantity: lot.quantity,
+            quantity: lotQuantity,
           };
           if (!earlier) plannedLotKeys.set(key, entry);
-          bump(`L:${key}`, existing?.quantity ?? 0, lot.quantity);
+          bump(`L:${key}`, existing?.quantity ?? 0, lotQuantity);
           return entry;
         },
       );
       if (stockApplied) {
-        if (variant) bump(`V:${variant.id}`, variant.quantity, line.quantity);
-        else bump(`P:${product.id}`, product.quantity, line.quantity);
+        if (variant) bump(`V:${variant.id}`, variant.quantity, lineQuantity);
+        else bump(`P:${product.id}`, product.quantity, lineQuantity);
       }
 
-      // Cost (doc 69 §4): net per unit, then the bucket policy.
+      // Cost (doc 69 §4): net per unit (per kg / l on a bulk line, the
+      // line amount on the kg quantity), then the bucket policy with on-hand
+      // and received both in base units.
       const tenths = taxTenths(
         IvaRate.fromPersistence(product.ivaRate).percentage,
         IepsRate.fromPersistence(product.iepsRate).percentage,
@@ -617,7 +657,7 @@ export class ReceivingCommands {
         line.unitCost.amount,
         line.unitCost.taxBasis,
         tenths,
-        line.quantity,
+        orderQuantity,
       );
       const unitCostNetCents = checkedInt(amounts.unitCostNetCents);
       const subtotalCents = checkedInt(amounts.subtotalCents);
@@ -651,18 +691,21 @@ export class ReceivingCommands {
           policy,
           previousCostNetCents,
           bucket.onHand,
-          line.quantity,
+          lineQuantity,
           unitCostNetCents,
         ),
       );
       bucket.cost = newCostNetCents;
-      if (stockApplied) bucket.onHand += line.quantity;
+      if (stockApplied) bucket.onHand += lineQuantity;
       if (policy !== 'KEEP') bucket.dirty = true;
 
       planned.push({
         id: randomUUID(),
         position,
         input: line,
+        quantityScale,
+        quantity: lineQuantity,
+        orderQuantity,
         product,
         variant,
         stockApplied,
@@ -748,7 +791,8 @@ export class ReceivingCommands {
         productName: line.product.name,
         variantName: line.variant?.name ?? null,
         unitSnapshot: line.product.unit,
-        quantity: line.input.quantity,
+        quantity: line.quantity,
+        quantityScale: line.quantityScale,
         unitCostAmount: line.input.unitCost.amount,
         unitCostTaxBasis: line.input.unitCost.taxBasis,
         unitCostNetCents: line.unitCostNetCents,
@@ -795,7 +839,7 @@ export class ReceivingCommands {
               productId: line.product.id,
               variantId: line.variant.id,
             },
-            delta: line.input.quantity,
+            delta: line.quantity,
           },
         ];
       if (line.lots.length)
@@ -810,7 +854,7 @@ export class ReceivingCommands {
       return [
         {
           bucket: { kind: 'PRODUCT_UNTRACKED', productId: line.product.id },
-          delta: line.input.quantity,
+          delta: line.quantity,
         },
       ];
     });
@@ -856,20 +900,17 @@ export class ReceivingCommands {
     }
 
     if (order) {
-      const received = new Map<string, number>();
+      const received = new Map<string, string>();
       for (const line of planned)
         if (line.input.orderLineId !== null)
-          received.set(line.input.orderLineId, line.input.quantity);
+          received.set(line.input.orderLineId, line.orderQuantity);
       const nextLines = orderLines.map((line) => {
         const quantity = received.get(line.lineId);
         return quantity === undefined
           ? line
           : {
               ...line,
-              receivedQuantity: addDecimals(
-                line.receivedQuantity,
-                String(quantity),
-              ),
+              receivedQuantity: addDecimals(line.receivedQuantity, quantity),
             };
       });
       for (const line of nextLines) {
@@ -960,8 +1001,11 @@ export class ReceivingCommands {
       bucket: StockChange['bucket'];
       key: string;
       required: number;
+      /** bulk-selling / T3: the receipt line's scale (its movements'). */
+      scale: number;
     }
     const removals = new Map<string, Removal>();
+    let scale = 1;
     const remove = (bucket: StockChange['bucket'], quantity: number) => {
       const key =
         bucket.kind === 'VARIANT'
@@ -971,10 +1015,11 @@ export class ReceivingCommands {
             : `P:${bucket.productId}`;
       const entry = removals.get(key);
       if (entry) entry.required += quantity;
-      else removals.set(key, { bucket, key, required: quantity });
+      else removals.set(key, { bucket, key, required: quantity, scale });
     };
     for (const line of lines) {
       if (!line.stockApplied) continue;
+      scale = line.quantityScale;
       if (line.variantId !== null)
         remove(
           {
@@ -1013,6 +1058,7 @@ export class ReceivingCommands {
             quantity: true,
             useStock: true,
             hasVariants: true,
+            quantityScale: true,
           },
         }),
         tx.variant.findMany({
@@ -1025,6 +1071,21 @@ export class ReceivingCommands {
         }),
       ]);
       const productById = new Map(products.map((p) => [p.id, p]));
+      // bulk-selling / T3 (S7): a product converted since the receipt gives
+      // back the received quantity in its CURRENT scale (2 units → 2000 g);
+      // grams that are not whole units cannot go back → 409, nothing changes.
+      for (const removal of removals.values()) {
+        const current = productById.get(removal.bucket.productId);
+        if (!current || current.quantityScale === removal.scale) continue;
+        const rescaled =
+          current.quantityScale > removal.scale
+            ? removal.required * (current.quantityScale / removal.scale)
+            : removal.required / (removal.scale / current.quantityScale);
+        if (!Number.isSafeInteger(rescaled) || rescaled > MAX_RECEIPT_INT)
+          throw new ReceivingContractError('RECEIPT_SCALE_MISMATCH');
+        removal.required = rescaled;
+        removal.scale = current.quantityScale;
+      }
       const available = (bucket: StockChange['bucket']): number => {
         const product = productById.get(bucket.productId);
         if (!product || !product.useStock) return 0;
@@ -1077,7 +1138,7 @@ export class ReceivingCommands {
             line.orderLineId,
             addDecimals(
               returned.get(line.orderLineId) ?? '0',
-              String(line.quantity),
+              toDisplay(line.quantity, line.quantityScale),
             ),
           );
       const closed = order.status === 'CLOSED';

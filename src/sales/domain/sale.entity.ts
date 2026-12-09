@@ -799,8 +799,10 @@ export class Sale {
     const subtotalCents = this._items.reduce(
       (sum, item) =>
         sum +
-        (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) *
-          item.quantity,
+        // bulk-selling / T2 — scaled amount on by-weight lines.
+        item.lineAmountCents(
+          item.prePriceCentsBeforeDiscount ?? item.unitPriceCents,
+        ),
       0,
     );
     // Post-line sum = Σ(unitPriceCents × quantity). For per-unit discounts
@@ -1017,10 +1019,8 @@ export class Sale {
     // Check if item with same product+variant exists (stacking logic).
     // zero-price-lines / S4 — never onto a gift: the approval covered its
     // units only, so new units open a normally priced line.
-    const existingItem = this._items.find(
-      (item) =>
-        !item.isGift() && item.matches(newItem.productId, newItem.variantId),
-    );
+    // bulk-selling / T2 — plus same presentation, never amount lines.
+    const existingItem = this._items.find((item) => item.canStackWith(newItem));
 
     if (existingItem) {
       // Stack quantities

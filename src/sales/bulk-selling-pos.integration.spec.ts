@@ -1,0 +1,857 @@
+/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- supertest bodies are untyped JSON */
+/**
+ * bulk-selling / T2 (S4, S5 lines, S6, S8 BXGY guard, S9) against REAL
+ * PostgreSQL through the production routes (JWT → tenant → CASL, production
+ * pipe + filters):
+ *
+ *  - POS add-item / quantity of a bulk product by `quantityKg` ("0.4" →
+ *    400 g) or `amountCents` ($20 at $100/kg → 200 g, total $20.00; 0 g →
+ *    422 BULK_AMOUNT_TOO_SMALL); lines expose quantityScale / displayUnit /
+ *    quantityDisplay / requestedAmountCents; totals use round(price × g /
+ *    1000);
+ *  - presentation lines (`presentationId`): quantity = packs, price per pack,
+ *    stock drawn = packs × baseQuantity from the parent bucket; archived
+ *    presentations refused;
+ *  - charge writes SALE in grams; cancel restores the grams;
+ *  - non-bulk products keep integer quantities: quantityKg / amountCents /
+ *    fractional quantity → 400; integer behavior unchanged;
+ *  - quotations follow the same rules and convert to a sale in grams;
+ *  - BUY_X_GET_Y promotions cannot target a bulk product (400
+ *    PROMOTION_BULK_NOT_SUPPORTED); a percentage discount works on scaled
+ *    totals.
+ */
+import type { INestApplication } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { EventEmitterModule } from '@nestjs/event-emitter';
+import { randomUUID } from 'node:crypto';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import { BackordersModule } from '../backorders/backorders.module';
+import { PromotionsModule } from '../promotions/promotions.module';
+import { QuotationsModule } from '../quotations/quotations.module';
+import {
+  createZoneTestApp,
+  disconnectWorldPrisma,
+  SKIP_DB_INTEGRATION,
+  TEST_JWT_SECRET,
+  worldPrisma,
+  ZoneWorld,
+  type SeededMember,
+} from '../delivery-zones/test-support/delivery-zone-world';
+
+const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
+const GRANTS = [
+  'Sale:create',
+  'Sale:read',
+  'Sale:update',
+  'Sale:delete',
+  'Product:read',
+  'Product:update',
+  'Quotation:create',
+  'Quotation:read',
+  'Quotation:update',
+  'Promotion:create',
+  'Promotion:read',
+  'Promotion:update',
+  'InventoryJournal:read',
+];
+
+describeIfDb(
+  'bulk selling: POS and quotations by kg / amount (PostgreSQL)',
+  () => {
+    const prisma = worldPrisma();
+    const world = new ZoneWorld();
+    const createdPriceListIds: string[] = [];
+    let app: INestApplication;
+    let publicListId: string;
+    const server = () => app.getHttpServer() as App;
+
+    beforeAll(async () => {
+      const existingDefault = await prisma.globalPriceList.findFirst({
+        where: { isDefault: true },
+      });
+      if (existingDefault) {
+        publicListId = existingDefault.id;
+      } else {
+        const created = await prisma.globalPriceList.create({
+          data: { name: `PUBLICO-bulk-pos-${randomUUID()}`, isDefault: true },
+        });
+        createdPriceListIds.push(created.id);
+        publicListId = created.id;
+      }
+      app = await createZoneTestApp({
+        imports: [
+          ConfigModule.forRoot({
+            isGlobal: true,
+            ignoreEnvFile: true,
+            load: [
+              () => ({
+                PROMOTIONS_BUSINESS_TIMEZONE: 'America/Mexico_City',
+                JWT_SECRET: TEST_JWT_SECRET,
+                JWT_REFRESH_SECRET: 'bulk-pos-refresh',
+                SPACES_BUCKET: 'unused',
+                SPACES_ENDPOINT: 'https://unused.invalid',
+                SPACES_REGION: 'unused',
+                SPACES_ACCESS_KEY_ID: 'unused',
+                SPACES_SECRET_ACCESS_KEY: 'unused',
+                SPACES_PUBLIC_BASE_URL: 'https://unused.invalid',
+                SPACES_UPLOAD_MAX_MB: '5',
+              }),
+            ],
+          }),
+          EventEmitterModule.forRoot(),
+          BackordersModule,
+          QuotationsModule,
+          PromotionsModule,
+        ],
+      });
+    });
+
+    afterEach(async () => {
+      await world.cleanup();
+    });
+
+    afterAll(async () => {
+      await app?.close();
+      if (createdPriceListIds.length > 0) {
+        await prisma.globalPriceList.deleteMany({
+          where: { id: { in: createdPriceListIds } },
+        });
+      }
+      await disconnectWorldPrisma();
+    });
+
+    // ---------------------------------------------------------------------------
+    // Fixtures
+    // ---------------------------------------------------------------------------
+
+    interface Ctx {
+      tenantId: string;
+      member: SeededMember;
+    }
+
+    async function ctx(): Promise<Ctx> {
+      const tenantId = await world.tenant('Granel POS');
+      const member = await world.member(tenantId, 'Cajera Granel', GRANTS);
+      return { tenantId, member };
+    }
+
+    const auth = (c: Ctx) => `Bearer ${c.member.token}`;
+
+    /** Bulk KILOGRAMO product, `grams` in stock, PUBLICO `pricePerKg`. */
+    async function bulkProduct(
+      c: Ctx,
+      options: { grams?: number; pricePerKg?: number } = {},
+    ): Promise<string> {
+      const id = randomUUID();
+      await prisma.product.create({
+        data: {
+          id,
+          tenantId: c.tenantId,
+          name: 'Croqueta granel',
+          unit: 'KILOGRAMO',
+          soldInBulk: true,
+          quantityScale: 1000,
+          useStock: true,
+          quantity: options.grams ?? 5000,
+        },
+      });
+      await prisma.priceList.create({
+        data: {
+          tenantId: c.tenantId,
+          productId: id,
+          globalPriceListId: publicListId,
+          priceCents: options.pricePerKg ?? 10000,
+        },
+      });
+      return id;
+    }
+
+    /** Ordinary product (scale 1), 10 units at $10.00. */
+    async function unitProduct(c: Ctx): Promise<string> {
+      const id = randomUUID();
+      await prisma.product.create({
+        data: {
+          id,
+          tenantId: c.tenantId,
+          name: 'Collar',
+          useStock: true,
+          quantity: 10,
+        },
+      });
+      await prisma.priceList.create({
+        data: {
+          tenantId: c.tenantId,
+          productId: id,
+          globalPriceListId: publicListId,
+          priceCents: 1000,
+        },
+      });
+      return id;
+    }
+
+    async function presentation(
+      c: Ctx,
+      productId: string,
+      options: {
+        baseQuantity?: number;
+        fixedPriceCents?: number | null;
+        archived?: boolean;
+      } = {},
+    ): Promise<string> {
+      const row = await prisma.bulkPresentation.create({
+        data: {
+          tenantId: c.tenantId,
+          productId,
+          name: 'Bolsa 400 g',
+          baseQuantity: options.baseQuantity ?? 400,
+          fixedPriceCents: options.fixedPriceCents ?? null,
+          archivedAt: options.archived ? new Date() : null,
+        },
+      });
+      return row.id;
+    }
+
+    async function openDraft(c: Ctx): Promise<string> {
+      const res = await request(server())
+        .post('/sales/drafts')
+        .set('Authorization', auth(c));
+      expect(res.status).toBe(201);
+      return res.body.id as string;
+    }
+
+    const addItem = (c: Ctx, saleId: string, body: Record<string, unknown>) =>
+      request(server())
+        .post(`/sales/drafts/${saleId}/items`)
+        .set('Authorization', auth(c))
+        .send(body);
+
+    const patchQuantity = (
+      c: Ctx,
+      saleId: string,
+      itemId: string,
+      body: Record<string, unknown>,
+    ) =>
+      request(server())
+        .patch(`/sales/drafts/${saleId}/items/${itemId}`)
+        .set('Authorization', auth(c))
+        .send(body);
+
+    const charge = (c: Ctx, saleId: string, amountCents: number) =>
+      request(server())
+        .post(`/sales/drafts/${saleId}/charge`)
+        .set('Authorization', auth(c))
+        .set('Idempotency-Key', randomUUID())
+        .send({ method: 'cash', amountCents });
+
+    const cancel = (c: Ctx, saleId: string) =>
+      request(server())
+        .post(`/sales/${saleId}/cancel`)
+        .set('Authorization', auth(c))
+        .send({ reason: 'CUSTOMER_REQUEST' });
+
+    async function kardex(saleId: string) {
+      const rows = await prisma.stockMovement.findMany({
+        where: { groupType: 'SALE', groupId: saleId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      return rows.map((row) => ({
+        type: row.type,
+        delta: row.delta,
+        quantityScale: row.quantityScale,
+      }));
+    }
+
+    const quantityOf = async (productId: string) =>
+      (await prisma.product.findUniqueOrThrow({ where: { id: productId } }))
+        .quantity;
+
+    // ---------------------------------------------------------------------------
+    // POS by kg / amount
+    // ---------------------------------------------------------------------------
+
+    describe('POS: bulk lines by kg or amount (S4, S6)', () => {
+      it('adds 0.4 kg: 400 g at $100.00/kg = $40.00, display fields on the line', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, { productId, quantityKg: '0.4' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.items).toHaveLength(1);
+        expect(res.body.items[0]).toMatchObject({
+          quantity: 400,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          quantityDisplay: '0.400',
+          unitPriceCents: 10000,
+          subtotalCents: 4000,
+          requestedAmountCents: null,
+          presentation: null,
+        });
+        expect(res.body.totalCents).toBe(4000);
+        const row = await prisma.saleItem.findFirstOrThrow({
+          where: { saleId },
+        });
+        expect(row).toMatchObject({
+          quantity: 400,
+          quantityScale: 1000,
+          quantityUnit: 'kg',
+        });
+      });
+
+      it('adds $20 at $100/kg: 200 g, total exactly $20.00; a second kg add stacks onto the kg line, not the amount line', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, { productId, amountCents: 2000 });
+
+        expect(res.status).toBe(200);
+        expect(res.body.items[0]).toMatchObject({
+          quantity: 200,
+          quantityDisplay: '0.200',
+          requestedAmountCents: 2000,
+          subtotalCents: 2000,
+        });
+        expect(res.body.totalCents).toBe(2000);
+
+        const kg = await addItem(c, saleId, { productId, quantityKg: '0.25' });
+        expect(kg.status).toBe(200);
+        expect(kg.body.items).toHaveLength(2);
+        const again = await addItem(c, saleId, {
+          productId,
+          quantityKg: '0.25',
+        });
+        expect(again.body.items).toHaveLength(2);
+        const kgLine = again.body.items.find(
+          (i: any) => i.requestedAmountCents === null,
+        );
+        expect(kgLine).toMatchObject({ quantity: 500, subtotalCents: 5000 });
+        expect(again.body.totalCents).toBe(7000);
+      });
+
+      it('$20 at $70/kg = 285 g ($19.95): rounds the grams down, never above the amount', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c, { pricePerKg: 7000 });
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, { productId, amountCents: 2000 });
+
+        expect(res.status).toBe(200);
+        expect(res.body.items[0]).toMatchObject({
+          quantity: 285,
+          subtotalCents: 1995,
+          requestedAmountCents: 2000,
+        });
+      });
+
+      it('an amount below one gram is 422 BULK_AMOUNT_TOO_SMALL and adds nothing', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, { productId, amountCents: 5 });
+
+        expect(res.status).toBe(422);
+        expect(res.body.code).toBe('BULK_AMOUNT_TOO_SMALL');
+        expect(await prisma.saleItem.count({ where: { saleId } })).toBe(0);
+      });
+
+      it('integer `quantity` on a bulk product means grams; quantity, kg and amount are exclusive', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const saleId = await openDraft(c);
+
+        const grams = await addItem(c, saleId, { productId, quantity: 750 });
+        expect(grams.status).toBe(200);
+        expect(grams.body.items[0]).toMatchObject({
+          quantity: 750,
+          quantityDisplay: '0.750',
+          subtotalCents: 7500,
+        });
+
+        const both = await addItem(c, saleId, {
+          productId,
+          quantityKg: '1',
+          amountCents: 2000,
+        });
+        expect(both.status).toBe(400);
+        expect(both.body.code).toBe('QUANTITY_AMBIGUOUS');
+
+        const none = await addItem(c, saleId, { productId });
+        expect(none.status).toBe(400);
+        expect(none.body.code).toBe('QUANTITY_REQUIRED');
+
+        const decimals = await addItem(c, saleId, {
+          productId,
+          quantityKg: '0.0001',
+        });
+        expect(decimals.status).toBe(400);
+      });
+
+      it('PATCH quantity by kg and by amount recomputes grams and total', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const saleId = await openDraft(c);
+        const added = await addItem(c, saleId, {
+          productId,
+          quantityKg: '0.4',
+        });
+        const itemId = added.body.items[0].id as string;
+
+        const kg = await patchQuantity(c, saleId, itemId, {
+          quantityKg: '1.25',
+        });
+        expect(kg.status).toBe(200);
+        expect(kg.body.items[0]).toMatchObject({
+          quantity: 1250,
+          quantityDisplay: '1.250',
+          subtotalCents: 12500,
+          requestedAmountCents: null,
+        });
+
+        const amount = await patchQuantity(c, saleId, itemId, {
+          amountCents: 3000,
+        });
+        expect(amount.status).toBe(200);
+        expect(amount.body.items[0]).toMatchObject({
+          quantity: 300,
+          subtotalCents: 3000,
+          requestedAmountCents: 3000,
+        });
+      });
+
+      it('charge writes SALE in grams; cancel restores the grams', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const saleId = await openDraft(c);
+        await addItem(c, saleId, { productId, quantityKg: '0.4' });
+
+        const charged = await charge(c, saleId, 4000);
+        expect(charged.status).toBe(201);
+        expect(await kardex(saleId)).toEqual([
+          { type: 'SALE', delta: -400, quantityScale: 1000 },
+        ]);
+        expect(await quantityOf(productId)).toBe(4600);
+        const line = await prisma.saleItem.findFirstOrThrow({
+          where: { saleId },
+        });
+        expect(line).toMatchObject({ quantity: 400, quantityScale: 1000 });
+
+        const canceled = await cancel(c, saleId);
+        expect(canceled.status).toBe(200);
+        expect(await quantityOf(productId)).toBe(5000);
+      });
+
+      it('a percentage discount works on the scaled total; BXGY never applies to a bulk line', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const promo = await request(server())
+          .post('/promotions')
+          .set('Authorization', auth(c))
+          .send({
+            title: '10% croqueta',
+            type: 'PRODUCT_DISCOUNT',
+            method: 'AUTOMATIC',
+            discountType: 'PERCENTAGE',
+            discountValue: 10,
+            appliesTo: 'PRODUCTS',
+            targetItems: [{ targetType: 'PRODUCTS', targetId: productId }],
+          });
+        expect(promo.status).toBe(201);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, { productId, quantityKg: '0.4' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.items[0]).toMatchObject({
+          unitPriceCents: 9000,
+          subtotalCents: 3600,
+        });
+        expect(res.body.subtotalCents).toBe(4000);
+        expect(res.body.discountCents).toBe(400);
+        expect(res.body.totalCents).toBe(3600);
+      });
+    });
+
+    // ---------------------------------------------------------------------------
+    // Presentations
+    // ---------------------------------------------------------------------------
+
+    describe('POS: presentation lines (S5)', () => {
+      it('2 × «Bolsa 400 g» = 2 packs at $40.00, draws 800 g at the charge; cancel restores', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const presentationId = await presentation(c, productId);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, {
+          productId,
+          presentationId,
+          quantity: 2,
+        });
+
+        expect(res.status).toBe(200);
+        expect(res.body.items[0]).toMatchObject({
+          quantity: 2,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '2',
+          unitPriceCents: 4000,
+          subtotalCents: 8000,
+          stockQuantity: 800,
+          stockQuantityDisplay: '0.800',
+          presentation: {
+            id: presentationId,
+            name: 'Bolsa 400 g',
+            baseQuantity: 400,
+            baseQuantityDisplay: '0.400',
+            displayUnit: 'kg',
+          },
+        });
+
+        const kgLine = await addItem(c, saleId, {
+          productId,
+          quantityKg: '0.1',
+        });
+        expect(kgLine.body.items).toHaveLength(2);
+        expect(kgLine.body.totalCents).toBe(9000);
+
+        const charged = await charge(c, saleId, 9000);
+        expect(charged.status).toBe(201);
+        expect(
+          (await kardex(saleId)).map((m) => m.delta).sort((a, b) => a - b),
+        ).toEqual([-800, -100]);
+        expect(await quantityOf(productId)).toBe(4100);
+
+        expect((await cancel(c, saleId)).status).toBe(200);
+        expect(await quantityOf(productId)).toBe(5000);
+      });
+
+      it('a fixed-price presentation charges its fixed price per pack; quantity PATCH counts packs', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const presentationId = await presentation(c, productId, {
+          baseQuantity: 1000,
+          fixedPriceCents: 9500,
+        });
+        const saleId = await openDraft(c);
+        const added = await addItem(c, saleId, {
+          productId,
+          presentationId,
+          quantity: 1,
+        });
+        expect(added.body.items[0]).toMatchObject({
+          unitPriceCents: 9500,
+          subtotalCents: 9500,
+        });
+
+        const patched = await patchQuantity(
+          c,
+          saleId,
+          added.body.items[0].id as string,
+          { quantity: 3 },
+        );
+        expect(patched.status).toBe(200);
+        expect(patched.body.items[0]).toMatchObject({
+          quantity: 3,
+          subtotalCents: 28500,
+          stockQuantity: 3000,
+        });
+
+        const kg = await patchQuantity(
+          c,
+          saleId,
+          added.body.items[0].id as string,
+          { quantityKg: '1' },
+        );
+        expect(kg.status).toBe(400);
+      });
+
+      it('more packs than the parent stock are refused like any stock shortage', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c, { grams: 1000 });
+        const presentationId = await presentation(c, productId);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, {
+          productId,
+          presentationId,
+          quantity: 3,
+        });
+
+        expect(res.status).toBe(422);
+      });
+
+      it('an archived presentation cannot be added (422 PRESENTATION_ARCHIVED); another product’s is 404', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const other = await bulkProduct(c);
+        const archived = await presentation(c, productId, { archived: true });
+        const foreign = await presentation(c, other);
+        const saleId = await openDraft(c);
+
+        const res = await addItem(c, saleId, {
+          productId,
+          presentationId: archived,
+          quantity: 1,
+        });
+        expect(res.status).toBe(422);
+        expect(res.body.code).toBe('PRESENTATION_ARCHIVED');
+
+        const wrong = await addItem(c, saleId, {
+          productId,
+          presentationId: foreign,
+          quantity: 1,
+        });
+        expect(wrong.status).toBe(404);
+        expect(wrong.body.code).toBe('PRESENTATION_NOT_FOUND');
+      });
+    });
+
+    // ---------------------------------------------------------------------------
+    // Non-bulk products: unchanged integers
+    // ---------------------------------------------------------------------------
+
+    describe('non-bulk products keep whole units', () => {
+      it('quantityKg / amountCents → 400 PRODUCT_NOT_BULK; fractional quantity → 400', async () => {
+        const c = await ctx();
+        const productId = await unitProduct(c);
+        const saleId = await openDraft(c);
+
+        const kg = await addItem(c, saleId, { productId, quantityKg: '1' });
+        expect(kg.status).toBe(400);
+        expect(kg.body.code).toBe('PRODUCT_NOT_BULK');
+
+        const amount = await addItem(c, saleId, {
+          productId,
+          amountCents: 500,
+        });
+        expect(amount.status).toBe(400);
+        expect(amount.body.code).toBe('PRODUCT_NOT_BULK');
+
+        const fraction = await addItem(c, saleId, { productId, quantity: 1.5 });
+        expect(fraction.status).toBe(400);
+
+        expect(await prisma.saleItem.count({ where: { saleId } })).toBe(0);
+      });
+
+      it('integer quantity: same totals as before plus scale-1 display fields; stacking unchanged', async () => {
+        const c = await ctx();
+        const productId = await unitProduct(c);
+        const saleId = await openDraft(c);
+
+        await addItem(c, saleId, { productId, quantity: 2 });
+        const res = await addItem(c, saleId, { productId, quantity: 1 });
+
+        expect(res.status).toBe(200);
+        expect(res.body.items).toHaveLength(1);
+        expect(res.body.items[0]).toMatchObject({
+          quantity: 3,
+          quantityScale: 1,
+          displayUnit: null,
+          quantityDisplay: '3',
+          subtotalCents: 3000,
+          presentation: null,
+        });
+        expect(res.body.totalCents).toBe(3000);
+
+        const patched = await patchQuantity(
+          c,
+          saleId,
+          res.body.items[0].id as string,
+          { quantity: 2.5 },
+        );
+        expect(patched.status).toBe(400);
+
+        const charged = await charge(c, saleId, 3000);
+        expect(charged.status).toBe(201);
+        expect(await kardex(saleId)).toEqual([
+          { type: 'SALE', delta: -3, quantityScale: 1 },
+        ]);
+      });
+    });
+
+    // ---------------------------------------------------------------------------
+    // Quotations (S9)
+    // ---------------------------------------------------------------------------
+
+    describe('quotations (S9)', () => {
+      const q = (c: Ctx) => ({
+        post: (path: string, body: Record<string, unknown> = {}) =>
+          request(server()).post(path).set('Authorization', auth(c)).send(body),
+        patch: (path: string, body: Record<string, unknown>) =>
+          request(server())
+            .patch(path)
+            .set('Authorization', auth(c))
+            .send(body),
+      });
+
+      it('kg, amount and presentation lines; conversion keeps grams and packs', async () => {
+        const c = await ctx();
+        const productId = await bulkProduct(c);
+        const presentationId = await presentation(c, productId);
+        const created = await q(c).post('/quotations/drafts');
+        expect(created.status).toBe(201);
+        const quotationId = created.body.id as string;
+
+        const kg = await q(c).post(`/quotations/drafts/${quotationId}/items`, {
+          productId,
+          quantityKg: '0.4',
+        });
+        expect(kg.status).toBe(201);
+        const amount = await q(c).post(
+          `/quotations/drafts/${quotationId}/items`,
+          { productId, amountCents: 2000 },
+        );
+        expect(amount.status).toBe(201);
+        const pack = await q(c).post(
+          `/quotations/drafts/${quotationId}/items`,
+          {
+            productId,
+            presentationId,
+            quantity: 2,
+          },
+        );
+        expect(pack.status).toBe(201);
+        const items = pack.body.items as any[];
+        expect(items).toHaveLength(3);
+        expect(items).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              quantity: 400,
+              quantityScale: 1000,
+              displayUnit: 'kg',
+              quantityDisplay: '0.400',
+              subtotalCents: 4000,
+            }),
+            expect.objectContaining({
+              quantity: 200,
+              requestedAmountCents: 2000,
+              subtotalCents: 2000,
+            }),
+            expect.objectContaining({
+              quantity: 2,
+              quantityScale: 1,
+              subtotalCents: 8000,
+              presentation: expect.objectContaining({
+                id: presentationId,
+                name: 'Bolsa 400 g',
+                baseQuantity: 400,
+              }),
+            }),
+          ]),
+        );
+        expect(pack.body.totalCents).toBe(14000);
+
+        const kgItemId = items.find((i) => i.quantity === 400).id as string;
+        const patched = await q(c).patch(
+          `/quotations/drafts/${quotationId}/items/${kgItemId}/quantity`,
+          { quantityKg: '0.5' },
+        );
+        expect(patched.status).toBe(200);
+        expect(patched.body.totalCents).toBe(15000);
+
+        const nonBulk = await unitProduct(c);
+        const rejected = await q(c).post(
+          `/quotations/drafts/${quotationId}/items`,
+          { productId: nonBulk, quantityKg: '1' },
+        );
+        expect(rejected.status).toBe(400);
+        expect(rejected.body.code).toBe('PRODUCT_NOT_BULK');
+
+        const converted = await request(server())
+          .post(`/quotations/${quotationId}/convert-to-sale`)
+          .set('Authorization', auth(c))
+          .set('Idempotency-Key', randomUUID())
+          .send({});
+        expect(converted.status).toBe(201);
+        const saleId = (converted.body.saleId ??
+          converted.body.sale?.id ??
+          converted.body.id) as string;
+        const lines = await prisma.saleItem.findMany({ where: { saleId } });
+        expect(
+          lines
+            .map((l) => ({
+              quantity: l.quantity,
+              quantityScale: l.quantityScale,
+              presentationId: l.presentationId,
+              requestedAmountCents: l.requestedAmountCents,
+            }))
+            .sort((a, b) => a.quantity - b.quantity),
+        ).toEqual([
+          {
+            quantity: 2,
+            quantityScale: 1,
+            presentationId,
+            requestedAmountCents: null,
+          },
+          {
+            quantity: 200,
+            quantityScale: 1000,
+            presentationId: null,
+            requestedAmountCents: 2000,
+          },
+          {
+            quantity: 500,
+            quantityScale: 1000,
+            presentationId: null,
+            requestedAmountCents: null,
+          },
+        ]);
+
+        const charged = await charge(c, saleId, 15000);
+        expect(charged.status).toBe(201);
+        expect(await quantityOf(productId)).toBe(5000 - 800 - 200 - 500);
+      });
+    });
+
+    // ---------------------------------------------------------------------------
+    // Promotions guard (S8)
+    // ---------------------------------------------------------------------------
+
+    describe('BUY_X_GET_Y guard (S8)', () => {
+      it('creating or retargeting a BXGY promotion onto a bulk product is 400 PROMOTION_BULK_NOT_SUPPORTED', async () => {
+        const c = await ctx();
+        const bulk = await bulkProduct(c);
+        const plain = await unitProduct(c);
+        const bxgy = (targetId: string) => ({
+          title: 'Lleva 2 paga 1',
+          type: 'BUY_X_GET_Y',
+          method: 'AUTOMATIC',
+          buyQuantity: 1,
+          getQuantity: 1,
+          getDiscountPercent: 100,
+          appliesTo: 'PRODUCTS',
+          targetItems: [{ targetType: 'PRODUCTS', targetId }],
+        });
+
+        const refused = await request(server())
+          .post('/promotions')
+          .set('Authorization', auth(c))
+          .send(bxgy(bulk));
+        expect(refused.status).toBe(400);
+        expect(refused.body.error ?? refused.body.code).toBe(
+          'PROMOTION_BULK_NOT_SUPPORTED',
+        );
+
+        const ok = await request(server())
+          .post('/promotions')
+          .set('Authorization', auth(c))
+          .send(bxgy(plain));
+        expect(ok.status).toBe(201);
+
+        const retarget = await request(server())
+          .patch(`/promotions/${ok.body.id}`)
+          .set('Authorization', auth(c))
+          .send({ targetItems: [{ targetType: 'PRODUCTS', targetId: bulk }] });
+        expect(retarget.status).toBe(400);
+        expect(retarget.body.error ?? retarget.body.code).toBe(
+          'PROMOTION_BULK_NOT_SUPPORTED',
+        );
+      });
+    });
+  },
+);

@@ -50,6 +50,13 @@ describe('unitPriceFromLine (the customer never pays more than the counter line)
   it('never goes below zero', () => {
     expect(unitPriceFromLine(0, 4)).toBe(0);
   });
+  it('bulk-selling / T4 — a bulk line (grams, scale 1000) yields the price per kg, rounded down', () => {
+    // 3 kg at $80.00/kg = $240.00 → $80.00 per kg (not 8 cents per gram)
+    expect(unitPriceFromLine(24000, 3000, 1000)).toBe(8000);
+    // 0.333 kg, line $41.11 → floor(4111 × 1000 / 333) = 12345; round(12345 × 333 / 1000) = 4111 ≤ line
+    expect(unitPriceFromLine(4111, 333, 1000)).toBe(12345);
+    expect(unitPriceFromLine(2999, 3, 1)).toBe(999);
+  });
 });
 
 describe('walkQueue (owner Q1: «Apartarlas a los siguientes que sí alcanzan»)', () => {

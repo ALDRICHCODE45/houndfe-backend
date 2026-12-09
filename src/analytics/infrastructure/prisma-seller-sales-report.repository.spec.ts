@@ -171,6 +171,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
         productName: 'Arnés',
         variantName: null,
         quantity: 2,
+        quantityScale: 1,
+        quantityUnit: null,
         kind: 'gift',
         approverUserId: 'manager-1',
         approverName: 'Gerente Uno',
@@ -184,6 +186,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
         productName: 'Sin precio',
         variantName: 'Mediano',
         quantity: 1,
+        quantityScale: 1,
+        quantityUnit: null,
         kind: 'unpriced_approved',
         approverUserId: 'manager-1',
         approverName: 'Gerente Uno',
@@ -318,6 +322,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
           productName: 'Croquetas',
           variantName: null,
           quantity: 3,
+          quantityScale: 1,
+          quantityUnit: null,
           netSalesCents: 9_000,
         },
       ],
@@ -382,7 +388,8 @@ describe('PrismaSellerSalesReportRepository.findBySeller', () => {
     expect(top.text).toMatch(/GROUP BY/);
     expect(top.text).toMatch(/DISTINCT ON/);
     expect(top.text).toMatch(
-      /ORDER BY "quantity" DESC, "netSalesCents" DESC, a\."productId" COLLATE "C" ASC/,
+      // bulk-selling / T2 — groups split by scale; ranked by quantity ÷ scale.
+      /ORDER BY \(a\."quantity"::numeric \/ a\."quantityScale"\) DESC, "netSalesCents" DESC, a\."productId" COLLATE "C" ASC/,
     );
     expect(top.text).toMatch(/LIMIT __VALUE__\s*$/);
     expect(top.values[top.values.length - 1]).toBe(5);

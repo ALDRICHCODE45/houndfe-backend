@@ -38,6 +38,26 @@ describe('transfer contract parsers (doc 71)', () => {
     });
   });
 
+  it('bulk-selling / T3 — up to 3 decimals parse (bulk lines; the command decides), lot sums are exact', () => {
+    const parsed = parseTransferDraftInput({
+      destTenantId: D,
+      lines: [
+        {
+          productId: P,
+          quantity: '0.3',
+          lots: [
+            { lotId: L, quantity: 0.1 },
+            { lotId: V, quantity: 0.2 },
+          ],
+        },
+      ],
+    });
+    expect(parsed.lines[0].quantity).toBe(0.3);
+    expect(parsed.lines[0].lots?.map((lot) => lot.quantity)).toEqual([
+      0.1, 0.2,
+    ]);
+  });
+
   it.each([
     [{ destTenantId: D, lines: [] }, 'MALFORMED'],
     [
@@ -49,7 +69,7 @@ describe('transfer contract parsers (doc 71)', () => {
       'TRANSFER_QUANTITY_INVALID',
     ],
     [
-      { destTenantId: D, lines: [{ productId: P, quantity: 1.5 }] },
+      { destTenantId: D, lines: [{ productId: P, quantity: 1.5001 }] },
       'TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED',
     ],
     [
@@ -232,7 +252,7 @@ describe('transfer contract parsers (doc 71)', () => {
       'TRANSFER_QUANTITY_INVALID',
     ],
     [
-      { expectedVersion: 2, lines: [{ lineId: L, receivedQuantity: 1.5 }] },
+      { expectedVersion: 2, lines: [{ lineId: L, receivedQuantity: 1.5001 }] },
       'TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED',
     ],
     [

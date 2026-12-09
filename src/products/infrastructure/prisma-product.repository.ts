@@ -201,7 +201,11 @@ export class PrismaProductRepository implements IProductRepository {
 
   async isSkuTaken(
     sku: string,
-    exclude?: { productId?: string; variantId?: string },
+    exclude?: {
+      productId?: string;
+      variantId?: string;
+      presentationId?: string;
+    },
   ): Promise<boolean> {
     const upper = sku.toUpperCase();
 
@@ -222,7 +226,20 @@ export class PrismaProductRepository implements IProductRepository {
         ...(exclude?.variantId ? { id: { not: exclude.variantId } } : {}),
       },
     });
-    return !!variantMatch;
+    if (variantMatch) return true;
+
+    // bulk-selling / T1 (S5) — bulk presentations (archived included) share
+    // the same SKU space as products and variants.
+    const presentationMatch = await prisma.bulkPresentation.findFirst({
+      where: {
+        sku: upper,
+        ...(exclude?.presentationId
+          ? { id: { not: exclude.presentationId } }
+          : {}),
+      },
+      select: { id: true },
+    });
+    return !!presentationMatch;
   }
 
   /**

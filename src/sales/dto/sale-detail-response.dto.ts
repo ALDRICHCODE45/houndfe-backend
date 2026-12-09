@@ -121,6 +121,29 @@ export interface SaleDetailItemDto {
    * Null for every other line.
    */
   zeroPriceApproval: SaleItemZeroPriceApproval | null;
+  /**
+   * bulk-selling / T2 (S6) — 1000 = `quantity` in grams / millilitres (a
+   * bulk product by weight, `unitPriceCents` per kg / l); 1 = units or packs.
+   * Optional in the type for older fixtures; the detail always sends them.
+   */
+  quantityScale?: number;
+  /** "kg" / "l" on by-weight lines, else null. */
+  displayUnit?: 'kg' | 'l' | null;
+  /** "0.400" on by-weight lines, the plain integer otherwise. */
+  quantityDisplay?: string;
+  /** The amount an amount-based line was sold by («$20»), else null. */
+  requestedAmountCents?: number | null;
+  /** bulk-selling / T2 (S5) — presentation line snapshot, else null. */
+  presentation?: {
+    id: string | null;
+    name: string;
+    baseQuantity: number;
+    baseQuantityDisplay: string;
+    displayUnit: 'kg' | 'l' | null;
+  } | null;
+  /** Base units drawn (packs × base quantity); reserved / shortage too. */
+  stockQuantity?: number;
+  stockQuantityDisplay?: string;
 }
 
 export interface SaleDetailPaymentDto {

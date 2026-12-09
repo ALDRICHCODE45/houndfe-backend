@@ -170,6 +170,10 @@ describe('ProductsService — POS Helpers', () => {
         ivaRate: 'IVA_16',
         chargeProductTaxes: true,
         archived: false,
+        // bulk-selling / T2 — ordinary product: scale 1, no display unit.
+        soldInBulk: false,
+        quantityScale: 1,
+        displayUnit: null,
       });
     });
 
@@ -220,6 +224,9 @@ describe('ProductsService — POS Helpers', () => {
         ivaRate: 'IVA_0',
         chargeProductTaxes: true,
         archived: false,
+        soldInBulk: false,
+        quantityScale: 1,
+        displayUnit: null,
       });
     });
 

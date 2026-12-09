@@ -31,7 +31,9 @@ export function orderCreditLines(sale: Sale): PosCreditLine[] {
     sale.items.map((item) => ({
       productId: item.productId,
       variantId: item.variantId,
-      quantity: item.quantity,
+      // bulk-selling / T3 (S8): a by-weight line (grams) is ONE piece for
+      // per-piece shipping support; packs and units count as before.
+      quantity: (item.quantityScale ?? 1) === 1 ? item.quantity : 1,
       netCents:
         item.subtotalCents -
         (item.isBuyXGetYReward() ? (item.discountAmountCents ?? 0) : 0),

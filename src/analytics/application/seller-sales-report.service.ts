@@ -18,6 +18,10 @@ import {
   SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT,
 } from '../domain/analytics.constants';
 import { enumerateLocalCalendarDates } from '../domain/local-calendar-dates';
+import {
+  BULK_SCALE,
+  quantityDisplay,
+} from '../../products/domain/bulk-quantity';
 import { approverNameOrFallback } from '../domain/zero-price-approver-name';
 import {
   SELLER_SALES_REPORT_REPOSITORY,
@@ -57,6 +61,27 @@ function nonNegativeSafeInt(value: unknown, label: string): number {
     );
   }
   return value;
+}
+
+/**
+ * bulk-selling / T2 — scale fields of a report quantity: 1000 = grams /
+ * millilitres ("1.250" + "kg"); anything else is a plain integer.
+ */
+function bulkQuantityFields(row: {
+  quantity: number;
+  quantityScale?: number;
+  quantityUnit?: 'kg' | 'l' | null;
+}): {
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
+  quantityDisplay: string;
+} {
+  const scale = row.quantityScale === BULK_SCALE ? BULK_SCALE : 1;
+  return {
+    quantityScale: scale,
+    displayUnit: scale === BULK_SCALE ? (row.quantityUnit ?? null) : null,
+    quantityDisplay: quantityDisplay(row.quantity, scale),
+  };
 }
 
 function requiredText(value: unknown, label: string): string {
@@ -220,6 +245,7 @@ export class SellerSalesReportService {
       productName: requiredText(row.productName, 'top.productName'),
       variantName: nullableText(row.variantName, 'top.variantName'),
       quantity: nonNegativeSafeInt(row.quantity, 'top.quantity'),
+      ...bulkQuantityFields(row),
       netSalesCents: nonNegativeSafeInt(row.netSalesCents, 'top.netSalesCents'),
     }));
   }
@@ -238,6 +264,7 @@ export class SellerSalesReportService {
       productName: requiredText(row.productName, 'zero.productName'),
       variantName: nullableText(row.variantName, 'zero.variantName'),
       quantity: nonNegativeSafeInt(row.quantity, 'zero.quantity'),
+      ...bulkQuantityFields(row),
       kind: row.kind,
       approverUserId: requiredText(row.approverUserId, 'zero.approverUserId'),
       // review R3-001 — a blank snapshot never fails the whole report.

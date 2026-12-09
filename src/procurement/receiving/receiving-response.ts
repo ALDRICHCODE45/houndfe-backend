@@ -4,6 +4,10 @@ import type {
   ProcurementGoodsReceiptLot,
   ProcurementReceivingSettings,
 } from '@prisma/client';
+import {
+  displayUnitFor,
+  quantityDisplay,
+} from '../../products/domain/bulk-quantity';
 import type { GoodsReceipt, ReceivingSettings } from './receiving-contract';
 
 export type StoredReceipt = ProcurementGoodsReceipt & {
@@ -59,6 +63,15 @@ export function buildGoodsReceipt(row: StoredReceipt): GoodsReceipt {
         variantName: line.variantName,
         unit: line.unitSnapshot,
         receivedQuantity: line.quantity,
+        quantityScale: line.quantityScale,
+        displayUnit: displayUnitFor(
+          line.unitSnapshot,
+          line.quantityScale !== 1,
+        ),
+        receivedQuantityDisplay: quantityDisplay(
+          line.quantity,
+          line.quantityScale,
+        ),
         unitCost: {
           amount: line.unitCostAmount,
           taxBasis: line.unitCostTaxBasis,
@@ -70,6 +83,10 @@ export function buildGoodsReceipt(row: StoredReceipt): GoodsReceipt {
         subtotalCents: line.subtotalCents,
         taxCents: line.taxCents,
         overReceiptQuantity: line.overReceiptQuantity,
+        overReceiptQuantityDisplay: quantityDisplay(
+          line.overReceiptQuantity,
+          line.quantityScale,
+        ),
         overReceiptNote: line.overReceiptNote,
         stockApplied: line.stockApplied,
         lots: [...line.lots]
@@ -82,6 +99,7 @@ export function buildGoodsReceipt(row: StoredReceipt): GoodsReceipt {
               ? day(lot.manufactureDate)
               : null,
             quantity: lot.quantity,
+            quantityDisplay: quantityDisplay(lot.quantity, line.quantityScale),
             lotCreated: lot.lotCreated,
           })),
       })),

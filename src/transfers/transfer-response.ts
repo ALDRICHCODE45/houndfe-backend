@@ -7,6 +7,11 @@ import type {
   TransferSettings,
 } from './transfer-contract';
 import { sideOf, type StoredTransfer } from './transfer-scope';
+import {
+  displayUnitFor,
+  quantityDisplay,
+} from '../products/domain/bulk-quantity';
+import { lineUnits } from './transfer-bulk';
 
 /**
  * Line snapshot frozen at send (doc 71 §4.3). Server-built JSON; T2 reads it
@@ -34,6 +39,22 @@ export interface TransferLineSnapshot {
     useLotsAndExpirations: boolean;
     hasVariants: boolean;
     minQuantity: number;
+    /**
+     * bulk-selling / T3 (S7) — absent on snapshots frozen before T3 (read as
+     * not bulk). A bulk copy keeps the flag, the scale and the ACTIVE
+     * presentations (quantities already in base units).
+     */
+    soldInBulk?: boolean;
+    quantityScale?: number;
+    presentations?: Array<{
+      variantId: string | null;
+      name: string;
+      baseQuantity: number;
+      fixedPriceCents: number | null;
+      sku: string | null;
+      barcode: string | null;
+      position: number;
+    }>;
     visibility: {
       sellInPos: boolean;
       includeInOnlineCatalog: boolean;
@@ -118,8 +139,22 @@ export function buildTransfer(
       row.status === 'SENT' &&
       row.sentAt !== null &&
       row.sentAt.getTime() < view.staleBefore.getTime(),
-    totalQuantity: row.lines.reduce((sum, line) => sum + line.quantity, 0),
+    totalQuantity: row.lines.reduce(
+      (sum, line) => sum + lineUnits(line.quantity, line.quantityScale),
+      0,
+    ),
     lines: row.lines.map((line) => {
+      const scale = line.quantityScale;
+      const show = (value: number | null) =>
+        value === null ? null : quantityDisplay(value, scale);
+      const shortage =
+        line.receivedQuantity === null
+          ? null
+          : Math.max(line.quantity - line.receivedQuantity, 0);
+      const surplus =
+        line.receivedQuantity === null
+          ? null
+          : Math.max(line.receivedQuantity - line.quantity, 0);
       // SAFETY: written by the transfer commands only (shapes above).
       const snapshot = line.snapshot as unknown as TransferLineSnapshot | null;
       const requested = line.requestedLots as unknown as
@@ -135,6 +170,9 @@ export function buildTransfer(
         sku: line.sku,
         unit: line.unitSnapshot,
         quantity: line.quantity,
+        quantityScale: scale,
+        displayUnit: displayUnitFor(line.unitSnapshot, scale !== 1),
+        quantityDisplay: quantityDisplay(line.quantity, scale),
         requestedLots: requested,
         sentLots: snapshot
           ? snapshot.lots.map(
@@ -143,19 +181,20 @@ export function buildTransfer(
                 lotNumber: lot.lotNumber,
                 expirationDate: lot.expirationDate,
                 quantity: lot.quantity,
+                quantityDisplay: quantityDisplay(lot.quantity, scale),
               }),
             )
           : null,
         untrackedQuantity: snapshot ? snapshot.untrackedQuantity : null,
+        untrackedQuantityDisplay: show(
+          snapshot ? snapshot.untrackedQuantity : null,
+        ),
         receivedQuantity: line.receivedQuantity,
-        shortageQuantity:
-          line.receivedQuantity === null
-            ? null
-            : Math.max(line.quantity - line.receivedQuantity, 0),
-        surplusQuantity:
-          line.receivedQuantity === null
-            ? null
-            : Math.max(line.receivedQuantity - line.quantity, 0),
+        shortageQuantity: shortage,
+        surplusQuantity: surplus,
+        receivedQuantityDisplay: show(line.receivedQuantity),
+        shortageQuantityDisplay: show(shortage),
+        surplusQuantityDisplay: show(surplus),
         surplusNote: line.surplusNote,
         destinationProductId: line.destinationProductId,
         destinationVariantId: line.destinationVariantId,

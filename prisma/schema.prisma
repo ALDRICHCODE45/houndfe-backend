@@ -618,6 +618,8 @@ model Tenant {
   // customer-credit / T2 (S7, S8) — overdue alert and reminder stage tracking.
   customerCreditOverdueAlerts  CustomerCreditOverdueAlert[]
   customerCreditReminderStages CustomerCreditReminderStage[]
+  // bulk-selling / T1 (S5) — presentations of bulk products.
+  bulkPresentations            BulkPresentation[]
   // audit-fixes D17 — quotation manual price audit.
   quotationManualPriceAudits QuotationManualPriceAudit[]
   // pos-manager-approval / T2 — audit of removed / re-applied promotions.
@@ -800,6 +802,14 @@ model Product {
   minQuantity           Int     @default(0)
   // Stock-bucket compare-and-swap token (inventory journal); bumped on every stock change.
   stockVersion          Int     @default(0)
+  // bulk-selling / T1 (S1, S2) — a KILOGRAMO / LITRO product sold «a granel»
+  // keeps every quantity column (product, variants, lots, minQuantity, tiers,
+  // online custom quantity) as an integer in base units (grams /
+  // millilitres) with quantityScale = 1000. Every other product keeps scale
+  // 1. Changed only by POST /products/:id/bulk. CHECKs (migration-only):
+  // quantityScale IN (1, 1000) and soldInBulk <=> quantityScale = 1000.
+  soldInBulk            Boolean @default(false)
+  quantityScale         Int     @default(1)
 
   // Price hidden in public catalog
   hidePriceInOnlineCatalog Boolean @default(false)
@@ -842,6 +852,8 @@ model Product {
   // shipping-zones / T2 — packed-item weight/dimensions (not editorial net mass).
   packaging      ProductPackaging?
   backorders     Backorder[]
+  // bulk-selling / T1 (S5).
+  bulkPresentations BulkPresentation[]
 
   @@unique([tenantId, id])
   @@index([tenantId])
@@ -1182,6 +1194,10 @@ model ProcurementGoodsReceiptLine {
   overReceiptNote      String?
   // false for services / useStock=false products: cost only, no stock.
   stockApplied         Boolean
+  // bulk-selling / T3 (S7) — product scale when written: 1000 = quantity,
+  // lots and overReceiptQuantity in grams / millilitres. CHECK IN (1, 1000)
+  // is migration-only.
+  quantityScale        Int @default(1)
   tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "gr_line_tenant_fk")
   receipt ProcurementGoodsReceipt @relation(fields: [tenantId, receiptId], references: [tenantId, id], onDelete: Restrict, onUpdate: Restrict, map: "gr_line_receipt_fk")
   lots    ProcurementGoodsReceiptLot[]
@@ -1337,6 +1353,10 @@ model BranchTransferLine {
   sku             String?
   unitSnapshot    UnitOfMeasure
   quantity        Int
+  // bulk-selling / T3 (S7) — source product scale when drafted: 1000 =
+  // quantity, lots and receivedQuantity in grams / millilitres.
+  // CHECK IN (1, 1000) is migration-only.
+  quantityScale   Int @default(1)
   requestedLots   Json?
   snapshot        Json?
   // T2 receipt (written by the destination): where the units went (ids of
@@ -1778,6 +1798,8 @@ model Variant {
   packaging      VariantPackaging?
   backorders     Backorder[]
   optionValues   VariantOptionValue[]
+  // bulk-selling / T1 (S5).
+  bulkPresentations BulkPresentation[]
 
   @@index([tenantId])
   @@index([productId, catalogPublishMode])
@@ -1895,6 +1917,11 @@ enum StockMovementType {
   TRANSFER_IN
   TRANSFER_OUT_REVERSAL
   TRANSFER_SHORTAGE_RETURN
+  // bulk-selling / T1 (S2): a product converted to / from bulk rescales
+  // every bucket (×1000 / ÷1000). One row per non-zero bucket, groupType
+  // PRODUCT, groupId = productId; delta = new − old raw value, balanceAfter
+  // in the NEW scale (the row's quantityScale).
+  UNIT_CONVERSION
 }
 
 // reserved-stock / T1 (S2, S8) — when a sale takes its units out of stock.
@@ -1982,6 +2009,10 @@ model StockMovement {
   groupId             String
   actorId             String?
   actorDisplayName    String
+  // bulk-selling / T1 (S2) — the product's quantityScale when the row was
+  // written (1 = units, 1000 = grams / millilitres), so history stays
+  // readable after a conversion. CHECK IN (1, 1000) is migration-only.
+  quantityScale       Int                     @default(1)
   createdAt           DateTime                @default(now())
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -2077,6 +2108,41 @@ model PriceList {
 // ============================================================================
 // TIER PRICE (quantity-based tiers within a price list)
 // ============================================================================
+
+// bulk-selling / T1 (S5) — «armar presentaciones»: a sellable package of a
+// bulk product (e.g. «Bolsa 400 g»). `baseQuantity` is in the product's base
+// units (grams / millilitres) and is drawn from the parent's stock (T2).
+// Price = fixedPriceCents ?? round(price per kg × baseQuantity / 1000).
+// SKU joins the app-level SKU uniqueness of products and variants; barcode is
+// unique per tenant here and across products / variants (UPC/EAN twins) via
+// the shared claimBarcode advisory lock. Archived rows keep their codes.
+// `variantId` set = a presentation of that variant (variant products).
+model BulkPresentation {
+  id              String    @id @default(uuid())
+  tenantId        String
+  productId       String
+  variantId       String?
+  name            String
+  baseQuantity    Int
+  fixedPriceCents Int?
+  sku             String?
+  barcode         String?
+  position        Int       @default(0)
+  archivedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  product Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant Variant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  saleItems      SaleItem[]
+  quotationItems QuotationItem[]
+
+  @@unique([tenantId, barcode])
+  @@index([tenantId, productId, position])
+  @@map("bulk_presentations")
+}
 
 model TierPrice {
   id          String @id @default(uuid())
@@ -2374,6 +2440,22 @@ model SaleItem {
   zeroPriceApproverUserId     String?
   zeroPriceApproverName       String?
   zeroPriceReason             String?
+  // bulk-selling / T2 (S4, S5, S6) — `quantityScale` snapshots the product
+  // scale when the line was written (1000 = `quantity` in grams /
+  // millilitres, 1 = whole units or packs), so history renders correctly
+  // after a later unit conversion. `quantityUnit` ("kg" / "l") is the bulk
+  // product's display unit (also on presentation lines). A presentation line
+  // keeps `quantity` = packs (scale 1) and draws `quantity ×
+  // presentationBaseQuantity` base units from the parent; name and base
+  // quantity are snapshots (SetNull keeps the line if the row is removed).
+  // `requestedAmountCents` = the «$20 de croqueta» an amount line was sold
+  // by. All CHECKs in 20261228000000_bulk_selling_lines.
+  quantityScale               Int                   @default(1)
+  quantityUnit                String?
+  presentationId              String?
+  presentationName            String?
+  presentationBaseQuantity    Int?
+  requestedAmountCents        Int?
   tenantId                    String
   createdAt                   DateTime              @default(now())
   updatedAt                   DateTime              @updatedAt
@@ -2390,8 +2472,11 @@ model SaleItem {
   promotion Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
   // Pet this line is for (customer-pets / T1). SetNull keeps the line.
   pet       CustomerPet? @relation(fields: [petId], references: [id], onDelete: SetNull)
+  // bulk-selling / T2 — presentation sold on this line (snapshots kept).
+  presentation BulkPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
 
   @@index([saleId])
+  @@index([presentationId])
   @@index([tenantId])
   @@index([promotionId])
   @@index([petId])
@@ -3486,6 +3571,13 @@ model QuotationItem {
   taxableBaseCents    Int?
   ivaRateClassification IvaRate?
   chargeProductTaxesSnapshot Boolean?
+  // bulk-selling / T2 (S9) — same bulk columns as SaleItem.
+  quantityScale            Int     @default(1)
+  quantityUnit             String?
+  presentationId           String?
+  presentationName         String?
+  presentationBaseQuantity Int?
+  requestedAmountCents     Int?
   tenantId            String
   createdAt           DateTime                   @default(now())
   updatedAt           DateTime                   @updatedAt
@@ -3496,8 +3588,10 @@ model QuotationItem {
   product   Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
   variant   Variant?   @relation(fields: [variantId], references: [id], onDelete: Restrict)
   promotion Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+  presentation BulkPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
 
   @@index([quotationId])
+  @@index([presentationId])
   @@index([tenantId])
   @@index([promotionId])
   @@map("quotation_items")

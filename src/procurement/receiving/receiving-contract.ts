@@ -105,7 +105,9 @@ export interface GoodsReceiptLot {
   lotNumber: string;
   expirationDate: string;
   manufactureDate: string | null;
+  /** Base units (grams / millilitres on a bulk line). */
   quantity: number;
+  quantityDisplay: string;
   lotCreated: boolean;
 }
 export interface GoodsReceiptLine {
@@ -118,7 +120,12 @@ export interface GoodsReceiptLine {
   productName: string;
   variantName: string | null;
   unit: UnitOfMeasure;
+  /** Base units: grams / millilitres when `quantityScale` is 1000. */
   receivedQuantity: number;
+  /** bulk-selling / T3 (S7): 1000 on a bulk line (snapshot), 1 otherwise. */
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
+  receivedQuantityDisplay: string;
   unitCost: { amount: string; taxBasis: ReceiptTaxBasis };
   unitCostNetCents: number;
   costPolicyApplied: CostPolicy;
@@ -127,6 +134,7 @@ export interface GoodsReceiptLine {
   subtotalCents: number;
   taxCents: number;
   overReceiptQuantity: number;
+  overReceiptQuantityDisplay: string;
   overReceiptNote: string | null;
   stockApplied: boolean;
   lots: GoodsReceiptLot[];
@@ -186,6 +194,7 @@ const ERROR_STATUS = {
   OVER_RECEIPT_TOLERANCE_EXCEEDED: 409,
   OVER_RECEIPT_NOTE_REQUIRED: 400,
   RECEIPT_STOCK_CONSUMED: 409,
+  RECEIPT_SCALE_MISMATCH: 409,
   RECEIPT_ALREADY_REVERSED: 409,
   ORDER_HAS_RECEIPTS: 409,
   ORDER_STATE_CONFLICT: 409,
@@ -350,10 +359,20 @@ function instant(value: unknown): string | null {
 }
 const AMOUNT_PATTERN = /^(0|[1-9][0-9]{0,11})(\.[0-9]{1,4})?$/;
 /**
- * Doc 69 §1: whole quantities only until the bulk feature. A JSON number or
- * a decimal string; ≤ 0 is RECEIPT_QUANTITY_INVALID, a fraction is
- * RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED.
+ * Doc 69 §1 + bulk-selling / T3 (S7): a JSON number or a decimal string,
+ * > 0, with at most 3 decimals (a 4th decimal is
+ * RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED; ≤ 0 is RECEIPT_QUANTITY_INVALID).
+ * Whether a fraction is accepted depends on the product, decided under the
+ * command locks: a bulk product reads the quantity in kg / l (converted to
+ * grams / millilitres), every other product still takes whole units only
+ * (RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED).
  */
+/** Decimals of a finite number as JS prints it (exponent form = too many). */
+export function decimalPlaces(value: number): number {
+  const printed = String(value);
+  if (/e/i.test(printed)) return Infinity;
+  return printed.split('.')[1]?.length ?? 0;
+}
 function quantity(value: unknown): number {
   let amount: number;
   if (typeof value === 'number' && Number.isFinite(value)) amount = value;
@@ -364,7 +383,7 @@ function quantity(value: unknown): number {
     amount = Number(value);
   else malformed();
   if (amount <= 0) throw new ReceivingContractError('RECEIPT_QUANTITY_INVALID');
-  if (!Number.isInteger(amount))
+  if (decimalPlaces(amount) > 3)
     throw new ReceivingContractError('RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED');
   if (amount > MAX_RECEIPT_INT) malformed();
   return amount;

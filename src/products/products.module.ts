@@ -7,6 +7,8 @@
  * - ProductsController for HTTP endpoints
  * - ProductBarcodeController / Service / Repository (barcode-assignment):
  *   barcode assignment + the quick-load queue
+ * - ProductBulkController / ProductBulkService / BulkPresentationsService
+ *   (bulk-selling T1): bulk conversion + presentations
  *
  * Imports:
  * - FilesModule for file storage integration
@@ -32,6 +34,9 @@ import { ProductStockJournal } from './infrastructure/product-stock-journal';
 import { ProductBarcodeController } from './barcode/product-barcode.controller';
 import { ProductBarcodeService } from './barcode/product-barcode.service';
 import { ProductBarcodeRepository } from './barcode/product-barcode.repository';
+import { ProductBulkController } from './bulk/product-bulk.controller';
+import { ProductBulkService } from './bulk/product-bulk.service';
+import { BulkPresentationsService } from './bulk/bulk-presentations.service';
 
 @Module({
   imports: [
@@ -44,12 +49,20 @@ import { ProductBarcodeRepository } from './barcode/product-barcode.repository';
   ],
   // barcode-assignment — ProductBarcodeController FIRST: its static
   // `GET /products/barcode-queue` must win over `GET /products/:id`.
-  controllers: [ProductBarcodeController, ProductsController],
+  // bulk-selling / T1 — ProductBulkController only adds `:id/bulk` and
+  // `:id/presentations…` sub-routes (no static path to shadow).
+  controllers: [
+    ProductBarcodeController,
+    ProductsController,
+    ProductBulkController,
+  ],
   providers: [
     ProductsService,
     ProductBarcodeService,
     ProductBarcodeRepository,
     ProductStockJournal,
+    ProductBulkService,
+    BulkPresentationsService,
     {
       provide: PRODUCT_REPOSITORY,
       useClass: PrismaProductRepository,

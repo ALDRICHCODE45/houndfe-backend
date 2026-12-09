@@ -29,6 +29,12 @@
  *   - `quotations/send-and-pdf/spec.md` PDF Preview for Quotation.
  *   - `pdf-generation/delta.md` Quotation-A4 Format Registration.
  */
+import {
+  formatTicketQuantity,
+  perUnitSuffix,
+  ticketLineGrossCents,
+  ticketLineVariant,
+} from '../receipt/ticket-kit/ticket-format';
 import { Document, StyleSheet, Text, View } from '@react-pdf/renderer';
 import {
   A4_COLORS,
@@ -231,11 +237,21 @@ function ItemsSection({ items }: { items: LineItem[] }) {
         description: {
           text: item.productName,
           bold: true,
-          sub: item.variantName ?? undefined,
+          // bulk-selling / T2 (S5) — the presentation name with the variant.
+          sub:
+            ticketLineVariant(item.variantName, item.presentationName) ??
+            undefined,
         },
-        qty: `${formatQuantity(item.quantity)} × ${formatA4Money(item.unitPriceCents)}`,
+        // bulk-selling / T2 (S6) — «0.400 kg × $100.00/kg», scaled amount.
+        qty: `${formatTicketQuantity(item.quantity, item)} × ${formatA4Money(item.unitPriceCents)}${perUnitSuffix(item)}`,
         amount: {
-          text: formatA4Money(Math.round(item.quantity * item.unitPriceCents)),
+          text: formatA4Money(
+            ticketLineGrossCents(
+              item.unitPriceCents,
+              item.quantity,
+              item.quantityScale,
+            ),
+          ),
           bold: true,
         },
       },

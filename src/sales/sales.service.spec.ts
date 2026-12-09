@@ -286,6 +286,9 @@ describe('SalesService', () => {
             globalPriceList: {
               findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
             },
+            // bulk-selling / T3 — the bot path reads each product's bulk
+            // columns (null: an ordinary product as far as the mock goes).
+            product: { findUnique: jest.fn().mockResolvedValue(null) },
           }) as never,
       ),
     };
@@ -6241,7 +6244,14 @@ describe('SalesService', () => {
       await expect(service.confirmBotSale(botSaleInput)).rejects.toMatchObject({
         code: 'PRICE_OUT_OF_DATE',
       });
-      expect(productFindUnique).not.toHaveBeenCalled();
+      // bulk-selling / T3 — only the read-only bulk-column lookup precedes
+      // the price check; the variant validation (hasVariants) never ran.
+      expect(
+        productFindUnique.mock.calls.some(
+          ([args]: [{ select?: { hasVariants?: boolean } }]) =>
+            args.select?.hasVariants === true,
+        ),
+      ).toBe(false);
     });
 
     it('accepts a current tenant-qualified variant', async () => {
@@ -9740,7 +9750,10 @@ describe('SalesService', () => {
       // audit-decisions-r2 (S1): comments need read:SaleComment.
       const result = await service.getSaleDetail(
         'b5e2b8fd-bdfd-471f-b687-ec340d578885',
-        { can: (a: string, sub: string) => a === 'read' && sub === 'SaleComment' },
+        {
+          can: (a: string, sub: string) =>
+            a === 'read' && sub === 'SaleComment',
+        },
       );
 
       expect(result).not.toHaveProperty('shippingChargeCents');
@@ -9788,7 +9801,10 @@ describe('SalesService', () => {
       // audit-decisions-r2 (S1): comments need read:SaleComment.
       const result = await service.getSaleDetail(
         'b5e2b8fd-bdfd-471f-b687-ec340d578885',
-        { can: (a: string, sub: string) => a === 'read' && sub === 'SaleComment' },
+        {
+          can: (a: string, sub: string) =>
+            a === 'read' && sub === 'SaleComment',
+        },
       );
 
       expect(result.timeline.some((event) => event.type === 'COMMENT')).toBe(

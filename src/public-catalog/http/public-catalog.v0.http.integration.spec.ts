@@ -774,4 +774,169 @@ describeIfDb('public catalog v0 over HTTP (PostgreSQL)', () => {
       );
     });
   });
+  // bulk-selling / T3 (S8) — bulk products show stock in kg and take kg.
+  describe('S8 bulk products (granel)', () => {
+    beforeAll(async () => {
+      await product('Granel', {
+        priceA: 8000,
+        quantity: 2400,
+        minQuantity: 3000,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 30)),
+      });
+      await prisma.product.update({
+        where: { id: ids['Granel'] },
+        data: { unit: 'KILOGRAMO', soldInBulk: true, quantityScale: 1000 },
+      });
+    });
+    afterEach(() =>
+      prisma.tenant.update({
+        where: { id: tenantId },
+        data: { catalogStockPresentationDefault: 'SYSTEM_STATUS' },
+      }),
+    );
+    const post = (items: object[]) =>
+      request(app.getHttpServer())
+        .post(`/public/catalog/${slug}/cart/validate`)
+        .send({ items });
+
+    it('cards and detail carry the bulk unit; the exact low stock is shown in kg', async () => {
+      await prisma.tenant.update({
+        where: { id: tenantId },
+        data: {
+          catalogStockPresentationDefault: 'SYSTEM_STATUS_EXACT_LOW_STOCK',
+        },
+      });
+      const list = await get(
+        `/public/catalog/${slug}/products?limit=50`,
+      ).expect(200);
+      const card = (list.body.items as Array<Record<string, unknown>>).find(
+        (i) => i.id === ids['Granel'],
+      );
+      expect(card).toMatchObject({
+        soldInBulk: true,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        stockPresentation: {
+          status: 'low_stock',
+          exactQuantity: 2400,
+          exactQuantityDisplay: '2.400',
+          quantityScale: 1000,
+          displayUnit: 'kg',
+        },
+      });
+      const detail = await get(
+        `/public/catalog/${slug}/products/${ids['Granel']}`,
+      ).expect(200);
+      expect(detail.body).toMatchObject({
+        soldInBulk: true,
+        displayUnit: 'kg',
+        stockPresentation: { exactQuantityDisplay: '2.400' },
+      });
+      // Ordinary products keep their exact shape.
+      const plain = (list.body.items as Array<Record<string, unknown>>).find(
+        (i) => i.id === ids['Pocas'],
+      );
+      expect(plain).not.toHaveProperty('soldInBulk');
+      expect(plain?.stockPresentation).toEqual({
+        mode: 'SYSTEM_STATUS_EXACT_LOW_STOCK',
+        status: 'low_stock',
+        customQuantity: null,
+        exactQuantity: 2,
+      });
+    });
+
+    it('cart validation takes kg for bulk (0.75 kg × $80.00/kg = $60.00); ordinary products stay whole', async () => {
+      const res = await post([
+        { productId: ids['Granel'], quantity: 0.75 },
+        { productId: ids['Barata'], quantity: 2 },
+      ]).expect(201);
+      expect(res.body.items[0]).toMatchObject({
+        quantity: 0.75,
+        soldInBulk: true,
+        baseQuantity: 750,
+        quantityDisplay: '0.750',
+        displayUnit: 'kg',
+        unitPriceCents: 8000,
+        lineTotalCents: 6000,
+        status: 'VALID',
+      });
+      expect(res.body.items[1]).toMatchObject({
+        quantity: 2,
+        unitPriceCents: 1000,
+        lineTotalCents: 2000,
+      });
+      expect(res.body.items[1]).not.toHaveProperty('soldInBulk');
+      expect(res.body.totalCents).toBe(8000);
+
+      const frac = await post([
+        { productId: ids['Barata'], quantity: 1.5 },
+      ]).expect(201);
+      expect(frac.body.items[0]).toMatchObject({
+        status: 'BLOCKED',
+        blockingCodes: ['QUANTITY_INVALID'],
+        lineTotalCents: null,
+      });
+      expect(frac.body.valid).toBe(false);
+      await post([{ productId: ids['Granel'], quantity: 0.0005 }]).expect(400);
+      await post([{ productId: ids['Granel'], quantity: 0 }]).expect(400);
+    });
+
+    it('bulk-selling / T4 — an inherited tenant custom quantity means kg / l for a bulk product (5 → 5000 g, "5.000"); its own override stays in grams; ordinary products unchanged', async () => {
+      await prisma.tenant.update({
+        where: { id: tenantId },
+        data: {
+          catalogStockPresentationDefault: 'CUSTOM_QUANTITY',
+          catalogStockPresentationDefaultCustomQty: 5,
+        },
+      });
+      try {
+        const list = await get(
+          `/public/catalog/${slug}/products?limit=50`,
+        ).expect(200);
+        const items = list.body.items as Array<Record<string, unknown>>;
+        expect(items.find((i) => i.id === ids['Granel'])).toMatchObject({
+          stockPresentation: {
+            mode: 'CUSTOM_QUANTITY',
+            customQuantity: 5000,
+            customQuantityDisplay: '5.000',
+          },
+        });
+        expect(
+          items.find((i) => i.id === ids['Pocas'])?.stockPresentation,
+        ).toEqual({
+          mode: 'CUSTOM_QUANTITY',
+          status: null,
+          customQuantity: 5,
+        });
+        const detail = await get(
+          `/public/catalog/${slug}/products/${ids['Granel']}`,
+        ).expect(200);
+        expect(detail.body.stockPresentation).toMatchObject({
+          customQuantity: 5000,
+          customQuantityDisplay: '5.000',
+        });
+
+        await prisma.product.update({
+          where: { id: ids['Granel'] },
+          data: { onlineStockPresentationCustomQty: 2500 },
+        });
+        const own = await get(
+          `/public/catalog/${slug}/products/${ids['Granel']}`,
+        ).expect(200);
+        expect(own.body.stockPresentation).toMatchObject({
+          customQuantity: 2500,
+          customQuantityDisplay: '2.500',
+        });
+      } finally {
+        await prisma.product.update({
+          where: { id: ids['Granel'] },
+          data: { onlineStockPresentationCustomQty: null },
+        });
+        await prisma.tenant.update({
+          where: { id: tenantId },
+          data: { catalogStockPresentationDefaultCustomQty: null },
+        });
+      }
+    });
+  });
 });

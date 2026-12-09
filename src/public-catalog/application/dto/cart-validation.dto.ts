@@ -10,7 +10,8 @@ export type CartWarningCode =
   | 'NOT_IN_CATALOG'
   | 'VARIANT_NOT_FOUND'
   | 'VARIANT_NOT_IN_CATALOG'
-  | 'PRICE_NOT_AVAILABLE_IN_CONTEXT';
+  | 'PRICE_NOT_AVAILABLE_IN_CONTEXT'
+  | 'QUANTITY_INVALID';
 
 export interface CartValidatedItem {
   productId: string;
@@ -44,7 +45,9 @@ export type CartBlockingCode =
   | 'VARIANT_NOT_FOUND'
   | 'VARIANT_NOT_IN_CATALOG'
   | 'PRICE_NOT_AVAILABLE_IN_CONTEXT'
-  | 'OUT_OF_STOCK';
+  | 'OUT_OF_STOCK'
+  /** bulk-selling / T3: a fraction for a product that is not bulk. */
+  | 'QUANTITY_INVALID';
 
 /**
  * F2.WU7 slice 2 — dormant context-explicit validated item. Extends the
@@ -59,6 +62,15 @@ export type CartValidatedItemWithContextDto = Omit<
   productName: string | null;
   status: 'VALID' | 'BLOCKED';
   blockingCodes: CartBlockingCode[];
+  /**
+   * bulk-selling / T3 (S8) — bulk products only (absent otherwise):
+   * `quantity` is kg / l, `baseQuantity` its grams / millilitres and the
+   * line total is round(price per kg × grams / 1000).
+   */
+  soldInBulk?: true;
+  baseQuantity?: number;
+  quantityDisplay?: string;
+  displayUnit?: 'kg' | 'l' | null;
 };
 
 /**

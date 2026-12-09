@@ -113,7 +113,7 @@ Type: `src/backorders/presentation/dto/backorder-staff.response.ts:44`. All time
 | --- | --- |
 | `status` | `WAITING`, `RESERVED`, `CONFIRMED`, `EXPIRED`, `CANCELLED`. |
 | `version` | Optimistic-concurrency token: send it back as `version` in the cancel (§4). It changes on every state change (reservation, ETA update, cancel…), so a list that is minutes old usually holds a stale one. |
-| `quantity` | Whole units. |
+| `quantity` | Whole units, in the product's base unit: for a bulk («granel») product it is **grams / millilitres** (`3000` = 3 kg) and its prices below are **per kg / l** (doc 73 §10.7). This staff projection does not carry display fields yet: show `quantity ÷ 1000` with 3 decimals + kg / l when the product is `soldInBulk`. |
 | `referencePriceCents` | Unit price when it was scheduled (customer's price list, before promotions). `priceListId` is the customer's price list that produced it, `null` = the public list. |
 | `currentPriceCents`, `finalPriceCents` | Set **when it becomes `RESERVED`**: that day's unit price with automatic promotions, and `min(reference, current)` (what the customer will pay). `null` while `WAITING`. Cents, MXN. |
 | `scheduledAt` | When it joined the queue (queue order key). |

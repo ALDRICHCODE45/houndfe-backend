@@ -23,6 +23,7 @@
  * is restricted to `appliesTo='PRODUCTS'` in this slice.
  */
 import { Inject, Injectable, Optional } from '@nestjs/common';
+import { scaledLineCents } from '../../products/domain/bulk-line';
 import { ConfigService } from '@nestjs/config';
 import { PROMOTION_REPOSITORY } from '../domain/promotion.repository';
 import type { IPromotionRepository } from '../domain/promotion.repository';
@@ -63,6 +64,36 @@ export function clampPercentageToSafeRange(percent: number): number {
 }
 
 /**
+ * bulk-selling / T2 (S3, S8) — a by-weight line (`quantityScale` 1000):
+ * grams with a price per kg / l.
+ */
+function isScaledLine(line: Pick<PosEvalLine, 'quantityScale'>): boolean {
+  return (line.quantityScale ?? 1) !== 1;
+}
+
+/**
+ * bulk-selling / T2 (S3) — whole-line amount of `unitCents` on this line:
+ * `unit × qty`, or round(unit × g / 1000) half-up on a by-weight line.
+ */
+export function lineAmountCents(
+  line: Pick<PosEvalLine, 'quantity' | 'quantityScale'>,
+  unitCents: number,
+): number {
+  return scaledLineCents(unitCents, line.quantity, line.quantityScale);
+}
+
+/**
+ * bulk-selling / T2 (S8) — units a line counts for promotion capacity and
+ * order units: its quantity, or ONE for a by-weight line (grams are not
+ * units; such a line is never partially capped).
+ */
+function capacityUnitsOf(
+  line: Pick<PosEvalLine, 'quantity' | 'quantityScale'>,
+): number {
+  return isScaledLine(line) ? 1 : line.quantity;
+}
+
+/**
  * order-promo-base-net-of-manual (S2) — whole-line cents of a seller's
  * manual discount, read only on `hasManualDiscount` lines and clamped to
  * `[0, line gross]` so a malformed input never inflates or flips the base.
@@ -71,7 +102,7 @@ function manualLineDiscountCents(line: PosEvalLine): number {
   if (!line.hasManualDiscount) return 0;
   const cents = line.manualDiscountCents ?? 0;
   if (!Number.isFinite(cents) || cents <= 0) return 0;
-  return Math.min(cents, line.effectiveUnitPriceCents * line.quantity);
+  return Math.min(cents, lineAmountCents(line, line.effectiveUnitPriceCents));
 }
 
 /**
@@ -391,11 +422,14 @@ export function computePromotionCapacityDemands(
     }
     // Per-unit PRODUCT_DISCOUNT result: the whole discounted line quantity.
     const line = lines.find((l) => l.itemId === result.itemId);
-    if (line) add(result.promotionId, line.quantity);
+    if (line) add(result.promotionId, capacityUnitsOf(line));
   }
 
   if (orderResult !== null) {
-    const orderUnits = lines.reduce((sum, line) => sum + line.quantity, 0);
+    const orderUnits = lines.reduce(
+      (sum, line) => sum + capacityUnitsOf(line),
+      0,
+    );
     add(orderResult.promotionId, orderUnits);
   }
 
@@ -638,7 +672,8 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
         ) {
           return result.discountedUnitCount;
         }
-        return lines.find((l) => l.itemId === result.itemId)?.quantity ?? 0;
+        const line = lines.find((l) => l.itemId === result.itemId);
+        return line ? capacityUnitsOf(line) : 0;
       };
       const requested = entries.reduce(
         (sum, { result }) => sum + unitsOf(result),
@@ -735,7 +770,7 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
     const prePromoSubtotalCents = input.lines.reduce(
       (sum, line) =>
         sum +
-        line.effectiveUnitPriceCents * line.quantity -
+        lineAmountCents(line, line.effectiveUnitPriceCents) -
         manualLineDiscountCents(line),
       0,
     );
@@ -823,7 +858,7 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
     const postLineSubtotalCents = input.lines.reduce(
       (sum, line) =>
         sum +
-        line.effectiveUnitPriceCents * line.quantity -
+        lineAmountCents(line, line.effectiveUnitPriceCents) -
         (lineDiscountByItemId.get(line.itemId) ?? 0) -
         manualLineDiscountCents(line),
       0,
@@ -917,6 +952,8 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
         let maxMatchQty = 0;
         for (const line of input.lines) {
           if (matchTargetTier(promo.targetItems, line) === null) continue;
+          // bulk-selling / T2 (S8) — grams never count toward «lleva X».
+          if (isScaledLine(line)) continue;
           if (line.quantity > maxMatchQty) maxMatchQty = line.quantity;
         }
         eligible = maxMatchQty >= groupSize;
@@ -1550,6 +1587,8 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       // Manual free-form discount wins — AUTO BXGY skips this line
       // (mirrors `pickBestPerLine` short-circuit at use-case.ts:419).
       if (line.hasManualDiscount) continue;
+      // bulk-selling / T2 (S8) — «lleva X paga Y» never applies by weight.
+      if (isScaledLine(line)) continue;
 
       // Locate the existing PD result for this line (if any) so the
       // comparator can subtract its per-line TOTAL saving.
@@ -1574,7 +1613,7 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       const pdPerUnitCents = existingPd
         ? this.computeAppliedDiscountCents(line, existingPd)
         : 0;
-      const pdTotalCents = pdPerUnitCents * line.quantity;
+      const pdTotalCents = pdPerUnitCents * line.quantity; // BXGY lines are never scaled
       const bxgyTotalCents = bxgyWinner.lineDiscountCents;
 
       const bxgyWins =
@@ -1799,6 +1838,8 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       const buyMatchedItemIds = new Set<string>();
       for (const line of lines) {
         if (line.hasManualDiscount) continue;
+        // bulk-selling / T2 (S8) — quantity-based rewards skip by-weight lines.
+        if (isScaledLine(line)) continue;
         if (!matchesPriceList(promo, line)) continue;
         if (matchTargetTier(promo.targetItems, line, 'BUY') === null) continue;
         totalBuyMatchedQty += line.quantity;
@@ -1834,6 +1875,7 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       }> = [];
       for (const line of lines) {
         if (line.hasManualDiscount) continue;
+        if (isScaledLine(line)) continue;
         if (!matchesPriceList(promo, line)) continue;
         if (matchTargetTier(promo.targetItems, line, 'GET') === null) continue;
         // D7 partition: BUY-side lines cannot also be GET-side.
@@ -1934,8 +1976,15 @@ export class PosEvaluatePromotionsUseCase implements IPosEvaluatePromotionsUseCa
       // Whole-line reward — no multiplication needed.
       return existing.lineDiscountCents;
     }
-    // Per-unit PD result.
-    return this.computeAppliedDiscountCents(line, existing) * line.quantity;
+    // Per-unit PD result. bulk-selling / T2 — scaled on by-weight lines.
+    return (
+      lineAmountCents(line, line.effectiveUnitPriceCents) -
+      lineAmountCents(
+        line,
+        line.effectiveUnitPriceCents -
+          this.computeAppliedDiscountCents(line, existing),
+      )
+    );
   }
 
   /**

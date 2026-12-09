@@ -21,6 +21,12 @@ import {
   type PublicStockStatus,
 } from '../../domain/value-objects/stock-status.vo';
 import { isEffectivelyPriceHidden } from '../../domain/value-objects/effective-price-hidden.vo';
+import {
+  publicBulkProductFields,
+  publicBulkStockDefaults,
+  withPublicBulkStock,
+  type PublicBulkSource,
+} from './public-bulk';
 import type {
   StockPresentationDefaults,
   StockPresentationSource,
@@ -286,7 +292,8 @@ export function toPublicProductDetail(
  * repository projection plus its preserved participant snapshot
  * (`PublicStockPresentationParticipant` rows, structurally compatible).
  */
-export interface PublicContextualDetailProjection extends ProductDetailWithIncludes {
+export interface PublicContextualDetailProjection
+  extends ProductDetailWithIncludes, PublicBulkSource {
   stockPresentationParticipants: ReadonlyArray<{
     quantity: number;
     minQuantity: number;
@@ -301,7 +308,10 @@ export interface PublicContextualDetailProjection extends ProductDetailWithInclu
  * its preserved participant snapshot.
  */
 export interface PublicContextualListProjection
-  extends ProductWithIncludes, PersistedStockPresentationOverrides {
+  extends
+    ProductWithIncludes,
+    PersistedStockPresentationOverrides,
+    PublicBulkSource {
   stockPresentationParticipants: ReadonlyArray<{
     quantity: number;
     minQuantity: number;
@@ -388,6 +398,8 @@ export function toPublicProductDetailForContext(
   tenant: { id: string; slug: string; name: string },
   stockDefaults: StockPresentationDefaults,
 ): PublicCatalogContextualProductBody {
+  // bulk-selling / T4 — an inherited tenant custom quantity is kg / l.
+  const bulkDefaults = publicBulkStockDefaults(stockDefaults, product);
   const text = publicText(product);
   const priceHidden = isEffectivelyPriceHidden(product);
   const publicVariants = visibleVariants(product.variants);
@@ -400,39 +412,48 @@ export function toPublicProductDetailForContext(
       product.onlineStockPresentationCustomQty ?? null,
   };
 
-  const productStock = mappedStockOrThrow(
-    product.hasVariants
-      ? mapPublicAggregateVariantStockPresentation({
-          product: { ...productPresentationSource, useStock: product.useStock },
-          tenant: stockDefaults,
-          variantParticipants: product.stockPresentationParticipants,
-        })
-      : mapPublicProductStockPresentation({
-          product: {
-            ...productPresentationSource,
-            useStock: product.useStock,
-            quantity: product.quantity,
-            minQuantity: product.minQuantity,
-          },
-          tenant: stockDefaults,
-        }),
+  const productStock = withPublicBulkStock(
+    mappedStockOrThrow(
+      product.hasVariants
+        ? mapPublicAggregateVariantStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+            },
+            tenant: bulkDefaults,
+            variantParticipants: product.stockPresentationParticipants,
+          })
+        : mapPublicProductStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+              quantity: product.quantity,
+              minQuantity: product.minQuantity,
+            },
+            tenant: bulkDefaults,
+          }),
+    ),
+    product,
   );
 
   const variants: PublicContextualVariantDto[] = publicVariants.map((v) => {
-    const stock = mappedStockOrThrow(
-      mapPublicVariantStockPresentation({
-        // A null-mode variant inherits the resolved product configuration
-        // (including product/tenant custom quantity) inside the domain VO.
-        product: { ...productPresentationSource, useStock: product.useStock },
-        variant: {
-          onlineStockPresentation: v.onlineStockPresentation ?? null,
-          onlineStockPresentationCustomQty:
-            v.onlineStockPresentationCustomQty ?? null,
-          quantity: v.quantity,
-          minQuantity: v.minQuantity,
-        },
-        tenant: stockDefaults,
-      }),
+    const stock = withPublicBulkStock(
+      mappedStockOrThrow(
+        mapPublicVariantStockPresentation({
+          // A null-mode variant inherits the resolved product configuration
+          // (including product/tenant custom quantity) inside the domain VO.
+          product: { ...productPresentationSource, useStock: product.useStock },
+          variant: {
+            onlineStockPresentation: v.onlineStockPresentation ?? null,
+            onlineStockPresentationCustomQty:
+              v.onlineStockPresentationCustomQty ?? null,
+            quantity: v.quantity,
+            minQuantity: v.minQuantity,
+          },
+          tenant: bulkDefaults,
+        }),
+      ),
+      product,
     );
 
     return {
@@ -487,6 +508,7 @@ export function toPublicProductDetailForContext(
         },
     availability: productStock.status,
     stockPresentation: productStock,
+    ...publicBulkProductFields(product),
     hasVariants: product.hasVariants,
     axes: toProductAxes(product.axes),
     variants,
@@ -511,6 +533,8 @@ export function toPublicProductCardForContext(
   product: PublicContextualListProjection,
   stockDefaults: StockPresentationDefaults,
 ): PublicCatalogContextualProductCard {
+  // bulk-selling / T4 — an inherited tenant custom quantity is kg / l.
+  const bulkDefaults = publicBulkStockDefaults(stockDefaults, product);
   const text = publicText(product);
   const priceHidden = isEffectivelyPriceHidden(product);
 
@@ -522,22 +546,28 @@ export function toPublicProductCardForContext(
       product.onlineStockPresentationCustomQty ?? null,
   };
 
-  const stock = mappedCardStockOrThrow(
-    product.hasVariants
-      ? mapPublicAggregateVariantStockPresentation({
-          product: { ...productPresentationSource, useStock: product.useStock },
-          tenant: stockDefaults,
-          variantParticipants: product.stockPresentationParticipants,
-        })
-      : mapPublicProductStockPresentation({
-          product: {
-            ...productPresentationSource,
-            useStock: product.useStock,
-            quantity: product.quantity,
-            minQuantity: product.minQuantity,
-          },
-          tenant: stockDefaults,
-        }),
+  const stock = withPublicBulkStock(
+    mappedCardStockOrThrow(
+      product.hasVariants
+        ? mapPublicAggregateVariantStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+            },
+            tenant: bulkDefaults,
+            variantParticipants: product.stockPresentationParticipants,
+          })
+        : mapPublicProductStockPresentation({
+            product: {
+              ...productPresentationSource,
+              useStock: product.useStock,
+              quantity: product.quantity,
+              minQuantity: product.minQuantity,
+            },
+            tenant: bulkDefaults,
+          }),
+    ),
+    product,
   );
 
   return {
@@ -559,6 +589,7 @@ export function toPublicProductCardForContext(
         },
     availability: stock.status,
     stockPresentation: stock,
+    ...publicBulkProductFields(product),
     hasVariants: product.hasVariants,
     rating: null,
     featuredLabel: null,

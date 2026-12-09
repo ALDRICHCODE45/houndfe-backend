@@ -203,7 +203,9 @@ export function DeliveryThankYouEmail({
                             >{`Descuento: ${discount}`}</Text>
                           ) : null}
                         </td>
-                        <td style={styles.tdRight}>{item.quantity}</td>
+                        <td style={styles.tdRight}>
+                          {item.quantityDisplay ?? item.quantity}
+                        </td>
                         <td style={styles.tdRight}>
                           {formatMxnCents(item.lineTotalCents)}
                         </td>

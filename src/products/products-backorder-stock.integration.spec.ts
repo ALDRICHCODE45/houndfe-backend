@@ -446,6 +446,12 @@ describeIfDb('restock backorder stock fields and guards (PostgreSQL)', () => {
         availableToSell: 5,
         // reserved-stock / T1 — breakdown (no deferred-sale holds here).
         reserved: { total: 3, backorders: 3, deferredSales: 0 },
+        // bulk-selling / T1 (S6) — integer product: plain integer strings.
+        quantityDisplay: '5',
+        minQuantityDisplay: '0',
+        stockOnHandDisplay: '8',
+        availableToSellDisplay: '5',
+        reservedTotalDisplay: '3',
       });
       expect(items.get(withVariants.id).stock).toBeNull();
       const grande = items

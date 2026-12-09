@@ -94,6 +94,22 @@ import {
   SaleShippingAddressClearedEvent,
 } from './domain/events/sale.events';
 import type { AddItemDto } from './dto/add-item.dto';
+import {
+  gramsForRequestedAmount,
+  resolveLineQuantity,
+} from '../products/bulk/bulk-line-input';
+import { unprocessable } from '../products/bulk/bulk-http-errors';
+import { scaledLineCents } from '../products/domain/bulk-line';
+import { quantityDisplay } from '../products/domain/bulk-quantity';
+import { promotionLineSavings } from './domain/promotion-line-savings';
+import {
+  toBotBaseItems,
+  type BotBaseItem,
+  type BotBaseItemsOptions,
+  type BotBulkColumns,
+  type BotBulkProduct,
+  type BotQuantityUnit,
+} from './bot-bulk-quantity';
 import type { UpdateItemQuantityDto } from './dto/update-item-quantity.dto';
 import type { OverrideItemPriceDto } from './dto/override-item-price.dto';
 import type { AvailablePricesResponseDto } from './dto/available-prices-response.dto';
@@ -325,6 +341,9 @@ type ConfirmBotSaleInput = {
     // customer-pets / T3 (contract §4.2) — the pet this line is for: ACTIVE,
     // of `customerId`. Lines that stack (same product + variant) must agree.
     petId?: string | null;
+    // bulk-selling / T3 (S8) — set by `toBotBaseItems` only: the line is a
+    // by-weight line and `quantity` is already in grams / millilitres.
+    bulk?: BotBulkColumns;
   }>;
   // restock-backorder / T3 — the checkout's handle on the backorders its lines
   // confirm (validation, locks, CONFIRMED). Required iff a line has `backorderId`.
@@ -387,10 +406,11 @@ type CancelSaleResult = {
 };
 
 function restockedItemsOf(sale: Sale): CancelSaleResult['restockedItems'] {
+  // bulk-selling / T2 — base units drawn (packs × base on presentations).
   return sale.items.map((item) => ({
     productId: item.productId,
     variantId: item.variantId,
-    quantity: item.quantity,
+    quantity: item.stockQuantity,
   }));
 }
 
@@ -489,23 +509,6 @@ function sortUniquePromotionIds(ids: string[]): string[] {
     if (a === b) return 0;
     return a < b ? -1 : 1;
   });
-}
-
-/**
- * audit-fixes D18 — whole-line saving of each promotion applied to the
- * draft lines (per-unit discounts × quantity; reward / capped lines carry
- * the whole-line cents already).
- */
-function promotionLineSavings(sale: Sale): Map<string, number> {
-  const savings = new Map<string, number>();
-  for (const item of sale.items) {
-    if (!item.promotionId) continue;
-    const cents = item.isBuyXGetYReward()
-      ? (item.discountAmountCents ?? 0)
-      : (item.discountAmountCents ?? 0) * item.quantity;
-    savings.set(item.promotionId, (savings.get(item.promotionId) ?? 0) + cents);
-  }
-  return savings;
 }
 
 function chargeValidationError(
@@ -795,6 +798,18 @@ function linePetProps(
   return pet ? { ...pet, petStatus: 'ACTIVE' } : {};
 }
 
+/**
+ * bulk-selling / T3 (S8) — `SaleItemProps` of a bot by-weight line (grams at
+ * scale 1000, priced per kg / l); none for an ordinary line.
+ */
+function botBulkProps(
+  bulk: BotBulkColumns | undefined,
+): Pick<SaleItemProps, 'quantityScale' | 'quantityUnit'> {
+  return bulk
+    ? { quantityScale: bulk.quantityScale, quantityUnit: bulk.quantityUnit }
+    : {};
+}
+
 /** pos-manager-approval / T2 (S4) — ORDER_DISCOUNT = ORDER, any other = LINE. */
 function exclusionScopeOf(type: string): PromotionExclusionScope {
   return type === 'ORDER_DISCOUNT' ? 'ORDER' : 'LINE';
@@ -830,8 +845,12 @@ function isStaleZeroLine(item: {
   prePriceCentsBeforeDiscount: number | null;
   discountType: string | null;
   promotionId: string | null;
+  presentation?: unknown;
 }): boolean {
   if (item.priceSource === 'custom') return false;
+  // bulk-selling / T2 — a presentation line is priced per pack, never by
+  // the per-kg list resolver.
+  if (item.presentation != null) return false;
   if (item.discountType !== null && item.promotionId === null) return false;
   return (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) === 0;
 }
@@ -848,6 +867,8 @@ interface StaleZeroDraftLine {
   prePriceCentsBeforeDiscount: number | null;
   discountType: string | null;
   promotionId: string | null;
+  /** bulk-selling / T2 — set on presentation lines (excluded). */
+  presentation?: unknown;
 }
 
 interface StaleZeroDraft {
@@ -884,7 +905,9 @@ function grossLinesCents(sale: Sale): number {
   return sale.items.reduce(
     (total, item) =>
       total +
-      (item.prePriceCentsBeforeDiscount ?? item.unitPriceCents) * item.quantity,
+      item.lineAmountCents(
+        item.prePriceCentsBeforeDiscount ?? item.unitPriceCents,
+      ),
     0,
   );
 }
@@ -1400,7 +1423,12 @@ export class SalesService {
     // `globalPriceListId` parameter (product branch: queries by
     // `globalPriceListId` instead of `id`; variant branch: nested
     // `priceList.globalPriceListId` filter).
+    // bulk-selling / T2 (S5) — presentation lines are priced per pack (fixed
+    // price, or PUBLICO per kg × base quantity), never by the per-kg tiers.
+    await this.repricePresentationLines(sale);
+
     for (const item of sale.items) {
+      if (item.isPresentationLine()) continue;
       const isManualDiscount =
         item.discountType !== null && item.promotionId === null;
       // S4 — a custom price never comes from the fallback. A manual-discount
@@ -1460,6 +1488,7 @@ export class SalesService {
     // and does NOT clear discount fields).
     const unpriced: SaleItem[] = [];
     for (const item of sale.items) {
+      if (item.isPresentationLine()) continue;
       const isManualDiscount =
         item.discountType !== null && item.promotionId === null;
       if (
@@ -1494,6 +1523,51 @@ export class SalesService {
       effectiveGlobalListId,
       markFallbacks,
     );
+  }
+
+  /**
+   * bulk-selling / T2 (S5) — non-sticky presentation lines take the current
+   * price per pack of their presentation (`presentationPrices`). A line whose
+   * presentation row is gone keeps its price. No query without such lines.
+   */
+  private async repricePresentationLines(sale: Sale): Promise<void> {
+    const lines = sale.items.filter(
+      (item) =>
+        item.isPresentationLine() &&
+        item.presentationId !== null &&
+        item.priceSource !== 'custom' &&
+        !(item.discountType !== null && item.promotionId === null) &&
+        !item.isUnpricedApproved(),
+    );
+    if (lines.length === 0) return;
+    const prices = await this.productsService.presentationPrices(
+      lines.map((item) => ({
+        productId: item.productId,
+        presentationId: item.presentationId!,
+      })),
+    );
+    for (const item of lines) {
+      item.clearPriceFallback();
+      const cents = prices.get(item.presentationId!);
+      if (cents === undefined) continue;
+      item.reprice({
+        priceCents: cents,
+        priceSource: 'default',
+        appliedPriceListId: null,
+      });
+    }
+  }
+
+  /**
+   * bulk-selling / T2 (S5) — the price per pack a presentation line is
+   * validated / measured against; null when its presentation row is gone.
+   */
+  private async presentationLinePrice(item: SaleItem): Promise<number | null> {
+    if (item.presentationId === null) return null;
+    const prices = await this.productsService.presentationPrices([
+      { productId: item.productId, presentationId: item.presentationId },
+    ]);
+    return prices.get(item.presentationId) ?? null;
   }
 
   /**
@@ -1812,8 +1886,17 @@ export class SalesService {
     sale: Sale,
     itemIds: string[],
   ): Promise<Map<string, number>> {
-    const items = sale.items.filter((item) => itemIds.includes(item.id));
     const references = new Map<string, number>();
+    // bulk-selling / T2 (S5) — a presentation line's reference is its price
+    // per pack.
+    for (const item of sale.items) {
+      if (!item.isPresentationLine() || !itemIds.includes(item.id)) continue;
+      const cents = await this.presentationLinePrice(item);
+      if (cents !== null && cents > 0) references.set(item.id, cents);
+    }
+    const items = sale.items.filter(
+      (item) => itemIds.includes(item.id) && !item.isPresentationLine(),
+    );
     if (items.length === 0) return references;
     const listId =
       sale.globalPriceListId ?? (await this.resolveDefaultGlobalPriceListId());
@@ -2000,6 +2083,9 @@ export class SalesService {
           productId: item.productId,
           variantId: item.variantId,
           quantity: item.quantity,
+          // bulk-selling / T2 (S8) — by-weight lines: grams with a per-kg
+          // price (the engine scales line amounts and skips BXGY / ADVANCED).
+          quantityScale: item.quantityScale,
           effectiveUnitPriceCents,
           appliedPriceListId: item.appliedPriceListId,
           appliedGlobalPriceListId:
@@ -2022,7 +2108,8 @@ export class SalesService {
           manualDiscountCents: hasManualDiscount
             ? Math.max(
                 0,
-                (effectiveUnitPriceCents - item.unitPriceCents) * item.quantity,
+                item.lineAmountCents(effectiveUnitPriceCents) -
+                  item.lineAmountCents(item.unitPriceCents),
               )
             : 0,
         };
@@ -2153,10 +2240,23 @@ export class SalesService {
     }
     sale.ensureDraft();
 
+    // bulk-selling / T2 (S5) — a presentation line sells packs of a bulk
+    // product; its variant is the presentation's own.
+    const presentation = dto.presentationId
+      ? await this.productsService.getPresentationForSale(
+          dto.productId,
+          dto.variantId,
+          dto.presentationId,
+        )
+      : null;
+    const variantId = presentation
+      ? presentation.variantId
+      : (dto.variantId ?? null);
+
     // Fetch product info and freeze price
     const productInfo = await this.productsService.getProductInfoForSale(
       dto.productId,
-      dto.variantId ?? null,
+      variantId,
     );
     // audit-fixes PRODUCTOS-08 — an archived product takes no new line.
     if (productInfo.archived === true) {
@@ -2166,22 +2266,73 @@ export class SalesService {
       );
     }
 
+    // bulk-selling / T2 (S4) — how much: units, grams (`quantity` /
+    // `quantityKg`), an amount (grams settled at the line price below) or
+    // packs of a presentation.
+    const soldInBulk = productInfo.soldInBulk === true;
+    const resolved = resolveLineQuantity(
+      dto,
+      presentation ? 'packs' : soldInBulk ? 'bulk' : 'units',
+    );
+    const requestedAmountCents =
+      resolved.kind === 'amount' ? resolved.amountCents : null;
+    const quantity =
+      resolved.kind === 'amount'
+        ? productInfo.unitPriceCents > 0
+          ? gramsForRequestedAmount(
+              resolved.amountCents,
+              productInfo.unitPriceCents,
+            )
+          : 1
+        : resolved.quantity;
+    const quantityScale =
+      soldInBulk && !presentation ? (productInfo.quantityScale ?? 1) : 1;
+    const bulkColumns = soldInBulk
+      ? {
+          quantityScale,
+          quantityUnit: productInfo.displayUnit ?? null,
+          presentationId: presentation?.id ?? null,
+          presentationName: presentation?.name ?? null,
+          presentationBaseQuantity: presentation?.baseQuantity ?? null,
+          requestedAmountCents,
+        }
+      : {};
+    const drawnPerUnit = presentation?.baseQuantity ?? 1;
+
     // Calculate cumulative quantity if stacking same product+variant
     // zero-price-lines / S4 — never stacks onto a gift (see Sale.addItem).
-    const existingItem = sale.items.find(
-      (item) =>
-        !item.isGift() &&
-        item.productId === dto.productId &&
-        item.variantId === (dto.variantId ?? null),
-    );
-    const cumulativeQuantity = existingItem
-      ? existingItem.quantity + dto.quantity
-      : dto.quantity;
+    // bulk-selling / T2 — nor across presentations / scales, nor to or from
+    // an amount line (`SaleItem.canStackWith`).
+    const existingItem =
+      requestedAmountCents === null
+        ? sale.items.find(
+            (item) =>
+              !item.isGift() &&
+              item.productId === dto.productId &&
+              item.variantId === variantId &&
+              item.presentationId === (presentation?.id ?? null) &&
+              item.quantityScale === quantityScale &&
+              item.requestedAmountCents === null,
+          )
+        : undefined;
+    // bulk-selling / T2 — a bulk product's lines all draw base units from
+    // the same bucket: the check covers every line of the product/variant.
+    const cumulativeQuantity = soldInBulk
+      ? sale.items
+          .filter(
+            (item) =>
+              item.productId === dto.productId && item.variantId === variantId,
+          )
+          .reduce((sum, item) => sum + item.stockQuantity, 0) +
+        quantity * drawnPerUnit
+      : existingItem
+        ? existingItem.quantity + quantity
+        : quantity;
 
     // Check stock availability for cumulative quantity (no reservation)
     const stockCheck = await this.productsService.checkStockAvailability(
       dto.productId,
-      dto.variantId ?? null,
+      variantId,
       cumulativeQuantity,
     );
 
@@ -2199,6 +2350,7 @@ export class SalesService {
 
     // Add item to sale (stacks if same product+variant)
     const itemId = randomUUID();
+    const lineId = existingItem?.id ?? itemId;
     const addTo = (target: Sale) =>
       target.addItem({
         id: itemId,
@@ -2208,9 +2360,12 @@ export class SalesService {
         productName: productInfo.productName,
         variantName: productInfo.variantName,
         imageUrl: productInfo.imageUrl,
-        quantity: dto.quantity,
-        unitPriceCents: productInfo.unitPriceCents,
+        quantity,
+        unitPriceCents: presentation
+          ? presentation.priceCents
+          : productInfo.unitPriceCents,
         unitPriceCurrency: 'MXN',
+        ...bulkColumns,
       });
 
     // Work Unit 4 — recompute POS promotions on the new item state BEFORE
@@ -2235,6 +2390,7 @@ export class SalesService {
       addTo(sale);
       await recheckStacked(sale);
       await this.recomputePricingAndPromotions(sale);
+      await this.settleAmountLine(sale, lineId);
       await this.saleRepo.saveDraftItems(sale);
     } else {
       // customer-pets / T3 — a pet is assigned or already on a line, so the
@@ -2252,14 +2408,11 @@ export class SalesService {
         addTo(fresh);
         await recheckStacked(fresh);
         if (dto.petId !== undefined) {
-          const line = fresh.items.find(
-            (i) =>
-              !i.isGift() &&
-              i.matches(productInfo.productId, productInfo.variantId),
-          );
+          const line = fresh.items.find((i) => i.id === lineId);
           await this.applyLinePet(fresh, line!, dto.petId);
         }
         await this.recomputePricingAndPromotions(fresh);
+        await this.settleAmountLine(fresh, lineId);
         await this.saleRepo.saveDraftItems(fresh);
         saved = fresh;
       });
@@ -2272,16 +2425,34 @@ export class SalesService {
         itemId,
         productInfo.productId,
         productInfo.variantId,
-        dto.quantity,
+        saved.items.find((i) => i.id === lineId)?.quantity ?? quantity,
         productInfo.unitPriceCents,
       ),
     );
 
-    return withStockWarning(
-      saved.toResponse(),
-      existingItem?.id ?? itemId,
-      stockWarning,
-    );
+    return withStockWarning(saved.toResponse(), lineId, stockWarning);
+  }
+
+  /**
+   * bulk-selling / T2 (S4) — an amount line («$20 de croqueta») keeps
+   * grams = floor(amount × 1000 / price per kg) at the line's CURRENT price
+   * before any discount (the list / tier price the recompute just resolved):
+   * when the grams change the draft is recomputed again (a tier may move the
+   * price; at most 3 rounds). 422 BULK_AMOUNT_TOO_SMALL / UNPRICED when the
+   * amount cannot buy one gram. Runs before the save, so nothing is written.
+   */
+  private async settleAmountLine(sale: Sale, itemId: string): Promise<void> {
+    for (let round = 0; round < 3; round += 1) {
+      const item = sale.items.find((i) => i.id === itemId);
+      if (!item || item.requestedAmountCents === null) return;
+      const grams = gramsForRequestedAmount(
+        item.requestedAmountCents,
+        item.prePriceCentsBeforeDiscount ?? item.unitPriceCents,
+      );
+      if (grams === item.quantity) return;
+      sale.updateItemQuantity(itemId, grams);
+      await this.recomputePricingAndPromotions(sale);
+    }
   }
 
   /**
@@ -2325,10 +2496,30 @@ export class SalesService {
 
       const previousQuantity = item.quantity;
 
+      // bulk-selling / T2 (S4) — the new quantity: units, grams (`quantity` /
+      // `quantityKg`), an amount (settled after the recompute) or packs.
+      const resolved = resolveLineQuantity(
+        dto,
+        item.isPresentationLine()
+          ? 'packs'
+          : item.isScaledLine()
+            ? 'bulk'
+            : 'units',
+      );
+      const requestedAmountCents =
+        resolved.kind === 'amount' ? resolved.amountCents : null;
+      const newQuantity =
+        resolved.kind === 'amount'
+          ? gramsForRequestedAmount(
+              resolved.amountCents,
+              item.prePriceCentsBeforeDiscount ?? item.unitPriceCents,
+            )
+          : resolved.quantity;
+
       // zero-price-lines / S4 — the gift approval covered its units only: more
       // units need a new gift (undo, change the quantity, gift again). Fewer
       // units are fine.
-      if (item.isGift() && dto.quantity > previousQuantity) {
+      if (item.isGift() && newQuantity > previousQuantity) {
         throw new BusinessRuleViolationError(
           'GIFT_QUANTITY_LOCKED',
           'GIFT_QUANTITY_LOCKED',
@@ -2336,24 +2527,37 @@ export class SalesService {
         );
       }
 
-      // Check stock for new quantity
+      // Check stock for new quantity. bulk-selling / T2 — in base units, over
+      // every line of a bulk product/variant (they share the bucket).
+      const requested = item.isBulkLine()
+        ? sale.items
+            .filter(
+              (other) =>
+                other.id !== itemId &&
+                other.productId === item.productId &&
+                other.variantId === item.variantId,
+            )
+            .reduce((sum, other) => sum + other.stockQuantity, 0) +
+          newQuantity * (item.presentationBaseQuantity ?? 1)
+        : newQuantity;
       const stockCheck = await this.productsService.checkStockAvailability(
         item.productId,
         item.variantId,
-        dto.quantity,
+        requested,
       );
 
       // restock-backorder / T5b — same advisory rule as add-item.
-      const stockWarning = reservedStockWarning(stockCheck, dto.quantity);
+      const stockWarning = reservedStockWarning(stockCheck, requested);
       if (!stockCheck.available && !stockWarning) {
         throw new BusinessRuleViolationError(
           `Insufficient stock for product ${item.productId}. ` +
-            `Available: ${stockCheck.currentStock}, Requested: ${dto.quantity}`,
+            `Available: ${stockCheck.currentStock}, Requested: ${requested}`,
         );
       }
 
       // Update quantity
-      sale.updateItemQuantity(itemId, dto.quantity);
+      sale.updateItemQuantity(itemId, newQuantity);
+      if (item.isScaledLine()) item.setRequestedAmount(requestedAmountCents);
 
       // pos-manager-approval / L8 — a manual price is re-measured against the
       // tier reference of the NEW quantity (before the recompute, like the
@@ -2367,11 +2571,17 @@ export class SalesService {
 
       // Work Unit 4 — recompute (qty change can flip eligibility / re-apply).
       await this.recomputePricingAndPromotions(sale);
+      await this.settleAmountLine(sale, itemId);
 
       await this.saveWithManualPriceAudit(sale, audit, (value) =>
         this.saleRepo.saveDraftItems(value),
       );
-      return { sale, previousQuantity, stockWarning };
+      return {
+        sale,
+        previousQuantity,
+        stockWarning,
+        newQuantity: item.quantity,
+      };
     });
 
     this.eventEmitter.emit(
@@ -2380,7 +2590,7 @@ export class SalesService {
         saleId,
         itemId,
         changed.previousQuantity,
-        dto.quantity,
+        changed.newQuantity,
       ),
     );
 
@@ -3843,11 +4053,15 @@ export class SalesService {
         'SALE_ITEM_NOT_FOUND',
       );
 
-    const prices = await this.productsService.getApplicablePrices(
-      item.productId,
-      item.variantId,
-      item.quantity,
-    );
+    // bulk-selling / T2 (S5) — list prices are per kg / l: a presentation
+    // line has none to offer (its price per pack is fixed or computed).
+    const prices = item.isPresentationLine()
+      ? []
+      : await this.productsService.getApplicablePrices(
+          item.productId,
+          item.variantId,
+          item.quantity,
+        );
 
     return {
       saleId,
@@ -3895,6 +4109,15 @@ export class SalesService {
         'SALE_ITEM_NOT_FOUND',
         'SALE_ITEM_NOT_FOUND',
       );
+
+    // bulk-selling / T2 (S5) — list prices are per kg / l; a presentation
+    // line is priced per pack, so only a custom price per pack applies.
+    if (dto.priceListId && item.isPresentationLine()) {
+      throw unprocessable(
+        'PRESENTATION_PRICE_LIST_NOT_SUPPORTED',
+        'A presentation line takes a custom price per pack, not a price list',
+      );
+    }
 
     const previous = item.unitPriceCents;
     if (dto.priceListId) {
@@ -5345,10 +5568,12 @@ export class SalesService {
         // change must not answer an endless 409 PRICE_OUT_OF_DATE).
         if (item.isGift()) continue;
 
-        const currentCents = await this.resolveChargeValidationPrice(
-          item,
-          sale,
-        );
+        // bulk-selling / T2 (S5) — a presentation line is validated against
+        // its current price per pack (a removed presentation keeps its price).
+        if (item.isPresentationLine() && item.presentationId === null) continue;
+        const currentCents = item.isPresentationLine()
+          ? await this.presentationLinePrice(item)
+          : await this.resolveChargeValidationPrice(item, sale);
         if (currentCents === null) {
           unpricedLines.push(item);
           continue;
@@ -5588,10 +5813,11 @@ export class SalesService {
       // written by `SaleStockService` with the same edge gate as before.
       const chargeMovements = await this.requireSaleStock().charge({
         saleId: sale.id,
+        // bulk-selling / T2 — base units drawn (grams; packs × base).
         items: sale.items.map((item) => ({
           productId: item.productId,
           variantId: item.variantId,
-          quantity: item.quantity,
+          quantity: item.stockQuantity,
         })),
         actor: { kind: 'user', userId: actorId },
         // restock-backorder / T5b — the counter charge explains a shortage
@@ -6373,6 +6599,12 @@ export class SalesService {
   async previewBotPricing(input: {
     customerId: string | null;
     items: CartItemForEvaluation[];
+    /**
+     * bulk-selling / T4 — `BASE`: the quantities are already base units
+     * (grams of a stored bulk backorder) and are never rescaled; the default
+     * `REQUESTED` reads a bulk quantity as the bot's kg / l.
+     */
+    quantityUnit?: BotQuantityUnit;
   }): Promise<BotPricingPreview> {
     let customerList: string | null = null;
     if (input.customerId !== null) {
@@ -6390,11 +6622,16 @@ export class SalesService {
       }
       customerList = customer.globalPriceListId ?? null;
     }
+    // bulk-selling / T3 (S8) — kg / l of a bulk product → grams (by-weight
+    // lines priced per kg); the response echoes the quantity as sent.
+    const baseItems = await this.botBaseItems(input.items, {
+      quantityUnit: input.quantityUnit,
+    });
     const { sale } = await this.buildBotPricingSale(
       {
         customerId: input.customerId,
         cashierUserId: 'bot-pricing-preview',
-        items: input.items.map((item) => ({
+        items: baseItems.map((item) => ({
           ...item,
           productName: item.productId,
           // Never seed a quote from the informational submitted price.
@@ -6409,13 +6646,19 @@ export class SalesService {
     // using the stacked quantity's tier and per-unit rounding. Whole-line
     // rewards are allocated cumulatively so their sum remains exact.
     const allocatedQuantities = new Map<string, number>();
-    const items = input.items.map((inputItem) => {
+    const items = baseItems.map((inputItem) => {
       const item = sale.items.find((line) =>
         line.matches(inputItem.productId, inputItem.variantId),
       )!;
       const unitPriceCents =
         item.prePriceCentsBeforeDiscount ?? item.unitPriceCents;
-      const originalPriceCents = unitPriceCents * inputItem.quantity;
+      // bulk-selling / T3 — never qty × price on a by-weight line.
+      const scale = item.quantityScale;
+      const originalPriceCents = scaledLineCents(
+        unitPriceCents,
+        inputItem.quantity,
+        scale,
+      );
       const allocated = allocatedQuantities.get(item.id) ?? 0;
       const next = allocated + inputItem.quantity;
       allocatedQuantities.set(item.id, next);
@@ -6426,16 +6669,30 @@ export class SalesService {
         Math.floor((reward * next) / item.quantity) -
         Math.floor((reward * allocated) / item.quantity);
       const finalPriceCents =
-        item.unitPriceCents * inputItem.quantity - rewardShare;
+        scaledLineCents(item.unitPriceCents, inputItem.quantity, scale) -
+        rewardShare;
       return {
         productId: inputItem.productId,
         variantId: inputItem.variantId,
-        quantity: inputItem.quantity,
+        quantity: inputItem.requestedQuantity,
         unitPriceCents,
         originalPriceCents,
         finalPriceCents,
         discountAmountCents: originalPriceCents - finalPriceCents,
         appliedPromotionTitle: item.discountTitle ?? null,
+        // bulk-selling / T3 (S8) — bulk lines only: `quantity` above is kg /
+        // l, `baseQuantity` its grams; `unitPriceCents` is per kg / l.
+        ...(inputItem.bulk
+          ? {
+              soldInBulk: true as const,
+              baseQuantity: inputItem.quantity,
+              quantityDisplay: quantityDisplay(
+                inputItem.quantity,
+                inputItem.bulk.quantityScale,
+              ),
+              displayUnit: inputItem.bulk.quantityUnit,
+            }
+          : {}),
       };
     });
 
@@ -6529,6 +6786,7 @@ export class SalesService {
         unitPriceCents: item.unitPriceCents,
         unitPriceCurrency: 'MXN',
         ...linePetProps(item.pet),
+        ...botBulkProps(item.bulk),
       });
     }
     // D5 — bind the customer's default price list BEFORE the engine runs, so
@@ -6568,9 +6826,43 @@ export class SalesService {
         unitPriceCents: item.fixedPriceCents!,
         unitPriceCurrency: 'MXN',
         ...linePetProps(item.pet),
+        ...botBulkProps(item.bulk),
       });
     }
     return { sale, ...metadata };
+  }
+
+  /** bulk-selling / T3 (S8) — bot quantities in base units (see bot-bulk-quantity.ts). */
+  private async botBaseItems<
+    T extends {
+      productId: string;
+      quantity: number;
+      backorderId?: string | null;
+    },
+  >(
+    items: readonly T[],
+    options: BotBaseItemsOptions = {},
+  ): Promise<Array<BotBaseItem<T>>> {
+    // Explicit tenant predicate: the confirmation runs on the raw
+    // transaction client (see O1 in confirmBotSale). A product missing here
+    // is left to the existing membership checks.
+    const tenantId = this.tenantPrisma.getTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    const products = new Map<string, BotBulkProduct>();
+    for (const productId of new Set(items.map((item) => item.productId))) {
+      const row = await prisma.product.findUnique({
+        where: { id: productId, tenantId },
+        select: { soldInBulk: true, quantityScale: true, unit: true },
+      });
+      if (row)
+        products.set(productId, {
+          id: productId,
+          soldInBulk: row.soldInBulk === true,
+          quantityScale: row.quantityScale ?? 1,
+          unit: row.unit ?? '',
+        });
+    }
+    return toBotBaseItems(items, products, options);
   }
 
   private async seedBotPreviewPrices(sale: Sale): Promise<void> {
@@ -6699,6 +6991,18 @@ export class SalesService {
       }
     }
     return this.saleRepo.runInTransaction(async () => {
+      // bulk-selling / T3 (S8) — kg / l of a bulk product → grams before any
+      // price, stock or line rule (all of them work in base units).
+      input = {
+        ...input,
+        items: (await this.botBaseItems(input.items)).map((item) => {
+          const line: ConfirmBotSaleInput['items'][number] & {
+            requestedQuantity?: number;
+          } = { ...item };
+          delete line.requestedQuantity;
+          return line;
+        }),
+      };
       // restock-backorder / T3 — lines that confirm a backorder are validated
       // first (no locks yet; the locked re-check runs right before the stock
       // charge) and carry the backorder's frozen price. Without a backorder

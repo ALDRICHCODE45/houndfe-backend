@@ -386,9 +386,8 @@ export class Quotation {
     this.ensureDraft();
     const newItem = QuotationItem.create(itemProps);
 
-    const existingItem = this._items.find((item) =>
-      item.matches(newItem.productId, newItem.variantId),
-    );
+    // bulk-selling / T2 — plus same presentation / scale, never amount lines.
+    const existingItem = this._items.find((item) => item.canStackWith(newItem));
 
     if (existingItem) {
       existingItem.changeQuantity(existingItem.quantity + newItem.quantity);
@@ -846,7 +845,8 @@ export class Quotation {
     // unit price full); net = what each line costs after its own discount
     // (per-unit or whole-line reward); the ORDER promotion comes off last.
     const subtotalCents = this._items.reduce(
-      (sum, item) => sum + item.grossUnitPriceCents * item.quantity,
+      // bulk-selling / T2 — scaled on by-weight lines.
+      (sum, item) => sum + item.grossLineCents,
       0,
     );
     const netLinesCents = this._items.reduce(

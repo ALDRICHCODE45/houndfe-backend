@@ -119,6 +119,7 @@ import type {
   ShippingSupportPolicy,
   SupportResult,
 } from '../../shipping/support/domain/shipping-support';
+import { BULK_SCALE, parseKg } from '../../products/domain/bulk-quantity';
 import { ChatbotApiService, sellableQuantity } from './chatbot-api.service';
 
 export interface ShippingQuoteInput {
@@ -224,6 +225,25 @@ interface ResolvedProduct {
   useStock: boolean;
   hasVariants: boolean;
   quantity: number;
+  /** bulk-selling / T3: 1000 = stock in grams, bot quantity in kg / l. */
+  quantityScale: number;
+}
+
+/**
+ * bulk-selling / T3 (S8) — the quote keeps the lines as the bot sent them
+ * (kg / l for a bulk product, matched later against the checkout lines);
+ * packaging and stock work in base units (grams / millilitres). The pricing
+ * call has already refused a fraction for a product that is not bulk.
+ */
+function baseLines(
+  lines: QuoteLine[],
+  products: Map<string, ResolvedProduct>,
+): QuoteLine[] {
+  return lines.map((line) =>
+    products.get(line.productId)?.quantityScale === BULK_SCALE
+      ? { ...line, quantity: parseKg(String(line.quantity)) }
+      : line,
+  );
 }
 
 @Injectable()
@@ -431,9 +451,10 @@ export class ShippingQuoteService {
       items: lines.map((line) => ({ ...line, unitPriceCents: 0 })),
     });
     const policy = await this.supportPolicies.getActive(tenantId);
+    const stockLines = baseLines(lines, products);
     const stockPending = await this.lacksSellableStock(
       tenantId,
-      lines,
+      stockLines,
       products,
     );
     const zoneSnapshot: QuoteZoneSnapshot = {
@@ -452,7 +473,7 @@ export class ShippingQuoteService {
     if (zoneType === 'CARRIER_ONLY') {
       const carrierQuote = await this.quoteByCarrier(
         tenantId,
-        lines,
+        stockLines,
         destination,
       );
       option = carrierQuote.option;
@@ -692,7 +713,13 @@ export class ShippingQuoteService {
     const [products, variants] = await Promise.all([
       client.product.findMany({
         where: { tenantId, id: { in: productIds } },
-        select: { id: true, useStock: true, hasVariants: true, quantity: true },
+        select: {
+          id: true,
+          useStock: true,
+          hasVariants: true,
+          quantity: true,
+          quantityScale: true,
+        },
       }),
       client.variant.findMany({
         where: { tenantId, id: { in: variantIds } },

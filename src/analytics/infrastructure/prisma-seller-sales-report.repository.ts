@@ -157,11 +157,19 @@ function mapTopProduct(row: Raw): SellerSalesReportTopProduct {
     productName: requiredText(row['productName'], 'top.productName'),
     variantName: nullableText(row['variantName'], 'top.variantName'),
     quantity: safeNonNegativeInt(row['quantity'], 'top.quantity'),
+    // bulk-selling / T2 — 1000 = `quantity` in grams / millilitres.
+    quantityScale: Number(row['quantityScale']) === 1000 ? 1000 : 1,
+    quantityUnit: bulkUnit(row['quantityUnit']),
     netSalesCents: safeNonNegativeInt(
       row['netSalesCents'],
       'top.netSalesCents',
     ),
   };
+}
+
+/** bulk-selling / T2 — "kg" / "l" of a bulk line, else null. */
+function bulkUnit(value: unknown): 'kg' | 'l' | null {
+  return value === 'kg' || value === 'l' ? value : null;
 }
 
 function mapZeroPriceLine(row: Raw): SellerSalesReportZeroPriceLine {
@@ -176,6 +184,8 @@ function mapZeroPriceLine(row: Raw): SellerSalesReportZeroPriceLine {
     productName: requiredText(row['productName'], 'zero.productName'),
     variantName: nullableText(row['variantName'], 'zero.variantName'),
     quantity: safeNonNegativeInt(row['quantity'], 'zero.quantity'),
+    quantityScale: Number(row['quantityScale']) === 1000 ? 1000 : 1,
+    quantityUnit: bulkUnit(row['quantityUnit']),
     kind: kind === 'GIFT' ? 'gift' : 'unpriced_approved',
     approverUserId: requiredText(row['approverUserId'], 'zero.approverUserId'),
     // review R3-001 — a blank / missing snapshot never fails the report.
@@ -329,10 +339,23 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
     // into "unitPriceCents"; a BUY_X_GET_Y/ADVANCED whole-line reward keeps the
     // full unit price and rides "discountAmountCents" (same discriminator as
     // `SaleItem.isBuyXGetYReward()`). Order-level discounts are not distributed.
+    //
+    // bulk-selling / T2 — grams are never added to units: a by-weight line
+    // amounts to round(price per kg × g / 1000) half-up, a presentation line
+    // counts the base units it drew (packs × base quantity), and the groups
+    // are split by scale (1 = units, 1000 = grams / millilitres), so a product
+    // converted to bulk inside the period shows one row per scale. `quantity`
+    // stays in the group's base unit; ranking compares quantity ÷ scale.
     const topProductRows = await prisma.$queryRaw<Raw[]>`
       WITH lines AS (
-        SELECT si."productId", si."variantId", si."productName", si."variantName", si."quantity",
-          (si."unitPriceCents"::bigint * si."quantity"
+        SELECT si."productId", si."variantId", si."productName", si."variantName",
+          (si."quantity"::bigint * COALESCE(si."presentationBaseQuantity", 1)) AS "quantity",
+          CASE WHEN si."quantityScale" <> 1 OR si."presentationBaseQuantity" IS NOT NULL
+            THEN 1000 ELSE 1 END AS "quantityScale",
+          si."quantityUnit",
+          ((CASE WHEN si."quantityScale" <> 1
+              THEN (si."unitPriceCents"::bigint * si."quantity" + si."quantityScale" / 2) / si."quantityScale"
+              ELSE si."unitPriceCents"::bigint * si."quantity" END)
             - CASE WHEN si."promotionId" IS NOT NULL
                 AND COALESCE(si."discountAmountCents", 0) > 0
                 AND si."prePriceCentsBeforeDiscount" IS NOT NULL
@@ -347,19 +370,21 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
           AND s."confirmedAt" < ((${range.to}::date::timestamp AT TIME ZONE ${ANALYTICS_TIME_ZONE}) AT TIME ZONE 'UTC')
       ),
       totals AS (
-        SELECT "productId", "variantId", SUM("quantity")::bigint AS "quantity", SUM("lineNetCents")::bigint AS "netSalesCents"
+        SELECT "productId", "variantId", "quantityScale", MAX("quantityUnit") AS "quantityUnit",
+          SUM("quantity")::bigint AS "quantity", SUM("lineNetCents")::bigint AS "netSalesCents"
         FROM lines
-        GROUP BY "productId", "variantId"
+        GROUP BY "productId", "variantId", "quantityScale"
       ),
       latest AS (
         SELECT DISTINCT ON ("productId", "variantId") "productId", "variantId", "productName", "variantName"
         FROM lines
         ORDER BY "productId", "variantId", "confirmedAt" DESC, "createdAt" DESC, "id" DESC
       )
-      SELECT a."productId", a."variantId", l."productName", l."variantName", a."quantity", a."netSalesCents"
+      SELECT a."productId", a."variantId", l."productName", l."variantName", a."quantity",
+        a."quantityScale", a."quantityUnit", a."netSalesCents"
       FROM totals a
       JOIN latest l ON l."productId" = a."productId" AND l."variantId" IS NOT DISTINCT FROM a."variantId"
-      ORDER BY "quantity" DESC, "netSalesCents" DESC, a."productId" COLLATE "C" ASC, a."variantId" COLLATE "C" ASC NULLS FIRST
+      ORDER BY (a."quantity"::numeric / a."quantityScale") DESC, "netSalesCents" DESC, a."productId" COLLATE "C" ASC, a."variantId" COLLATE "C" ASC NULLS FIRST, a."quantityScale" ASC
       LIMIT ${SELLER_SALES_REPORT_TOP_PRODUCTS_LIMIT}
     `;
     const topProducts = topProductRows.map(mapTopProduct);
@@ -391,6 +416,7 @@ export class PrismaSellerSalesReportRepository implements ISellerSalesReportRepo
     const zeroPriceRows = await prisma.$queryRaw<Raw[]>`
       SELECT s."id" AS "saleId", s."folio", s."confirmedAt",
         si."productName", si."variantName", si."quantity",
+        si."quantityScale", si."quantityUnit",
         si."zeroPriceKind"::text AS "zeroPriceKind",
         si."zeroPriceApproverUserId" AS "approverUserId",
         si."zeroPriceApproverName" AS "approverName",

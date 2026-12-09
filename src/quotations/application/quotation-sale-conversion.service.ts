@@ -242,6 +242,8 @@ export class QuotationSaleConversionService {
           customPriceCents: line.customPriceCents,
           ivaRateClassification: facts.ivaRate,
           chargeProductTaxesSnapshot: facts.chargeProductTaxes,
+          // bulk-selling / T2 (S9) — grams stay grams, packs stay packs.
+          ...line.bulk,
         });
       }
       for (const promotionId of sale.vetoedPromotionIds) {
@@ -334,7 +336,8 @@ export class QuotationSaleConversionService {
           variantId: item.variantId,
           productName: item.productName,
           variantName: item.variantName,
-          quantity: item.quantity,
+          // bulk-selling / T2 — base units drawn (packs × base).
+          quantity: item.stockQuantity,
         })),
         { checkStock: true },
       );
@@ -373,11 +376,8 @@ export class QuotationSaleConversionService {
           return {
             item,
             keepPromotion: false,
-            snapshot: withoutQuotedDiscount(
-              snapshot,
-              item.grossUnitPriceCents,
-            ),
-            netCents: item.grossUnitPriceCents * item.quantity,
+            snapshot: withoutQuotedDiscount(snapshot, item.grossUnitPriceCents),
+            netCents: item.grossLineCents,
           };
         }
         const share = orderShares.get(item.id) ?? 0;
@@ -621,7 +621,9 @@ export class QuotationSaleConversionService {
 }
 
 /** Plain copy of the quoted line fields the sale mapping reads. */
-function quotedLineSnapshot(item: Quotation['items'][number]): QuotedLineSnapshot {
+function quotedLineSnapshot(
+  item: Quotation['items'][number],
+): QuotedLineSnapshot {
   return {
     productId: item.productId,
     variantId: item.variantId,
@@ -633,6 +635,7 @@ function quotedLineSnapshot(item: Quotation['items'][number]): QuotedLineSnapsho
     promotionId: item.promotionId,
     rewardKind: item.rewardKind,
     rewardUnitCount: item.rewardUnitCount,
+    bulkColumns: item.bulkColumns,
   };
 }
 

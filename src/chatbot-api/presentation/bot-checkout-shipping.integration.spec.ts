@@ -753,4 +753,170 @@ d('bot checkout and sale shipping (PostgreSQL)', () => {
       expect(overCeiling.body.error).toBe('SHIPPING_CHARGE_EXCEEDS_MAX');
     });
   });
+  // bulk-selling / T3 (S8) — a bulk («granel») product through the bot: stock
+  // in kg, quantities in kg priced per kg (never qty × price), grams inside.
+  describe('bulk products (granel)', () => {
+    async function bulkSucursal() {
+      const s = await sucursal();
+      const bulkId = randomUUID();
+      await prisma.product.create({
+        data: {
+          id: bulkId,
+          tenantId: s.tenantId,
+          name: 'Croqueta granel',
+          unit: 'KILOGRAMO',
+          soldInBulk: true,
+          quantityScale: 1000,
+          useStock: true,
+          quantity: 2000,
+          minQuantity: 500,
+        },
+      });
+      await prisma.priceList.create({
+        data: {
+          tenantId: s.tenantId,
+          productId: bulkId,
+          globalPriceListId: defaultListId,
+          priceCents: 8000,
+        },
+      });
+      const token = credentials.register(s.tenantId, [
+        ...SCOPES,
+        'catalog:read',
+        'pricing:evaluate',
+      ]);
+      return { ...s, bulkId, token };
+    }
+    const bulkLine = (bulkId: string, quantity: number | string) => ({
+      productId: bulkId,
+      productName: 'Croqueta granel',
+      quantity,
+      unitPriceCents: 8000,
+    });
+
+    it('stock check and search answer kg; evaluate-cart prices 0.75 kg at $80.00/kg = $60.00', async () => {
+      const s = await bulkSucursal();
+      const stock = await http()
+        .get(`/chatbot-api/catalog/${s.bulkId}/stock`)
+        .set('Authorization', `Bearer ${s.token}`)
+        .expect(200);
+      expect(stock.body).toMatchObject({
+        soldInBulk: true,
+        quantityScale: 1000,
+        displayUnit: 'kg',
+        stock: {
+          status: 'available',
+          quantity: 2000,
+          quantityScale: 1000,
+          displayUnit: 'kg',
+          quantityDisplay: '2.000',
+        },
+      });
+      const plain = await http()
+        .get(`/chatbot-api/catalog/${s.productId}/stock`)
+        .set('Authorization', `Bearer ${s.token}`)
+        .expect(200);
+      expect(plain.body).not.toHaveProperty('soldInBulk');
+      expect(plain.body.stock).toEqual({ status: 'available', quantity: 50 });
+
+      const evaluated = await http()
+        .post('/chatbot-api/pricing/evaluate-cart')
+        .set('Authorization', `Bearer ${s.token}`)
+        .send({
+          items: [
+            { productId: s.bulkId, quantity: 0.75, unitPriceCents: 8000 },
+            { productId: s.productId, quantity: 2, unitPriceCents: PRICE },
+          ],
+        })
+        .expect(201);
+      expect(evaluated.body.items[0]).toMatchObject({
+        quantity: 0.75,
+        soldInBulk: true,
+        baseQuantity: 750,
+        quantityDisplay: '0.750',
+        displayUnit: 'kg',
+        unitPriceCents: 8000,
+        originalPriceCents: 6000,
+        finalPriceCents: 6000,
+      });
+      expect(evaluated.body.items[1]).toMatchObject({
+        quantity: 2,
+        originalPriceCents: 2 * PRICE,
+      });
+      expect(evaluated.body.items[1]).not.toHaveProperty('soldInBulk');
+
+      const fraction = await http()
+        .post('/chatbot-api/pricing/evaluate-cart')
+        .set('Authorization', `Bearer ${s.token}`)
+        .send({
+          items: [
+            { productId: s.productId, quantity: 1.5, unitPriceCents: PRICE },
+          ],
+        });
+      expect(fraction.status).toBe(400);
+      expect(JSON.stringify(fraction.body)).toContain('QUANTITY_INVALID');
+    });
+
+    it('bot sale of 0.75 kg: total $60.00, a by-weight line in grams, 750 g out of stock', async () => {
+      const s = await bulkSucursal();
+      const res = await botSale(s, 'bulk-1', {
+        items: [bulkLine(s.bulkId, 0.75)],
+        expectedTotalCents: 6000,
+        shipping: { mode: 'pickup' },
+      }).expect(201);
+      expect(res.body.totalCents).toBe(6000);
+      const lines = await prisma.saleItem.findMany({
+        where: { saleId: res.body.saleId },
+      });
+      expect(
+        lines.map((l) => [
+          l.quantity,
+          l.quantityScale,
+          l.quantityUnit,
+          l.unitPriceCents,
+        ]),
+      ).toEqual([[750, 1000, 'kg', 8000]]);
+      expect(
+        (await prisma.product.findUniqueOrThrow({ where: { id: s.bulkId } }))
+          .quantity,
+      ).toBe(1250);
+      const moves = await prisma.stockMovement.findMany({
+        where: { tenantId: s.tenantId, productId: s.bulkId },
+      });
+      expect(moves.map((m) => [m.delta, m.quantityScale])).toEqual([
+        [-750, 1000],
+      ]);
+
+      const tooFine = await botSale(s, 'bulk-2', {
+        items: [bulkLine(s.bulkId, 0.0001)],
+        shipping: { mode: 'pickup' },
+      });
+      expect(tooFine.status).toBe(400);
+    });
+
+    it('a shipping quote of 0.75 kg works on grams (no fractional pieces) and backs the sale', async () => {
+      const s = await bulkSucursal();
+      const quoted = await http()
+        .post('/chatbot-api/shipping/quotes')
+        .set('Authorization', `Bearer ${s.token}`)
+        .send({
+          ...PHONE,
+          items: [{ productId: s.bulkId, quantity: 0.75 }],
+          destination: DEST,
+        })
+        .expect(201);
+      // $60.00 is below the $500 per-piece threshold: no support.
+      expect(quoted.body).toMatchObject({
+        costCents: 30000,
+        customerChargeCents: 30000,
+      });
+      const sale = await botSale(s, 'bulk-3', {
+        items: [bulkLine(s.bulkId, 0.75)],
+        shippingAddressId: s.addressId,
+        expectedTotalCents: 6000 + 30000,
+        shipping: { quoteId: quoted.body.quoteId },
+      }).expect(201);
+      expect(sale.body.totalCents).toBe(36000);
+    });
+  });
 });

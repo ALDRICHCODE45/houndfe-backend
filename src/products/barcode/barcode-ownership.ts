@@ -38,6 +38,11 @@
  * Twins and the lock key are computed from the trimmed code (barcodeTwins,
  * barcodeLockKey), so a padded value locks and matches like its stored form.
  *
+ * bulk-selling / T1 (S5) — bulk presentations (`bulk_presentations`) hold
+ * codes too: the lookup covers the THREE tables, so a product, a variant and
+ * a presentation can never share a code or its twin. A presentation owner
+ * carries `presentationId` (the field is absent for product / variant owners).
+ *
  * Every statement carries an explicit `tenantId`.
  */
 import { Prisma } from '@prisma/client';
@@ -49,10 +54,16 @@ export interface BarcodeOwner {
   variantId: string | null;
   name: string;
   variantName: string | null;
+  /** bulk-selling / T1 — set only when a bulk presentation holds the code. */
+  presentationId?: string;
 }
 
-/** The product / variant being written (never its own conflict). */
-export type BarcodeExclude = { productId?: string; variantId?: string };
+/** The product / variant / presentation being written (never its own conflict). */
+export type BarcodeExclude = {
+  productId?: string;
+  variantId?: string;
+  presentationId?: string;
+};
 
 /**
  * Who holds `code` or a twin of it in this tenant (product first, oldest
@@ -98,12 +109,38 @@ export async function findBarcodeOwner(
     },
     orderBy: { createdAt: 'asc' },
   });
-  return variant
+  if (variant) {
+    return {
+      productId: variant.product.id,
+      variantId: variant.id,
+      name: variant.product.name,
+      variantName: variant.name,
+    };
+  }
+  const presentation = await db.bulkPresentation.findFirst({
+    where: {
+      tenantId,
+      barcode: { in: codes },
+      ...(exclude.presentationId
+        ? { id: { not: exclude.presentationId } }
+        : {}),
+    },
+    select: {
+      id: true,
+      variantId: true,
+      name: true,
+      product: { select: { id: true, name: true } },
+      variant: { select: { name: true } },
+    },
+    orderBy: { createdAt: 'asc' },
+  });
+  return presentation
     ? {
-        productId: variant.product.id,
-        variantId: variant.id,
-        name: variant.product.name,
-        variantName: variant.name,
+        productId: presentation.product.id,
+        variantId: presentation.variantId,
+        name: presentation.product.name,
+        variantName: presentation.variant?.name ?? null,
+        presentationId: presentation.id,
       }
     : null;
 }

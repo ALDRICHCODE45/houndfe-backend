@@ -35,6 +35,10 @@
  * units left (whole-line `CAPPED_DISCOUNT`) with a notice.
  */
 import {
+  gramsForRequestedAmount,
+  resolveLineQuantity,
+} from '../../products/bulk/bulk-line-input';
+import {
   Inject,
   Injectable,
   Optional,
@@ -112,7 +116,15 @@ import {
 export interface AddQuotationItemInput {
   productId: string;
   variantId?: string | null;
-  quantity: number;
+  /**
+   * bulk-selling / T2 (S9) — exactly one of `quantity` (units, grams of a
+   * bulk product or packs), `quantityKg` or `amountCents` (bulk only).
+   */
+  quantity?: number;
+  quantityKg?: string;
+  amountCents?: number;
+  /** bulk-selling / T2 (S5) — quote packs of a presentation. */
+  presentationId?: string;
 }
 
 /**
@@ -125,7 +137,10 @@ interface ProductTaxMetadata {
 }
 
 export interface UpdateQuotationItemQuantityInput {
-  quantity: number;
+  quantity?: number;
+  /** bulk-selling / T2 (S9) — by-weight lines only. */
+  quantityKg?: string;
+  amountCents?: number;
 }
 
 export interface OverrideQuotationItemPriceInput {
@@ -324,9 +339,17 @@ export class QuotationsService {
       );
     }
 
+    // bulk-selling / T2 (S5, S9) — a presentation line quotes packs.
+    const presentation = input.presentationId
+      ? await this.productsService.getPresentationForSale(
+          input.productId,
+          input.variantId,
+          input.presentationId,
+        )
+      : null;
     const productInfo = await this.productsService.getProductInfoForSale(
       input.productId,
-      input.variantId ?? null,
+      presentation ? presentation.variantId : (input.variantId ?? null),
     );
     // audit-fixes PRODUCTOS-08 — an archived product takes no new line.
     if (productInfo.archived === true) {
@@ -335,6 +358,37 @@ export class QuotationsService {
         'PRODUCT_ARCHIVED',
       );
     }
+
+    // bulk-selling / T2 (S4, S9) — units, grams, an amount (grams settled at
+    // the line price after the recompute) or packs.
+    const soldInBulk = productInfo.soldInBulk === true;
+    const resolved = resolveLineQuantity(
+      input,
+      presentation ? 'packs' : soldInBulk ? 'bulk' : 'units',
+    );
+    const requestedAmountCents =
+      resolved.kind === 'amount' ? resolved.amountCents : null;
+    const quantity =
+      resolved.kind === 'amount'
+        ? productInfo.unitPriceCents > 0
+          ? gramsForRequestedAmount(
+              resolved.amountCents,
+              productInfo.unitPriceCents,
+            )
+          : 1
+        : resolved.quantity;
+    const quantityScale =
+      soldInBulk && !presentation ? (productInfo.quantityScale ?? 1) : 1;
+    const bulkColumns = soldInBulk
+      ? {
+          quantityScale,
+          quantityUnit: productInfo.displayUnit ?? null,
+          presentationId: presentation?.id ?? null,
+          presentationName: presentation?.name ?? null,
+          presentationBaseQuantity: presentation?.baseQuantity ?? null,
+          requestedAmountCents,
+        }
+      : {};
 
     // WU2 (T2.2) — seed the request-local metadata cache with the
     // addItem lookup so the recompute's resnapshot step reuses THIS
@@ -349,16 +403,20 @@ export class QuotationsService {
       },
     );
 
+    const itemId = randomUUID();
     draft.addItem({
-      id: randomUUID(),
+      id: itemId,
       quotationId: draft.id,
       productId: productInfo.productId,
       variantId: productInfo.variantId,
       productName: productInfo.productName,
       variantName: productInfo.variantName,
-      quantity: input.quantity,
-      unitPriceCents: productInfo.unitPriceCents,
+      quantity,
+      unitPriceCents: presentation
+        ? presentation.priceCents
+        : productInfo.unitPriceCents,
       unitPriceCurrency: 'MXN',
+      ...bulkColumns,
       priceSource: 'PRICE_LIST',
       // WU2 (T2.2) — the newly created line carries the parent
       // product's classification pair BEFORE it enters recompute (the
@@ -369,7 +427,7 @@ export class QuotationsService {
       chargeProductTaxesSnapshot: productInfo.chargeProductTaxes,
     });
 
-    return this.recomputeSaveAndRespond(draft, taxMetadataCache);
+    return this.recomputeSaveAndRespond(draft, taxMetadataCache, itemId);
   }
 
   /**
@@ -398,8 +456,35 @@ export class QuotationsService {
       );
     }
 
-    draft.updateItemQuantity(itemId, input.quantity);
-    return this.recomputeSaveAndRespond(draft);
+    // bulk-selling / T2 (S9) — units, grams, an amount or packs.
+    const item = draft.items.find((i) => i.id === itemId);
+    if (!item) {
+      // The entity raises its own not-found error.
+      draft.updateItemQuantity(itemId, input.quantity ?? 1);
+      return this.recomputeSaveAndRespond(draft);
+    }
+    const resolved = resolveLineQuantity(
+      input,
+      item.isPresentationLine()
+        ? 'packs'
+        : item.isScaledLine()
+          ? 'bulk'
+          : 'units',
+    );
+    const quantity =
+      resolved.kind === 'amount'
+        ? gramsForRequestedAmount(
+            resolved.amountCents,
+            item.grossUnitPriceCents,
+          )
+        : resolved.quantity;
+    draft.updateItemQuantity(itemId, quantity);
+    if (item.isScaledLine()) {
+      item.setRequestedAmount(
+        resolved.kind === 'amount' ? resolved.amountCents : null,
+      );
+    }
+    return this.recomputeSaveAndRespond(draft, undefined, itemId);
   }
 
   /**
@@ -1452,11 +1537,31 @@ export class QuotationsService {
   private async recomputeSaveAndRespond(
     draft: Quotation,
     taxMetadataCache?: Map<string, ProductTaxMetadata>,
+    /** bulk-selling / T2 — the line whose amount (if any) is settled. */
+    settleItemId?: string,
   ): Promise<QuotationResponseDto> {
-    const outcome = await this.recomputePricingAndPromotions(
+    let outcome = await this.recomputePricingAndPromotions(
       draft,
       taxMetadataCache,
     );
+    // bulk-selling / T2 (S4, S9) — an amount line keeps floor(amount × 1000
+    // / price per kg) grams at its current pre-discount price (≤ 3 rounds).
+    for (let round = 0; settleItemId && round < 3; round += 1) {
+      const line = draft.items.find(
+        (i) => i.id === settleItemId && i.requestedAmountCents !== null,
+      );
+      if (!line) break;
+      const grams = gramsForRequestedAmount(
+        line.requestedAmountCents!,
+        line.grossUnitPriceCents,
+      );
+      if (grams === line.quantity) break;
+      draft.updateItemQuantity(line.id, grams);
+      outcome = await this.recomputePricingAndPromotions(
+        draft,
+        taxMetadataCache,
+      );
+    }
     const persisted = await this.quotationRepo.save(draft);
     return this.toResponse(persisted, null, undefined, outcome);
   }
@@ -1553,6 +1658,15 @@ export class QuotationsService {
     draft: Quotation,
     item: QuotationItem,
   ): Promise<number | null> {
+    // bulk-selling / T2 (S5) — a presentation line: its price per pack.
+    if (item.isPresentationLine()) {
+      if (item.presentationId === null) return null;
+      const prices = await this.productsService.presentationPrices([
+        { productId: item.productId, presentationId: item.presentationId },
+      ]);
+      const cents = prices.get(item.presentationId);
+      return cents !== undefined && cents > 0 ? cents : null;
+    }
     const defaultListId = await this.resolveDefaultGlobalPriceListId();
     const lists = [
       ...new Set(
@@ -1605,8 +1719,12 @@ export class QuotationsService {
     const effectiveGlobalListId =
       draft.globalPriceListId ?? (await this.resolveDefaultGlobalPriceListId());
 
+    // bulk-selling / T2 (S5) — presentation lines: price per pack.
+    const presentationRepriced = await this.repricePresentationLines(draft);
+
     for (const item of draft.items) {
       if (item.priceSource === 'CUSTOM') continue;
+      if (item.isPresentationLine()) continue;
       const effectiveListId = item.appliedPriceListId ?? effectiveGlobalListId;
       if (effectiveListId === null) continue;
       nonStickyInputs.push({
@@ -1622,7 +1740,7 @@ export class QuotationsService {
       });
     }
 
-    if (nonStickyInputs.length === 0) return [];
+    if (nonStickyInputs.length === 0) return presentationRepriced;
 
     const tierMap =
       await this.productsService.batchResolvePriceMap(nonStickyInputs);
@@ -1630,10 +1748,11 @@ export class QuotationsService {
     // WU2 (T2.2) — lines that actually received a resolved price; the
     // resnapshot step (recompute 2b) runs the metadata refresh only
     // for these.
-    const repricedItems: QuotationItem[] = [];
+    const repricedItems: QuotationItem[] = [...presentationRepriced];
     const unpriced: QuotationItem[] = [];
     for (const item of draft.items) {
       if (item.priceSource === 'CUSTOM') continue;
+      if (item.isPresentationLine()) continue;
       const effectiveListId = item.appliedPriceListId ?? effectiveGlobalListId;
       if (effectiveListId === null) continue;
       const key = `${item.productId}::${
@@ -1659,6 +1778,40 @@ export class QuotationsService {
       )),
     );
     return repricedItems;
+  }
+
+  /**
+   * bulk-selling / T2 (S5) — non-CUSTOM presentation lines take the current
+   * price per pack of their presentation; no query without such lines.
+   */
+  private async repricePresentationLines(
+    draft: Quotation,
+  ): Promise<QuotationItem[]> {
+    const lines = draft.items.filter(
+      (item) =>
+        item.isPresentationLine() &&
+        item.presentationId !== null &&
+        item.priceSource !== 'CUSTOM',
+    );
+    if (lines.length === 0) return [];
+    const prices = await this.productsService.presentationPrices(
+      lines.map((item) => ({
+        productId: item.productId,
+        presentationId: item.presentationId!,
+      })),
+    );
+    const repriced: QuotationItem[] = [];
+    for (const item of lines) {
+      const cents = prices.get(item.presentationId!);
+      if (cents === undefined) continue;
+      item.reprice({
+        priceCents: cents,
+        priceSource: 'PRICE_LIST',
+        appliedPriceListId: null,
+      });
+      repriced.push(item);
+    }
+    return repriced;
   }
 
   /**
@@ -1841,6 +1994,8 @@ export class QuotationsService {
           productId: item.productId,
           variantId: item.variantId,
           quantity: item.quantity,
+          // bulk-selling / T2 (S8) — grams priced per kg on by-weight lines.
+          quantityScale: item.quantityScale,
           effectiveUnitPriceCents: item.unitPriceCents,
           appliedPriceListId: item.appliedPriceListId,
           appliedGlobalPriceListId:

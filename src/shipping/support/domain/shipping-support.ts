@@ -108,12 +108,16 @@ export function supportInputFromCreditLines(
   lines: readonly CreditLine[],
 ): Pick<SupportInput, 'lines' | 'merchandiseTotalCents'> {
   return {
-    lines: lines.map((line) => ({
-      quantity: line.quantity,
-      netUnitPriceCents:
-        line.quantity > 0 ? line.finalPriceCents / line.quantity : 0,
-      lineTotalCents: line.finalPriceCents,
-    })),
+    lines: lines.map((line) => {
+      // bulk-selling / T3 (S8): a by-weight line is one piece (doc 73 §9.5
+      // precedent), never a fraction of pieces.
+      const quantity = line.soldInBulk === true ? 1 : line.quantity;
+      return {
+        quantity,
+        netUnitPriceCents: quantity > 0 ? line.finalPriceCents / quantity : 0,
+        lineTotalCents: line.finalPriceCents,
+      };
+    }),
     merchandiseTotalCents: lines.reduce(
       (sum, line) => sum + line.finalPriceCents,
       0,

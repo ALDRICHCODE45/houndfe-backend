@@ -80,6 +80,21 @@ import {
   shippingQuoteHttpError,
   type BotShipping,
 } from './bot-shipping';
+import {
+  isPublicBulk,
+  publicBulkProductFields,
+  type PublicBulkSource,
+} from '../../public-catalog/application/mappers/public-bulk';
+import {
+  BULK_SCALE,
+  displayUnitFor,
+  quantityDisplay,
+} from '../../products/domain/bulk-quantity';
+import {
+  bulkLineView,
+  isBulkLine,
+  scaledLineCents,
+} from '../../products/domain/bulk-line';
 import { salePaymentState } from '../../sales/domain/sale-payment-state';
 
 // ── Bot Sale Input Types ────────────────────────────────────────────────────
@@ -303,7 +318,28 @@ export class ChatbotApiService {
       customerId,
     });
     const result = await this.evaluateCartPromotionsUseCase.execute(pricing);
-    return { ...result, customerResolution };
+    // bulk-selling / T3 (S8) — the promotions adapter prices a reviewed cart
+    // as unit × quantity; a bulk line's quantity is kg / l, so its amounts
+    // are recomputed per kg from the grams (round half-up, never qty × price).
+    const items =
+      result.promotionEvaluationStatus === 'needs_human_review'
+        ? result.items.map((item) => {
+            const bulk = item as typeof item & { baseQuantity?: number };
+            if (bulk.baseQuantity === undefined) return item;
+            const cents = scaledLineCents(
+              item.unitPriceCents,
+              bulk.baseQuantity,
+              BULK_SCALE,
+            );
+            return {
+              ...item,
+              originalPriceCents: cents,
+              finalPriceCents: cents,
+              discountAmountCents: 0,
+            };
+          })
+        : result.items;
+    return { ...result, items, customerResolution };
   }
 
   /**
@@ -1237,13 +1273,39 @@ function toCategory(
   return category ? { id: category.id, name: category.name } : null;
 }
 
+/**
+ * bulk-selling / T3 (S8) — a bulk product's stock is grams / millilitres;
+ * the bot also gets it in kg / l. Ordinary products keep their exact shape.
+ */
+function bulkStock<T extends { quantity: number | null }>(
+  stock: T,
+  product: PublicBulkSource,
+): T & {
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
+  quantityDisplay?: string | null;
+} {
+  if (!isPublicBulk(product)) return stock;
+  return {
+    ...stock,
+    quantityScale: BULK_SCALE,
+    displayUnit: displayUnitFor(product.unit ?? '', true),
+    quantityDisplay:
+      stock.quantity === null
+        ? null
+        : quantityDisplay(stock.quantity, BULK_SCALE),
+  };
+}
+
 function toCatalogItemResponse(
   product: ProductWithIncludes,
   expiredLotQuantity: number,
 ): CatalogItemResponse {
+  const bulkSource = product as PublicBulkSource;
   return {
     productId: product.id,
     name: product.name,
+    ...publicBulkProductFields(bulkSource),
     brand: product.brand?.name ?? null,
     category: toCategory(product.category),
     imageUrl: product.images[0]?.url ?? null,
@@ -1254,7 +1316,10 @@ function toCatalogItemResponse(
       promoPriceCents: null,
       promotionEvaluationStatus: 'needs_human_review',
     },
-    stock: deriveProductStock(product, expiredLotQuantity),
+    stock: bulkStock(
+      deriveProductStock(product, expiredLotQuantity),
+      bulkSource,
+    ),
     packageInfo: {
       weightGrams: null,
       dimensions: null,
@@ -1267,14 +1332,17 @@ function toCatalogItemResponse(
       // multi-axis-variants T3 (S8) — every axis value, in axis order.
       options: toVariantOptions(variant.optionValues),
       priceCents: variant.variantPrices[0]?.priceCents ?? null,
-      stock: {
-        status: deriveStockState(
-          product.useStock,
-          variant.quantity,
-          variant.minQuantity,
-        ),
-        quantity: product.useStock ? variant.quantity : null,
-      },
+      stock: bulkStock(
+        {
+          status: deriveStockState(
+            product.useStock,
+            variant.quantity,
+            variant.minQuantity,
+          ),
+          quantity: product.useStock ? variant.quantity : null,
+        },
+        bulkSource,
+      ),
     })),
   };
 }
@@ -1283,11 +1351,16 @@ function toStockCheckResponse(
   product: ProductDetailWithIncludes,
   expiredLotQuantity: number,
 ): StockCheckResponse {
+  const bulkSource = product as PublicBulkSource;
   return {
     productId: product.id,
     name: product.name,
+    ...publicBulkProductFields(bulkSource),
     category: toCategory(product.category),
-    stock: deriveProductStock(product, expiredLotQuantity),
+    stock: bulkStock(
+      deriveProductStock(product, expiredLotQuantity),
+      bulkSource,
+    ),
     variants: product.variants.map((variant) => ({
       variantId: variant.id,
       name: variant.name,
@@ -1296,15 +1369,18 @@ function toStockCheckResponse(
       // multi-axis-variants T3 (S8) — every axis value, in axis order.
       options: toVariantOptions(variant.optionValues),
       stock: product.useStock
-        ? {
-            status: deriveStockState(
-              product.useStock,
-              variant.quantity,
-              variant.minQuantity,
-            ),
-            quantity: variant.quantity,
-          }
-        : { status: 'not_managed', quantity: null },
+        ? bulkStock(
+            {
+              status: deriveStockState(
+                product.useStock,
+                variant.quantity,
+                variant.minQuantity,
+              ),
+              quantity: variant.quantity,
+            },
+            bulkSource,
+          )
+        : { status: 'not_managed' as const, quantity: null },
     })),
   };
 }
@@ -1333,6 +1409,25 @@ function toPetRecord(row: CustomerPet): PetRecord {
   };
 }
 
+/** bulk-selling / T3 (S8) — kg / presentation fields of a bulk line only. */
+function bulkOrderLine(
+  item: OrderHistorySaleItemRecord,
+): Partial<OrderHistoryItem> {
+  if (!isBulkLine(item)) return {};
+  const view = bulkLineView(item.quantity, item);
+  return {
+    quantityScale: view.quantityScale,
+    displayUnit: view.displayUnit,
+    quantityDisplay: view.quantityDisplay,
+    presentation: view.presentation
+      ? {
+          name: view.presentation.name,
+          baseQuantityDisplay: view.presentation.baseQuantityDisplay,
+        }
+      : null,
+  };
+}
+
 function toOrderHistoryResponse(
   sale: OrderHistorySaleRecord,
 ): OrderHistoryResponse {
@@ -1354,6 +1449,7 @@ function toOrderHistoryResponse(
         variantName: item.variantName ?? null,
         quantity: item.quantity,
         unitPriceCents: item.unitPriceCents,
+        ...bulkOrderLine(item),
         pet: toOrderLinePet(item),
       }),
     ),

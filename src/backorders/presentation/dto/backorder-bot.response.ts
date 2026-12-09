@@ -5,6 +5,12 @@
  * payload today (`holdUntil`, feed items). Decided: UTC `Z` everywhere, no
  * local offset (restock-backorder L4).
  */
+import {
+  BULK_SCALE,
+  displayUnitFor,
+  quantityDisplay,
+  type BulkDisplayUnit,
+} from '../../../products/domain/bulk-quantity';
 import type {
   BackorderCancelledByKindValue,
   BackorderStatusValue,
@@ -31,7 +37,13 @@ export interface BackorderBotSource {
   sourceDecisionId: string;
   cancelledByKind: BackorderCancelledByKindValue | null;
   cancelReason: string | null;
-  product: { name: string };
+  /** bulk-selling / T4: the scale fields are optional (older fixtures). */
+  product: {
+    name: string;
+    soldInBulk?: boolean;
+    quantityScale?: number;
+    unit?: string;
+  };
   variant: { name: string } | null;
   customer: {
     firstName: string;
@@ -49,7 +61,16 @@ export interface BackorderBot {
   productName: string;
   variantId: string | null;
   variantName: string | null;
+  /** Base units: grams / millilitres for a bulk product (bulk-selling / T4). */
   quantity: number;
+  /**
+   * bulk-selling / T4 — only on a bulk product's backorder: `1000`, `"kg"` /
+   * `"l"` and the quantity as text («3.000»). `referencePriceCents`,
+   * `currentPriceCents` and `finalPriceCents` are then per kg / l.
+   */
+  quantityScale?: number;
+  displayUnit?: BulkDisplayUnit | null;
+  quantityDisplay?: string;
   referencePriceCents: number;
   currentPriceCents: number | null;
   finalPriceCents: number | null;
@@ -110,6 +131,7 @@ export function toBackorderBot(
     variantId: source.variantId,
     variantName: source.variant?.name ?? null,
     quantity: source.quantity,
+    ...bulkFields(source),
     referencePriceCents: source.referencePriceCents,
     currentPriceCents: source.currentPriceCents,
     finalPriceCents: source.finalPriceCents,
@@ -128,5 +150,22 @@ export function toBackorderBot(
     customerFirstName: source.customer.firstName,
     phoneCountryCode: source.customer.phoneCountryCode,
     phone: source.customer.phone,
+  };
+}
+
+/**
+ * bulk-selling / T4 — display fields of a bulk product's backorder, read
+ * with the product's current scale (conversion is refused while a backorder
+ * is WAITING / RESERVED, doc 73 §3.4). Ordinary products get nothing.
+ */
+function bulkFields(
+  source: BackorderBotSource,
+): Pick<BackorderBot, 'quantityScale' | 'displayUnit' | 'quantityDisplay'> {
+  const { soldInBulk, quantityScale, unit } = source.product;
+  if (soldInBulk !== true || quantityScale !== BULK_SCALE) return {};
+  return {
+    quantityScale: BULK_SCALE,
+    displayUnit: displayUnitFor(unit ?? '', true),
+    quantityDisplay: quantityDisplay(source.quantity, BULK_SCALE),
   };
 }

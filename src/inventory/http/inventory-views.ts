@@ -1,4 +1,8 @@
 import type { StockMovement } from '@prisma/client';
+import {
+  displayUnitFor,
+  quantityDisplay,
+} from '../../products/domain/bulk-quantity';
 import { isLotExpired } from '../domain/fefo-allocator';
 import {
   reservedBreakdown,
@@ -31,6 +35,10 @@ export interface StockRows {
     hasVariants: boolean;
     quantity: number;
     stockVersion: number;
+    // bulk-selling / T1 (S6) — missing = integer product (scale 1).
+    unit?: string;
+    soldInBulk?: boolean;
+    quantityScale?: number;
   };
   lots: {
     id: string;
@@ -57,6 +65,9 @@ export function buildStockSnapshot(
   reserved?: ReservedStockIndex,
 ): StockSnapshot {
   const { product } = rows;
+  const scale = product.quantityScale ?? 1;
+  const soldInBulk = product.soldInBulk === true;
+  const show = (qty: number) => quantityDisplay(qty, scale);
   const lots = [...rows.lots]
     .sort(
       (a, b) =>
@@ -70,19 +81,26 @@ export function buildStockSnapshot(
       quantity: lot.quantity,
       expired: isLotExpired(lot.expirationDate, today),
       version: lot.stockVersion,
+      quantityDisplay: show(lot.quantity),
     }));
-  const variants = rows.variants.map((variant) => ({
-    id: variant.id,
-    label: variant.name,
-    quantity: variant.quantity,
-    version: variant.stockVersion,
-    ...physical(
+  const variants = rows.variants.map((variant) => {
+    const stock = physical(
       variant.quantity,
       reserved
         ? reservedBreakdown(reserved, rows.product.id, variant.id)
         : NO_RESERVATION,
-    ),
-  }));
+    );
+    return {
+      id: variant.id,
+      label: variant.name,
+      quantity: variant.quantity,
+      version: variant.stockVersion,
+      ...stock,
+      quantityDisplay: show(variant.quantity),
+      stockOnHandDisplay: show(stock.stockOnHand),
+      reservedTotalDisplay: show(stock.reserved.total),
+    };
+  });
   const tracked = product.useStock && product.type !== 'SERVICE';
   let quantity = product.quantity;
   let untracked = product.quantity - lots.reduce((s, l) => s + l.quantity, 0);
@@ -93,18 +111,30 @@ export function buildStockSnapshot(
     untracked = 0;
     sellable = quantity;
   }
+  const stock = physical(
+    quantity,
+    reserved ? reservedBreakdown(reserved, product.id) : NO_RESERVATION,
+  );
   return {
     product: {
       id: product.id,
       name: product.name,
       useStock: product.useStock,
+      soldInBulk,
+      quantityScale: scale,
+      displayUnit: displayUnitFor(product.unit ?? '', soldInBulk),
       quantity,
-      untracked: { quantity: untracked, version: product.stockVersion },
+      untracked: {
+        quantity: untracked,
+        version: product.stockVersion,
+        quantityDisplay: show(untracked),
+      },
       sellable: tracked ? sellable : null,
-      ...physical(
-        quantity,
-        reserved ? reservedBreakdown(reserved, product.id) : NO_RESERVATION,
-      ),
+      ...stock,
+      quantityDisplay: show(quantity),
+      ...(tracked ? { sellableDisplay: show(sellable) } : {}),
+      stockOnHandDisplay: show(stock.stockOnHand),
+      reservedTotalDisplay: show(stock.reserved.total),
     },
     lots,
     variants,
@@ -142,6 +172,7 @@ export function toMovementView(
     saleId,
     saleFolio: saleId === null ? null : (saleFolios.get(saleId) ?? null),
     actor: { displayName: row.actorDisplayName },
+    quantityScale: row.quantityScale ?? 1,
     createdAt: row.createdAt.toISOString(),
   };
 }

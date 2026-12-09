@@ -44,12 +44,20 @@ describe('stock snapshot projection', () => {
       id: 'p',
       name: 'Leche',
       useStock: true,
+      // bulk-selling / T1 (S6) — integer product (rows without the columns).
+      soldInBulk: false,
+      quantityScale: 1,
+      displayUnit: null,
       quantity: 70,
-      untracked: { quantity: 5, version: 4 },
+      untracked: { quantity: 5, version: 4, quantityDisplay: '5' },
       sellable: 20,
       // reserved-stock / T1 — nothing reserved: physical = quantity.
       stockOnHand: 70,
       reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      quantityDisplay: '70',
+      sellableDisplay: '20',
+      stockOnHandDisplay: '70',
+      reservedTotalDisplay: '0',
     });
     expect(
       snapshot.lots.map((l) => [l.id, l.expired, l.expirationDate, l.version]),
@@ -76,7 +84,11 @@ describe('stock snapshot projection', () => {
     );
     expect(snapshot.product.quantity).toBe(7);
     expect(snapshot.product.sellable).toBe(7);
-    expect(snapshot.product.untracked).toEqual({ quantity: 0, version: 4 });
+    expect(snapshot.product.untracked).toEqual({
+      quantity: 0,
+      version: 4,
+      quantityDisplay: '0',
+    });
     const none = { total: 0, backorders: 0, deferredSales: 0 };
     expect(snapshot.variants).toEqual([
       {
@@ -86,6 +98,9 @@ describe('stock snapshot projection', () => {
         version: 1,
         stockOnHand: 3,
         reserved: none,
+        quantityDisplay: '3',
+        stockOnHandDisplay: '3',
+        reservedTotalDisplay: '0',
       },
       {
         id: 'v2',
@@ -94,8 +109,46 @@ describe('stock snapshot projection', () => {
         version: 0,
         stockOnHand: 4,
         reserved: none,
+        quantityDisplay: '4',
+        stockOnHandDisplay: '4',
+        reservedTotalDisplay: '0',
       },
     ]);
+  });
+
+  it('bulk-selling T1 (S6): a bulk product renders every quantity with 3 decimals', () => {
+    const snapshot = buildStockSnapshot(
+      {
+        ...base,
+        product: {
+          ...base.product,
+          unit: 'KILOGRAMO',
+          soldInBulk: true,
+          quantityScale: 1000,
+          quantity: 1400,
+        },
+        lots: [
+          {
+            id: 'a',
+            lotNumber: 'A',
+            quantity: 1000,
+            stockVersion: 0,
+            expirationDate: day('2026-12-01'),
+          },
+        ],
+      },
+      '2026-11-04',
+    );
+    expect(snapshot.product).toMatchObject({
+      soldInBulk: true,
+      quantityScale: 1000,
+      displayUnit: 'kg',
+      quantity: 1400,
+      quantityDisplay: '1.400',
+      sellableDisplay: '1.400',
+      untracked: { quantity: 400, quantityDisplay: '0.400' },
+    });
+    expect(snapshot.lots[0].quantityDisplay).toBe('1.000');
   });
 
   it('has no sellable figure when the product does not track stock', () => {

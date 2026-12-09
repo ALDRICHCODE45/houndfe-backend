@@ -40,3 +40,22 @@ export function mapSaleReversal(
   }
   return changes;
 }
+
+/**
+ * bulk-selling / T1 (S2) — a movement written at `fromScale` restored into a
+ * product now at `toScale` (a sale charged before a bulk conversion and
+ * cancelled after it). Exact when multiplying; a division rounds half away
+ * from zero (400 g of a product converted back to units restores 0 — the
+ * caller skips zero deltas). See docs/frontend-handoff/73-granel.md.
+ */
+export function rescaleDelta(
+  delta: number,
+  fromScale: number,
+  toScale: number,
+): number {
+  if (fromScale === toScale) return delta;
+  if (toScale > fromScale) return delta * (toScale / fromScale);
+  const divided = Math.abs(delta) / (fromScale / toScale);
+  const rounded = Math.round(divided);
+  return rounded === 0 ? 0 : Math.sign(delta) * rounded;
+}

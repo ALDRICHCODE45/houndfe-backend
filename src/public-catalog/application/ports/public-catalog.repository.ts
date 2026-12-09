@@ -88,6 +88,10 @@ export interface PublicCartCandidate {
   minQuantity: number;
   hidePriceInOnlineCatalog: boolean;
   requiresPrescription: boolean;
+  /** bulk-selling / T3 (S8) — optional on partial test rows. */
+  unit?: string;
+  soldInBulk?: boolean;
+  quantityScale?: number;
   /** Main product image (isMain, variantId null), if any. */
   images: Array<{ url: string }>;
   /** Same-tenant allowlist rows; zero rows = every context is allowed. */

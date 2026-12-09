@@ -32,9 +32,16 @@ export interface CatalogItemResponse {
     promoPriceCents: number | null;
     promotionEvaluationStatus: 'needs_human_review';
   };
+  /** bulk-selling / T3 (S8) — bulk products only (absent otherwise). */
+  soldInBulk?: true;
+  quantityScale?: number;
+  displayUnit?: 'kg' | 'l' | null;
   stock: {
     status: ChatbotStockState;
     quantity: number | null;
+    quantityScale?: number;
+    displayUnit?: 'kg' | 'l' | null;
+    quantityDisplay?: string | null;
   };
   packageInfo: {
     weightGrams: null;
@@ -52,6 +59,10 @@ export interface CatalogItemResponse {
     stock: {
       status: ChatbotStockState;
       quantity: number | null;
+      /** bulk-selling / T3 (S8) — bulk products only: grams shown in kg / l. */
+      quantityScale?: number;
+      displayUnit?: 'kg' | 'l' | null;
+      quantityDisplay?: string | null;
     };
   }>;
 }

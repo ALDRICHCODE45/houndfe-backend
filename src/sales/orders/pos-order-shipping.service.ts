@@ -1373,10 +1373,12 @@ export class PosOrderShippingService {
   }
 
   private async boxPackage(sale: Sale): Promise<ResolvedPackage> {
+    // bulk-selling / T3 (S8): base units drawn from stock (grams of a bulk
+    // product; packs × base of a presentation) — packaging converts them.
     const lines = sale.items.map((item) => ({
       productId: item.productId,
       variantId: item.variantId,
-      quantity: item.quantity,
+      quantity: item.stockQuantity ?? item.quantity,
     }));
     const scope = this.store.tenantId();
     const [items, boxes] = await Promise.all([

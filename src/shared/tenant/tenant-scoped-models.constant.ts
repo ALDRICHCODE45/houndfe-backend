@@ -269,4 +269,9 @@ export const TENANT_SCOPED_MODELS = new Set([
   // semantics as `TenantPosSettings`, and the service also passes `tenantId`
   // explicitly (`findUnique` / `upsert` where `{ tenantId }`).
   'TenantWorkCalendar',
+  // bulk-selling / T1 (S5) — presentations of bulk products. `tenantId` +
+  // tenant FK; same fail-open allowlist semantics: without it a read or
+  // archive through TenantPrismaService would not inject `tenantId`, so one
+  // sucursal could read or archive another's presentation by id.
+  'BulkPresentation',
 ]);

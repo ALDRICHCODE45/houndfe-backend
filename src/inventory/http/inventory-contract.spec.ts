@@ -21,6 +21,29 @@ const malformed = (work: () => unknown) =>
   expect(work).toThrow(new InventoryContractError('MALFORMED'));
 
 describe('inventory adjustment body (S3, S4)', () => {
+  it('bulk-selling / T3 — deltaKg (signed kg / l, ≤ 3 decimals) parses to grams; exactly one of delta / deltaKg', () => {
+    const { delta: _omit, ...noDelta } = valid;
+    void _omit;
+    expect(parseAdjustmentBody({ ...noDelta, deltaKg: '-0.4' })).toEqual({
+      target: { productId: P, variantId: null, lotId: null },
+      expectedVersion: 0,
+      delta: -400,
+      deltaKg: '-0.400',
+      reason: 'DAMAGE',
+      note: null,
+    });
+    expect(parseAdjustmentBody({ ...noDelta, deltaKg: '12.5' }).delta).toBe(
+      12500,
+    );
+    for (const deltaKg of ['0', '-0', '1.2345', '+1', '1e3', 1, '', ' 1'])
+      malformed(() => parseAdjustmentBody({ ...noDelta, deltaKg }));
+    malformed(() => parseAdjustmentBody({ ...valid, deltaKg: '1' }));
+    malformed(() => parseAdjustmentBody(noDelta));
+    expect(hashAdjustmentBody({ ...noDelta, deltaKg: '0.4' })).not.toBe(
+      hashAdjustmentBody({ ...valid, delta: 400 }),
+    );
+  });
+
   it('parses an untracked, variant and lot target into one normalized shape', () => {
     expect(parseAdjustmentBody(valid)).toEqual({
       target: { productId: P, variantId: null, lotId: null },
@@ -187,6 +210,7 @@ describe('inventory ids, keys and envelope', () => {
       STOCK_VERSION_CONFLICT: 409,
       INSUFFICIENT_STOCK: 409,
       STOCK_NOT_TRACKED: 409,
+      PRODUCT_NOT_BULK: 400,
       IDEMPOTENCY_KEY_CONFLICT: 409,
       IDEMPOTENCY_KEY_IN_FLIGHT: 409,
       INTERNAL_ERROR: 500,

@@ -3017,6 +3017,8 @@ describe('ProductsService — variant catalog round-trips (F1.WU4d2a)', () => {
 
   function makeVariantPrisma(row = catalogVariantRow()) {
     return {
+      // bulk-selling / T1 — bulk flags read of getVariants (integer product).
+      product: { findFirst: jest.fn().mockResolvedValue(null) },
       variant: {
         findFirst: jest.fn().mockResolvedValue(row),
         findMany: jest.fn().mockResolvedValue([row]),

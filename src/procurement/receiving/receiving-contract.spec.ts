@@ -80,8 +80,10 @@ describe('receiving contract parsers (doc 69 §3)', () => {
   });
 
   it.each([
-    [1.5, 'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED'],
-    ['2.25', 'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED'],
+    // bulk-selling / T3: up to 3 decimals parse (bulk products, decided by
+    // the command); a 4th decimal never does.
+    [1.2345, 'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED'],
+    ['2.2501', 'RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED'],
     [0, 'RECEIPT_QUANTITY_INVALID'],
     [-3, 'RECEIPT_QUANTITY_INVALID'],
     ['abc', 'MALFORMED'],
@@ -97,6 +99,19 @@ describe('receiving contract parsers (doc 69 §3)', () => {
       parseReceiptInput(body({ lines: [line({ quantity: '6' })] })).lines[0]
         .quantity,
     ).toBe(6);
+  });
+
+  it('bulk-selling / T3 — parses up to 3 decimals (the command decides per product)', () => {
+    for (const [quantity, parsed] of [
+      [1.5, 1.5],
+      ['2.25', 2.25],
+      ['1.250', 1.25],
+      [0.001, 0.001],
+    ] as const)
+      expect(
+        parseReceiptInput(body({ lines: [line({ quantity })] })).lines[0]
+          .quantity,
+      ).toBe(parsed);
   });
 
   it('validates lots: dates, duplicates and decimal quantities', () => {
@@ -143,7 +158,7 @@ describe('receiving contract parsers (doc 69 §3)', () => {
     expect(
       code(() =>
         parseReceiptInput(
-          body({ lines: [line({ lots: [lot({ quantity: 0.5 })] })] }),
+          body({ lines: [line({ lots: [lot({ quantity: 0.5001 })] })] }),
         ),
       ),
     ).toBe('RECEIPT_DECIMAL_QUANTITY_UNSUPPORTED');

@@ -446,6 +446,10 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
         // reserved-stock / T1 — nothing reserved: physical = quantity.
         stockOnHand: 5,
         reserved: { total: 0, backorders: 0, deferredSales: 0 },
+        // bulk-selling / T1 (S6) — integer product: plain integer strings.
+        quantityDisplay: '5',
+        stockOnHandDisplay: '5',
+        reservedTotalDisplay: '0',
       },
     ]);
   });
@@ -470,6 +474,66 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
         ),
       ).toBe('STOCK_NOT_TRACKED');
     expect(await counts(f.tenantId)).toEqual({ movements: 0, receipts: 0 });
+  });
+
+  it('bulk-selling / T3 — deltaKg adjusts a bulk product in kg (grams inside); integer delta unchanged; non-bulk refused', async () => {
+    const f = await fixture();
+    const bulk = await db.product.create({
+      data: {
+        tenantId: f.tenantId,
+        name: 'Croqueta granel',
+        unit: 'KILOGRAMO',
+        soldInBulk: true,
+        quantityScale: 1000,
+        quantity: 2000,
+      },
+    });
+    const kg = (deltaKg: string, extra: object = {}) => ({
+      target: { productId: bulk.id },
+      expectedVersion: 0,
+      deltaKg,
+      reason: 'DAMAGE',
+      ...extra,
+    });
+    const result = await f.run(() => f.commands.adjust('kg-1', kg('-0.4')));
+    expect(result.statusCode).toBe(201);
+    expect(result.body.movement).toMatchObject({
+      delta: -400,
+      balanceAfter: 1600,
+      quantityScale: 1000,
+    });
+    expect(
+      (await db.product.findUniqueOrThrow({ where: { id: bulk.id } })).quantity,
+    ).toBe(1600);
+    // Same key + same body replays; the integer delta in grams still works.
+    const replay = await f.run(() => f.commands.adjust('kg-1', kg('-0.4')));
+    expect(replay.body).toEqual(result.body);
+    const grams = await f.run(() =>
+      f.commands.adjust('kg-2', body({ productId: bulk.id }, 1, 250)),
+    );
+    expect(grams.body.movement.delta).toBe(250);
+
+    const before = await counts(f.tenantId);
+    for (const bad of [
+      kg('0.0001', { expectedVersion: 2 }),
+      kg('0', { expectedVersion: 2 }),
+      kg('abc', { expectedVersion: 2 }),
+      { ...kg('1', { expectedVersion: 2 }), delta: 1000 },
+    ])
+      expect(await code(f.run(() => f.commands.adjust('kg-bad', bad)))).toBe(
+        'MALFORMED',
+      );
+    expect(
+      await code(
+        f.run(() =>
+          f.commands.adjust('kg-plain', {
+            ...kg('1.5'),
+            target: { productId: f.product.id },
+          }),
+        ),
+      ),
+    ).toBe('PRODUCT_NOT_BULK');
+    expect(await counts(f.tenantId)).toEqual(before);
   });
 
   it('answers NOT_FOUND for unknown, cross-tenant and mismatched targets', async () => {
@@ -604,12 +668,20 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
       id: f.product.id,
       name: 'Leche',
       useStock: true,
+      // bulk-selling / T1 (S6) — integer product: scale 1, plain strings.
+      soldInBulk: false,
+      quantityScale: 1,
+      displayUnit: null,
       quantity: 25,
-      untracked: { quantity: 12, version: 0 },
+      untracked: { quantity: 12, version: 0, quantityDisplay: '12' },
       sellable: 20,
       // reserved-stock / T1 — nothing reserved: physical = quantity.
       stockOnHand: 25,
       reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      quantityDisplay: '25',
+      sellableDisplay: '20',
+      stockOnHandDisplay: '25',
+      reservedTotalDisplay: '0',
     });
     expect(stock.lots.map((l) => [l.lotNumber, l.expired])).toEqual([
       ['OLD', true],

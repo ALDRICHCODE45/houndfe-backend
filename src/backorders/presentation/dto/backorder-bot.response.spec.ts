@@ -149,4 +149,40 @@ describe('toBackorderBot (§6.5)', () => {
       expect(keys).not.toContain(internal);
     }
   });
+
+  it('bulk-selling / T4 — a bulk product adds quantityScale / displayUnit / quantityDisplay; an ordinary one does not', () => {
+    expect(
+      toBackorderBot(
+        source({
+          quantity: 5500,
+          product: {
+            name: 'Croqueta granel',
+            soldInBulk: true,
+            quantityScale: 1000,
+            unit: 'LITRO',
+          },
+        }),
+        1,
+      ),
+    ).toMatchObject({
+      quantity: 5500,
+      quantityScale: 1000,
+      displayUnit: 'l',
+      quantityDisplay: '5.500',
+    });
+    const plain = toBackorderBot(
+      source({
+        product: {
+          name: 'Collar',
+          soldInBulk: false,
+          quantityScale: 1,
+          unit: 'UNIDAD',
+        },
+      }),
+      1,
+    );
+    expect(plain).not.toHaveProperty('quantityScale');
+    expect(plain).not.toHaveProperty('quantityDisplay');
+    expect(plain).not.toHaveProperty('displayUnit');
+  });
 });

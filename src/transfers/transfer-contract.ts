@@ -84,6 +84,7 @@ export interface TransferSentLot {
   lotNumber: string;
   expirationDate: string;
   quantity: number;
+  quantityDisplay: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -95,11 +96,16 @@ export type DestinationMode = (typeof DESTINATION_MODES)[number];
 export const SHORTAGE_ACTIONS = ['RETURN_TO_SOURCE', 'WRITE_OFF'] as const;
 export type ShortageAction = (typeof SHORTAGE_ACTIONS)[number];
 export type MatchedBy = 'LINK' | 'BARCODE' | 'SKU' | 'NONE';
-/** Receipt warnings shown on the preview and stored on the line. */
+/**
+ * Receipt warnings shown on the preview and stored on the line.
+ * `DESTINATION_SCALE_MISMATCH` (bulk-selling / T3) is preview-only: the
+ * receive itself refuses that destination with 409 TRANSFER_SCALE_MISMATCH.
+ */
 export type ReceiveWarning =
   | 'DESTINATION_WITHOUT_LOTS'
   | 'LOT_EXPIRATION_DIFFERS'
-  | 'COPY_CODE_DROPPED';
+  | 'COPY_CODE_DROPPED'
+  | 'DESTINATION_SCALE_MISMATCH';
 
 export interface ReceiveDestinationInput {
   mode: DestinationMode;
@@ -125,7 +131,11 @@ export interface TransferResolveInput {
 }
 export interface ReceivePreviewLine {
   lineId: string;
+  /** Base units (grams / millilitres when `quantityScale` is 1000). */
   quantity: number;
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
+  quantityDisplay: string;
   proposal: {
     mode: 'MATCH' | 'COPY';
     matchedBy: MatchedBy;
@@ -134,8 +144,14 @@ export interface ReceivePreviewLine {
     productName: string;
     variantName: string | null;
   };
-  lots: Array<{ lotNumber: string; expirationDate: string; quantity: number }>;
+  lots: Array<{
+    lotNumber: string;
+    expirationDate: string;
+    quantity: number;
+    quantityDisplay: string;
+  }>;
   untrackedQuantity: number;
+  untrackedQuantityDisplay: string;
   warnings: ReceiveWarning[];
 }
 export interface ReceivePreview {
@@ -159,16 +175,25 @@ export interface TransferLine {
   variantName: string | null;
   sku: string | null;
   unit: string;
+  /** Base units: grams / millilitres when `quantityScale` is 1000. */
   quantity: number;
+  /** bulk-selling / T3 (S7): source product scale snapshot (1 / 1000). */
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
+  quantityDisplay: string;
   requestedLots: TransferLotInput[] | null;
   /** Lots that left the source at send (null while DRAFT / never sent). */
   sentLots: TransferSentLot[] | null;
   /** Units that left the untracked portion (or the variant) at send. */
   untrackedQuantity: number | null;
+  untrackedQuantityDisplay: string | null;
   // T2 receipt fields: null until received (`warnings` = []).
   receivedQuantity: number | null;
   shortageQuantity: number | null;
   surplusQuantity: number | null;
+  receivedQuantityDisplay: string | null;
+  shortageQuantityDisplay: string | null;
+  surplusQuantityDisplay: string | null;
   surplusNote: string | null;
   /** Ids of the DESTINATION product / variant the units entered. */
   destinationProductId: string | null;
@@ -240,6 +265,7 @@ const ERROR_STATUS = {
   TRANSFER_NO_SHORTAGE: 409,
   TRANSFER_COPY_FAILED: 409,
   TRANSFER_LOT_EXPIRED: 409,
+  TRANSFER_SCALE_MISMATCH: 409,
   TRANSFER_INSUFFICIENT_STOCK: 409,
   TRANSFER_STATE_CONFLICT: 409,
   TRANSFER_ALREADY_RECEIVED: 409,
@@ -364,10 +390,21 @@ function version(value: unknown): number {
     malformed();
   return value;
 }
+/** Decimals of a finite number as JS prints it (exponent form = too many). */
+function decimalPlaces(value: number): number {
+  const printed = String(value);
+  if (/e/i.test(printed)) return Infinity;
+  return printed.split('.')[1]?.length ?? 0;
+}
+/** Thousandths of a parsed quantity (≤ 3 decimals), exact for sums. */
+const thousandths = (value: number) => Math.round(value * 1000);
 /**
- * Whole quantities only (doc 69 precedent until the bulk feature): a JSON
- * number or a decimal string; ≤ 0 is TRANSFER_QUANTITY_INVALID, a fraction
- * is TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED.
+ * A JSON number or a decimal string, > 0 (≤ 0 is TRANSFER_QUANTITY_INVALID)
+ * with at most 3 decimals (more is TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED).
+ * bulk-selling / T3 (S7): a fraction is only accepted for a bulk product
+ * (kg / l, converted to grams / millilitres by the commands); every other
+ * product still takes whole units only (TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED
+ * under the command locks).
  */
 function quantity(value: unknown): number {
   let amount: number;
@@ -379,7 +416,7 @@ function quantity(value: unknown): number {
     amount = Number(value);
   else malformed();
   if (amount <= 0) throw new TransferContractError('TRANSFER_QUANTITY_INVALID');
-  if (!Number.isInteger(amount))
+  if (decimalPlaces(amount) > 3)
     throw new TransferContractError('TRANSFER_DECIMAL_QUANTITY_UNSUPPORTED');
   if (amount > MAX_TRANSFER_INT) malformed();
   return amount;
@@ -405,7 +442,8 @@ function line(value: unknown): TransferLineInput {
   }
   if (
     lots !== null &&
-    lots.reduce((sum, entry) => sum + entry.quantity, 0) !== amount
+    lots.reduce((sum, entry) => sum + thousandths(entry.quantity), 0) !==
+      thousandths(amount)
   )
     throw new TransferContractError('LOTS_QUANTITY_MISMATCH');
   return {

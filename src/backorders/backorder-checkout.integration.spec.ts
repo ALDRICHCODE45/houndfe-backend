@@ -631,6 +631,56 @@ d('backorder checkout — sale.items[i].backorderId (PostgreSQL)', () => {
       expect(receipt).toMatchObject({ status: 'SUCCEEDED', saleId: sale.id });
     });
 
+    it('bulk-selling / T4 — a bulk backorder (grams) is reserved at the per-kg price of its grams and sold as a by-weight line', async () => {
+      const w = await world();
+      await prisma.product.update({
+        where: { id: w.productId },
+        data: { unit: 'KILOGRAMO', soldInBulk: true, quantityScale: 1000 },
+      });
+      const list = await prisma.priceList.findFirstOrThrow({
+        where: { tenantId: w.tenantId, productId: w.productId },
+      });
+      await prisma.priceList.update({
+        where: { id: list.id },
+        data: { priceCents: 8000 },
+      });
+      await prisma.tierPrice.create({
+        data: {
+          tenantId: w.tenantId,
+          priceListId: list.id,
+          minQuantity: 5000,
+          priceCents: 7000,
+        },
+      });
+      // 3 kg (below the 5 kg tier), reference $90.00/kg.
+      const before = await reserved(w, 3000, 9000);
+      expect(before).toMatchObject({
+        currentPriceCents: 8000,
+        finalPriceCents: 8000,
+      });
+
+      const res = await post(
+        w,
+        randomUUID(),
+        checkoutBody(
+          w,
+          [{ quantity: 3000, unitPriceCents: 8000, backorderId: before.id }],
+          24000,
+        ),
+      );
+
+      expect(res.status).toBe(201);
+      const [sale] = await salesOf(w);
+      expect(sale.totalCents).toBe(24000);
+      expect(sale.items[0]).toMatchObject({
+        quantity: 3000,
+        quantityScale: 1000,
+        unitPriceCents: 8000,
+      });
+      expect((await backorder(before.id)).status).toBe('CONFIRMED');
+      expect(sum(await movements(w), 'SALE')).toBe(-3000);
+    });
+
     it('an already confirmed backorder cannot be sold twice (a second key answers BACKORDER_NOT_RESERVED {CONFIRMED})', async () => {
       const w = await world();
       const a = await reserved(w, 2);

@@ -19,7 +19,12 @@ export interface IProductRepository {
   /** Check SKU uniqueness across products and variants */
   isSkuTaken(
     sku: string,
-    exclude?: { productId?: string; variantId?: string },
+    // bulk-selling / T1 — `presentationId` excludes a bulk presentation.
+    exclude?: {
+      productId?: string;
+      variantId?: string;
+      presentationId?: string;
+    },
   ): Promise<boolean>;
 
   /**

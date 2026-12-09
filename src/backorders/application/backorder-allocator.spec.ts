@@ -59,6 +59,10 @@ function setup(
         return Promise.resolve({ count: 0 });
       }),
     },
+    // bulk-selling / T4: the product scale (1 = ordinary product).
+    product: {
+      findFirst: jest.fn(() => Promise.resolve({ quantityScale: 1 })),
+    },
     $queryRaw: jest.fn(() => {
       order.push('queue');
       return Promise.resolve(options.queue ?? []);
@@ -231,6 +235,7 @@ describe('BackorderAllocator', () => {
         items: [
           { productId: 'p1', variantId: null, quantity: 2, unitPriceCents: 0 },
         ],
+        quantityUnit: 'BASE',
       });
       expect(writer.reserveBackorder).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -282,6 +287,7 @@ describe('BackorderAllocator', () => {
         items: [
           { productId: 'p1', variantId: 'v1', quantity: 1, unitPriceCents: 0 },
         ],
+        quantityUnit: 'BASE',
       });
     });
 
