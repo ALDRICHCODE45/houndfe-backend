@@ -157,6 +157,50 @@ export async function listTransfers(
   return { rows, total };
 }
 
+/**
+ * Read gaps (doc 71 §3.4) — the viewer's tabs, independent of the page
+ * filters: `sent` = everything it sends (drafts included, `role=sent`),
+ * `incoming` = everything sent to it (`role=incoming`), `stale` = transfers
+ * it sees in either role that are SENT since before `staleBefore` (the
+ * viewer's own `staleDays`), i.e. the total of `role=all&stale=true`.
+ */
+export async function countTransfers(
+  tx: Tx,
+  tenantId: string,
+  staleBefore: Date,
+): Promise<{ sent: number; incoming: number; stale: number }> {
+  const [sent, incoming, stale] = await Promise.all([
+    tx.branchTransfer.count({ where: listedTo(tenantId, 'sent') }),
+    tx.branchTransfer.count({ where: listedTo(tenantId, 'incoming') }),
+    tx.branchTransfer.count({
+      where: {
+        AND: [
+          visibleTo(tenantId),
+          { status: 'SENT', sentAt: { lt: staleBefore } },
+        ],
+      },
+    }),
+  ]);
+  return { sent, incoming, stale };
+}
+
+/**
+ * Read gaps (doc 71 §10.1) — folios of the given transfers that the viewer
+ * may see (`visibleTo`); any other id is simply absent from the map.
+ */
+export async function visibleFolios(
+  tx: Tx,
+  tenantId: string,
+  ids: readonly string[],
+): Promise<Map<string, string>> {
+  if (!ids.length) return new Map();
+  const rows = await tx.branchTransfer.findMany({
+    where: { AND: [{ id: { in: [...new Set(ids)] } }, visibleTo(tenantId)] },
+    select: { id: true, folio: true },
+  });
+  return new Map(rows.map((row) => [row.id, row.folio]));
+}
+
 /** Folio clash check of the settings PUT: the source's own folios only. */
 export async function sourceFolioInUse(
   tx: Tx,
@@ -334,6 +378,9 @@ export const asDestination = {
       id: string;
       destinationProductId: string;
       destinationVariantId: string | null;
+      /** Read gaps: destination names frozen at receive. */
+      destinationProductName: string;
+      destinationVariantName: string | null;
       receivedQuantity: number;
       surplusNote: string | null;
       warnings: string[];
@@ -349,6 +396,8 @@ export const asDestination = {
       data: {
         destinationProductId: line.destinationProductId,
         destinationVariantId: line.destinationVariantId,
+        destinationProductName: line.destinationProductName,
+        destinationVariantName: line.destinationVariantName,
         receivedQuantity: line.receivedQuantity,
         surplusNote: line.surplusNote,
         receiveWarnings: line.warnings,

@@ -143,6 +143,13 @@ export interface ReceivePreviewLine {
     variantId: string | null;
     productName: string;
     variantName: string | null;
+    /**
+     * Read gaps: folio of the transfer whose receipt saved / last refreshed
+     * the link (`matchedBy: LINK` only); null for links saved before the
+     * column existed, for a transfer this sucursal cannot see, and for every
+     * other `matchedBy`.
+     */
+    linkedFromFolio: string | null;
   };
   lots: Array<{
     lotNumber: string;
@@ -198,8 +205,28 @@ export interface TransferLine {
   /** Ids of the DESTINATION product / variant the units entered. */
   destinationProductId: string | null;
   destinationVariantId: string | null;
+  /** Read gaps: their names, frozen at receive (null before). */
+  destinationProductName: string | null;
+  destinationVariantName: string | null;
   shortageResolution: ShortageResolutionView | null;
   warnings: ReceiveWarning[];
+  /**
+   * Read gaps: what the SOURCE could send now for this line, read live.
+   * Only for the source viewing a DRAFT; null otherwise (never computed for
+   * the destination).
+   */
+  availableAtSource: TransferAvailability | null;
+}
+/**
+ * Available stock in the source (doc 71 §4.2): the variant's quantity on a
+ * variant line; otherwise the non-expired lots plus the untracked portion
+ * (what FEFO can take). Base units, never negative.
+ */
+export interface TransferAvailability {
+  quantity: number;
+  quantityScale: number;
+  displayUnit: 'kg' | 'l' | null;
+  quantityDisplay: string;
 }
 export interface TransferBranchRef {
   tenantId: string;
@@ -217,6 +244,8 @@ export interface Transfer {
   notes: string | null;
   /** SENT for longer than the viewer branch `staleDays`. */
   stale: boolean;
+  /** Read gaps: the viewer branch `staleDays` (default 3). */
+  staleDays: number;
   totalQuantity: number;
   lines: TransferLine[];
   createdBy: { displayName: string };
@@ -230,11 +259,23 @@ export interface Transfer {
   receivedAt: string | null;
   receivedBy: { displayName: string } | null;
 }
+export interface TransferCounts {
+  /** Everything the viewer sends, drafts included (`role=sent`). */
+  sent: number;
+  /** Everything sent to the viewer (`role=incoming`). */
+  incoming: number;
+  /** SENT for longer than the viewer `staleDays`, either role. */
+  stale: number;
+}
 export interface TransferPage {
   items: Transfer[];
   total: number;
   page: number;
   limit: number;
+  /** Read gaps: the viewer branch `staleDays` (default 3). */
+  staleDays: number;
+  /** Read gaps: the viewer's tab totals, independent of the filters. */
+  counts: TransferCounts;
 }
 export interface BranchDirectoryEntry {
   id: string;

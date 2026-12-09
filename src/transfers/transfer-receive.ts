@@ -59,6 +59,7 @@ import {
   findTransfer,
   lockTransfer,
   requireSide,
+  visibleFolios,
   type LockedTransfer,
   type StoredTransfer,
 } from './transfer-scope';
@@ -87,6 +88,7 @@ function snapshotOf(line: StoredLine): TransferLineSnapshot {
 
 function matchLine(row: StoredTransfer, line: StoredLine): MatchLine {
   return {
+    transferId: row.id,
     sourceTenantId: row.sourceTenantId,
     sourceProductId: line.sourceProductId,
     sourceVariantId: line.sourceVariantId,
@@ -154,9 +156,11 @@ export class TransferReceiver {
       throw new TransferContractError('TRANSFER_STATE_CONFLICT');
     const matcher = new DestinationMatcher(tx, tenantId);
     const lines: ReceivePreview['lines'] = [];
+    const linkedFrom: Array<string | null> = [];
     for (const line of row.lines) {
       const snapshot = snapshotOf(line);
       const proposal = await matcher.propose(matchLine(row, line));
+      linkedFrom.push(proposal.linkedFromTransferId);
       const target = proposal.target;
       const scale = line.quantityScale;
       const warnings = lotWarnings(
@@ -182,6 +186,7 @@ export class TransferReceiver {
           variantName: target
             ? target.variantName
             : (snapshot.variant?.name ?? null),
+          linkedFromFolio: null,
         },
         lots: snapshot.lots.map((lot) => ({
           lotNumber: lot.lotNumber,
@@ -197,6 +202,18 @@ export class TransferReceiver {
         warnings,
       });
     }
+    // Read gaps: the folio of the transfer behind each LINK, only when this
+    // destination may see it (S1, transfer-scope.ts); otherwise null.
+    const folios = await visibleFolios(
+      tx,
+      tenantId,
+      linkedFrom.filter((value): value is string => value !== null),
+    );
+    lines.forEach((entry, index) => {
+      const from = linkedFrom[index];
+      entry.proposal.linkedFromFolio =
+        from === null ? null : (folios.get(from) ?? null);
+    });
     return { transferId: row.id, version: row.version, copyPolicy, lines };
   }
 
@@ -552,6 +569,8 @@ export class TransferReceiver {
         id: plan.line.id,
         destinationProductId: plan.target!.productId,
         destinationVariantId: plan.target!.variantId,
+        destinationProductName: plan.target!.productName,
+        destinationVariantName: plan.target!.variantName,
         receivedQuantity: plan.received,
         surplusNote: plan.surplusNote,
         warnings: plan.warnings,
