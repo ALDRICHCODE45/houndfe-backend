@@ -141,6 +141,104 @@ export class StockPlan {
     return lot ? isLotExpired(lot.expirationDate, this.today) : false;
   }
 
+  /** bulk-selling / T1 — the in-plan `quantityScale` of a product (1 when unknown). */
+  quantityScale(productId: string): number {
+    return this.products.get(productId)?.quantityScale ?? 1;
+  }
+
+  /**
+   * bulk-selling / T1 (S2) — rescales every bucket of one product to
+   * `toScale` (1 ↔ 1000): lots, then the untracked portion (non-variant
+   * products), then variants. One movement per bucket whose value changes
+   * (delta = new − old raw value, balanceAfter in the NEW scale), all stamped
+   * with the new scale. Bypasses the non-negative guards on purpose (a legacy
+   * negative untracked portion is rescaled as is). A division that is not
+   * whole throws RangeError: callers validate first and answer 409. A product
+   * without stock tracking has its raw column scaled with no movement.
+   */
+  rescale(productId: string, toScale: number): void {
+    const product = this.requireProduct(productId, 'PRODUCT_UNTRACKED');
+    const from = product.quantityScale ?? 1;
+    if (from === toScale) return;
+    const convert = (quantity: number): number => {
+      const next =
+        toScale > from
+          ? quantity * (toScale / from)
+          : quantity / (from / toScale);
+      if (!Number.isSafeInteger(next)) {
+        throw new RangeError(
+          `Quantity ${quantity} cannot be rescaled from ${from} to ${toScale}`,
+        );
+      }
+      return next;
+    };
+    product.quantityScale = toScale;
+    const record = product.useStock;
+
+    if (!product.hasVariants) {
+      const untracked = this.untracked(product);
+      let lotsChanged = false;
+      for (const lot of product.lots) {
+        const next = convert(lot.quantity);
+        const delta = next - lot.quantity;
+        if (delta === 0) continue;
+        lot.quantity = next;
+        product.quantity += delta;
+        lotsChanged = true;
+        this.touchedLots.set(lot.id, lot.quantity);
+        if (record) {
+          this.record(product, {
+            bucketKind: 'LOT',
+            lot,
+            delta,
+            balanceAfter: lot.quantity,
+            bucketVersionAfter: lot.stockVersion + 1,
+          });
+        }
+      }
+      const nextUntracked = convert(untracked);
+      const untrackedDelta = nextUntracked - untracked;
+      if (untrackedDelta !== 0) {
+        product.quantity += untrackedDelta;
+        this.touchedProducts.set(productId, {
+          quantity: product.quantity,
+          bumpVersion: true,
+        });
+        if (record) {
+          this.record(product, {
+            bucketKind: 'PRODUCT_UNTRACKED',
+            delta: untrackedDelta,
+            balanceAfter: nextUntracked,
+            bucketVersionAfter: product.stockVersion + 1,
+          });
+        }
+      } else if (lotsChanged) {
+        const prior = this.touchedProducts.get(productId);
+        this.touchedProducts.set(productId, {
+          quantity: product.quantity,
+          bumpVersion: prior?.bumpVersion ?? false,
+        });
+      }
+    }
+
+    for (const variant of product.variants) {
+      const next = convert(variant.quantity);
+      const delta = next - variant.quantity;
+      if (delta === 0) continue;
+      variant.quantity = next;
+      this.touchedVariants.set(variant.id, variant.quantity);
+      if (record) {
+        this.record(product, {
+          bucketKind: 'VARIANT',
+          variant,
+          delta,
+          balanceAfter: variant.quantity,
+          bucketVersionAfter: variant.stockVersion + 1,
+        });
+      }
+    }
+  }
+
   /** Current in-plan quantity of a product (non-variant products only). */
   productQuantity(productId: string): number | undefined {
     return this.products.get(productId)?.quantity;
@@ -280,6 +378,7 @@ export class StockPlan {
         ? product.variants.reduce((sum, v) => sum + v.quantity, 0)
         : product.quantity,
       bucketVersionAfter: row.bucketVersionAfter,
+      quantityScale: product.quantityScale ?? 1,
     });
   }
 

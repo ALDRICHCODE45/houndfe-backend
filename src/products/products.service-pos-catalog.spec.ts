@@ -135,6 +135,12 @@ describe('ProductsService — searchForPOS', () => {
       reservedForBackorders: 0,
       availableToSell: 120,
       reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      // bulk-selling / T1 (S6) — integer product: plain integer strings.
+      quantityDisplay: '120',
+      minQuantityDisplay: '10',
+      stockOnHandDisplay: '120',
+      availableToSellDisplay: '120',
+      reservedTotalDisplay: '0',
     });
   });
 
@@ -506,6 +512,12 @@ describe('ProductsService — findOneForPOS', () => {
       reservedForBackorders: 0,
       availableToSell: 15,
       reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      // bulk-selling / T1 (S6) — integer product: plain integer strings.
+      quantityDisplay: '15',
+      minQuantityDisplay: '5',
+      stockOnHandDisplay: '15',
+      availableToSellDisplay: '15',
+      reservedTotalDisplay: '0',
     });
     expect(result.price).toEqual({
       priceCents: 40000,
@@ -581,6 +593,12 @@ describe('ProductsService — findOneForPOS', () => {
       reservedForBackorders: 0,
       availableToSell: 10,
       reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      // bulk-selling / T1 (S6) — integer product: plain integer strings.
+      quantityDisplay: '10',
+      minQuantityDisplay: '2',
+      stockOnHandDisplay: '10',
+      availableToSellDisplay: '10',
+      reservedTotalDisplay: '0',
     });
   });
 

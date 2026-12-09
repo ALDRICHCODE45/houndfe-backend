@@ -59,6 +59,8 @@ function makePrisma() {
           track('product.create');
           return Promise.resolve({ id: PRODUCT_ID });
         }),
+        // bulk-selling / T1 — the bulk unit guard of a PRODUCT→SERVICE PATCH.
+        findFirst: jest.fn().mockResolvedValue({ soldInBulk: false }),
       },
       globalPriceList: {
         findMany: jest.fn().mockResolvedValue([]),

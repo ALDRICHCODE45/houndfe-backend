@@ -138,3 +138,9 @@ describe('TENANT_SCOPED_MODELS — work calendar (audit-decisions-r2 T6, S8)', (
     expect(TENANT_SCOPED_MODELS.has('TenantWorkCalendar')).toBe(true);
   });
 });
+
+describe('TENANT_SCOPED_MODELS — bulk presentations (bulk-selling T1, S5)', () => {
+  it('scopes BulkPresentation by tenant', () => {
+    expect(TENANT_SCOPED_MODELS.has('BulkPresentation')).toBe(true);
+  });
+});

@@ -32,7 +32,10 @@ export type StockMovementType =
   | 'TRANSFER_OUT'
   | 'TRANSFER_IN'
   | 'TRANSFER_OUT_REVERSAL'
-  | 'TRANSFER_SHORTAGE_RETURN';
+  | 'TRANSFER_SHORTAGE_RETURN'
+  // bulk-selling / T1 (S2): a product converted to / from bulk (groupType
+  // PRODUCT, groupId = productId); one row per non-zero bucket.
+  | 'UNIT_CONVERSION';
 
 export type StockAdjustmentReason =
   | 'PHYSICAL_COUNT'
@@ -119,6 +122,11 @@ export interface ProductStockState {
   stockVersion: number;
   useStock: boolean;
   hasVariants: boolean;
+  /**
+   * bulk-selling / T1 (S1) — 1 (units) or 1000 (grams / millilitres of a
+   * bulk product). Missing = 1 (states built before the column).
+   */
+  quantityScale?: number;
   lots: LotStockState[];
   variants: VariantStockState[];
 }
@@ -137,6 +145,11 @@ export interface PlannedMovement {
   productBalanceAfter: number;
   /** `stockVersion` of the bucket after this call. */
   bucketVersionAfter: number;
+  /**
+   * bulk-selling / T1 (S2) — the product's scale when the row was planned
+   * (persisted as `stock_movements.quantityScale`). Missing = 1.
+   */
+  quantityScale?: number;
 }
 
 /** Row handed back to callers after persistence. */

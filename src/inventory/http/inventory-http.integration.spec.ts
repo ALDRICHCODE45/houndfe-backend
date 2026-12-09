@@ -446,6 +446,10 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
         // reserved-stock / T1 — nothing reserved: physical = quantity.
         stockOnHand: 5,
         reserved: { total: 0, backorders: 0, deferredSales: 0 },
+        // bulk-selling / T1 (S6) — integer product: plain integer strings.
+        quantityDisplay: '5',
+        stockOnHandDisplay: '5',
+        reservedTotalDisplay: '0',
       },
     ]);
   });
@@ -604,12 +608,20 @@ describeDb('inventory HTTP commands and queries (PostgreSQL)', () => {
       id: f.product.id,
       name: 'Leche',
       useStock: true,
+      // bulk-selling / T1 (S6) — integer product: scale 1, plain strings.
+      soldInBulk: false,
+      quantityScale: 1,
+      displayUnit: null,
       quantity: 25,
-      untracked: { quantity: 12, version: 0 },
+      untracked: { quantity: 12, version: 0, quantityDisplay: '12' },
       sellable: 20,
       // reserved-stock / T1 — nothing reserved: physical = quantity.
       stockOnHand: 25,
       reserved: { total: 0, backorders: 0, deferredSales: 0 },
+      quantityDisplay: '25',
+      sellableDisplay: '20',
+      stockOnHandDisplay: '25',
+      reservedTotalDisplay: '0',
     });
     expect(stock.lots.map((l) => [l.lotNumber, l.expired])).toEqual([
       ['OLD', true],

@@ -51,6 +51,12 @@ function makeService(
   (prisma as { stockMovement?: unknown }).stockMovement ??= {
     groupBy: jest.fn().mockResolvedValue([]),
   };
+  // bulk-selling / T1 — the bulk flags read of GET /products/:id/variants
+  // (no row = integer product).
+  const productDelegate = ((
+    prisma as { product?: Record<string, unknown> }
+  ).product ??= {});
+  productDelegate.findFirst ??= jest.fn().mockResolvedValue(null);
   const tenantPrisma = {
     getTenantId: jest.fn().mockReturnValue(TENANT),
     getClient: jest.fn().mockReturnValue(prisma),
@@ -389,6 +395,12 @@ describe('ProductsService POS catalog — stock fields (GET /sales/pos-catalog)'
       availableToSell: 5,
       // reserved-stock / T1 — breakdown (no deferred-sale holds here).
       reserved: { total: 2, backorders: 2, deferredSales: 0 },
+      // bulk-selling / T1 (S6) — integer product: plain integer strings.
+      quantityDisplay: '5',
+      minQuantityDisplay: '1',
+      stockOnHandDisplay: '7',
+      availableToSellDisplay: '5',
+      reservedTotalDisplay: '2',
     });
     // Product level of a variant product keeps `stock: null`; the variants carry it.
     expect(variants.stock).toBeNull();

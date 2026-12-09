@@ -82,6 +82,30 @@ export class ProductStockJournal {
   }
 
   /**
+   * bulk-selling / T1 (S2) — takes the journal locks of one product (product
+   * row, then its lots, then its variants) so a conversion validates the
+   * quantities it is about to rescale.
+   */
+  async lockStock(productId: string): Promise<void> {
+    await this.writer.lockStock([productId]);
+  }
+
+  /**
+   * bulk-selling / T1 (S2) — `UNIT_CONVERSION` rows rescaling every bucket of
+   * the product to `toScale` (see StockJournalWriter.rescaleProduct). No
+   * low-stock crossing: the physical stock and its minimum change unit
+   * together.
+   */
+  async rescale(productId: string, toScale: number): Promise<number> {
+    const movements = await this.writer.rescaleProduct({
+      productId,
+      toScale,
+      actor: await this.actor(),
+    });
+    return movements.length;
+  }
+
+  /**
    * `REMOVAL` of all stock a product holds (lots, variants, untracked
    * portion) so the history survives the rows that carried it. The product row
    * is locked first so the quantities read here are the ones removed.

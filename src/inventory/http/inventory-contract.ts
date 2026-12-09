@@ -45,13 +45,29 @@ export interface MovementsQuery {
   limit: number;
 }
 
+/**
+ * bulk-selling / T1 (S6) — additive display strings. Quantities stay integers
+ * in base units (grams / millilitres when `quantityScale` is 1000); each
+ * `*Display` is "0.400" for a bulk product and `String(qty)` otherwise.
+ */
+export interface StockQuantityDisplays {
+  quantityDisplay?: string;
+  stockOnHandDisplay?: string;
+  sellableDisplay?: string;
+  reservedTotalDisplay?: string;
+}
+
 export interface StockSnapshot {
   product: {
     id: string;
     name: string;
     useStock: boolean;
+    /** bulk-selling / T1 (S6). */
+    soldInBulk: boolean;
+    quantityScale: number;
+    displayUnit: 'kg' | 'l' | null;
     quantity: number;
-    untracked: { quantity: number; version: number };
+    untracked: { quantity: number; version: number; quantityDisplay: string };
     /** null when the product does not track stock. */
     sellable: number | null;
     /**
@@ -60,23 +76,23 @@ export interface StockSnapshot {
      */
     stockOnHand: number;
     reserved: StockReservedBreakdown;
-  };
-  lots: {
+  } & StockQuantityDisplays;
+  lots: ({
     id: string;
     lotNumber: string;
     expirationDate: string;
     quantity: number;
     expired: boolean;
     version: number;
-  }[];
-  variants: {
+  } & StockQuantityDisplays)[];
+  variants: ({
     id: string;
     label: string;
     quantity: number;
     version: number;
     stockOnHand: number;
     reserved: StockReservedBreakdown;
-  }[];
+  } & StockQuantityDisplays)[];
 }
 
 /** reserved-stock / T1 (S3) — `total = backorders + deferredSales`. */
@@ -105,6 +121,12 @@ export interface MovementView {
   /** Folio of that sale; null for non-sale movements or a sale without folio. */
   saleFolio: string | null;
   actor: { displayName: string };
+  /**
+   * bulk-selling / T1 (S2) — the product's scale when the row was written
+   * (1 = units, 1000 = grams / millilitres): `delta` and the balances are in
+   * that unit. A `UNIT_CONVERSION` row carries the NEW scale.
+   */
+  quantityScale: number;
   createdAt: string;
 }
 export interface AdjustmentResult {

@@ -43,6 +43,10 @@ export class InventoryStockReader {
         hasVariants: true,
         quantity: true,
         stockVersion: true,
+        // bulk-selling / T1 (S6).
+        unit: true,
+        soldInBulk: true,
+        quantityScale: true,
       },
     });
     if (!product) return null;

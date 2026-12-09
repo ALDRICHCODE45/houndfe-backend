@@ -39,6 +39,14 @@ import { barcodeLockKey, barcodeTwins } from './barcode/barcode-format';
 import type { StockChange } from '../inventory/domain/stock-journal.types';
 import { ProductStockJournal } from './infrastructure/product-stock-journal';
 import {
+  bulkFields,
+  quantityDisplays,
+  withQuantityDisplays,
+  type BulkFields,
+} from './bulk/bulk-display';
+import { loadPresentationViews } from './bulk/bulk-presentation-reads';
+import { isBulkUnit } from './domain/bulk-quantity';
+import {
   backorderStockFields,
   loadReservedStock,
   reservedBreakdown,
@@ -1073,8 +1081,11 @@ export class ProductsService {
       }).toResponse();
 
       const publicoPriceCents = product.priceLists?.[0]?.priceCents ?? 0;
+      // bulk-selling / T1 (S6) — flags + `*Display` strings (additive).
+      const bulk = bulkFields(product);
       const responseWithPublicPrice = {
         ...baseResponse,
+        ...bulk,
         // audit-fixes PRODUCTOS-08.
         archivedAt: product.archivedAt?.toISOString() ?? null,
         archivedBy: product.archivedBy ?? null,
@@ -1085,13 +1096,16 @@ export class ProductsService {
       };
 
       if (!responseWithPublicPrice.hasVariants) {
-        return {
-          ...responseWithPublicPrice,
-          ...backorderStockFields(
-            product.quantity,
-            reservedBreakdown(reserved, product.id),
-          ),
-        };
+        return withQuantityDisplays(
+          {
+            ...responseWithPublicPrice,
+            ...backorderStockFields(
+              product.quantity,
+              reservedBreakdown(reserved, product.id),
+            ),
+          },
+          bulk.quantityScale,
+        );
       }
 
       const variantStockTotal = product.variants.reduce(
@@ -1099,17 +1113,20 @@ export class ProductsService {
         0,
       );
 
-      return {
-        ...responseWithPublicPrice,
-        variantStockTotal,
-        variantCount: product._count.variants,
-        // A variant product's own row holds no stock: the aggregate of its
-        // variants (the same figure as `variantStockTotal`).
-        ...backorderStockFields(
+      return withQuantityDisplays(
+        {
+          ...responseWithPublicPrice,
           variantStockTotal,
-          reservedBreakdown(reserved, product.id),
-        ),
-      };
+          variantCount: product._count.variants,
+          // A variant product's own row holds no stock: the aggregate of its
+          // variants (the same figure as `variantStockTotal`).
+          ...backorderStockFields(
+            variantStockTotal,
+            reservedBreakdown(reserved, product.id),
+          ),
+        },
+        bulk.quantityScale,
+      );
     });
   }
 
@@ -1171,6 +1188,31 @@ export class ProductsService {
     });
   }
 
+  /**
+   * bulk-selling / T1 (S1) — a bulk product stays KILOGRAMO / LITRO and a
+   * PRODUCT: changing its unit to another one or turning it into a service
+   * answers 422 BULK_PRODUCT_UNIT_LOCKED (convert it back to units first,
+   * POST /products/:id/bulk). Reads the flag only when the PATCH touches them.
+   */
+  private async assertBulkUnitKept(
+    id: string,
+    dto: UpdateProductDto,
+  ): Promise<void> {
+    const leavesUnit = dto.unit !== undefined && !isBulkUnit(dto.unit);
+    const becomesService = dto.type === 'SERVICE';
+    if (!leavesUnit && !becomesService) return;
+    const row = await this.tenantPrisma.getClient().product.findFirst({
+      where: { id, tenantId: this.tenantPrisma.getTenantId() },
+      select: { soldInBulk: true },
+    });
+    if (row?.soldInBulk) {
+      throw new BusinessRuleViolationError(
+        'A product sold in bulk must stay a KILOGRAMO / LITRO product; convert it back to units first',
+        'BULK_PRODUCT_UNIT_LOCKED',
+      );
+    }
+  }
+
   /** Requires the outer lifecycle/Tenant/Product gates and ambient transaction. */
   private async updateCoordinated(
     id: string,
@@ -1180,6 +1222,7 @@ export class ProductsService {
   ) {
     const product = await this.productRepo.findById(id);
     if (!product) throw new EntityNotFoundError('Product', id);
+    await this.assertBulkUnitKept(id, dto);
 
     if (supportedCatalogPriceListIds?.length) {
       const tenantId = this.tenantPrisma.getTenantId();
@@ -1738,14 +1781,32 @@ export class ProductsService {
       // restock-backorder / T5b — one grouped read for every variant.
       loadReservedStock(this.tenantPrisma, [productId]),
     ]);
+    // bulk-selling / T1 (S6) — variants inherit the product's scale.
+    const bulk = await this.loadBulkFields(productId, product.unit);
 
     return variants.map((variant) =>
       this.enrichVariantResponse(
         variant,
         product,
         reservedBreakdown(reserved, productId, variant.id),
+        bulk,
       ),
     );
+  }
+
+  /**
+   * bulk-selling / T1 (S6) — the bulk flags of one product (not part of the
+   * domain entity). A product without the row reads as an integer product.
+   */
+  private async loadBulkFields(
+    productId: string,
+    unit: string,
+  ): Promise<BulkFields> {
+    const row = await this.tenantPrisma.getClient().product.findFirst({
+      where: { id: productId, tenantId: this.tenantPrisma.getTenantId() },
+      select: { soldInBulk: true, quantityScale: true },
+    });
+    return bulkFields({ ...(row ?? {}), unit });
   }
 
   async updateVariant(
@@ -3167,13 +3228,23 @@ export class ProductsService {
     product: Product,
     // reserved-stock / T1 — backorder count alone, or the full breakdown.
     reservedForBackorders: number | ReservedBreakdown = 0,
+    // bulk-selling / T1 (S6) — the product's scale (variants inherit it).
+    bulk: BulkFields = bulkFields({ unit: product.unit }),
   ) {
+    const stock = backorderStockFields(variant.quantity, reservedForBackorders);
+    const minQuantity = variant.minQuantity ?? 0;
     return {
       // multi-axis-variants (S6) — adds `options` in axis order.
       ...presentVariant(this.enrichVariantCostResponse(variant)),
       // restock-backorder / T5b — `availableToSell` is the variant `quantity`.
-      ...backorderStockFields(variant.quantity, reservedForBackorders),
-      minQuantity: variant.minQuantity ?? 0,
+      ...stock,
+      minQuantity,
+      quantityScale: bulk.quantityScale,
+      displayUnit: bulk.displayUnit,
+      ...quantityDisplays(
+        { ...stock, quantity: variant.quantity, minQuantity },
+        bulk.quantityScale,
+      ),
       // F1.WU4d2 — authenticated reads carry the persisted catalog
       // scalars; the defaults only normalize rows predating the columns.
       catalogPublishMode:
@@ -3336,6 +3407,9 @@ export class ProductsService {
             // audit-fixes PRODUCTOS-08.
             archivedAt: true,
             archivedBy: true,
+            // bulk-selling / T1 (S6).
+            soldInBulk: true,
+            quantityScale: true,
             // multi-axis-variants (S1, S6).
             axes: {
               orderBy: { position: 'asc' },
@@ -3398,48 +3472,66 @@ export class ProductsService {
 
     const publicoPriceCents =
       priceLists.find((pl) => pl.globalPriceList?.isDefault)?.priceCents ?? 0;
+    // bulk-selling / T1 (S6) — flags, `*Display` strings and (bulk products
+    // only) the active presentations.
+    const bulk = bulkFields({
+      soldInBulk: relations?.soldInBulk,
+      quantityScale: relations?.quantityScale,
+      unit: product.unit,
+    });
+    const presentations = bulk.soldInBulk
+      ? await loadPresentationViews(this.tenantPrisma, productId)
+      : [];
 
-    return {
-      ...product.toResponse(),
-      // audit-fixes PRODUCTOS-08 — null while the product is active.
-      archivedAt: relations?.archivedAt?.toISOString() ?? null,
-      archivedBy: relations?.archivedBy ?? null,
-      satKeyDescription: satKey?.description ?? null,
-      category: relations?.category ?? null,
-      brand: relations?.brand ?? null,
-      // multi-axis-variants (S6) — ordered axes; `[]` for name-only variants.
-      axes: relations?.axes ?? [],
-      priceCents: publicoPriceCents,
-      priceDecimal: publicoPriceCents / 100,
-      priceLists: priceLists.map((pl) =>
-        this.enrichPriceListResponse(pl, product),
-      ),
-      variants: variants.map((variant) =>
-        this.enrichVariantResponse(
-          variant,
-          product,
-          reservedBreakdown(
-            reserved,
-            productId,
-            (variant as { id: string }).id,
+    return withQuantityDisplays(
+      {
+        ...product.toResponse(),
+        ...bulk,
+        // audit-fixes PRODUCTOS-08 — null while the product is active.
+        archivedAt: relations?.archivedAt?.toISOString() ?? null,
+        archivedBy: relations?.archivedBy ?? null,
+        satKeyDescription: satKey?.description ?? null,
+        category: relations?.category ?? null,
+        brand: relations?.brand ?? null,
+        // multi-axis-variants (S6) — ordered axes; `[]` for name-only variants.
+        axes: relations?.axes ?? [],
+        priceCents: publicoPriceCents,
+        priceDecimal: publicoPriceCents / 100,
+        priceLists: priceLists.map((pl) =>
+          this.enrichPriceListResponse(pl, product),
+        ),
+        variants: variants.map((variant) =>
+          this.enrichVariantResponse(
+            variant,
+            product,
+            reservedBreakdown(
+              reserved,
+              productId,
+              (variant as { id: string }).id,
+            ),
+            bulk,
           ),
         ),
-      ),
-      images,
-      lots,
-      ...(product.hasVariants
-        ? {
-            variantStockTotal,
-            variantCount: variants.length,
-          }
-        : {}),
-      // Product level: its own `quantity`, or (variant product, whose own row
-      // holds no stock) the aggregate of its variants like `variantStockTotal`.
-      ...backorderStockFields(
-        product.hasVariants ? variantStockTotal : product.quantity,
-        reservedBreakdown(reserved, productId),
-      ),
-    };
+        images,
+        lots: (lots as Array<{ quantity: number }>).map((lot) =>
+          withQuantityDisplays(lot, bulk.quantityScale),
+        ),
+        presentations,
+        ...(product.hasVariants
+          ? {
+              variantStockTotal,
+              variantCount: variants.length,
+            }
+          : {}),
+        // Product level: its own `quantity`, or (variant product, whose own row
+        // holds no stock) the aggregate of its variants like `variantStockTotal`.
+        ...backorderStockFields(
+          product.hasVariants ? variantStockTotal : product.quantity,
+          reservedBreakdown(reserved, productId),
+        ),
+      },
+      bulk.quantityScale,
+    );
   }
 
   // ==================== POS Catalog Search ====================
@@ -3704,19 +3796,26 @@ export class ProductsService {
       ? null
       : this.resolveDefaultPrice(product.priceLists);
 
+    // bulk-selling / T1 (S6) — flags + `*Display` strings in every stock block.
+    const bulk = bulkFields(product);
+    const scale = bulk.quantityScale;
+
     // Resolve stock for product (if no variants)
     const stock = product.hasVariants
       ? null
       : product.useStock
-        ? {
-            quantity: product.quantity ?? 0,
-            minQuantity: product.minQuantity ?? 0,
-            location: product.location ?? null,
-            ...backorderStockFields(
-              product.quantity ?? 0,
-              reservedBreakdown(reserved, product.id, null),
-            ),
-          }
+        ? withQuantityDisplays(
+            {
+              quantity: product.quantity ?? 0,
+              minQuantity: product.minQuantity ?? 0,
+              location: product.location ?? null,
+              ...backorderStockFields(
+                product.quantity ?? 0,
+                reservedBreakdown(reserved, product.id, null),
+              ),
+            },
+            scale,
+          )
         : null;
 
     // Map variants
@@ -3735,15 +3834,18 @@ export class ProductsService {
             product.priceLists,
           ),
           stock: product.useStock
-            ? {
-                quantity: variant.quantity ?? 0,
-                minQuantity: variant.minQuantity ?? 0,
-                location: product.location ?? null,
-                ...backorderStockFields(
-                  variant.quantity ?? 0,
-                  reservedBreakdown(reserved, product.id, variant.id),
-                ),
-              }
+            ? withQuantityDisplays(
+                {
+                  quantity: variant.quantity ?? 0,
+                  minQuantity: variant.minQuantity ?? 0,
+                  location: product.location ?? null,
+                  ...backorderStockFields(
+                    variant.quantity ?? 0,
+                    reservedBreakdown(reserved, product.id, variant.id),
+                  ),
+                },
+                scale,
+              )
             : null,
         }))
       : [];
@@ -3755,6 +3857,7 @@ export class ProductsService {
       sku: product.sku,
       barcode: product.barcode,
       unit: product.unit,
+      ...bulk,
       hasVariants: product.hasVariants,
       useStock: product.useStock,
       enabledForPos: product.sellInPos ?? true,

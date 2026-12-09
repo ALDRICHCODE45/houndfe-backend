@@ -115,6 +115,58 @@ describeIfDb('StockJournalWriter (PostgreSQL integration)', () => {
     await disconnectIntegrationPrisma();
   });
 
+  it('bulk-selling T1 (S2): rescales buckets as UNIT_CONVERSION rows and restores a pre-conversion sale in the new scale', async () => {
+    const product = await db().product.create({
+      data: { name: 'Croqueta granel', tenantId: TENANT, quantity: 5 },
+    });
+    await tx(() =>
+      writer.charge(
+        [{ productId: product.id, quantity: 2 }],
+        { saleId: 'bulk-sale', actor: ACTOR },
+        NOW,
+      ),
+    );
+    const later = new Date(NOW.getTime() + 1000);
+    const conversion = await tx(async () => {
+      const rows = await writer.rescaleProduct(
+        { productId: product.id, toScale: 1000, actor: ACTOR },
+        later,
+      );
+      await tenantPrisma.getClient().product.update({
+        where: { id: product.id },
+        data: { soldInBulk: true, quantityScale: 1000 },
+      });
+      return rows;
+    });
+    expect(
+      conversion.map((m) => [m.type, m.delta, m.balanceAfter, m.quantityScale]),
+    ).toEqual([['UNIT_CONVERSION', 2997, 3000, 1000]]);
+
+    const outcome = await tx(() =>
+      writer.reverseSale(
+        { saleId: 'bulk-sale', actor: ACTOR },
+        new Date(later.getTime() + 1000),
+      ),
+    );
+    expect(outcome.status).toBe('REVERSED');
+    const fresh = await db().product.findUniqueOrThrow({
+      where: { id: product.id },
+    });
+    // 2 units sold before the conversion come back as 2000 g.
+    expect(fresh.quantity).toBe(5000);
+    const rows = await db().stockMovement.findMany({
+      where: { productId: product.id },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    expect(
+      rows.map((r) => [r.type, r.delta, r.balanceAfter, r.quantityScale]),
+    ).toEqual([
+      ['SALE', -2, 3, 1],
+      ['UNIT_CONVERSION', 2997, 3000, 1000],
+      ['SALE_CANCELLATION', 2000, 5000, 1000],
+    ]);
+  });
+
   it('refuses to run outside an ambient transaction', async () => {
     await expect(
       writer.charge([], { saleId: 's', actor: ACTOR }),

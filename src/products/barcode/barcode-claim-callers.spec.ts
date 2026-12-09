@@ -108,6 +108,9 @@ function harness(
       }),
     },
     backorder: { count: jest.fn(() => Promise.resolve(0)) },
+    // bulk-selling / T1 — the owner lookup also covers bulk presentations
+    // (last, after products and variants).
+    bulkPresentation: { findFirst: jest.fn(() => Promise.resolve(null)) },
     // multi-axis-variants — a product without axes.
     productAxis: { findMany: jest.fn(() => Promise.resolve([])) },
     globalPriceList: { findMany: jest.fn(() => Promise.resolve([])) },

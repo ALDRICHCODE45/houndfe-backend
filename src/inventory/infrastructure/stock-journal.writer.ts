@@ -7,7 +7,7 @@ import {
   mapBackorderRelease,
 } from '../domain/backorder-reservation';
 import { businessToday } from '../domain/fefo-allocator';
-import { mapSaleReversal } from '../domain/sale-reversal';
+import { mapSaleReversal, rescaleDelta } from '../domain/sale-reversal';
 import { InsufficientStockError } from '../domain/stock-journal.errors';
 import { StockPlan } from '../domain/stock-plan';
 import type {
@@ -223,6 +223,33 @@ export class StockJournalWriter {
     for (const change of changes) plan.apply(change);
     const rows = await this.persist(plan, context, now);
     return [...rows, ...(await this.afterIncrease(rows, now))];
+  }
+
+  /**
+   * bulk-selling / T1 (S2) — rescales every bucket of one product to
+   * `toScale` (1 ↔ 1000) as `UNIT_CONVERSION` rows (groupType PRODUCT,
+   * groupId = productId), each stamped with the new scale. The caller owns
+   * the product columns that are not buckets (`soldInBulk`, `quantityScale`,
+   * `minQuantity`, tiers…) and validates divisibility first (a non-whole
+   * division throws RangeError). No increase listeners: the physical stock did
+   * not change, only its unit.
+   */
+  async rescaleProduct(
+    input: { productId: string; toScale: number; actor: StockActor },
+    now: Date = new Date(),
+  ): Promise<AppliedStockMovement[]> {
+    const plan = await this.lockAndPlan([input.productId], now);
+    plan.rescale(input.productId, input.toScale);
+    return this.persist(
+      plan,
+      {
+        type: 'UNIT_CONVERSION',
+        groupType: 'PRODUCT',
+        groupId: input.productId,
+        actor: input.actor,
+      },
+      now,
+    );
   }
 
   /**
@@ -554,8 +581,23 @@ export class StockJournalWriter {
         )
         .map((m) => m.lotId as string),
     );
-    const changes = mapSaleReversal(consumed, existingLotIds);
+    // bulk-selling / T1 (S2) — a sale charged before a bulk conversion is
+    // restored in the product's CURRENT scale (`rescaleDelta`); a delta that
+    // rounds to 0 (grams back into whole units) is skipped.
     let skipped = 0;
+    const scaled = consumed.flatMap((m) => {
+      const delta = rescaleDelta(
+        m.delta,
+        m.quantityScale ?? 1,
+        plan.quantityScale(m.productId),
+      );
+      if (delta === 0) {
+        skipped += 1;
+        return [];
+      }
+      return [{ ...m, delta }];
+    });
+    const changes = mapSaleReversal(scaled, existingLotIds);
     for (const change of changes) {
       if (!plan.has(change.bucket)) {
         skipped += 1; // product/variant deleted since the sale: nothing to restore to
@@ -634,7 +676,15 @@ export class StockJournalWriter {
         skipped += 1; // deleted, or no stock tracking (useStock=false / service)
         continue;
       }
-      plan.apply({ bucket, delta: line.quantity });
+      // bulk-selling / T1 — pre-journal lines are whole units (scale 1).
+      plan.apply({
+        bucket,
+        delta: rescaleDelta(
+          line.quantity,
+          1,
+          plan.quantityScale(line.productId),
+        ),
+      });
     }
     const restored = await this.persist(
       plan,
@@ -729,6 +779,7 @@ export class StockJournalWriter {
           stockVersion: true,
           useStock: true,
           hasVariants: true,
+          quantityScale: true,
         },
       }),
       db.lot.findMany({
@@ -939,6 +990,7 @@ export class StockJournalWriter {
           groupId: context.groupId,
           actorId: context.actor.id,
           actorDisplayName: context.actor.displayName,
+          quantityScale: r.quantityScale ?? 1,
           createdAt: r.createdAt,
         })),
       });
