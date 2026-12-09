@@ -771,10 +771,12 @@ describeIfDb('Product stock writers through the journal (PostgreSQL)', () => {
       });
       // restock-backorder / T5b — an unavailable check also reports the units
       // held for backorders (none here).
+      // reserved-stock / T2: it also reports units held by deferred sales.
       await expect(check(10)).resolves.toEqual({
         available: false,
         currentStock: 9,
         reservedForBackorders: 0,
+        reservedForDeferredSales: 0,
       });
     });
 
