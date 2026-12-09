@@ -126,7 +126,8 @@ interface PlannedLine {
   snapshot: TransferLineSnapshot;
   received: number;
   surplusNote: string | null;
-  mode: 'MATCH' | 'COPY' | 'PICK';
+  /** NONE: nothing arrived (zero receive) — no destination at all. */
+  mode: 'MATCH' | 'COPY' | 'PICK' | 'NONE';
   target: DestinationTarget | null;
   warnings: ReceiveWarning[];
 }
@@ -262,6 +263,22 @@ export class TransferReceiver {
       const surplus = received > line.quantity;
       if (surplus && entry.surplusNote === null)
         throw new TransferContractError('TRANSFER_SURPLUS_NOTE_REQUIRED');
+      // Zero receive (doc 71 §10.2): a line that arrived with 0 units needs
+      // no destination under ASK or AUTO and any destination sent for it is
+      // ignored — no copy, no link, no TRANSFER_IN, no cost change; the whole
+      // quantity stays as the shortage.
+      if (received === 0) {
+        planned.push({
+          line,
+          snapshot,
+          received,
+          surplusNote: null,
+          mode: 'NONE',
+          target: null,
+          warnings: ['NOT_RECEIVED'],
+        });
+        continue;
+      }
       let destination = entry.destination;
       if (destination === null) {
         if (settings.copyPolicy === 'ASK')
@@ -345,7 +362,9 @@ export class TransferReceiver {
     }
 
     // 3. Stock locks, then the locked state of every destination product.
-    const targets = planned.map((plan) => plan.target!);
+    const targets = planned.flatMap((plan) =>
+      plan.target ? [plan.target] : [],
+    );
     const productIds = [...new Set(targets.map((t) => t.productId))].sort();
     await this.writer.lockStock(productIds);
     const [products, variants, lots] = await Promise.all([
@@ -407,7 +426,8 @@ export class TransferReceiver {
       totals.set(key, next);
     };
     for (const plan of planned) {
-      const target = plan.target!;
+      const target = plan.target;
+      if (!target) continue; // zero receive: nothing to place
       const product = productById.get(target.productId);
       if (!product) throw new TransferContractError('INTERNAL_ERROR');
       const warnings = new Set<ReceiveWarning>(plan.warnings);
@@ -564,13 +584,14 @@ export class TransferReceiver {
 
     // 6. Links (S3), the lines and the header.
     for (const plan of planned) {
-      await matcher.saveLink(matchLine(stored, plan.line), plan.target!);
+      const target = plan.target;
+      if (target) await matcher.saveLink(matchLine(stored, plan.line), target);
       await asDestination.receiveLine(tx, tenantId, row, {
         id: plan.line.id,
-        destinationProductId: plan.target!.productId,
-        destinationVariantId: plan.target!.variantId,
-        destinationProductName: plan.target!.productName,
-        destinationVariantName: plan.target!.variantName,
+        destinationProductId: target?.productId ?? null,
+        destinationVariantId: target?.variantId ?? null,
+        destinationProductName: target?.productName ?? null,
+        destinationVariantName: target?.variantName ?? null,
         receivedQuantity: plan.received,
         surplusNote: plan.surplusNote,
         warnings: plan.warnings,
