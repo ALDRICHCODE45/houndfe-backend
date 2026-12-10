@@ -15,7 +15,8 @@
 //   pnpm chatbot-sim:staff set-cancel-mode <INSTANT|IMMEDIATE|ALWAYS_APPROVAL|APPROVAL_ABOVE_THRESHOLD> [thresholdCents|null] [--reminder-hours N]
 //   pnpm chatbot-sim:staff approve-cancellation <requestId|S-folio|saleFolio> [--reason …]
 //   pnpm chatbot-sim:staff reject-cancellation <requestId|S-folio|saleFolio> "<customerReason>" [--reason …]
-//   pnpm chatbot-sim:staff remind-cancellation <requestId|S-folio>   (local DB, no API)
+//   pnpm chatbot-sim:staff remind-cancellation <requestId|S-folio>   (API lookup + local DB write)
+//   pnpm chatbot-sim:staff settle-refund <refundId|saleFolio> [--amount cents] [--method m] [--reference text]
 //   pnpm chatbot-sim:staff cancel-sale <saleId|folio> [--reason CUSTOMER_REQUEST|…] [--note …]
 //
 // Env: CHATBOT_SIM_API_URL (default http://127.0.0.1:${PORT:-3000}; local
@@ -48,6 +49,9 @@ const USAGE = `Uso: pnpm chatbot-sim:staff <comando> …
   reject-cancellation <requestId|S-folio|folioVenta> "<motivo cliente>" [--reason <nota>]
                                                     la rechaza (el motivo le llega al cliente; la venta sigue)
   remind-cancellation <requestId|S-folio>           fuerza el recordatorio (BD local): sale.cancel_still_pending en ≤30 s
+  settle-refund <refundId|folioVenta> [--amount <centavos>] [--method <método>] [--reference <texto>]
+                                                    liquida un reembolso (por defecto todo lo pendiente, bank_transfer);
+                                                    refund.settled al bot si la venta es del bot
   cancel-sale <saleId|folio> [--reason <motivo>] [--note <nota>]
                                                     cancela la venta desde el POS (sale.canceled_by_staff si es del bot)`;
 
@@ -65,6 +69,21 @@ const REQUEST_FOLIO = /^S-0*(\d{1,9})$/i;
 /** The reminder sweep rides the hold sweep (`HOLD_SWEEP_INTERVAL_MS`). */
 const REMINDER_SWEEP_SECONDS = 30;
 const DEFAULT_REJECT_REASON = 'Rechazado desde el simulador del chatbot';
+/** `SettleRefundDto.method` (REFUND_SETTLEMENT_METHODS; store_credit is 400). */
+const SETTLEMENT_METHODS = [
+  'bank_transfer',
+  'cash',
+  'card_credit',
+  'card_debit',
+  'transfer',
+  'voucher',
+  'other',
+  'credit',
+];
+/** SaleRefund ids are Prisma cuid() values (ParseCuidPipe). */
+const CUID = /^c[a-z0-9]{24}$/;
+/** `SettleRefundDto.amountCents` ceiling (PostgreSQL Int). */
+const MAX_CENTS = 2147483647;
 
 /**
  * Pure: pulls `--name value` flags out of `args`; returns the flag values and
@@ -105,6 +124,105 @@ function classifyRequestRef(ref) {
 function classifySaleRef(ref) {
   const value = String(ref).trim();
   return UUID.test(value) ? { kind: 'id', id: value } : { kind: 'folio', folio: value };
+}
+
+/** Pure: `<refundId|saleFolio>` → refund id (cuid) or sale folio. */
+function classifyRefundRef(ref) {
+  const value = String(ref).trim();
+  return CUID.test(value) ? { kind: 'id', id: value } : { kind: 'saleFolio', saleFolio: value };
+}
+
+/**
+ * Pure: the refund of `saleFolio` in a `GET /sales/refunds?q=` page (`data[]`).
+ * A sale can have several refunds (legacy: one per payment): the open one is
+ * picked; more than one open → throws (use the refund id).
+ */
+function pickRefundForSale(rows, saleFolio) {
+  const mine = (rows ?? []).filter((row) => row?.sale?.folio === saleFolio);
+  if (mine.length === 0) {
+    throw new Error(`settle-refund: no hay reembolso para la venta ${saleFolio} en esta sucursal`);
+  }
+  const open = mine.filter((row) => (row.remainingCents ?? 0) > 0);
+  if (open.length === 0) {
+    throw new Error(
+      `settle-refund: el reembolso de ${saleFolio} ya está liquidado (${mine.map((r) => `${r.id} ${r.status}`).join(', ')})`,
+    );
+  }
+  if (open.length > 1) {
+    throw new Error(
+      `settle-refund: la venta ${saleFolio} tiene ${open.length} reembolsos abiertos; usa el id: ${open
+        .map((r) => `${r.id} (${r.remainingCents} c)`)
+        .join(', ')}`,
+    );
+  }
+  return open[0];
+}
+
+/** Pure: body of POST /sales/refunds/:id/settlements (amount default = remaining). */
+function settlementBody(plan, refund, now = new Date()) {
+  const remaining = refund?.remainingCents ?? 0;
+  if (remaining <= 0) {
+    throw new Error(`settle-refund: el reembolso ${refund?.id} ya está ${refund?.status ?? 'SETTLED'} (nada pendiente)`);
+  }
+  const amountCents = plan.amountCents ?? remaining;
+  if (amountCents > remaining) {
+    throw new Error(`settle-refund: --amount ${amountCents} excede lo pendiente (${remaining} centavos)`);
+  }
+  return {
+    amountCents,
+    method: plan.method,
+    ...(plan.reference ? { reference: plan.reference } : {}),
+    settledAt: now.toISOString(),
+  };
+}
+
+/** Pure: a refund view in one line. */
+function refundSummary(refund) {
+  const sale = refund.sale?.folio
+    ? ` (venta ${refund.sale.folio}, canceledVia ${refund.canceledVia ?? '—'})`
+    : '';
+  return (
+    `${refund.id} ${refund.status}: neto ${refund.netCents ?? refund.amountCents} c, ` +
+    `liquidado ${refund.settledCents} c, pendiente ${refund.remainingCents} c${sale}`
+  );
+}
+
+/** Pure: host:port/database of a postgres URL — never the credentials. */
+function describeDbUrl(url) {
+  try {
+    const u = new URL(url);
+    const schema = u.searchParams.get('schema');
+    return `${u.hostname}:${u.port || 5432}${u.pathname}${schema ? `?schema=${schema}` : ''}`;
+  } catch {
+    return '(DATABASE_URL ilegible)';
+  }
+}
+
+/**
+ * Pure: which database `remind-cancellation` writes to. The API of this repo
+ * reads the repo env file, so its DATABASE_URL (`repoUrl`) wins over one
+ * inherited from the shell (a shell of another project — e.g. the chatbot's
+ * own Postgres — leaks its DATABASE_URL); CHATBOT_SIM_DATABASE_URL overrides
+ * both.
+ */
+function resolveDatabaseUrl(env, repoUrl) {
+  if (env.CHATBOT_SIM_DATABASE_URL) {
+    return { url: env.CHATBOT_SIM_DATABASE_URL, source: 'CHATBOT_SIM_DATABASE_URL', ignored: null };
+  }
+  if (repoUrl) {
+    const ignored = env.DATABASE_URL && env.DATABASE_URL !== repoUrl ? env.DATABASE_URL : null;
+    return { url: repoUrl, source: 'archivo env del repo', ignored };
+  }
+  if (env.DATABASE_URL) return { url: env.DATABASE_URL, source: 'DATABASE_URL del entorno', ignored: null };
+  throw new Error('remind-cancellation: no hay DATABASE_URL; usa CHATBOT_SIM_DATABASE_URL=…');
+}
+
+/** Pure: a request folio as a number (`S-000102`, `102` or 102). */
+function folioNumber(value) {
+  if (typeof value === 'number') return value;
+  const text = String(value ?? '').trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  return classifyRequestRef(text).folio ?? null;
 }
 
 /** Pure: the rows (`requests[]`) of a `GET /chatbot-requests/groups` page. */
@@ -296,6 +414,32 @@ function parseCommand(argv) {
       }
       return { command, ref };
     }
+    case 'settle-refund': {
+      const { flags, positional } = extractFlags(rest, ['amount', 'method', 'reference'], command);
+      if (positional.length < 1) throw new Error(`${command}: falta <refundId|folioVenta>\n\n${USAGE}`);
+      if (positional.length > 1) throw new Error(`${command}: sobran argumentos\n\n${USAGE}`);
+      const plan = {
+        command,
+        ref: classifyRefundRef(positional[0]),
+        method: (flags.method ?? 'bank_transfer').trim().toLowerCase(),
+      };
+      if (!SETTLEMENT_METHODS.includes(plan.method)) {
+        throw new Error(`${command}: --method debe ser ${SETTLEMENT_METHODS.join(' | ')}`);
+      }
+      if (flags.amount !== undefined) {
+        const cents = Number(flags.amount);
+        if (!/^\d+$/.test(flags.amount) || cents < 1 || cents > MAX_CENTS) {
+          throw new Error(`${command}: --amount debe ser un entero de centavos de 1 a ${MAX_CENTS}`);
+        }
+        plan.amountCents = cents;
+      }
+      if (flags.reference !== undefined) {
+        const reference = flags.reference.trim();
+        if (reference.length < 1) throw new Error(`${command}: --reference no puede ir vacío`);
+        plan.reference = reference;
+      }
+      return plan;
+    }
     case 'cancel-sale': {
       const { flags, positional } = extractFlags(rest, ['reason', 'note'], command);
       if (positional.length < 1) throw new Error(`${command}: falta <saleId|folio>\n\n${USAGE}`);
@@ -384,7 +528,13 @@ async function run(plan) {
     throw new Error(`${OUTPUT_FILE} missing: run \`pnpm seed:chatbot-sim\` first`);
   }
   const { tenantId } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (plan.command === 'remind-cancellation') return remindCancellation(plan, tenantId);
+  const call = await staffSession(tenantId);
+  if (plan.command === 'remind-cancellation') return remindCancellation(plan, tenantId, call);
+  return runApi(plan, tenantId, call);
+}
+
+/** Manager login (cached) → `call(method, route, opts)` against the local API. */
+async function staffSession(tenantId) {
   const email = process.env.CHATBOT_SIM_MANAGER_EMAIL || 'manager@houndfe.com';
   const password =
     process.env.CHATBOT_SIM_MANAGER_PASSWORD || common.devPasswords().get(email);
@@ -396,13 +546,15 @@ async function run(plan) {
     { apiUrl: baseUrl, email, tenantId },
     password,
   );
-  const call = async (method, route, { body, headers, ok = [200, 201] } = {}) =>
+  return async (method, route, { body, headers, ok = [200, 201] } = {}) =>
     common.expectStatus(
       await api.http(method, route, { token, body, headers }),
       ok,
       `${method} ${route}`,
     );
+}
 
+async function runApi(plan, tenantId, call) {
   switch (plan.command) {
     case 'resolve-restock': {
       const decision = await call('GET', `/human-decisions/${plan.decisionId}`);
@@ -532,6 +684,35 @@ async function run(plan) {
         body: { reason: plan.reason, ...(plan.note ? { cancelNote: plan.note } : {}) },
       });
     }
+    case 'settle-refund': {
+      let refund;
+      if (plan.ref.kind === 'id') {
+        refund = await call('GET', `/sales/refunds/${plan.ref.id}`);
+      } else {
+        const query = new URLSearchParams({ q: plan.ref.saleFolio, status: 'ALL', limit: '100' });
+        const page = await call('GET', `/sales/refunds?${query}`);
+        refund = pickRefundForSale(page?.data, plan.ref.saleFolio);
+      }
+      console.log(`Antes:   ${refundSummary(refund)}`);
+      const body = settlementBody(plan, refund);
+      await call('POST', `/sales/refunds/${refund.id}/settlements`, {
+        headers: { 'idempotency-key': randomUUID() },
+        body,
+      });
+      const after = await call('GET', `/sales/refunds/${refund.id}`);
+      console.log(
+        `Liquidado: ${body.amountCents} c por ${body.method}${body.reference ? ` (ref. ${body.reference})` : ''}`,
+      );
+      console.log(`Ahora:   ${refundSummary(after)}`);
+      if (after.canceledVia === 'BOT') {
+        console.log(
+          after.status === 'SETTLED'
+            ? 'Venta del bot: el feed lleva refund.settled.'
+            : 'Venta del bot: refund.settled llega cuando el pendiente quede en 0.',
+        );
+      }
+      return undefined;
+    }
     case 'message': {
       const { epoch } = requestState(
         await call('GET', `/chatbot-requests/${plan.requestId}`),
@@ -590,33 +771,58 @@ async function findCancellationRequest(call, ref) {
 /**
  * No staff route forces a reminder, so (LOCAL ONLY, same guard as the seed:
  * refuses NODE_ENV=production and non-local DATABASE_URL hosts) it moves the
- * request's `nextReminderAt` to the past. The API's reminder sweep (on the
- * hold-sweep clock, every 30 s) sends it on its next tick: staff notice
- * always, `sale.cancel_still_pending` to the bot only on the FIRST reminder.
+ * wrapped `sale_cancellation_requests."nextReminderAt"` to the past (the
+ * inbox row `chatbot_requests` links it through "saleCancellationRequestId").
+ * The API's reminder sweep (on the hold-sweep clock, every 30 s) sends it on
+ * its next tick: staff notice always, `sale.cancel_still_pending` to the bot
+ * only on the FIRST reminder.
+ *
+ * Same database as the API: the request is looked up through the API first
+ * (id, folio) and the DB row must match it; otherwise the CLI stops before
+ * writing and names the database (host:port/db, no credentials) it used.
  */
-async function remindCancellation(plan, tenantId) {
-  common.loadEnv();
-  common.assertSafeTarget();
+async function remindCancellation(plan, tenantId, call) {
+  const requestId = await findCancellationRequest(call, plan.ref);
+  const detail = await call('GET', `/chatbot-requests/${requestId}`);
+  const apiFolio = folioNumber((detail?.request ?? detail ?? {}).folio);
+
+  const target = resolveDatabaseUrl(process.env, repoDatabaseUrl());
+  if (target.ignored) {
+    console.log(
+      `Aviso: se ignora DATABASE_URL del entorno (${describeDbUrl(target.ignored)}); ` +
+        `se usa la del repo (${describeDbUrl(target.url)}), la misma que lee la API.`,
+    );
+  }
+  const where = `${describeDbUrl(target.url)} (${target.source})`;
+  withDatabaseUrl(target.url, () => common.assertSafeTarget());
+  const mismatch = (why) =>
+    new Error(
+      `remind-cancellation: la base ${where} no es la de la API ${apiUrl()} (${why}). ` +
+        'Apunta a la base del backend del simulador (README: Postgres local :5434) con CHATBOT_SIM_DATABASE_URL=…',
+    );
+
   const { PrismaClient } = require('@prisma/client');
-  const prisma = new PrismaClient();
+  const prisma = new PrismaClient({ datasources: { db: { url: target.url } } });
   try {
-    const rows =
-      plan.ref.kind === 'id'
-        ? await prisma.$queryRaw`
-            SELECT cr."id", cr."folio", cr."status"::text AS "status", cr."subtype"::text AS "subtype",
-                   cr."saleCancellationRequestId" AS "scrId"
-            FROM "chatbot_requests" cr
-            WHERE cr."tenantId" = ${tenantId} AND cr."id" = ${plan.ref.id}`
-        : await prisma.$queryRaw`
-            SELECT cr."id", cr."folio", cr."status"::text AS "status", cr."subtype"::text AS "subtype",
-                   cr."saleCancellationRequestId" AS "scrId"
-            FROM "chatbot_requests" cr
-            WHERE cr."tenantId" = ${tenantId} AND cr."folio" = ${plan.ref.folio}`;
+    let rows;
+    try {
+      rows = await prisma.$queryRaw`
+        SELECT cr."id", cr."folio", cr."status"::text AS "status", cr."subtype"::text AS "subtype",
+               cr."saleCancellationRequestId" AS "scrId"
+        FROM "chatbot_requests" cr
+        WHERE cr."tenantId" = ${tenantId} AND cr."id" = ${requestId}`;
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      if (/does not exist|Can't reach|Authentication failed|P1001|P1003|P2010/i.test(message)) {
+        const last = message.split('\n').map((l) => l.trim()).filter(Boolean).pop();
+        throw mismatch(`no tiene el esquema de HoundFE: ${last}`);
+      }
+      throw error;
+    }
     const request = rows[0];
-    if (!request) {
-      throw new Error(
-        'remind-cancellation: la solicitud no existe en la BD de DATABASE_URL para la sucursal del simulador (¿la API usa otra base?)',
-      );
+    if (!request) throw mismatch(`no tiene la solicitud ${requestId} de la sucursal ${tenantId}`);
+    if (apiFolio !== null && request.folio !== apiFolio) {
+      throw mismatch(`folio S-${request.folio} en la base vs S-${apiFolio} en la API`);
     }
     if (!request.scrId) {
       throw new Error(`remind-cancellation: la solicitud es ${request.subtype}, no CANCELLATION`);
@@ -631,6 +837,7 @@ async function remindCancellation(plan, tenantId) {
       RETURNING "reminderCount", "nextReminderAt"`;
     if (!wrapped) throw new Error('remind-cancellation: no se encontró la fila sale_cancellation_requests');
     const folio = `S-${String(request.folio).padStart(6, '0')}`;
+    console.log(`Base: ${where}`);
     console.log(
       `${folio}: nextReminderAt → ${wrapped.nextReminderAt.toISOString()} (recordatorios enviados: ${wrapped.reminderCount}).`,
     );
@@ -643,6 +850,35 @@ async function remindCancellation(plan, tenantId) {
     return undefined;
   } finally {
     await prisma.$disconnect();
+  }
+}
+
+/**
+ * DATABASE_URL of the repo env file (what the API reads), ignoring an
+ * inherited one: the showcase `loadEnv` never overrides a set variable, so
+ * the inherited value is lifted for the read and put back after.
+ */
+function repoDatabaseUrl() {
+  const inherited = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  try {
+    common.loadEnv();
+    return process.env.DATABASE_URL || null;
+  } finally {
+    if (inherited === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = inherited;
+  }
+}
+
+/** Runs `fn` with DATABASE_URL = `url` (assertSafeTarget reads the env). */
+function withDatabaseUrl(url, fn) {
+  const previous = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = url;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previous;
   }
 }
 
@@ -671,5 +907,12 @@ module.exports = {
   cancelSettingsBody,
   restoreCommand,
   cancellationResolveBody,
+  classifyRefundRef,
+  pickRefundForSale,
+  settlementBody,
+  refundSummary,
+  describeDbUrl,
+  resolveDatabaseUrl,
+  folioNumber,
   USAGE,
 };

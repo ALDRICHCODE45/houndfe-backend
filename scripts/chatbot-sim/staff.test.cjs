@@ -107,6 +107,13 @@ const {
   cancelSettingsBody,
   restoreCommand,
   cancellationResolveBody,
+  classifyRefundRef,
+  pickRefundForSale,
+  settlementBody,
+  refundSummary,
+  describeDbUrl,
+  resolveDatabaseUrl,
+  folioNumber,
 } = require('./staff.cjs');
 
 const RID = '0b6f1c1e-3a4b-4c5d-8e9f-0a1b2c3d4e5f';
@@ -278,4 +285,106 @@ test('cancellationResolveBody: approve (optional note) and reject (reason defaul
   assert.equal(reject.expectedVersion, 4);
   assert.equal(reject.customerReason, 'Ya va en camino');
   assert.match(reject.reason, /simulador/);
+});
+
+const REFUND_ID = 'cmj0abcdefghijklmnopqrstu';
+
+test('parseCommand: settle-refund defaults, flags and validation', () => {
+  assert.deepEqual(parseCommand(['settle-refund', REFUND_ID]), {
+    command: 'settle-refund',
+    ref: { kind: 'id', id: REFUND_ID },
+    method: 'bank_transfer',
+  });
+  assert.deepEqual(
+    parseCommand([
+      'settle-refund', 'A-202612-000044', '--amount', '1500', '--method', 'CASH', '--reference', ' SPEI 123 ',
+    ]),
+    {
+      command: 'settle-refund',
+      ref: { kind: 'saleFolio', saleFolio: 'A-202612-000044' },
+      method: 'cash',
+      amountCents: 1500,
+      reference: 'SPEI 123',
+    },
+  );
+  assert.throws(() => parseCommand(['settle-refund']), /refundId/);
+  assert.throws(() => parseCommand(['settle-refund', REFUND_ID, 'extra']), /sobran/);
+  assert.throws(() => parseCommand(['settle-refund', REFUND_ID, '--method', 'store_credit']), /bank_transfer/);
+  for (const bad of ['0', '-5', '1.5', 'abc', '2147483648']) {
+    assert.throws(() => parseCommand(['settle-refund', REFUND_ID, '--amount', bad]), /--amount/, bad);
+  }
+  assert.throws(() => parseCommand(['settle-refund', REFUND_ID, '--reference', '  ']), /vacío/);
+  assert.throws(() => parseCommand(['settle-refund', REFUND_ID, '--amount']), /valor/);
+  assert.throws(() => parseCommand(['settle-refund', REFUND_ID, '--foo', 'x']), /desconocida/);
+});
+
+test('classifyRefundRef: cuid → id, anything else → sale folio', () => {
+  assert.deepEqual(classifyRefundRef(` ${REFUND_ID} `), { kind: 'id', id: REFUND_ID });
+  assert.equal(classifyRefundRef('A-202612-000044').kind, 'saleFolio');
+  // A UUID is not a refund id (refunds are cuid()).
+  assert.equal(classifyRefundRef('5c7b8a1e-1111-4222-8333-444455556666').kind, 'saleFolio');
+});
+
+test('pickRefundForSale: exact sale folio, open refund, ambiguity', () => {
+  const r = (id, folio, remainingCents, status = 'PENDING') => ({ id, sale: { folio }, remainingCents, status });
+  assert.equal(pickRefundForSale([r('a', 'A-1', 0, 'SETTLED'), r('b', 'A-1', 500), r('c', 'A-10', 9)], 'A-1').id, 'b');
+  assert.throws(() => pickRefundForSale([r('c', 'A-10', 9)], 'A-1'), /no hay reembolso/);
+  assert.throws(() => pickRefundForSale([], 'A-1'), /no hay reembolso/);
+  assert.throws(() => pickRefundForSale([r('a', 'A-1', 0, 'SETTLED')], 'A-1'), /ya está liquidado/);
+  assert.throws(() => pickRefundForSale([r('a', 'A-1', 1), r('b', 'A-1', 2)], 'A-1'), /2 reembolsos abiertos.*a \(1 c\)/);
+  // Payouts have no sale.
+  assert.throws(() => pickRefundForSale([{ id: 'p', sale: null, remainingCents: 5 }], 'A-1'), /no hay/);
+});
+
+test('settlementBody: default amount = remaining, cap and settled refund', () => {
+  const now = new Date('2026-12-10T12:00:00.000Z');
+  const refund = { id: REFUND_ID, status: 'PARTIALLY_SETTLED', remainingCents: 4200 };
+  assert.deepEqual(settlementBody({ method: 'bank_transfer' }, refund, now), {
+    amountCents: 4200,
+    method: 'bank_transfer',
+    settledAt: '2026-12-10T12:00:00.000Z',
+  });
+  assert.deepEqual(settlementBody({ method: 'cash', amountCents: 100, reference: 'r1' }, refund, now), {
+    amountCents: 100,
+    method: 'cash',
+    reference: 'r1',
+    settledAt: '2026-12-10T12:00:00.000Z',
+  });
+  assert.throws(() => settlementBody({ method: 'cash', amountCents: 4201 }, refund, now), /excede/);
+  assert.throws(
+    () => settlementBody({ method: 'cash' }, { id: 'x', status: 'SETTLED', remainingCents: 0 }, now),
+    /SETTLED/,
+  );
+  assert.match(
+    refundSummary({ id: 'x', status: 'SETTLED', netCents: 10, settledCents: 10, remainingCents: 0, sale: { folio: 'A-1' }, canceledVia: 'BOT' }),
+    /x SETTLED: neto 10 c, liquidado 10 c, pendiente 0 c \(venta A-1, canceledVia BOT\)/,
+  );
+});
+
+test('remind-cancellation DB target: repo URL wins over an inherited one, never prints credentials', () => {
+  const repo = 'postgresql://u:secret@localhost:5434/nest-practice';
+  const leaked = 'postgresql://bot:pw@localhost:55432/chatbot';
+  assert.deepEqual(resolveDatabaseUrl({ DATABASE_URL: leaked }, repo), {
+    url: repo,
+    source: 'archivo env del repo',
+    ignored: leaked,
+  });
+  assert.equal(resolveDatabaseUrl({ DATABASE_URL: repo }, repo).ignored, null);
+  assert.equal(
+    resolveDatabaseUrl({ DATABASE_URL: leaked, CHATBOT_SIM_DATABASE_URL: 'postgresql://x@127.0.0.1:1/y' }, repo).source,
+    'CHATBOT_SIM_DATABASE_URL',
+  );
+  assert.equal(resolveDatabaseUrl({ DATABASE_URL: leaked }, null).url, leaked);
+  assert.throws(() => resolveDatabaseUrl({}, null), /CHATBOT_SIM_DATABASE_URL/);
+  assert.equal(describeDbUrl(repo), 'localhost:5434/nest-practice');
+  assert.equal(describeDbUrl('postgresql://u:p@db/x?schema=s'), 'db:5432/x?schema=s');
+  assert.doesNotMatch(describeDbUrl(repo), /secret|u:/);
+  assert.equal(describeDbUrl('nope'), '(DATABASE_URL ilegible)');
+});
+
+test('folioNumber reads S-folios, digits and numbers', () => {
+  assert.equal(folioNumber('S-000102'), 102);
+  assert.equal(folioNumber('102'), 102);
+  assert.equal(folioNumber(102), 102);
+  assert.equal(folioNumber(undefined), null);
 });
