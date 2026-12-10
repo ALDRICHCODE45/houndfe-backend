@@ -2694,6 +2694,68 @@ describe('ChatbotApiService', () => {
       expect(client.sale.findMany).not.toHaveBeenCalled();
       expect(result).toEqual([]);
     });
+
+    // fulfillmentMode per order: the bot's own Sale.fulfillmentMode wins;
+    // otherwise it is derived from the POS Sale.deliveryMethod; else null.
+    describe('fulfillmentMode', () => {
+      const saleRow = (overrides: Record<string, unknown>) => ({
+        id: 'sale-x',
+        folio: null,
+        status: 'CONFIRMED',
+        paymentStatus: null,
+        deliveryStatus: 'PENDING',
+        channel: 'ONLINE',
+        totalCents: 1000,
+        paidCents: 0,
+        debtCents: 1000,
+        confirmedAt: new Date('2026-06-11T00:00:00.000Z'),
+        customerId: 'cust-1',
+        fulfillmentMode: null,
+        deliveryMethod: null,
+        items: [],
+        payments: [],
+        ...overrides,
+      });
+
+      it.each([
+        ['bot DELIVERY', { fulfillmentMode: 'DELIVERY' }, 'DELIVERY'],
+        ['bot PICKUP', { fulfillmentMode: 'PICKUP' }, 'PICKUP'],
+        [
+          'bot mode wins over deliveryMethod',
+          { fulfillmentMode: 'PICKUP', deliveryMethod: 'CARRIER' },
+          'PICKUP',
+        ],
+        [
+          'POS STORE_PICKUP',
+          { channel: 'POS', deliveryMethod: 'STORE_PICKUP' },
+          'PICKUP',
+        ],
+        [
+          'POS CARRIER',
+          { channel: 'POS', deliveryMethod: 'CARRIER' },
+          'DELIVERY',
+        ],
+        [
+          'POS OWN_ROUTE',
+          { channel: 'POS', deliveryMethod: 'OWN_ROUTE' },
+          'DELIVERY',
+        ],
+        ['old sale without either', {}, null],
+      ])('%s', async (_label, overrides, expected) => {
+        const client = tenantPrisma.getClient();
+        customerRepository.findByPhone.mockResolvedValue({
+          id: 'cust-1',
+        } as never);
+        client.sale.findMany.mockResolvedValue([saleRow(overrides)]);
+
+        const [order] = await service.getOrderHistoryByPhone({
+          phoneCountryCode: '52',
+          phone: '5512345678',
+        });
+
+        expect(order.fulfillmentMode).toBe(expected);
+      });
+    });
   });
 
   describe('cancelBotSale', () => {

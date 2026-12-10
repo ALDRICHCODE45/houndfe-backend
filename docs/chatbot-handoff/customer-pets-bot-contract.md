@@ -253,6 +253,18 @@ Deleting a customer (POS flow) deletes its pets too; their sale lines keep the s
 - **`?petId=<uuid>`** keeps only the orders with **at least one line for that pet**, and each returned order keeps **all its lines** (the other lines show their own `pet`). A malformed UUID → `400`. A pet that is not one of **this customer's** (unknown, another customer's or another sucursal's) → **`404 PET_NOT_FOUND`**, never an empty list; so does an unknown phone **when `petId` is sent** (without `petId` an unknown phone is still `[]`). A pet with no orders yet → `200 []`.
 - **The order of the lines inside an order is not guaranteed** (pre-existing behavior of this route; do not rely on it, match lines by `productId` / `variantId`).
 
+### 6.1 `fulfillmentMode` per order (additive)
+
+Each order also carries `fulfillmentMode: "DELIVERY" | "PICKUP" | null`, so the bot no longer needs to infer it from `shippingAddress`:
+
+| Value comes from | When |
+| --- | --- |
+| the order's own pickup/delivery choice (`DELIVERY` / `PICKUP`) | bot orders that recorded it at checkout |
+| the POS delivery method: store pickup → `PICKUP`; carrier or own route → `DELIVERY` | POS orders with a delivery method |
+| `null` | old orders that recorded neither — **unknown**, do not assume pickup or delivery |
+
+There is no separate "source" field: the bot only needs pickup vs delivery, and `null` already marks "unknown". `shippingAddress` is unchanged and may still be `null` on a `DELIVERY` order (old bot orders, POS orders without an address).
+
 ## 7. Migration of the bot's existing pets
 
 The normal create route with its idempotency is enough; there is no separate import.
