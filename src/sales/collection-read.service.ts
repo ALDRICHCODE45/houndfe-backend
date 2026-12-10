@@ -49,7 +49,7 @@ import type {
   CollectionReceiptDto,
   CollectionTenderResponseDto,
 } from './dto/customer-collection.dto';
-import { TENDER_METHODS as TENDER_METHOD_VALUES } from './domain/tender-method';
+import { COLLECTION_METHODS as TENDER_METHOD_VALUES } from './domain/tender-method';
 
 const DEFAULT_BUSINESS_TIMEZONE = 'America/Mexico_City';
 const TENDER_METHODS: ReadonlySet<string> = new Set(TENDER_METHOD_VALUES);

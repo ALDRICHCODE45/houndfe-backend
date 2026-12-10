@@ -638,7 +638,10 @@ export interface ISaleRepository {
         | 'card_debit'
         | 'transfer'
         | 'voucher'
-        | 'other';
+        | 'other'
+        // bot-sale-cancel / S11 follow-up — «Saldo a favor» on an abono (the
+        // caller debits the customer's balance in the same transaction).
+        | 'store_credit';
       amountCents: number;
       reference?: string | null;
       metadataJson?: unknown;

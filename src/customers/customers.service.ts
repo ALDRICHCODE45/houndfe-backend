@@ -303,7 +303,9 @@ export class CustomersService {
 
   /**
    * 409 `CUSTOMER_HAS_OPEN_DEBT` while the customer owes money (audit-fixes
-   * D14, checked inside the repository's delete transaction).
+   * D14, checked inside the repository's delete transaction), then 409
+   * `CUSTOMER_HAS_STORE_CREDIT` {balanceCents} while it has store credit
+   * (bot-sale-cancel / S11, owner 2026-12-10).
    */
   async remove(id: string): Promise<void> {
     const customer = await this.customerRepo.findById(id);

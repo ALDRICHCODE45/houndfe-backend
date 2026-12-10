@@ -353,7 +353,10 @@ type SupportedPaymentCollectionMethod =
   | 'card_debit'
   | 'transfer'
   | 'voucher'
-  | 'other';
+  | 'other'
+  // bot-sale-cancel / S11 follow-up (owner 2026-12-10, doc 74 §13-16) —
+  // «Saldo a favor» on `POST /sales/:id/payments` (owner mode only).
+  | 'store_credit';
 
 type CollectionPaymentEntry = {
   method: SupportedPaymentCollectionMethod;
@@ -1041,8 +1044,11 @@ function resolveDueDate(
 
 function isSupportedCollectionMethod(
   method: string,
+  allowStoreCredit: boolean,
 ): method is SupportedPaymentCollectionMethod {
-  return isTenderMethod(method);
+  return (
+    isTenderMethod(method) || (allowStoreCredit && method === 'store_credit')
+  );
 }
 
 /**
@@ -1069,19 +1075,34 @@ function requireLedgerPaymentMethod(method: string): CashPaymentMethod {
   return method;
 }
 
-function normalizeCollectionRequestPayments(dto: {
-  method?: string;
-  amountCents?: number;
-  reference?: string;
-  // Custom Payment Methods (custom-payment-methods / WU2 — D5)
-  paymentMethodId?: string;
-  payments?: Array<{
-    method: string;
-    amountCents: number;
+/**
+ * bot-sale-cancel / S11 follow-up — `allowStoreCredit` only on the owner
+ * `POST /sales/:id/payments`: the pickup handover, the route stop and the
+ * receipt review refuse `store_credit` (PAYMENT_METHOD_NOT_SUPPORTED), and
+ * the fixed tender never carries a `paymentMethodId` (same answer).
+ */
+function normalizeCollectionRequestPayments(
+  dto: {
+    method?: string;
+    amountCents?: number;
     reference?: string;
+    // Custom Payment Methods (custom-payment-methods / WU2 — D5)
     paymentMethodId?: string;
-  }>;
-}): CollectionPaymentEntry[] {
+    payments?: Array<{
+      method: string;
+      amountCents: number;
+      reference?: string;
+      paymentMethodId?: string;
+    }>;
+  },
+  options: { allowStoreCredit: boolean } = { allowStoreCredit: false },
+): CollectionPaymentEntry[] {
+  const supported = (
+    method: string,
+    paymentMethodId: string | undefined,
+  ): method is SupportedPaymentCollectionMethod =>
+    isSupportedCollectionMethod(method, options.allowStoreCredit) &&
+    !(method === 'store_credit' && paymentMethodId);
   const hasLegacy = dto.method !== undefined || dto.amountCents !== undefined;
   const hasArray = dto.payments !== undefined;
 
@@ -1099,7 +1120,7 @@ function normalizeCollectionRequestPayments(dto: {
     }
 
     return entries.map((entry) => {
-      if (!isSupportedCollectionMethod(entry.method)) {
+      if (!supported(entry.method, entry.paymentMethodId)) {
         throw new BusinessRuleViolationError(
           'PAYMENT_METHOD_NOT_SUPPORTED',
           'PAYMENT_METHOD_NOT_SUPPORTED',
@@ -1124,7 +1145,7 @@ function normalizeCollectionRequestPayments(dto: {
     );
   }
 
-  if (!isSupportedCollectionMethod(dto.method)) {
+  if (!supported(dto.method, dto.paymentMethodId)) {
     throw new BusinessRuleViolationError(
       'PAYMENT_METHOD_NOT_SUPPORTED',
       'PAYMENT_METHOD_NOT_SUPPORTED',
@@ -8996,7 +9017,8 @@ export class SalesService {
         | 'transfer'
         | 'voucher'
         | 'other'
-        | 'credit';
+        | 'credit'
+        | 'store_credit';
       amountCents?: number;
       reference?: string;
       // Custom Payment Methods (custom-payment-methods / WU2 — D5)
@@ -9009,7 +9031,8 @@ export class SalesService {
           | 'transfer'
           | 'voucher'
           | 'other'
-          | 'credit';
+          | 'credit'
+          | 'store_credit';
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
@@ -9061,7 +9084,8 @@ export class SalesService {
         | 'transfer'
         | 'voucher'
         | 'other'
-        | 'credit';
+        | 'credit'
+        | 'store_credit';
       amountCents?: number;
       reference?: string;
       // Custom Payment Methods (custom-payment-methods / WU2 — D5)
@@ -9074,7 +9098,8 @@ export class SalesService {
           | 'transfer'
           | 'voucher'
           | 'other'
-          | 'credit';
+          | 'credit'
+          | 'store_credit';
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
@@ -9096,8 +9121,13 @@ export class SalesService {
       );
     }
 
-    const normalizedPayments = normalizeCollectionRequestPayments(dto);
+    const normalizedPayments = normalizeCollectionRequestPayments(dto, {
+      allowStoreCredit: authMode === 'owner',
+    });
     const hashPayments = sortPaymentsForHash(normalizedPayments);
+    const paysWithStoreCredit = normalizedPayments.some(
+      (payment) => payment.method === 'store_credit',
+    );
 
     // Cash-register closing / T4 — `cashSessionId` participates ONLY when
     // present, so an omitted session keeps the exact legacy hash while a
@@ -9146,6 +9176,14 @@ export class SalesService {
           actorId,
         );
       }
+      // bot-sale-cancel / S11 follow-up — a `store_credit` abono debits the
+      // sale customer's balance: lock order customer → sale row (the store
+      // credit ledger, the POS charge, the cancellation and the customer
+      // DELETE). The customer id is read unlocked here and re-checked under
+      // the sale lock below.
+      const preLockedCustomerId = paysWithStoreCredit
+        ? await this.lockSaleCustomer(saleId)
+        : null;
       const sale = await this.saleRepo.findByIdForUpdate(saleId);
       // Owner rule: a POS sale (draft or confirmed) is collected only by its
       // own cashier. pay-in-store-pickup / T1 — ONLINE (bot) sales are
@@ -9188,6 +9226,15 @@ export class SalesService {
           'SALE_NOT_CONFIRMABLE_FOR_PAYMENT',
         );
       }
+      if (paysWithStoreCredit) {
+        if (!sale.customerId) throw storeCreditCustomerRequired();
+        // The customer changed between the unlocked read and the sale lock:
+        // locking the new one now would invert the order — abort (nothing
+        // written) with the retryable 409, like the POS charge.
+        if (sale.customerId !== preLockedCustomerId) {
+          throw new ConcurrentLockConflictError();
+        }
+      }
       const updated = await this.collectPayments(
         sale,
         actorId,
@@ -9203,6 +9250,13 @@ export class SalesService {
         totalCents: updated.totalCents,
         paymentStatus: updated.paymentStatus,
         paymentIds: updated.paymentIds,
+        // bot-sale-cancel / S11 follow-up — only when `store_credit` was sent.
+        ...(updated.storeCredit
+          ? {
+              storeCreditAppliedCents: updated.storeCredit.appliedCents,
+              storeCreditBalanceCents: updated.storeCredit.balanceAfterCents,
+            }
+          : {}),
       };
 
       await this.saleRepo.markPaymentIdempotencySucceeded(
@@ -9292,7 +9346,8 @@ export class SalesService {
           | 'card_debit'
           | 'transfer'
           | 'voucher'
-          | 'other';
+          | 'other'
+          | 'store_credit';
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
@@ -9471,13 +9526,7 @@ export class SalesService {
     // via the resolver and snapshots it under `metadataJson.catalog`.
     // Reviewer mode stays unchanged (origin key only).
     let paymentsToPersist: Array<{
-      method:
-        | 'cash'
-        | 'card_credit'
-        | 'card_debit'
-        | 'transfer'
-        | 'voucher'
-        | 'other';
+      method: SupportedPaymentCollectionMethod;
       amountCents: number;
       reference?: string;
       metadataJson?: unknown;
@@ -9494,7 +9543,9 @@ export class SalesService {
     } else {
       const ownerPayments: typeof normalizedPayments = [];
       for (const payment of normalizedPayments) {
-        if (!payment.paymentMethodId) {
+        // `store_credit` never has a catalog row (a `paymentMethodId` with it
+        // was already refused by the normalizer).
+        if (!payment.paymentMethodId || payment.method === 'store_credit') {
           ownerPayments.push(payment);
           continue;
         }
@@ -9528,6 +9579,39 @@ export class SalesService {
       payments: paymentsToPersist,
     });
 
+    // bot-sale-cancel / S11 follow-up (doc 74 §13-16) — the `store_credit`
+    // part is debited from the sale customer's balance in this transaction
+    // (SALE_DEBIT, under the customer row lock the caller took first; 422
+    // STORE_CREDIT_INSUFFICIENT {availableCents} rolls the payment rows
+    // back). It is never money of the cash session (filtered below).
+    const storeCreditCents = paymentsToPersist.reduce(
+      (sum, payment) =>
+        payment.method === 'store_credit' ? sum + payment.amountCents : sum,
+      0,
+    );
+    let storeCredit: {
+      appliedCents: number;
+      balanceAfterCents: number;
+    } | null = null;
+    if (storeCreditCents > 0) {
+      if (!sale.customerId) throw storeCreditCustomerRequired();
+      const movement = await applyStoreCreditMovement(
+        this.tenantPrisma.getClient(),
+        tenantId,
+        {
+          customerId: sale.customerId,
+          type: 'SALE_DEBIT',
+          amountCents: -storeCreditCents,
+          saleId: sale.id,
+          byUserId: actorId,
+        },
+      );
+      storeCredit = {
+        appliedCents: storeCreditCents,
+        balanceAfterCents: movement.balanceAfterCents,
+      };
+    }
+
     // Cash-register closing / T4 — later collection: `changeDueCents` is
     // always 0 on this path, the created rows keep the resolved catalog /
     // bot-origin snapshots, and the movement lands in the SAME ambient
@@ -9537,12 +9621,18 @@ export class SalesService {
         sessionId: cashSessionId,
         actorId,
         saleId: sale.id,
-        payments: paymentsToPersist.map((payment, index) => ({
-          paymentId: updated.paymentIds[index],
-          method: payment.method,
-          amountCents: payment.amountCents,
-          metadataJson: payment.metadataJson,
-        })),
+        payments: paymentsToPersist.flatMap((payment, index) =>
+          payment.method === 'store_credit'
+            ? []
+            : [
+                {
+                  paymentId: updated.paymentIds[index],
+                  method: payment.method,
+                  amountCents: payment.amountCents,
+                  metadataJson: payment.metadataJson,
+                },
+              ],
+        ),
         changeDueCents: 0,
         occurredAt: new Date(),
       });
@@ -9576,7 +9666,28 @@ export class SalesService {
       });
     }
 
-    return updated;
+    return { ...updated, storeCredit };
+  }
+
+  /**
+   * bot-sale-cancel / S11 follow-up — locks the customer of a sale `FOR NO
+   * KEY UPDATE` (the store credit ledger lock) BEFORE the sale row, and
+   * returns its id (null: no such sale / no customer). The id is read
+   * unlocked, so callers re-check it under the sale lock.
+   */
+  private async lockSaleCustomer(saleId: string): Promise<string | null> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const row = await this.tenantPrisma.getClient().sale.findFirst({
+      where: { id: saleId, tenantId },
+      select: { customerId: true },
+    });
+    if (!row?.customerId) return null;
+    const balance = await lockStoreCreditBalance(
+      this.tenantPrisma.getClient(),
+      tenantId,
+      row.customerId,
+    );
+    return balance === null ? null : row.customerId;
   }
 
   /**

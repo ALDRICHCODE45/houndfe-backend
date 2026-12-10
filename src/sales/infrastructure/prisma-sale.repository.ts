@@ -2224,7 +2224,8 @@ export class PrismaSaleRepository implements ISaleRepository {
         | 'card_debit'
         | 'transfer'
         | 'voucher'
-        | 'other';
+        | 'other'
+        | 'store_credit';
       amountCents: number;
       reference?: string | null;
       metadataJson?: unknown;
@@ -2290,7 +2291,8 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'CARD_DEBIT'
           | 'TRANSFER'
           | 'VOUCHER'
-          | 'OTHER',
+          | 'OTHER'
+          | 'STORE_CREDIT',
         amountCents: payment.amountCents,
         reference: payment.reference ?? null,
         metadataJson:

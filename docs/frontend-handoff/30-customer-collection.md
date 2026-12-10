@@ -43,7 +43,7 @@ Both routes take the same body. Unknown fields are rejected with `400` (`forbidN
 
 | Field | Preview | Apply | Rule |
 |---|---|---|---|
-| `payments` | optional, **0–5** tenders | required, **1–5** tenders | Each tender: `method` ∈ `cash`, `card_credit`, `card_debit`, `transfer` (no `credit`). `amountCents` is an integer from 1 to 2,147,483,647. The **sum** of all tenders is also at most 2,147,483,647 (`PAYMENTS_TOTAL_TOO_LARGE`) |
+| `payments` | optional, **0–5** tenders | required, **1–5** tenders | Each tender: `method` ∈ `cash`, `card_credit`, `card_debit`, `transfer`, `voucher`, `other`, `store_credit` (no `credit`). `store_credit` = «Saldo a favor», see §5.3. `amountCents` is an integer from 1 to 2,147,483,647. The **sum** of all tenders is also at most 2,147,483,647 (`PAYMENTS_TOTAL_TOO_LARGE`) |
 | `payments[].paymentMethodId` | optional | optional | UUID of a catalog payment method whose category matches `method`. Its name and subtitle are stored as a snapshot (`catalog`), the same as on the single-sale route |
 | `payments[].reference` | optional | optional | string, at most **120** characters. It is copied onto every payment row the tender produces |
 | `cashSessionId` | accepted, ignored | **required** | UUID of an OPEN session owned by the caller. If you omit it on apply you get `422 CASH_SESSION_REQUIRED`. `null` or a malformed id is a validation `400` (`INVALID_CASH_SESSION_ID`) |
@@ -60,7 +60,7 @@ Both routes take the same body. Unknown fields are rejected with `400` (`forbidN
    - Overdue sales therefore come first.
 3. **Fill (Q2):** each sale receives `min(remaining amount, its debt)`. The last sale reached may stay **partial**. The sales after it receive 0.
 4. **Tenders to sales:** tenders are used in request order, **except cash, which is always used last**. That way any change comes out of cash. Each (sale, tender part) becomes its own payment row with the **applied** amount, never the tendered amount.
-5. **Change (Q3):** an excess over the debt of the candidates is change only when there is cash and the change is **≤ the cash tendered**. Otherwise you get `422 COLLECTION_EXCEEDS_DEBT`. There is no customer credit balance.
+5. **Change (Q3):** an excess over the debt of the candidates is change only when there is cash and the change is **≤ the cash tendered**. Otherwise you get `422 COLLECTION_EXCEEDS_DEBT`. An excess never goes to the customer's store credit. `store_credit` is a non-cash tender, so it is used before cash and is never change (§5.3).
 
 **Example** (contract §3 plus a fourth sale D):
 
@@ -214,7 +214,24 @@ The apply route checks in this order and answers the first failure:
 8. Catalog payment method: `404 PAYMENT_METHOD_NOT_FOUND`, `409 INACTIVE_PAYMENT_METHOD`, `400 PAYMENT_METHOD_CATEGORY_MISMATCH`.
 9. `409 COLLECTION_DEBT_CHANGED`.
 
+`store_credit` (§5.3) adds two checks: `422 PAYMENT_METHOD_NOT_SUPPORTED` (a `store_credit` tender with `paymentMethodId`) right after step 2, before the idempotency slot; and `422 STORE_CREDIT_INSUFFICIENT` right after step 7 (before the catalog errors and the 409).
+
 So the 422s of steps 6–7 and the catalog errors **win over** `COLLECTION_DEBT_CHANGED`. Example: a concurrent payment lowers the debt so that your card now exceeds it. You get `422 COLLECTION_EXCEEDS_DEBT`, not the 409. For those errors, call the preview again to show the new numbers.
+
+### 5.3 Store credit («Saldo a favor», `store_credit`)
+
+Owner decision (2026-12-10, doc 74 §13-12): «En «Registrar pago» y «Cobrar todo» aparece saldo a favor como forma de pago».
+
+```json
+{ "payments": [ { "method": "store_credit", "amountCents": 70000 }, { "method": "cash", "amountCents": 40000 } ], "cashSessionId": "uuid", "expectedDebtCents": 100000 }
+```
+
+- A **fixed** tender, like on the counter charge (doc 74 §8.4): not in the payment-method catalog, never with `paymentMethodId` (→ `422 PAYMENT_METHOD_NOT_SUPPORTED`). Combinable with the other tenders, up to 5 in total.
+- It spends the balance of **this customer** (`storeCreditBalanceCents` on the customer reads, doc 74 §7). Show the option only when that balance is > 0; suggest at most `min(balance, debtCents)`.
+- Non-cash: it is used before cash, so it is never change. Each (sale, tender part) is a payment row with `method: "store_credit"` («Saldo a favor» on the receipts and the «Comprobante de cobro»).
+- Preview: the store credit tenders above the balance → `422 STORE_CREDIT_INSUFFICIENT {availableCents}` (balance read without locks). Apply: the customer row is locked **first** (the store credit ledger lock), the balance is checked under that lock (`422 STORE_CREDIT_INSUFFICIENT`, `availableCents` at the root and under `details`; nothing is written), and each sale that received store credit gets one store credit movement (`SALE_PAYMENT` in `GET /customers/:id/store-credit/movements`, with the sale and the cashier). Two collections / abonos of the same customer serialize: the second gets `STORE_CREDIT_INSUFFICIENT` if the balance is no longer enough.
+- Cash session: store credit rows produce **no** cash movement (only the other tenders and the change do).
+- Cancelling a collected sale gives its store credit part back to the balance automatically (doc 74 §5.1), also when it was paid through a collection.
 
 ## 6. Read — `GET /collections/:collectionId`
 
@@ -290,6 +307,8 @@ The sales module body is `{ statusCode, error: "<CODE>", message, timestamp, …
 | 422 | `COLLECTION_NO_OPEN_DEBT` | preview, apply | the customer has nothing to collect |
 | 422 | `COLLECTION_SALE_NOT_ELIGIBLE` (body has `saleId`) | preview, apply | a selected sale is unknown, foreign, of another customer, not CONFIRMED or has no debt |
 | 422 | `COLLECTION_EXCEEDS_DEBT` | preview, apply | the excess has no cash to cover it, or is larger than the cash tendered |
+| 422 | `PAYMENT_METHOD_NOT_SUPPORTED` | preview, apply | a `store_credit` tender with `paymentMethodId` (§5.3) |
+| 422 | `STORE_CREDIT_INSUFFICIENT` (body has `availableCents` and `details.availableCents`) | preview, apply | the `store_credit` tenders exceed the customer's balance (§5.3) |
 | 500 | `PDF_GENERATION_FAILED` | PDF | rendering failed |
 
 The `message` of the `CASH_*` codes is an English sentence. Never show it; map the `error` code.
@@ -315,7 +334,7 @@ The `message` of the `CASH_*` codes is an English sentence. Never show it; map t
 
 - **Unlocked reads, informational only.** `remainingCustomerDebtCents`, and the part of `debtCents` that belongs to sales receiving nothing, may be read **without locks**: without `saleIds` the sales that receive 0 are never locked, and with `saleIds` the customer total is summed outside the selection. A concurrent payment on one of those sales can make these numbers stale by that payment. Money never moves on those sales, so treat the numbers as informational. The sales that do receive money are always locked and checked.
 - **Cash movements and change.**
-  - Each payment row produces one `SALE_PAYMENT` cash movement (source = the payment).
+  - Each payment row produces one `SALE_PAYMENT` cash movement (source = the payment), except the `store_credit` rows (§5.3), which never touch the cash session.
   - The change is one `SALE_CHANGE` movement whose `sourceId` is the **collection id, not a sale id**. Never resolve a `SALE_CHANGE` `sourceId` as a sale.
   - To keep the drawer right, the `SALE_PAYMENT` movement of the **last applied cash part** carries its applied amount plus the change, so that movement's amount is larger than its payment row.
   - If no cash was applied at all (the non-cash tenders covered the debt and every cash cent is change), no cash movement and no `SALE_CHANGE` are written. The cash never entered the drawer, and the change is recorded only on the collection.

@@ -13,7 +13,8 @@
  *   so any excess is cash. One part per (sale, tender) for the APPLIED amount.
  * - Change (owner Q3 «Sí, solo hasta el efectivo entregado»): the excess over
  *   the debt is change only while it does not exceed the cash tendered;
- *   otherwise `COLLECTION_EXCEEDS_DEBT` (there is no customer balance).
+ *   otherwise `COLLECTION_EXCEEDS_DEBT` (an excess never goes to the
+ *   customer's store credit).
  */
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
 
@@ -23,7 +24,10 @@ export type CollectionTenderMethod =
   | 'card_debit'
   | 'transfer'
   | 'voucher'
-  | 'other';
+  | 'other'
+  // bot-sale-cancel / S11 follow-up — «Saldo a favor»: non-cash, consumed
+  // with the other non-cash tenders (before cash), so it is never change.
+  | 'store_credit';
 
 export interface CollectionCandidate {
   saleId: string;
