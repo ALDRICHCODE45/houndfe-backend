@@ -1,6 +1,6 @@
 # Chatbot ↔ backend: cancelación de pedidos desde WhatsApp y reembolsos — contrato del bot v1
 
-**Estado:** **contrato para construir en paralelo; todavía sin código.** Tarea: `odd/tasks/bot-sale-cancel.md` (S1–S13; decisiones L1–L4), rama `feat/bot-sale-cancel`. Lado POS: `docs/frontend-handoff/74-cancelaciones-y-reembolsos.md` (el bot no llama nada de ese documento). Las formas salen del código actual (`src/chatbot-api/presentation/chatbot-api.controller.ts`, `dto/cancel-bot-sale.request.ts`, `src/sales/sales.service.ts` `cancelSale` / `applyCancellation` / `buildCancellationRefunds`, `src/sales/domain/sale.entity.ts` `Sale.cancel`, `order-history.response.ts`, `src/chatbot-requests/domain/chatbot-feed.ts`, `bot-request-envelope.ts`) más lo que agregan T1–T4. Si la implementación difiere, este documento se corrige con una sección «Diferencias con el contrato», como los demás handoffs.
+**Estado:** **T1 implementado** en la rama `feat/bot-sale-cancel` (sin publicar todavía; ver «Diferencias con el contrato (T1)» al final); T2–T4 siguen siendo contrato para construir en paralelo. Tarea: `odd/tasks/bot-sale-cancel.md` (S1–S13; decisiones L1–L4), rama `feat/bot-sale-cancel`. Lado POS: `docs/frontend-handoff/74-cancelaciones-y-reembolsos.md` (el bot no llama nada de ese documento). Las formas salen del código actual (`src/chatbot-api/presentation/chatbot-api.controller.ts`, `dto/cancel-bot-sale.request.ts`, `src/sales/sales.service.ts` `cancelSale` / `applyCancellation` / `buildCancellationRefunds`, `src/sales/domain/sale.entity.ts` `Sale.cancel`, `order-history.response.ts`, `src/chatbot-requests/domain/chatbot-feed.ts`, `bot-request-envelope.ts`) más lo que agregan T1–T4. Si la implementación difiere, este documento se corrige con una sección «Diferencias con el contrato», como los demás handoffs.
 
 Marcas: **(a confirmar en implementación)** = propuesta del backend que la implementación debe verificar contra el código; **(abierto)** = necesita decisión del dueño, del bot o del frontend. Lista completa en §12.
 
@@ -16,12 +16,13 @@ Marcas: **(a confirmar en implementación)** = propuesta del backend que la impl
 | O3 | El personal ajusta el saldo (sumar/restar) o lo convierte en reembolso por transferencia, con permiso propio y motivo obligatorio; todo queda en el historial | §8.1 (pantalla: doc 74) |
 | O4 | Una aprobación pendiente **nunca vence** ni se aprueba/rechaza sola: queda pendiente. Tras X horas (por sucursal) va un recordatorio al equipo y el bot recibe `sale.cancel_still_pending`. **No hay estado `EXPIRED`** | §6.4 |
 | F (frontend) | Destino `BANK_TRANSFER` (no `TRANSFER`); la aprobación es un **subtipo nuevo de solicitud del chatbot, `CANCELLATION`**, en la bandeja «Solicitudes»; configuración en `pos-settings` | §4.3, §6 |
+| L6 (dueño, 2026-12-10) | Recordatorio de aprobación «Se repite cada X horas» (el bot le avisa al cliente **solo la primera vez**); aviso al cliente cuando el personal cancela «Solo si la venta vino del bot»; deducciones: la política de la sucursal calcula una **deducción esperada para toda cancelación** (bot y POS), que el personal puede modificar con un permiso propio y motivo antes de pagar | §5.1, §6.4, §7 |
 
 ## 1. Qué está disponible y cuándo
 
 | Fase | Para el bot | Estado |
 | --- | --- | --- |
-| **T1** | Propiedad por teléfono (S1), `X-Idempotency-Key` (S2), `cancellable` / `cancelBlockReason` (S3), bloque `refund` con `refundPendingCents` (S4; sin deducciones ni destino), borde CREDIT con abonos (§5.4), comprobante pendiente cerrado (§5.5), `canceledVia`, `sale.canceled_by_staff` (S7) | contrato |
+| **T1** | Propiedad por teléfono (S1), `X-Idempotency-Key` (S2), `cancellable` / `cancelBlockReason` (S3), bloque `refund` con `refundPendingCents` (S4; sin deducciones ni destino), borde CREDIT con abonos (§5.4), comprobante pendiente cerrado (§5.5), `canceledVia`, `sale.canceled_by_staff` (S7) | **implementado** (rama) |
 | **T2** | Modo por sucursal: al momento o con aprobación (`202` + solicitud `CANCELLATION`), `sale.cancel_approved` / `sale.cancel_rejected` / `sale.cancel_still_pending`, deducciones en `refund.deductions` | contrato |
 | **T3** | `refundDestination` `BANK_TRANSFER` obligatorio en ventas con pagos (`REFUND_DESTINATION_REQUIRED`, `CLABE_INVALID`), `refund.settled` | contrato |
 | **T4** | Saldo a favor: destino `STORE_CREDIT`, `customer.storeCreditBalanceCents` en `by-phone`, `sale.storeCreditCents` en el checkout | contrato |
@@ -83,7 +84,7 @@ Scope `sales:write` (sin cambio). `saleId` UUID (`400` si no). Presupuesto `writ
   "phone": "5512349901",
   "reason": "CUSTOMER_REQUEST",
   "cashierUserId": "uuid",
-  "refundDestination": { "type": "BANK_TRANSFER", "clabe": "012180001234567891", "holderName": "Juan Pérez López" }
+  "refundDestination": { "type": "BANK_TRANSFER", "clabe": "012180001234567899", "holderName": "Juan Pérez López" }
 }
 ```
 
@@ -92,13 +93,13 @@ Scope `sales:write` (sin cambio). `saleId` UUID (`400` si no). Presupuesto `writ
 | `phoneCountryCode` | **obligatorio (nuevo, S1).** `^[0-9]{1,10}$`, como el checkout |
 | `phone` | **obligatorio (nuevo, S1).** `^[0-9]{1,20}$`, como el checkout |
 | `reason` | obligatorio, sin cambio de enum: `CUSTOMER_REQUEST`, `ORDER_ERROR`, `OUT_OF_STOCK`, `DUPLICATE_SALE`, `OTHER`. **Manda `CUSTOMER_REQUEST`** cuando el cliente cancela: el canal lo marca `canceledVia: "BOT"`, no hay un motivo nuevo. Los demás valores se siguen aceptando por compatibilidad. `HOLD_EXPIRED` sigue siendo solo del sistema |
-| `cashierUserId` | **ahora opcional** (S1). UUID. Si viene, queda como quien canceló y como actor del movimiento de stock. Si no viene, el actor es **el cajero de la venta** (`Sale.userId`, el que mandaste en el checkout), como hoy en los metadatos de entrega del bot **(a confirmar en implementación**; alternativa: un usuario de servicio del bot). Un id que no es usuario de la sucursal → `422 CASHIER_NOT_FOUND` **(a confirmar)** |
+| `cashierUserId` | **ahora opcional** (S1). UUID. Si viene, queda como quien canceló y como actor del movimiento de stock. Si no viene, el actor es **el cajero de la venta** (`Sale.userId`, el que mandaste en el checkout), como en los metadatos de entrega del bot (confirmado en T1). Un id que no es miembro de la sucursal → `422 CASHIER_NOT_FOUND` (confirmado en T1; se revisa después de la propiedad) |
 | `refundDestination` | §4.3. Obligatorio **solo** si la venta tiene pagos (`paidCents > 0`) y **solo desde T3**. En una venta sin pagos se ignora (`refund: null`) |
 
 ### 4.3 `refundDestination`
 
 ```json
-{ "type": "BANK_TRANSFER", "clabe": "012180001234567891", "holderName": "Juan Pérez López" }
+{ "type": "BANK_TRANSFER", "clabe": "012180001234567899", "holderName": "Juan Pérez López" }
 { "type": "STORE_CREDIT" }
 ```
 
@@ -108,7 +109,7 @@ Scope `sales:write` (sin cambio). `saleId` UUID (`400` si no). Presupuesto `writ
 | `STORE_CREDIT` | nada más | T4 (antes → `422 STORE_CREDIT_NOT_AVAILABLE`) |
 
 - **Dígito verificador** (para validarlo antes de llamar): pesos `3, 7, 1` repetidos sobre los primeros 17 dígitos; suma de `(dígito × peso) mod 10`; verificador = `(10 − (suma mod 10)) mod 10` = dígito 18.
-- La CLABE es **dato privado**: nunca vuelve completa al bot. En respuestas y feed va enmascarada: `{ "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7891" }`. `bankName` sale de los 3 primeros dígitos (catálogo de bancos); `null` si el código no se conoce. Con saldo: `{ "type": "STORE_CREDIT" }`.
+- La CLABE es **dato privado**: nunca vuelve completa al bot. En respuestas y feed va enmascarada: `{ "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7899" }`. `bankName` sale de los 3 primeros dígitos (catálogo de bancos); `null` si el código no se conoce. Con saldo: `{ "type": "STORE_CREDIT" }`.
 - El personal puede cambiar el destino antes de pagar (S10); `refund.settled` trae el destino final (§7.5).
 
 ### 4.4 Reglas, en orden
@@ -134,7 +135,7 @@ La cancelación hace lo de hoy (stock de vuelta por el kardex, reservas liberada
 | Sin clave | Como hoy: otro cancel de una venta ya cancelada devuelve el resultado guardado (§4.4-2); con solicitud abierta, `202` con la misma |
 | Error que no sea de idempotencia | La clave se libera; reintentar con la misma clave vuelve a ejecutar |
 
-La clave vale por credencial y venta. **(a confirmar en implementación):** hoy la clave interna es fija por venta (`sale:cancel:{saleId}`) y su hash incluye actor y motivo (cambiar el motivo daba `409`); v2 aplica estas reglas.
+La clave vale por credencial: la misma clave con la misma venta repite la respuesta; con otra venta, `IDEMPOTENCY_KEY_CONFLICT`. Implementado en T1: la clave se toma **dentro** de la transacción de la cancelación, así que cualquier rechazo (`404`, `409`, `422`) la libera solo; la clave fija por venta del POS (`sale:cancel:{saleId}`) ya no la usa el bot. Como un segundo intento con la misma clave espera a que termine el primero y luego repite su respuesta, `IDEMPOTENCY_KEY_IN_FLIGHT` casi nunca aparece; si aparece, reintenta con la misma clave.
 
 ### 4.6 `200` — cancelada al momento
 
@@ -156,7 +157,7 @@ La clave vale por credencial y venta. **(a confirmar en implementación):** hoy 
     "netCents": 79900,
     "storeCreditedCents": 0,
     "refundPendingCents": 79900,
-    "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7891" }
+    "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7899" }
   }
 }
 ```
@@ -190,15 +191,15 @@ Texto sugerido: «Listo, cancelamos tu pedido {folio}. Te devolveremos {refundPe
   "requestedAt": "2026-12-10T18:02:11.000Z",
   "refundPreview": {
     "paidCents": 89800,
-    "deductions": [ { "kind": "SHIPPING", "amountCents": 9900, "percent": null } ],
-    "netCents": 79900,
-    "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7891" }
+    "expectedDeductions": [ { "kind": "SHIPPING", "amountCents": 9900, "percent": null } ],
+    "expectedNetCents": 79900,
+    "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7899" }
   }
 }
 ```
 
 - `requestId` es una solicitud del chatbot de subtipo `CANCELLATION` (§6.2): **el backend la crea** con esta llamada; no hay otro `POST` del bot.
-- La venta **sigue activa** (`CONFIRMED`). `refundPreview` es informativo: el reembolso real se calcula al aprobar (pueden entrar abonos o cambiar la política).
+- La venta **sigue activa** (`CONFIRMED`). `refundPreview` es informativo: `expectedDeductions` / `expectedNetCents` son la **sugerencia** de la política (nombre `expected*` = calculado, sin aplicar); el reembolso real (`refund.deductions`, lo aplicado) se fija al aprobar, y el personal puede cambiar las deducciones al aprobar con su permiso y motivo (pueden entrar abonos o cambiar la política).
 - Texto sugerido: «Recibimos tu solicitud de cancelación del pedido {folio}. El equipo la revisa y te avisamos por aquí.»
 
 ### 4.8 Enviados o entregados → al equipo
@@ -223,7 +224,7 @@ Cuerpo de solo código `{ "statusCode", "error", "message" }` con `error === mes
 | 422 | `REFUND_DESTINATION_REQUIRED` | **T3.** venta con pagos sin `refundDestination` | pedir el destino |
 | 422 | `CLABE_INVALID` | CLABE sin 18 dígitos o verificador incorrecto | pedir la CLABE otra vez |
 | 422 | `STORE_CREDIT_NOT_AVAILABLE` | `STORE_CREDIT` antes de T4 | no ofrecer saldo |
-| 422 | `CASHIER_NOT_FOUND` | `cashierUserId` ajeno a la sucursal **(a confirmar)** | omitir el campo |
+| 422 | `CASHIER_NOT_FOUND` | `cashierUserId` que no es miembro de la sucursal | omitir el campo |
 | 429 | `RATE_LIMITED` + `Retry-After` | presupuesto `write` | esperar |
 
 ## 5. Reembolsos: lo que el bot debe saber
@@ -231,7 +232,7 @@ Cuerpo de solo código `{ "statusCode", "error", "message" }` con `error === mes
 ### 5.1 Qué se devuelve
 
 - **Lo pagado** (`paidCents`): pagos confirmados (efectivo, tarjeta, transferencia confirmada, vales, saldo a favor). Los comprobantes **pendientes** no cuentan (§5.5).
-- **Menos deducciones** de la política de la sucursal (T2, S12): ninguna, el envío pagado, o un porcentaje. Se aplican solas a las cancelaciones del bot; el personal puede editarlas con motivo, y el bot ve el monto final en `refund.settled`.
+- **Menos deducciones** de la política de la sucursal (T2, S12, L6): ninguna, el envío pagado, o un porcentaje. La política calcula una **deducción esperada** (`expectedDeductions`) para **toda** cancelación (bot y POS); al cancelar se aplica tal cual (`deductions`) salvo que el personal la cambie con su permiso y un motivo. El bot ve lo aplicado en `refund.deductions` y el monto final en `refund.settled`.
 - **Al destino elegido** (S10): `BANK_TRANSFER` queda pendiente hasta que el equipo transfiere y registra la referencia; `STORE_CREDIT` se abona en la misma operación (nunca queda pendiente).
 - Lo pagado **con saldo a favor** (T4) vuelve siempre al saldo, sea cual sea el destino; las deducciones salen primero de la parte que va al destino elegido **(abierto, §12-10)**.
 
@@ -247,10 +248,10 @@ El equipo puede transferir en varias partes; el bot **no** recibe aviso por cada
 
 Hoy `Sale.cancel` da `refundedCents = 0` para toda venta `CREDIT`, aunque haya abonos. **Desde T1** se devuelve **lo pagado** (`paidCents`), en cualquier origen (bot, POS, sistema), y la deuda restante se anula. Una venta del bot sin abonos sigue sin reembolso (`refund: null`). Ejemplo: total $1,000, abonado $300 → `paidCents: 30000`, `refundPendingCents: 30000` (sin deducciones).
 
-### 5.5 Comprobante de transferencia PENDING en una venta cancelada (L2, S5) — **propuesta, a confirmar en implementación**
+### 5.5 Comprobante de transferencia PENDING en una venta cancelada (L2, S5) — **implementado en T1**
 
-- Al cancelar, cada comprobante `PENDING` de la venta pasa a `REJECTED` con `rejectionReason: "SALE_CANCELED"` en la misma transacción, para que nadie apruebe un pago de una venta cancelada. `customerReason` queda `null`.
-- Su solicitud `TRANSFER_RECEIPT` se cierra como `CANCELLED` con motivo `SALE_CANCELED`, y llega `request.cancelled` con `reason: "SALE_CANCELED"`, `cancelledBy: "SYSTEM"` (valor nuevo). **No le mandes nada al cliente por ese item**: ACK `STALE` (el cliente ya sabe de la cancelación por tu respuesta, `sale.canceled_by_staff` o `sale.cancel_approved`).
+- Al cancelar (bot, POS o sistema), cada comprobante `PENDING` de la venta pasa a `REJECTED` con `rejectionReason: "SALE_CANCELED"` en la misma transacción, para que nadie apruebe un pago de una venta cancelada. `customerReason` queda `null`. (La revisión de comprobantes ya ocultaba los de ventas no confirmadas; ahora quedan cerrados de verdad.)
+- Su solicitud `TRANSFER_RECEIPT` abierta se cierra como `CANCELLED` con motivo `SALE_CANCELED` (evento de auditoría del sistema, sin actor; quien la atendía recibe el aviso de solicitud cerrada), y llega `request.cancelled` con `reason: "SALE_CANCELED"`, `cancelledBy: "SYSTEM"` (valor nuevo; el resto del payload como siempre: `requestId`). **No le mandes nada al cliente por ese item**: ACK `STALE` (el cliente ya sabe de la cancelación por tu respuesta, `sale.canceled_by_staff` o `sale.cancel_approved`).
 - Ese dinero **no** entra en `paidCents` (no estaba confirmado). Si el cliente dice que sí transfirió, abre una solicitud al equipo; el personal lo resuelve con un ajuste de saldo o un reembolso manual (doc 74) **(abierto, §12-5)**.
 - El apartado vencido no cambia: el barrido sigue sin cancelar ventas con comprobante pendiente (`sale.pickup_expired_review`).
 
@@ -295,7 +296,7 @@ Por `GET /chatbot-api/requests` (scope `requests:read`) la ves como cualquier ot
 
 ### 6.4 Nunca vence (O4)
 
-No hay `EXPIRED` ni decisión automática. Tras `botCancelApprovalReminderHours` (por sucursal, por defecto 24) sin decisión: un aviso al equipo en el POS y **un** `sale.cancel_still_pending` para ti. Un solo recordatorio por solicitud **(abierto, §12-9)**.
+No hay `EXPIRED` ni decisión automática. Cada `botCancelApprovalReminderHours` (por sucursal, por defecto 24) sin decisión: un aviso al equipo en el POS, **repetido** cada X horas hasta que se resuelva (L6). Tú recibes **un solo** `sale.cancel_still_pending` por solicitud: el del primer recordatorio (L6, «el bot le avisa al cliente solo la primera vez»).
 
 ## 7. Items del feed
 
@@ -328,7 +329,7 @@ Los cuatro tipos de cancelación y `refund.settled` son **items de venta**: sobr
 | `refund.settled` | T3 | un reembolso de una venta del bot (creada o cancelada por el bot) quedó en cero por acción del personal: último pago registrado o cambio de destino a saldo | §7.5 | reembolso |
 
 - **Una cancelación hecha por el bot no produce item** (ya tienes la respuesta). Un apartado vencido sigue produciendo solo `sale.pickup_expired`.
-- `sale.canceled_by_staff` solo para ventas creadas por el checkout del bot **(abierto, §12-7)**. La nota interna del personal (`cancelNote`) **no** viaja.
+- `sale.canceled_by_staff` solo para ventas creadas por el bot (`channel: ONLINE`; decisión del dueño L6). La nota interna del personal (`cancelNote`) **no** viaja. «Vencer apartado ahora» sigue produciendo solo `sale.pickup_expired`.
 - Unicidad por base de datos: una fila por (solicitud, tipo), (venta, tipo) o (reembolso, tipo). El feed sigue siendo al menos una vez: dedupe por `deliveryId`.
 
 ### 7.1 `sale.cancel_approved`
@@ -341,7 +342,7 @@ Los cuatro tipos de cancelación y `refund.settled` son **items de venta**: sobr
   "canceledAt": "2026-12-10T20:15:00.000Z", "cancelReason": "CUSTOMER_REQUEST",
   "refund": { "refundId": "cmw…", "paidCents": 89800, "deductions": [], "netCents": 89800,
               "storeCreditedCents": 0, "refundPendingCents": 89800,
-              "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7891" } } } }
+              "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7899" } } } }
 ```
 
 ### 7.2 `sale.cancel_rejected`
@@ -391,7 +392,7 @@ Una cancelación del POS puede venir sin destino (`destination: null`): el equip
   "method": "BANK_TRANSFER",
   "reference": "SPEI 0012345678",
   "settledAt": "2026-12-11T16:30:00.000Z",
-  "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7891" },
+  "destination": { "type": "BANK_TRANSFER", "holderName": "Juan Pérez López", "bankName": "BBVA MEXICO", "clabeLast4": "7899" },
   "settlements": [
     { "amountCents": 40000, "method": "BANK_TRANSFER", "reference": "SPEI 0012345601", "settledAt": "2026-12-10T22:00:00.000Z" },
     { "amountCents": 39900, "method": "BANK_TRANSFER", "reference": "SPEI 0012345678", "settledAt": "2026-12-11T16:30:00.000Z" }
@@ -452,23 +453,34 @@ Las demás rutas y campos del historial, el checkout sin `storeCreditCents`, los
 
 ## 11. Códigos nuevos (resumen)
 
-`REFUND_DESTINATION_REQUIRED`, `CLABE_INVALID`, `STORE_CREDIT_NOT_AVAILABLE`, `STORE_CREDIT_INSUFFICIENT {availableCents}`, `STORE_CREDIT_EXCEEDS_TOTAL {totalCents}`, `INVALID_IDEMPOTENCY_KEY`, `CASHIER_NOT_FOUND` (a confirmar). De siempre, con uso nuevo: `SALE_NOT_FOUND` (propiedad), `IDEMPOTENCY_KEY_IN_FLIGHT` (reintentar), `IDEMPOTENCY_KEY_CONFLICT` (solo otra venta). Valores nuevos: `cancelBlockReason` (`CANCEL_PENDING_APPROVAL` además de S3), `canceledVia` `BOT | POS | SYSTEM`, subtipo `CANCELLATION`, acciones `APPROVE_CANCELLATION` / `REJECT_CANCELLATION`, `cancelledBy: "SYSTEM"` y motivo `SALE_CANCELED` en `request.cancelled`.
+`REFUND_DESTINATION_REQUIRED`, `CLABE_INVALID`, `STORE_CREDIT_NOT_AVAILABLE`, `STORE_CREDIT_INSUFFICIENT {availableCents}`, `STORE_CREDIT_EXCEEDS_TOTAL {totalCents}`, `INVALID_IDEMPOTENCY_KEY`, `CASHIER_NOT_FOUND`. De siempre, con uso nuevo: `SALE_NOT_FOUND` (propiedad), `IDEMPOTENCY_KEY_IN_FLIGHT` (reintentar), `IDEMPOTENCY_KEY_CONFLICT` (solo otra venta). Valores nuevos: `cancelBlockReason` (`CANCEL_PENDING_APPROVAL` además de S3), `canceledVia` `BOT | POS | SYSTEM`, subtipo `CANCELLATION`, acciones `APPROVE_CANCELLATION` / `REJECT_CANCELLATION`, `cancelledBy: "SYSTEM"` y motivo `SALE_CANCELED` en `request.cancelled`.
 
 ## 12. Puntos abiertos
 
 | # | Punto | Propuesta | Decide |
 | --- | --- | --- | --- |
 | 1 | Liberar T1–T3 juntos al bot | sí | dueño / bot |
-| 2 | Actor por defecto sin `cashierUserId` | `Sale.userId` | implementación |
-| 3 | `422 CASHIER_NOT_FOUND` | sí | implementación |
-| 4 | Comprobante PENDING al cancelar | `REJECTED` + `SALE_CANCELED`; `request.cancelled` `SYSTEM` | implementación (L2) |
+| 2 | Actor por defecto sin `cashierUserId` | **resuelto (T1):** `Sale.userId` | implementación |
+| 3 | `422 CASHIER_NOT_FOUND` | **resuelto (T1):** sí (miembro de la sucursal) | implementación |
+| 4 | Comprobante PENDING al cancelar | **resuelto (T1):** `REJECTED` + `SALE_CANCELED`; `request.cancelled` `SYSTEM` | implementación (L2) |
 | 5 | Cliente que sí transfirió con comprobante cerrado | solicitud al equipo; ajuste de saldo o reembolso manual | dueño |
 | 6 | Pedidos cancelados recientes en el historial | no por ahora (agregar `status` + filtro si hace falta) | bot |
-| 7 | `sale.canceled_by_staff` solo para ventas creadas por el bot | sí (alternativa: todo cliente con chat) | dueño |
+| 7 | `sale.canceled_by_staff` solo para ventas creadas por el bot | **resuelto (L6):** solo ventas del bot | dueño |
 | 8 | Solicitud abierta cuando el POS cancela la venta → `CANCELLED` `SALE_CANCELED` | sí | dueño |
-| 9 | Recordatorio de aprobación: una vez o repetido | una vez | dueño |
+| 9 | Recordatorio de aprobación: una vez o repetido | **resuelto (L6):** al equipo se repite cada X horas; al bot, `sale.cancel_still_pending` solo la primera vez | dueño |
 | 10 | Deducciones cuando hubo pago con saldo | salen primero de lo que va al destino elegido | dueño |
-| 11 | Deducciones automáticas también en cancelaciones del POS | no: solo `BOT`; en el POS el personal las agrega | dueño (doc 74) |
+| 11 | Deducciones automáticas también en cancelaciones del POS | **resuelto (L6):** deducción esperada en toda cancelación (bot y POS), editable con `update:RefundDeduction` + motivo (doc 74 §3, §3.2) | dueño (doc 74) |
 | 12 | Ruta para que el bot fije el destino de un reembolso creado por el POS | no en v1 | bot / dueño |
 | 13 | `DEFERRED_WINDOW_CLOSED` para estos items | no (como `sale.pickup_*`) | bot |
 | 14 | Sin `request.answered` ni `request.overdue_notice` para `CANCELLATION` | sí | implementación / bot |
+
+## Diferencias con el contrato (T1)
+
+Lo que el código de T1 hace distinto de lo escrito arriba, o lo precisa:
+
+1. **Orden de validación.** `refundDestination` se valida antes que la propiedad: un `STORE_CREDIT` (`422 STORE_CREDIT_NOT_AVAILABLE`) o una CLABE inválida (`422 CLABE_INVALID`) responden aunque la venta no sea de ese cliente. No revela nada de la venta. En T1 el destino válido se ignora (no se guarda: T3).
+2. **Forma de `409 SHIPMENT_ACTIVE`.** Es la del guard de guías que ya usa el POS: `{ "statusCode": 409, "error": "SHIPMENT_ACTIVE", "code": "SHIPMENT_ACTIVE", "message": "The order has an active carrier label: cancel the label first", "details": { "shipmentId": "uuid" } }` (`shipmentId` dentro de `details`; `message` no es igual a `error`). Los demás errores siguen la forma de §4.9 (más `timestamp`).
+3. **`refund.refundPendingCents` es el de la cancelación.** En T1 = `netCents` (lo pagado). No baja cuando el equipo registra pagos del reembolso: un replay devuelve exactamente la respuesta original. El estado del pago llega con `refund.settled` (T3).
+4. **Reembolsos viejos.** Una venta cancelada antes de T1 (uno por pago) se lee como un solo `refund`: `refundId` = el reembolso más antiguo, montos sumados. Una venta CREDIT con abonos cancelada antes de T1 responde `refund: null` y `refundedCents: 0` (así quedó registrada).
+5. **Replay sin clave.** Una venta ya cancelada (por quien sea) responde el resultado guardado aunque cambien `reason` o `cashierUserId`; `canceledVia` dice quién la canceló (`POS`, `BOT`, `SYSTEM`, o `null` antes de T1).
+6. **`IDEMPOTENCY_KEY_IN_FLIGHT`** prácticamente no se observa (ver §4.5); el bot debe seguir tratándolo como «reintentar».

@@ -432,6 +432,8 @@ type IdempotencyOperation =
   | 'sale_charge'
   | 'sale_payment'
   | 'sale_cancel'
+  // bot-sale-cancel / T1 (S2) — the bot's optional cancel key (in-tx slot).
+  | 'bot_sale_cancel'
   | 'sale_hold_expire'
   | 'bot_sale_register'
   | 'sale_refund_settlement'
@@ -1659,7 +1661,10 @@ export class PrismaSaleRepository implements ISaleRepository {
   async persistCancellation(
     sale: Sale,
     refunds: PersistedSaleRefundRecord[],
-    options: { cancelNote?: string | null } = {},
+    options: {
+      cancelNote?: string | null;
+      canceledVia?: 'BOT' | 'POS' | 'SYSTEM';
+    } = {},
   ): Promise<void> {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.requireTenantId();
@@ -1675,6 +1680,10 @@ export class PrismaSaleRepository implements ISaleRepository {
         // audit-fixes D8 — written only when the request carried a note.
         ...(options.cancelNote !== undefined
           ? { cancelNote: options.cancelNote }
+          : {}),
+        // bot-sale-cancel / T1 (S6).
+        ...(options.canceledVia !== undefined
+          ? { canceledVia: options.canceledVia }
           : {}),
       },
     });
@@ -1700,6 +1709,24 @@ export class PrismaSaleRepository implements ISaleRepository {
         reason: refund.reason,
       })),
     });
+  }
+
+  /** bot-sale-cancel / T1 — see the port doc. Tenant-scoped, any client. */
+  async findCancellationFacts(saleId: string) {
+    const prisma = this.tenantPrisma.getClient();
+    const tenantId = this.requireTenantId();
+    const [sale, refunds] = await Promise.all([
+      prisma.sale.findFirst({
+        where: { id: saleId, tenantId },
+        select: { canceledVia: true },
+      }),
+      prisma.saleRefund.findMany({
+        where: { saleId, tenantId },
+        select: { id: true, amountCents: true, settledCents: true },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+    ]);
+    return { canceledVia: sale?.canceledVia ?? null, refunds };
   }
 
   async runInTransaction<T>(work: () => Promise<T>): Promise<T> {
@@ -2589,6 +2616,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       // pay-in-store-pickup / T5 (S7) — real channel + cancel reason per row.
       channel: row.channel,
       cancelReason: row.cancelReason ?? null,
+      // bot-sale-cancel / T1 (S6) — BOT | POS | SYSTEM; null otherwise.
+      canceledVia: row.canceledVia ?? null,
       // reserved-stock / T2 (S7) — some line misses stock.
       hasStockShortage: rowHasStockShortage(row),
       paymentStatus: row.paymentStatus,
@@ -3332,6 +3361,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       cancelReason: sale.cancelReason,
       // audit-fixes D8.
       cancelNote: sale.cancelNote ?? null,
+      // bot-sale-cancel / T1 (S6).
+      canceledVia: sale.canceledVia ?? null,
       canceledBy,
       refunds: (sale.refunds ?? []).map((refund) => ({
         id: refund.id,
@@ -3487,6 +3518,20 @@ export class PrismaSaleRepository implements ISaleRepository {
     requestHash: string,
   ) {
     return this.acquireIdempotency('sale_cancel', saleId, key, requestHash);
+  }
+
+  /**
+   * bot-sale-cancel / T1 (S2) — see the port doc. Only valid inside the
+   * cancel transaction: the conflict-safe insert is what makes a refusal
+   * release the key (it rolls back with everything else).
+   */
+  async acquireBotCancellationIdempotency(key: string, requestHash: string) {
+    if (!this.tenantPrisma.isInTransaction()) {
+      throw new Error(
+        'acquireBotCancellationIdempotency requires runInTransaction()',
+      );
+    }
+    return this.acquireIdempotency('bot_sale_cancel', null, key, requestHash);
   }
 
   async markCancellationIdempotencySucceeded(

@@ -615,7 +615,7 @@ describe('ChatbotApiService', () => {
       SalesService,
       | 'confirmBotSale'
       | 'previewBotPricing'
-      | 'cancelSale'
+      | 'cancelSaleForBot'
       | 'convertStockReservation'
     >
   >;
@@ -661,7 +661,7 @@ describe('ChatbotApiService', () => {
     salesService = {
       confirmBotSale: jest.fn(),
       previewBotPricing: jest.fn(),
-      cancelSale: jest.fn(),
+      cancelSaleForBot: jest.fn(),
       convertStockReservation: jest.fn().mockResolvedValue(undefined),
     };
     saleRepository = {
@@ -2759,24 +2759,70 @@ describe('ChatbotApiService', () => {
   });
 
   describe('cancelBotSale', () => {
-    it('cancels as bot origin so the stock reversal is journaled as "Bot" (O1 / T4)', async () => {
+    // bot-sale-cancel / T1 — ownership, actor, idempotency and the stock
+    // reversal as "Bot" live in SalesService.cancelSaleForBot.
+    it('delegates to cancelSaleForBot with the phone, the optional cashier and key', async () => {
       const canceled = { saleId: 'sale-1', status: 'CANCELED' as const };
-      salesService.cancelSale.mockResolvedValue(canceled as never);
+      salesService.cancelSaleForBot.mockResolvedValue(canceled as never);
 
       const result = await service.cancelBotSale({
         saleId: 'sale-1',
+        phoneCountryCode: '52',
+        phone: '5512349901',
         cashierUserId: 'cashier-1',
         reason: 'ORDER_ERROR',
-      } as never);
+        refundDestination: {
+          type: 'BANK_TRANSFER',
+          clabe: '012180001234567899',
+          holderName: 'Juan',
+        },
+        idempotency: { credentialId: 'cred-1', key: 'k-1' },
+      });
 
       expect(result).toBe(canceled);
-      expect(salesService.cancelSale).toHaveBeenCalledWith(
-        'sale-1',
-        'cashier-1',
-        { reason: 'ORDER_ERROR' },
-        { origin: 'bot' },
-      );
+      expect(salesService.cancelSaleForBot).toHaveBeenCalledWith({
+        saleId: 'sale-1',
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        cashierUserId: 'cashier-1',
+        reason: 'ORDER_ERROR',
+        idempotency: { credentialId: 'cred-1', key: 'k-1' },
+      });
     });
+
+    it.each([
+      [{ type: 'STORE_CREDIT' as const }, 'STORE_CREDIT_NOT_AVAILABLE'],
+      [
+        {
+          type: 'BANK_TRANSFER' as const,
+          clabe: '012180001234567891',
+          holderName: 'Juan',
+        },
+        'CLABE_INVALID',
+      ],
+      [
+        {
+          type: 'BANK_TRANSFER' as const,
+          clabe: '0121800012345678',
+          holderName: 'Juan',
+        },
+        'CLABE_INVALID',
+      ],
+    ])(
+      'refundDestination %j → 422 %s, nothing cancelled',
+      async (refundDestination, code) => {
+        await expect(
+          service.cancelBotSale({
+            saleId: 'sale-1',
+            phoneCountryCode: '52',
+            phone: '5512349901',
+            reason: 'CUSTOMER_REQUEST',
+            refundDestination,
+          }),
+        ).rejects.toMatchObject({ code });
+        expect(salesService.cancelSaleForBot).not.toHaveBeenCalled();
+      },
+    );
   });
 
   // ── customer-pets / T2 (S6 by-phone pets, S8 order history by pet) ──────

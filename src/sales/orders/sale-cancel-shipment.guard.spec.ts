@@ -19,6 +19,8 @@ function prismaWith(active: { id: string } | null) {
     getClient: () => ({
       shipment: { findFirst },
       saleIdempotency: { deleteMany },
+      // bot-sale-cancel / T1 (S5) — no PENDING receipt on the sale.
+      receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
     }),
   } as unknown as TenantPrismaService;
   return { tenantPrisma, findFirst, deleteMany };
@@ -89,6 +91,9 @@ describe('SalesService.cancelSale with the shipment guard', () => {
       findByIdForUpdate: jest.fn().mockResolvedValue(sale),
       findOneWithRelations: jest.fn(),
       persistCancellation: jest.fn(),
+      findCancellationFacts: jest
+        .fn()
+        .mockResolvedValue({ canceledVia: null, refunds: [] }),
     };
     const outbox = { publish: jest.fn() };
     const service = new SalesService(

@@ -96,6 +96,11 @@ import {
   scaledLineCents,
 } from '../../products/domain/bulk-line';
 import { salePaymentState } from '../../sales/domain/sale-payment-state';
+import { isValidClabe } from '../../sales/domain/clabe';
+import {
+  INACTIVE_SHIPMENT_STATUSES,
+  botCancelBlockReason,
+} from '../../sales/domain/sale-cancel-eligibility';
 
 // ── Bot Sale Input Types ────────────────────────────────────────────────────
 
@@ -138,8 +143,20 @@ export type SetDeliveryMetadataInput = {
 
 export type CancelBotSaleInput = {
   saleId: string;
+  /** S1 — the customer the sale must belong to (exact, like the checkout). */
+  phoneCountryCode: string;
+  phone: string;
   reason: import('../../sales/domain/sale.entity').SaleCancelReason;
-  cashierUserId: string;
+  /** S1 — optional; omitted = the sale's cashier. */
+  cashierUserId?: string;
+  /** Validated from T1 (§4.3), stored from T3. */
+  refundDestination?: {
+    type: 'BANK_TRANSFER' | 'STORE_CREDIT';
+    clabe?: string;
+    holderName?: string;
+  };
+  /** S2 — the credential-scoped optional `X-Idempotency-Key`. */
+  idempotency?: { credentialId: string; key: string };
 };
 
 export type GetOrderHistoryInput = {
@@ -166,6 +183,12 @@ const ORDER_HISTORY_INCLUDE = {
   // payment-reminders / T1 (S5): the PENDING receipt probe of `paymentState`.
   receiptEvidences: {
     where: { status: 'PENDING' },
+    select: { id: true },
+    take: 1,
+  },
+  // bot-sale-cancel / T1 (S3): a live carrier label (SHIPMENT_ACTIVE).
+  shipments: {
+    where: { status: { notIn: [...INACTIVE_SHIPMENT_STATUSES] } },
     select: { id: true },
     take: 1,
   },
@@ -988,16 +1011,40 @@ export class ChatbotApiService {
   }
 
   /**
-   * Cancel a bot-created sale. Delegates to SalesService.cancelSale.
-   * The cashierUserId must match the sale's original creator (userId FK).
+   * bot-sale-cancel / T1 — the customer cancels one of THEIR sales through
+   * the bot (contract §4). Delegates to `SalesService.cancelSaleForBot`,
+   * which checks ownership (the sale's customer has exactly this phone; else
+   * 404 SALE_NOT_FOUND), resolves the actor (`cashierUserId`, else the sale's
+   * cashier), applies the optional idempotency key and the S3 rules.
+   *
+   * `refundDestination` is validated from T1 (`STORE_CREDIT` → 422
+   * STORE_CREDIT_NOT_AVAILABLE until T4; a bad CLABE → 422 CLABE_INVALID)
+   * but not stored until T3.
    */
   async cancelBotSale(input: CancelBotSaleInput) {
-    return this.salesService.cancelSale(
-      input.saleId,
-      input.cashierUserId,
-      { reason: input.reason },
-      { origin: 'bot' },
-    );
+    const destination = input.refundDestination;
+    if (destination?.type === 'STORE_CREDIT') {
+      throw new BusinessRuleViolationError(
+        'STORE_CREDIT_NOT_AVAILABLE',
+        'STORE_CREDIT_NOT_AVAILABLE',
+      );
+    }
+    if (
+      destination?.type === 'BANK_TRANSFER' &&
+      !isValidClabe(destination.clabe ?? '')
+    ) {
+      throw new BusinessRuleViolationError('CLABE_INVALID', 'CLABE_INVALID');
+    }
+    return this.salesService.cancelSaleForBot({
+      saleId: input.saleId,
+      phoneCountryCode: input.phoneCountryCode,
+      phone: input.phone,
+      reason: input.reason,
+      ...(input.cashierUserId !== undefined
+        ? { cashierUserId: input.cashierUserId }
+        : {}),
+      ...(input.idempotency ? { idempotency: input.idempotency } : {}),
+    });
   }
 
   /**
@@ -1497,6 +1544,30 @@ function toOrderHistoryResponse(
       paidCents: sale.paidCents,
       pendingReceipt: (sale.receiptEvidences ?? []).length > 0,
     }),
+    ...cancelFlags(sale),
+  };
+}
+
+/**
+ * bot-sale-cancel / T1 (S3; contract §2) — whether `POST …/cancel` would pass
+ * the state and delivery rules now (the same `botCancelBlockReason` the
+ * cancel uses). `pendingCancellation` is T2: always null until then.
+ */
+function cancelFlags(
+  sale: OrderHistorySaleRecord,
+): Pick<
+  OrderHistoryResponse,
+  'cancellable' | 'cancelBlockReason' | 'pendingCancellation'
+> {
+  const cancelBlockReason = botCancelBlockReason({
+    status: sale.status,
+    deliveryStatus: sale.deliveryStatus,
+    hasActiveShipment: (sale.shipments ?? []).length > 0,
+  });
+  return {
+    cancellable: cancelBlockReason === null,
+    cancelBlockReason,
+    pendingCancellation: null,
   };
 }
 

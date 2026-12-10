@@ -21,12 +21,14 @@
  */
 import { canonicalPhone } from '../domain/canonical-phone';
 import {
+  buildSaleCanceledByStaffPayload,
   buildPaymentReminderPayload,
   buildPickupExpiredPayload,
   buildPickupExpiredReviewPayload,
   buildPickupExtendedPayload,
   buildPickupReminderPayload,
   FEED_TYPE,
+  type SaleCancelRefundBlock,
 } from '../domain/chatbot-feed';
 import { insertFeedItems } from './chatbot-feed-writes';
 import type { TenantClient } from './chatbot-request-writes';
@@ -267,4 +269,59 @@ export async function enqueuePaymentReminder(
     { skipDuplicates: true },
   );
   return inserted > 0;
+}
+
+/** What `sale.canceled_by_staff` needs of the sale (under the cancel lock). */
+export interface CanceledByStaffFeedSale {
+  id: string;
+  folio: string | null;
+  customerId: string | null;
+  canceledAt: Date;
+  cancelReason: string;
+}
+
+/**
+ * `sale.canceled_by_staff` (bot-sale-cancel / T1, S7; bot contract §7.4):
+ * staff cancelled from the POS a sale the bot created. On the cancel's
+ * transaction (the sale row is already locked; the feed lock comes after it,
+ * like every sale item). Exactly once per sale: the partial unique index
+ * `chatbot_feed_items_sale_canceled_by_staff_uq` (migration 20270104000000)
+ * with `ON CONFLICT DO NOTHING`, so a replay is a no-op (`false`).
+ */
+export async function enqueueSaleCanceledByStaff(
+  tx: TenantClient,
+  tenantId: string,
+  sale: CanceledByStaffFeedSale,
+  refund: SaleCancelRefundBlock | null,
+): Promise<boolean> {
+  const customer = sale.customerId
+    ? await tx.customer.findFirst({
+        where: { tenantId, id: sale.customerId },
+        select: { firstName: true, phoneCountryCode: true, phone: true },
+      })
+    : null;
+  return enqueueSaleItem(
+    tx,
+    tenantId,
+    {
+      id: sale.id,
+      folio: sale.folio,
+      holdExpiresAt: null,
+      customerId: sale.customerId,
+    },
+    FEED_TYPE.saleCanceledByStaff,
+    (context) =>
+      buildSaleCanceledByStaffPayload({
+        saleId: sale.id,
+        folio: sale.folio,
+        branchName: context.branchName,
+        customerFirstName: customer?.firstName ?? null,
+        phoneCountryCode: customer?.phoneCountryCode ?? null,
+        phone: customer?.phone ?? null,
+        conversationRef: context.conversationRef,
+        canceledAt: sale.canceledAt,
+        cancelReason: sale.cancelReason,
+        refund,
+      }),
+  );
 }

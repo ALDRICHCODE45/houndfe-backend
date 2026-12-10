@@ -60,6 +60,12 @@ import {
   type CreditNotice,
 } from '../domain/credit-notice';
 import {
+  REFUND_NOTICE_GRANTS,
+  asRefundNotice,
+  refundNoticePayload,
+  type RefundNotice,
+} from '../domain/refund-notice';
+import {
   emailDisabledAmong,
   resolveRecipients,
   usersWithGrants,
@@ -167,6 +173,11 @@ export class ChatbotRequestNotifyConsumer {
     const creditNotice = asCreditNotice(row.payload);
     if (creditNotice) {
       await this.applyCreditNotice(tx, row, creditNotice);
+      return;
+    }
+    const refundNotice = asRefundNotice(row.payload);
+    if (refundNotice) {
+      await this.applyRefundNotice(tx, row, refundNotice);
       return;
     }
     const notice = parseNotice(row.payload);
@@ -334,6 +345,25 @@ export class ChatbotRequestNotifyConsumer {
       grants: CREDIT_NOTICE_GRANTS,
       // SAFETY: the payload holds only strings, numbers, null and a string list.
       payload: creditNoticePayload(notice) as unknown as Prisma.InputJsonObject,
+      dedupKey: notice.dedupKey,
+    });
+  }
+
+  /**
+   * bot-sale-cancel / T1 (S6): `refund.bot_cancel_pending`. Same delivery as
+   * the credit notice: no request, recipients from `read:SaleRefund`, no
+   * email.
+   */
+  private async applyRefundNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: RefundNotice,
+  ): Promise<void> {
+    await this.deliverStaffNotice(tx, row, {
+      type: notice.type,
+      grants: REFUND_NOTICE_GRANTS,
+      // SAFETY: the payload holds only strings, numbers and null.
+      payload: refundNoticePayload(notice) as unknown as Prisma.InputJsonObject,
       dedupKey: notice.dedupKey,
     });
   }

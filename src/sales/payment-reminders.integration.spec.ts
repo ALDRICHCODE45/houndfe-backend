@@ -887,6 +887,12 @@ d('payment reminders (PostgreSQL)', () => {
             'shippingAddress',
             'paymentDueAt',
             'paymentState',
+            // additive since this spec (pickup vs delivery).
+            'fulfillmentMode',
+            // bot-sale-cancel / T1 (S3): additive cancel pre-check.
+            'cancellable',
+            'cancelBlockReason',
+            'pendingCancellation',
           ].sort(),
         );
       }

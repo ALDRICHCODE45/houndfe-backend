@@ -470,6 +470,10 @@ d('chatbot-api by-phone + order history with pets (PostgreSQL)', () => {
           'paymentState',
           // additive: pickup vs delivery (null: seeded sale records neither).
           'fulfillmentMode',
+          // bot-sale-cancel / T1 (S3): additive cancel pre-check.
+          'cancellable',
+          'cancelBlockReason',
+          'pendingCancellation',
         ].sort(),
       );
       expect(res.body[2].fulfillmentMode).toBeNull();

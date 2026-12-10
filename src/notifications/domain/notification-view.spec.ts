@@ -25,6 +25,9 @@ describe('toNotificationView (S10)', () => {
       backorderId: null,
       transferId: null,
       customerId: null,
+      refundId: null,
+      amountCents: null,
+      canceledVia: null,
       createdAt: '2026-11-12T10:00:00.000Z',
       readAt: null,
       folio: 'S-000123',
@@ -235,6 +238,9 @@ describe('toNotificationView (S10)', () => {
         backorderId: null,
         transferId: null,
         customerId: null,
+        refundId: null,
+        amountCents: null,
+        canceledVia: null,
         createdAt: '2026-11-12T10:00:00.000Z',
         readAt: null,
         folio: 'V-000042',
@@ -294,6 +300,9 @@ describe('toNotificationView (S10)', () => {
           backorderId: 'b-1',
           transferId: null,
           customerId: null,
+          refundId: null,
+          amountCents: null,
+          canceledVia: null,
           createdAt: '2026-11-12T10:00:00.000Z',
           readAt: null,
           folio: 'BO-000012',
@@ -347,6 +356,9 @@ describe('toNotificationView (S10)', () => {
         backorderId: null,
         transferId: 't-1',
         customerId: null,
+        refundId: null,
+        amountCents: null,
+        canceledVia: null,
         createdAt: '2026-11-12T10:00:00.000Z',
         readAt: null,
         folio: 'T12',
@@ -394,6 +406,9 @@ describe('toNotificationView (S10)', () => {
         backorderId: null,
         transferId: null,
         customerId: 'c-1',
+        refundId: null,
+        amountCents: null,
+        canceledVia: null,
         createdAt: '2026-11-12T10:00:00.000Z',
         readAt: null,
         folio: null,
@@ -440,6 +455,68 @@ describe('toNotificationView (S10)', () => {
           row({ type: 'credit.overdue', requestId: null, payload: null }),
         ),
       ).toMatchObject({ customerId: null, saleId: null, body: '' });
+    });
+  });
+
+  describe('refund notice (bot-sale-cancel / T1, S6)', () => {
+    it('a refund.bot_cancel_pending row names the refund, sale, folio, customer, amount and channel', () => {
+      expect(
+        toNotificationView(
+          row({
+            type: 'refund.bot_cancel_pending',
+            requestId: null,
+            requestStatus: null,
+            payload: {
+              refundId: 'rf-1',
+              saleId: 's-1',
+              saleFolio: 'A-2612-000031',
+              amountCents: 79900,
+              canceledVia: 'BOT',
+              customerId: 'c-1',
+              customerName: 'Juan Pérez',
+            },
+          }),
+        ),
+      ).toEqual({
+        id: 'n-1',
+        type: 'refund.bot_cancel_pending',
+        title: 'Cliente canceló por WhatsApp',
+        body: 'A-2612-000031 · Juan Pérez · reembolso pendiente $799.00',
+        requestId: null,
+        saleId: 's-1',
+        backorderId: null,
+        transferId: null,
+        customerId: 'c-1',
+        refundId: 'rf-1',
+        amountCents: 79900,
+        canceledVia: 'BOT',
+        createdAt: '2026-11-12T10:00:00.000Z',
+        readAt: null,
+        folio: 'A-2612-000031',
+        subtype: null,
+        cause: null,
+        reason: null,
+        requestOpen: null,
+        level: null,
+      });
+    });
+
+    it('reads an odd payload with nulls instead of failing', () => {
+      expect(
+        toNotificationView(
+          row({
+            type: 'refund.bot_cancel_pending',
+            requestId: null,
+            payload: null,
+          }),
+        ),
+      ).toMatchObject({
+        refundId: null,
+        amountCents: null,
+        canceledVia: null,
+        saleId: null,
+        body: '',
+      });
     });
   });
 });

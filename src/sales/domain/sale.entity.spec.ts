@@ -408,6 +408,31 @@ describe('Sale Entity', () => {
       expect(result.sale.canceledAt).toEqual(canceledAt);
     });
 
+    // bot-sale-cancel / T1 (S4, L2) — a CREDIT sale that received abonos
+    // refunds what was paid (every origin); the remaining debt is annulled.
+    it('refunds what was paid on a CREDIT sale with partial payments and annuls the debt', () => {
+      const sale = Sale.fromPersistence({
+        id: BASE_SALE_ID,
+        userId: USER_ID,
+        status: 'CONFIRMED',
+        deliveryStatus: 'PENDING',
+        items: [],
+        confirmedAt: new Date('2026-05-06T12:00:00.000Z'),
+        folio: 'A-2605-0009',
+        totalCents: 100000,
+        paidCents: 30000,
+        debtCents: 70000,
+        paymentStatus: 'CREDIT',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const result = sale.cancel('CUSTOMER_REQUEST', { actorId: USER_ID });
+
+      expect(result.refundedCents).toBe(30000);
+      expect(result.sale.debtCents).toBe(0);
+    });
+
     it('refunds the recorded paid cents for non-CREDIT sales', () => {
       const sale = Sale.fromPersistence({
         id: BASE_SALE_ID,

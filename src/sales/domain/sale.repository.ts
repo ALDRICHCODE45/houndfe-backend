@@ -344,6 +344,25 @@ export interface ISaleRepository {
     payload: unknown,
   ): Promise<void>;
 
+  /**
+   * bot-sale-cancel / T1 (S2) — the bot's optional `X-Idempotency-Key` slot
+   * of `POST /chatbot-api/sales/:saleId/cancel`. Acquired INSIDE the cancel
+   * transaction (conflict-safe branch), so any refusal rolls the slot back
+   * and a retry with the same key runs again. `key` is already scoped to the
+   * credential; `requestHash` binds the sale only (another reason replays,
+   * another sale conflicts). Stamped with
+   * `markCancellationIdempotencySucceeded`.
+   */
+  acquireBotCancellationIdempotency(
+    key: string,
+    requestHash: string,
+  ): Promise<
+    | { kind: 'acquired'; token: string }
+    | { kind: 'replay'; payload: unknown }
+    | { kind: 'conflict' }
+    | { kind: 'in_flight' }
+  >;
+
   /** pay-in-store-pickup / T6 — POST /sales/:id/hold/expire idempotency slot. */
   acquireHoldExpireIdempotency(
     key: string,
@@ -530,9 +549,26 @@ export interface ISaleRepository {
   persistCancellation(
     sale: Sale,
     refunds: PersistedSaleRefundRecord[],
-    /** audit-fixes D8 — optional free text stored beside `cancelReason`. */
-    options?: { cancelNote?: string | null },
+    /**
+     * audit-fixes D8 — optional free text stored beside `cancelReason`.
+     * bot-sale-cancel / T1 (S6) — `canceledVia`: the channel of the
+     * cancellation (omitted = column untouched).
+     */
+    options?: {
+      cancelNote?: string | null;
+      canceledVia?: 'BOT' | 'POS' | 'SYSTEM';
+    },
   ): Promise<void>;
+
+  /**
+   * bot-sale-cancel / T1 — what a cancel response reads back about a
+   * cancelled sale: its channel and its refund obligation rows (oldest
+   * first; one per sale from T1, one per payment before).
+   */
+  findCancellationFacts(saleId: string): Promise<{
+    canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
+    refunds: Array<{ id: string; amountCents: number; settledCents: number }>;
+  }>;
 
   persistCollectedPayment(input: {
     saleId: string;
@@ -612,6 +648,8 @@ export interface ISaleRepository {
       channel?: 'POS' | 'ONLINE';
       /** pay-in-store-pickup / T5 (S7) — null unless canceled. Absent on older repository mocks. */
       cancelReason?: SaleCancelReason | null;
+      /** bot-sale-cancel / T1 (S6). Absent on older repository mocks. */
+      canceledVia?: 'BOT' | 'POS' | 'SYSTEM' | null;
       /** reserved-stock / T2 (S7). Absent on older repository mocks. */
       hasStockShortage?: boolean;
       paymentStatus: string | null;
@@ -859,6 +897,8 @@ export interface ISaleRepository {
     cancelReason?: SaleCancelReason | null;
     /** audit-fixes D8 — free text typed beside `cancelReason`. */
     cancelNote?: string | null;
+    /** bot-sale-cancel / T1 (S6) — channel of the cancellation. */
+    canceledVia?: 'BOT' | 'POS' | 'SYSTEM' | null;
     canceledBy?: { id: string; name: string } | null;
     /** Refund obligations recorded at cancellation, oldest first. */
     refunds?: Array<{

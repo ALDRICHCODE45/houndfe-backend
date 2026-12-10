@@ -49,6 +49,7 @@ import { ReceiptReadExceptionFilter } from '../../receipts/presentation/receipt-
 import { RECEIPT_MAX_BYTES } from '../../receipts/domain/receipt-file';
 import { ReceiptUploadError } from '../../receipts/domain/receipt-upload.errors';
 import { createAppValidationPipe } from '../../shared/listing/app-validation.pipe';
+import { InvalidArgumentError } from '../../shared/domain/domain-error';
 
 /**
  * S6 privacy correction — the sole unexpected-failure code emitted by the
@@ -59,6 +60,29 @@ import { createAppValidationPipe } from '../../shared/listing/app-validation.pip
  * every other route keep their existing behavior.
  */
 const CHECKOUT_CONTEXT_READ_FAILED = 'CHECKOUT_CONTEXT_READ_FAILED';
+
+/**
+ * bot-sale-cancel / T1 (S2; bot contract §4.1) — the cancel's OPTIONAL
+ * `X-Idempotency-Key`: absent → no key; otherwise 1–128 printable characters
+ * (no control characters, not blank), else 400 INVALID_IDEMPOTENCY_KEY.
+ */
+function parseOptionalCancelKey(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== 'string' ||
+    raw.length < 1 ||
+    raw.length > 128 ||
+    raw.trim().length === 0 ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f]/.test(raw)
+  ) {
+    throw new InvalidArgumentError(
+      'INVALID_IDEMPOTENCY_KEY',
+      'INVALID_IDEMPOTENCY_KEY',
+    );
+  }
+  return raw;
+}
 
 @Controller('chatbot-api')
 @UseGuards(ServiceAuthGuard)
@@ -310,8 +334,12 @@ export class ChatbotApiController {
   }
 
   /**
-   * POST /chatbot-api/sales/:saleId/cancel — Cancel a bot sale.
-   * Requires `sales:write` scope. Delegates to SalesService.cancelSale via ChatbotApiService.
+   * POST /chatbot-api/sales/:saleId/cancel — the customer cancels one of
+   * their sales through the bot (bot-sale-cancel / T1;
+   * docs/chatbot-handoff/sale-cancel-bot-contract.md §4). Requires
+   * `sales:write`. `phoneCountryCode` + `phone` scope it to the customer's
+   * own sales (S1); the optional `X-Idempotency-Key` (1–128 printable
+   * characters, else 400 INVALID_IDEMPOTENCY_KEY) is per credential (S2).
    */
   @Post('sales/:saleId/cancel')
   @HttpCode(HttpStatus.OK)
@@ -319,11 +347,25 @@ export class ChatbotApiController {
   cancelBotSale(
     @Param('saleId', ParseUUIDPipe) saleId: string,
     @Body() body: CancelBotSaleRequestDto,
+    @Headers('x-idempotency-key') rawKey: unknown,
+    @Req() request: Request & { serviceCredential?: ServiceCredential },
   ) {
+    const key = parseOptionalCancelKey(rawKey);
+    const credentialId = request.serviceCredential?.id;
     return this.chatbotApiService.cancelBotSale({
       saleId,
+      phoneCountryCode: body.phoneCountryCode,
+      phone: body.phone,
       reason: body.reason,
-      cashierUserId: body.cashierUserId,
+      ...(body.cashierUserId !== undefined
+        ? { cashierUserId: body.cashierUserId }
+        : {}),
+      ...(body.refundDestination !== undefined
+        ? { refundDestination: body.refundDestination }
+        : {}),
+      ...(key !== undefined && credentialId
+        ? { idempotency: { credentialId, key } }
+        : {}),
     });
   }
 

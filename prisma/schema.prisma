@@ -142,6 +142,16 @@ enum SaleCancelReason {
   HOLD_EXPIRED
 }
 
+// bot-sale-cancel / T1 (S6) — who cancelled a sale: the customer through the
+// bot (`BOT`, also when staff approve its request in T2), staff at the POS
+// (`POS`, «Vencer apartado ahora» included) or the hold sweep (`SYSTEM`).
+// `Sale.canceledVia` is NULL on sales cancelled before T1 (no backfill).
+enum SaleCancelChannel {
+  BOT
+  POS
+  SYSTEM
+}
+
 // pay-in-store-pickup / T1 — how the customer said they will pay. Null on
 // every sale that never declared an intent (POS and legacy bot sales).
 enum SalePaymentIntent {
@@ -2281,6 +2291,9 @@ model Sale {
   canceledByUserId    String?
   // audit-fixes D8 — optional free-text note typed next to `cancelReason`.
   cancelNote          String?
+  // bot-sale-cancel / T1 (S6) — channel of the cancellation; NULL = not
+  // cancelled or cancelled before T1.
+  canceledVia         SaleCancelChannel?
   // Delivery metadata — set for bot-created ONLINE sales when dispatched
   carrierName         String?
   trackingRef         String?
@@ -5314,6 +5327,9 @@ enum ChatbotRequestCancelReason {
   SUPERSEDED
   AUTO_RESOLVED
   STAFF
+  // bot-sale-cancel / T1 (S5) — the system closed the TRANSFER_RECEIPT request
+  // of a PENDING receipt because its sale was cancelled.
+  SALE_CANCELED
 }
 
 enum ChatbotRequestStaffCancelReason {
@@ -5637,6 +5653,9 @@ model ChatbotFeedItem {
   // `chatbot_feed_items_customer_reminder_uq`, UNIQUE ("customerId", "type",
   // (payload->>'reminderKey')) WHERE "customerId" IS NOT NULL — one
   // `customer.credit_reminder` per customer and stage set.
+  // Migration-only (20270104000000_bot_sale_cancel):
+  // `chatbot_feed_items_sale_canceled_by_staff_uq`, UNIQUE ("tenantId",
+  // "saleId") WHERE "type" = 'sale.canceled_by_staff' — one per sale.
   @@index([tenantId, cursor])
   @@index([tenantId, requestId])
   @@index([createdAt])
