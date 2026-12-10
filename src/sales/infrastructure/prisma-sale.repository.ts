@@ -2648,7 +2648,15 @@ export class PrismaSaleRepository implements ISaleRepository {
     const rows = await prisma.sale.findMany({
       where,
       include: {
-        customer: { select: { id: true, firstName: true, lastName: true } },
+        // bot-sale-cancel / T4.1 — + the store credit balance (doc 74).
+        customer: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            storeCreditBalanceCents: true,
+          },
+        },
         user: { select: { id: true, name: true } },
         seller: { select: { id: true, name: true } },
         payments: { select: { method: true }, orderBy: { createdAt: 'asc' } },
@@ -2711,6 +2719,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             name: row.customer.lastName
               ? `${row.customer.firstName} ${row.customer.lastName}`
               : row.customer.firstName,
+            storeCreditBalanceCents: row.customer.storeCreditBalanceCents,
           }
         : null,
       cashier: row.user,

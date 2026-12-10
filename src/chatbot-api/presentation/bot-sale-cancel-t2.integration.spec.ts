@@ -753,6 +753,9 @@ d('bot sale cancel T2 — approval modes and deductions (PostgreSQL)', () => {
           expectedNetCents: PRICE - SHIPPING,
           // T3 (S10) — the destination of the request, masked.
           destination: MASKED_DESTINATION,
+          // T4.1 — the split: nothing paid with store credit.
+          expectedStoreCreditedCents: 0,
+          expectedRefundPendingCents: PRICE - SHIPPING,
         },
       });
       expect(req.summary).toContain(sale.folio as string);
