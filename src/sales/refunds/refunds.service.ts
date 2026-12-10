@@ -43,7 +43,10 @@ import {
   type RefundDestinationInput,
 } from '../domain/refund-destination';
 import { lockStoreCreditBalance } from '../../customers/store-credit/store-credit-ledger';
-import { creditRefundToStoreCredit } from './refund-store-credit';
+import {
+  creditRefundToStoreCredit,
+  storeCreditedHistoryAfter,
+} from './refund-store-credit';
 import { enqueueRefundSettledIfBotSale } from './refund-settled-feed';
 import type { ListRefundsQueryDto } from '../dto/list-refunds-query.dto';
 import { refundHttpError } from './cancel-refund-policy';
@@ -222,7 +225,10 @@ export class RefundsService {
         action: event.action,
         reason: event.reason,
         before: event.before ?? null,
-        after: event.after ?? null,
+        after:
+          event.action === 'STORE_CREDITED'
+            ? storeCreditedHistoryAfter(event.after ?? null)
+            : (event.after ?? null),
       })),
     };
   }

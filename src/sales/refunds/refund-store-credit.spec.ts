@@ -2,7 +2,10 @@
  * bot-sale-cancel / T4 (S11; doc 74 §5.1, §13-11) — how a cancellation splits
  * the refund between store credit and the destination.
  */
-import { planCancellationStoreCredit } from './refund-store-credit';
+import {
+  planCancellationStoreCredit,
+  storeCreditedHistoryAfter,
+} from './refund-store-credit';
 
 const plan = (
   over: Partial<Parameters<typeof planCancellationStoreCredit>[0]>,
@@ -59,5 +62,35 @@ describe('planCancellationStoreCredit', () => {
       restoreCents: 10000,
       refundCreditCents: 0,
     });
+  });
+});
+
+describe('storeCreditedHistoryAfter (store-credit-followups)', () => {
+  const base = {
+    amountCents: 30000,
+    movementId: 'm1',
+    balanceAfterCents: 30000,
+  };
+
+  it('SALE_CANCEL_RESTORE reads as the API kind SALE_PAYMENT_RETURN', () => {
+    expect(
+      storeCreditedHistoryAfter({ ...base, movement: 'SALE_CANCEL_RESTORE' }),
+    ).toEqual({ ...base, movement: 'SALE_PAYMENT_RETURN' });
+  });
+
+  it('REFUND_CREDIT stays REFUND_CREDIT', () => {
+    expect(
+      storeCreditedHistoryAfter({ ...base, movement: 'REFUND_CREDIT' }),
+    ).toEqual({ ...base, movement: 'REFUND_CREDIT' });
+  });
+
+  it('an API name or unknown/missing shape passes unchanged', () => {
+    const api = { ...base, movement: 'SALE_PAYMENT_RETURN' };
+    expect(storeCreditedHistoryAfter(api)).toBe(api);
+    expect(storeCreditedHistoryAfter(null)).toBeNull();
+    expect(storeCreditedHistoryAfter({ amountCents: 1 })).toEqual({
+      amountCents: 1,
+    });
+    expect(storeCreditedHistoryAfter([1])).toEqual([1]);
   });
 });

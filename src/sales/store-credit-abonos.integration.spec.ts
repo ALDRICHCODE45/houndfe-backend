@@ -283,7 +283,8 @@ d('store credit on abonos and customer delete guard (PostgreSQL)', () => {
       .set('Idempotency-Key', key)
       .send(body);
 
-  async function openSession(tenantId: string, userId: string) {
+  /** The real cash application on a tenant-scoped client (outside HTTP). */
+  function cashApp(tenantId: string) {
     const store = new Map<string, unknown>([
       ['tenantId', tenantId],
       ['isSuperAdmin', false],
@@ -292,7 +293,7 @@ d('store credit on abonos and customer delete guard (PostgreSQL)', () => {
       get: (key: string) => store.get(key),
       set: (key: string, value: unknown) => store.set(key, value),
     } as unknown as ClsService<TenantClsStore>;
-    const cash = new PrismaCashRegisterApplication(
+    return new PrismaCashRegisterApplication(
       new TenantPrismaService(
         prisma as unknown as ConstructorParameters<
           typeof TenantPrismaService
@@ -300,12 +301,18 @@ d('store credit on abonos and customer delete guard (PostgreSQL)', () => {
         cls,
       ),
     );
-    const actor = {
-      userId,
-      ability: createMongoAbility<AppAbility>([
-        { action: 'manage', subject: 'all' },
-      ]),
-    };
+  }
+
+  const cashActor = (userId: string) => ({
+    userId,
+    ability: createMongoAbility<AppAbility>([
+      { action: 'manage', subject: 'all' },
+    ]),
+  });
+
+  async function openSession(tenantId: string, userId: string) {
+    const cash = cashApp(tenantId);
+    const actor = cashActor(userId);
     const register = await cash.execute(
       actor,
       { kind: 'CREATE_REGISTER', name: `Caja ${randomUUID()}` },
@@ -674,6 +681,136 @@ d('store credit on abonos and customer delete guard (PostgreSQL)', () => {
           where: { customerId: s.customerId },
         }),
       ).toBe(0);
+    });
+  });
+  // ──────────────────────── cash session detail: card tenders (FE report) ──
+
+  describe('card tenders in the cash session (store-credit-followups, doc 30 §10)', () => {
+    it("POS charge, «Registrar pago» and «Cobrar todo» by card are each a SALE_PAYMENT card movement; the cashier's own read is blind (movements []) until declaring; the card channel comes from those movements", async () => {
+      const s = await sucursal();
+      const sessionId = await openSession(s.tenantId, s.clerk.userId);
+
+      // 1. POS charge by card of a 1000-cent draft.
+      const productId = randomUUID();
+      await prisma.product.create({
+        data: {
+          id: productId,
+          tenantId: s.tenantId,
+          name: 'Croquetas',
+          quantity: 10,
+          useStock: true,
+        },
+      });
+      const draftId = randomUUID();
+      await prisma.sale.create({
+        data: {
+          id: draftId,
+          tenantId: s.tenantId,
+          userId: s.clerk.userId,
+          status: 'DRAFT',
+        },
+      });
+      await prisma.saleItem.create({
+        data: {
+          tenantId: s.tenantId,
+          saleId: draftId,
+          productId,
+          productName: 'Croquetas',
+          quantity: 1,
+          unitPriceCents: 1000,
+          priceSource: 'CUSTOM',
+          customPriceCents: 1000,
+        },
+      });
+      await http()
+        .post(`/sales/drafts/${draftId}/charge`)
+        .set('Authorization', bearer(s.clerk.token))
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          cashSessionId: sessionId,
+          payments: [{ method: 'card_debit', amountCents: 1000 }],
+        })
+        .expect(201);
+
+      // 2. «Registrar pago» by card that pays a 2000-cent credit sale.
+      const abono = await creditSale(s, { totalCents: 2000 });
+      await pay(s.clerk.token, abono, {
+        payments: [{ method: 'card_debit', amountCents: 2000 }],
+        cashSessionId: sessionId,
+      }).expect(201);
+
+      // 3. «Cobrar todo» by card for the customer's remaining debt ($149).
+      await creditSale(s, { totalCents: 14900 });
+      await http()
+        .post(`/customers/${s.customerId}/collections`)
+        .set('Authorization', bearer(s.clerk.token))
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          payments: [{ method: 'card_debit', amountCents: 14900 }],
+          cashSessionId: sessionId,
+          expectedDebtCents: 14900,
+        })
+        .expect(201);
+
+      const cash = cashApp(s.tenantId);
+      const sorted = (doc: any) =>
+        (doc.movements as any[])
+          .map((m) => [m.kind, m.method, m.deltaCents, m.sourceType])
+          .sort((a, b) => a[2] - b[2]);
+      const expected = [
+        ['SALE_PAYMENT', 'CARD_DEBIT', 1000, 'PAYMENT'],
+        ['SALE_PAYMENT', 'CARD_DEBIT', 2000, 'PAYMENT'],
+        ['SALE_PAYMENT', 'CARD_DEBIT', 14900, 'PAYMENT'],
+      ];
+
+      // The session's own cashier, before declaring: the blind count hides
+      // every movement (cash or not) and the expected values.
+      const own = await cash.query(cashActor(s.clerk.userId), {
+        kind: 'SESSION',
+        id: sessionId,
+      });
+      expect((own.session as any).blind).toBe(true);
+      expect(own.movements).toEqual([]);
+      expect(own.channelSnapshot).toBeNull();
+
+      // Anyone else with audit visibility sees the three card movements.
+      const audit = await cash.query(cashActor(s.manager.userId), {
+        kind: 'SESSION',
+        id: sessionId,
+      });
+      expect((audit.session as any).blind).toBe(false);
+      expect(sorted(audit)).toEqual(expected);
+
+      // Starting the count freezes the expected channels from the movements:
+      // the cashier learns the card channel to declare (no amounts).
+      await cash.execute(
+        cashActor(s.clerk.userId),
+        { kind: 'START_COUNT', sessionId },
+        randomUUID(),
+      );
+      const counting = await cash.query(cashActor(s.clerk.userId), {
+        kind: 'SESSION',
+        id: sessionId,
+      });
+      expect(counting.movements).toEqual([]);
+      expect(
+        (counting.requiredChannels as any[]).map((c) => c.method).sort(),
+      ).toEqual(['CARD_DEBIT', 'CASH']);
+      const frozen = await cash.query(cashActor(s.manager.userId), {
+        kind: 'SESSION',
+        id: sessionId,
+      });
+      expect(
+        (frozen.channelSnapshot as any[]).map((c) => [
+          c.method,
+          c.expectedCents,
+        ]),
+      ).toEqual(
+        expect.arrayContaining([
+          ['CASH', 0],
+          ['CARD_DEBIT', 1000 + 2000 + 14900],
+        ]),
+      );
     });
   });
 });

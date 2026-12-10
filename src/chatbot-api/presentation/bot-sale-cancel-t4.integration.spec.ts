@@ -946,6 +946,10 @@ d('bot sale cancel T4 — store credit (PostgreSQL)', () => {
         'STORE_CREDITED',
         'CREATED',
       ]);
+      expect(view.body.history[0].after).toMatchObject({
+        amountCents: net,
+        movement: 'REFUND_CREDIT',
+      });
       expect(await refundNotices(saleId)).toEqual([]);
       expect(await feedTypes(saleId)).toEqual([]);
 
@@ -1084,6 +1088,33 @@ d('bot sale cancel T4 — store credit (PostgreSQL)', () => {
       expect(await balanceOf(s.customerId)).toBe(30000);
       expect((await ledgerOf(s.customerId)).map((m) => m.type)).toEqual([
         'SALE_CANCEL_RESTORE',
+      ]);
+      // store-credit-followups — the history speaks the movements API name
+      // (`SALE_PAYMENT_RETURN`), never the DB type; the stored row keeps the
+      // DB type (as rows written before this fix do) and is mapped on read.
+      const view = await http()
+        .get(`/sales/refunds/${refund.id}`)
+        .set('Authorization', bearer(s.manager.token))
+        .expect(200);
+      const credited = view.body.history.find(
+        (h: any) => h.action === 'STORE_CREDITED',
+      );
+      expect(credited.after).toMatchObject({
+        amountCents: 30000,
+        movement: 'SALE_PAYMENT_RETURN',
+        balanceAfterCents: 30000,
+      });
+      const stored = await prisma.saleRefundEvent.findFirstOrThrow({
+        where: { saleRefundId: refund.id, action: 'STORE_CREDITED' },
+      });
+      expect((stored.after as any).movement).toBe('SALE_CANCEL_RESTORE');
+      // The movements endpoint names the same movement the same way.
+      const movements = await http()
+        .get(`/customers/${s.customerId}/store-credit/movements`)
+        .set('Authorization', bearer(s.manager.token))
+        .expect(200);
+      expect(movements.body.items.map((m: any) => m.kind)).toEqual([
+        'SALE_PAYMENT_RETURN',
       ]);
       // The staff notice is about the pending part only.
       const notices = await refundNotices(saleId);

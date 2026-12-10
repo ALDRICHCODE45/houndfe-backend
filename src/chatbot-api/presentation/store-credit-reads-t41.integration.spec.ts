@@ -588,6 +588,36 @@ d('store credit reads T4.1 (PostgreSQL)', () => {
       ]);
     });
 
+    it('a `transfer` settlement (the generic POS tender, still accepted) reads as TRANSFER in refund.settled: money sent outside the store credit, like BANK_TRANSFER', async () => {
+      const s = await sucursal();
+      const saleId = await paidSale(s, [
+        { method: 'STORE_CREDIT', amountCents: 30000 },
+        { method: 'TRANSFER', amountCents: PRICE - 30000 },
+      ]);
+      await botCancel(s, saleId, { refundDestination: BANK_DEST }).expect(200);
+      const refund = await refundOf(saleId);
+      await settle(s.manager.token, refund.id, {
+        method: 'transfer',
+        amountCents: PRICE - 30000,
+        reference: 'SPEI 0099',
+      }).expect(200);
+      const item = await prisma.chatbotFeedItem.findFirstOrThrow({
+        where: { saleId, type: 'refund.settled' },
+      });
+      const payload = item.payload as any;
+      expect(payload).toMatchObject({
+        amountCents: PRICE,
+        method: 'TRANSFER',
+        reference: 'SPEI 0099',
+      });
+      expect(
+        payload.settlements.map((x: any) => [x.method, x.amountCents]),
+      ).toEqual([
+        ['STORE_CREDIT', 30000],
+        ['TRANSFER', PRICE - 30000],
+      ]);
+    });
+
     it('202 refundPreview: expectedStoreCreditedCents + expectedRefundPendingCents = expectedNetCents (bank, store credit, deductions, replay)', async () => {
       const s = await sucursal();
       await settings(s, {

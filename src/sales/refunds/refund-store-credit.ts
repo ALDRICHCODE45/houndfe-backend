@@ -16,8 +16,11 @@
  * customer row lock) and one STORE_CREDITED history row, on the caller's
  * transaction (the refund row is created / locked by the caller).
  */
-import type { StoreCreditMovementType } from '@prisma/client';
-import { applyStoreCreditMovement } from '../../customers/store-credit/store-credit-ledger';
+import { StoreCreditMovementType } from '@prisma/client';
+import {
+  applyStoreCreditMovement,
+  movementKind,
+} from '../../customers/store-credit/store-credit-ledger';
 import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 
 type TenantClient = ReturnType<TenantPrismaService['getClient']>;
@@ -134,4 +137,31 @@ export async function creditRefundToStoreCredit(
       },
     },
   });
+}
+
+/**
+ * store-credit-followups — the `after` of a STORE_CREDITED history row as the
+ * API shows it: `movement` is the public movement kind of
+ * `GET /customers/:id/store-credit/movements` (`SALE_CANCEL_RESTORE` →
+ * `SALE_PAYMENT_RETURN`, `REFUND_CREDIT` stays), never the DB type. The rows
+ * keep the DB type (written before and after this fix); the mapping is on
+ * read, so every stored row reads the same. Anything else passes unchanged.
+ */
+export function storeCreditedHistoryAfter(after: unknown): unknown {
+  if (after === null || typeof after !== 'object' || Array.isArray(after)) {
+    return after;
+  }
+  const row = after as Record<string, unknown>;
+  const movement = row.movement;
+  if (
+    typeof movement !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(StoreCreditMovementType, movement)
+  ) {
+    return after;
+  }
+  const amountCents = typeof row.amountCents === 'number' ? row.amountCents : 0;
+  return {
+    ...row,
+    movement: movementKind(movement as StoreCreditMovementType, amountCents),
+  };
 }
