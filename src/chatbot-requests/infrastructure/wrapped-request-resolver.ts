@@ -20,6 +20,8 @@
  * `SalesService.resolveBotCancellation` (APPROVE runs the cancellation,
  * REJECT keeps the order); its refusals (a sale shipped meanwhile, a refused
  * deduction list) become the staff envelope with the same codes as the POS.
+ * T2 verifier follow-up: a CANCELLATION of a sale already CANCELED is not
+ * resolved: `closeIfStale` closes it CANCELLED (SALE_CANCELED) instead.
  */
 import { HttpException, Inject, Injectable } from '@nestjs/common';
 import {
@@ -62,8 +64,11 @@ import { deductionErrorStatus } from '../../sales/refunds/cancel-refund-policy';
 import {
   ChatbotRequestCommandError,
   type ChatbotRequestResolver,
+  type ChatbotRequestRow,
   type WrappedResolveInput,
 } from '../application/chatbot-request-commands.service';
+import type { StaffActor } from '../domain/chatbot-request.commands';
+import { lockRequestRow } from './chatbot-request-writes';
 import { ChatbotRequestWrapper } from './chatbot-request-wrapper';
 import { shippingChargeCommandError } from './shipping-charge-command-error';
 
@@ -198,6 +203,37 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     } catch (error) {
       throw shippingChargeCommandError(error) ?? translate(error);
     }
+  }
+
+  /**
+   * bot-sale-cancel / T2 verifier follow-up — a CANCELLATION request whose
+   * sale is already CANCELED (left open by a legacy race) is neither
+   * approved (it would 409 forever) nor rejected (a wrong
+   * `sale.cancel_rejected`): it closes CANCELLED (`SALE_CANCELED`) by the
+   * system and the command answers the closed request. The caller holds the
+   * sale's cancel lock and the request row. Null for anything else.
+   */
+  async closeIfStale(input: {
+    row: ChatbotRequestRow;
+    actor: StaffActor;
+  }): Promise<ChatbotRequestRow | null> {
+    const { row, actor } = input;
+    if (row.subtype !== 'CANCELLATION' || !row.saleCancellationRequestId) {
+      return null;
+    }
+    const tx = this.tenantPrisma.getClient();
+    const tenantId = this.tenantPrisma.getTenantId();
+    const wrapped = await tx.saleCancellationRequest.findFirst({
+      where: { tenantId, id: row.saleCancellationRequestId },
+      select: { saleId: true },
+    });
+    if (!wrapped) return null;
+    const closed = await this.sales.closeCancellationRequestsOfCanceled(
+      wrapped.saleId,
+      [row],
+      actor.userId,
+    );
+    return closed ? lockRequestRow(tx, tenantId, row.id) : null;
   }
 
   private async prepareShippingCharge(input: {

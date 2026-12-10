@@ -91,6 +91,11 @@ export async function computeRefundPreview(
   paidCents: number,
   settings?: BotCancelSettings,
 ): Promise<RefundPreview> {
+  // T2 verifier follow-up — the gross is exactly what `Sale.cancel` refunds
+  // (`refundedCents = max(paidCents, 0)`), for every origin, so the preview
+  // (cancel-preview, the 202 refundPreview, the inbox decision) is what the
+  // cancellation writes.
+  paidCents = Math.max(0, paidCents);
   const policy = (settings ?? (await readBotCancelSettings(tx, tenantId)))
     .refundDeductionPolicy;
   const expected = expectedDeductions(policy, {

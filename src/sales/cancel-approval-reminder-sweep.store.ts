@@ -22,8 +22,14 @@
  *      branch's CURRENT period) commit with the notice and, on the first
  *      reminder, the feed item (its unique index keeps it single anyway).
  *
+ * T2 verifier follow-up — a request whose sale is no longer CONFIRMED stops
+ * reminding (`closed`): when the sale is CANCELED (a legacy race left the
+ * request open) the request itself closes CANCELLED (`SALE_CANCELED`), like
+ * a POS cancel closes it (`SalesService.closeCancellationRequestsOfCanceled`).
+ *
  * Lock order: request row, then the wrapped row, then the feed's per-tenant
- * advisory lock — the same order as a resolve (request → wrapped row).
+ * advisory lock, then the customer group — the same order as a resolve
+ * (request → wrapped row). The sweep never waits on a sale's cancel lock.
  * Not held until the branch opens (unlike the SLA notices): a documented T2
  * simplification.
  */
@@ -36,7 +42,9 @@ import { enqueueSaleCancelApprovalReminderNotice } from '../notifications/infras
 import { PrismaService } from '../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import { TenantRunnerService } from '../shared/tenant/tenant-runner.service';
+import { lockRequestRow } from '../chatbot-requests/infrastructure/chatbot-request-writes';
 import { readBotCancelSettings } from './refunds/cancel-refund-policy';
+import { SalesService } from './sales.service';
 
 export interface CancelApprovalReminderResult {
   candidates: number;
@@ -82,6 +90,7 @@ export class CancelApprovalReminderSweepStore {
     private readonly prisma: PrismaService,
     private readonly tenantPrisma: TenantPrismaService,
     private readonly tenantRunner: TenantRunnerService,
+    private readonly sales: SalesService,
   ) {}
 
   /** One bounded run (oldest due first): the seam of the specs. */
@@ -145,6 +154,28 @@ export class CancelApprovalReminderSweepStore {
       return { outcome: 'stale', botNotified: false };
     }
     if (request.status !== 'NEW' && request.status !== 'IN_PROGRESS') {
+      await tx.saleCancellationRequest.updateMany({
+        where: { tenantId, id },
+        data: { nextReminderAt: null },
+      });
+      return { outcome: 'closed', botNotified: false };
+    }
+    const saleState = await tx.sale.findFirst({
+      where: { tenantId, id: wrapped.saleId },
+      select: { status: true },
+    });
+    if (saleState?.status !== 'CONFIRMED') {
+      if (saleState?.status === 'CANCELED') {
+        // Re-entrant: the row is already ours (SKIP LOCKED above).
+        const row = await lockRequestRow(tx, tenantId, request.id);
+        if (row) {
+          await this.sales.closeCancellationRequestsOfCanceled(
+            wrapped.saleId,
+            [row],
+            null,
+          );
+        }
+      }
       await tx.saleCancellationRequest.updateMany({
         where: { tenantId, id },
         data: { nextReminderAt: null },

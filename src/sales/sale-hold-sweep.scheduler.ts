@@ -62,6 +62,17 @@ export class SaleHoldSweepScheduler {
   async poll(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    // T2 verifier follow-up — the reset wraps every block, so nothing (not
+    // even a failing logger) can leave the sweep stuck "running".
+    try {
+      await this.pollOnce();
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** The four sweeps of one poll; each failure is logged on its own. */
+  private async pollOnce(): Promise<void> {
     try {
       const total = await this.tick();
       // Counts only, and only when something happened.
@@ -102,8 +113,6 @@ export class SaleHoldSweepScheduler {
       this.logger.error('cancel approval reminder sweep failed', {
         error: error instanceof Error ? error.message : String(error),
       });
-    } finally {
-      this.running = false;
     }
   }
 

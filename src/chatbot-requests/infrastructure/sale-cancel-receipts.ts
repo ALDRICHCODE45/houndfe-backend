@@ -34,11 +34,7 @@ import { Prisma } from '@prisma/client';
 import { enqueueClosedNotice } from '../../notifications/infrastructure/chatbot-request-notice.writer';
 import { FEED_TYPE, buildCancelPayload } from '../domain/chatbot-feed';
 import { insertFeedItems } from './chatbot-feed-writes';
-import {
-  lockOpenWrapping,
-  refreshCustomerGroups,
-  type TenantClient,
-} from './chatbot-request-writes';
+import { lockOpenWrapping, type TenantClient } from './chatbot-request-writes';
 
 /** The receipt rejection reason and the request cancel reason (S5). */
 export const SALE_CANCELED_REASON = 'SALE_CANCELED';
@@ -80,8 +76,11 @@ export async function lockReceiptRequestsOfSale(
 
 /**
  * After the sale was cancelled (same transaction, sale row locked). Returns
- * the rejected receipt ids. `actorUserId` (the person who cancelled, if any)
- * is not told about their own action.
+ * the rejected receipt ids and the customer keys whose group the caller
+ * refreshes LAST, after every feed item of its transaction (T2 verifier
+ * follow-up: an enqueuer never holds a group lock while it waits on the feed
+ * lock). `actorUserId` (the person who cancelled, if any) is not told about
+ * their own action.
  */
 export async function closePendingReceiptsOfCanceledSale(
   tx: TenantClient,
@@ -89,7 +88,7 @@ export async function closePendingReceiptsOfCanceledSale(
   saleId: string,
   actorUserId: string | null,
   now: Date = new Date(),
-): Promise<string[]> {
+): Promise<{ receiptIds: string[]; customerKeys: string[] }> {
   const receiptIds = await pendingReceiptIds(tx, tenantId, saleId);
   const customerKeys: string[] = [];
   for (const receiptEvidenceId of receiptIds) {
@@ -157,6 +156,5 @@ export async function closePendingReceiptsOfCanceledSale(
       customerKeys.push(request.customerKey);
     }
   }
-  await refreshCustomerGroups(tx, tenantId, customerKeys);
-  return receiptIds;
+  return { receiptIds, customerKeys };
 }

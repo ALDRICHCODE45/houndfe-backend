@@ -24,8 +24,22 @@ function harness(row: unknown) {
         }),
     ),
   };
-  const prisma = { tenantPosSettings } as unknown as PrismaService;
-  return { service: new PosSettingsService(prisma), tenantPosSettings };
+  // T2 verifier follow-up: a PUT of the bot-cancel keys runs in a
+  // transaction (row created if missing, read under FOR UPDATE).
+  const tx = {
+    tenantPosSettings: {
+      ...tenantPosSettings,
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
+    },
+    $queryRaw: jest.fn().mockResolvedValue([]),
+  };
+  const prisma = {
+    tenantPosSettings,
+    $transaction: jest.fn((work: (client: typeof tx) => Promise<unknown>) =>
+      work(tx),
+    ),
+  } as unknown as PrismaService;
+  return { service: new PosSettingsService(prisma), tenantPosSettings, tx };
 }
 
 describe('PosSettingsService (S1)', () => {
@@ -262,5 +276,11 @@ describe('PosSettingsService (S1)', () => {
       refundDeductionType: 'PERCENT',
     });
     expect(String(call[0].update.refundDeductionPercent)).toBe('12.5');
+    // Validated on the row read under its lock, inside the transaction.
+    expect(h.tx.tenantPosSettings.createMany).toHaveBeenCalledWith({
+      data: [{ tenantId: 't1', updatedById: 'actor' }],
+      skipDuplicates: true,
+    });
+    expect(h.tx.$queryRaw).toHaveBeenCalled();
   });
 });

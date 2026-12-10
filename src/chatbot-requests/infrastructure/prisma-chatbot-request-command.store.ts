@@ -37,6 +37,7 @@ import {
   startLiveSession,
 } from './live-session-writes';
 import { assignableUserWhere } from './assignable-users';
+import { lockSaleCancellationOfRequest } from './sale-cancellation-requests';
 import { lockZipCode } from '../../delivery-zones/infrastructure/delivery-zone-persistence';
 import {
   applyRequestPatch,
@@ -303,6 +304,9 @@ export class PrismaChatbotRequestCommandStore implements ChatbotRequestCommandSt
   async lockZoneOf(requestId: string): Promise<void> {
     const zone = await findZoneOf(this.tx, this.tenantId, requestId);
     if (zone) await lockZipCode(this.tx, this.tenantId, zone.zipCode);
+    // bot-sale-cancel / T2 verifier follow-up — a CANCELLATION resolve takes
+    // the sale's cancel lock before the request row, like the cancels.
+    await lockSaleCancellationOfRequest(this.tx, this.tenantId, requestId);
   }
 
   async lockZoneSet(row: ChatbotRequestRow) {

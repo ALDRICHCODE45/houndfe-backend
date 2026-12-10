@@ -21,7 +21,21 @@
  * inbox resolve (request → sale) does, so the POS cancel, the bot cancel and
  * an APPROVE_CANCELLATION never cross. Everything runs on the caller's
  * transaction.
+ *
+ * T2 verifier follow-up — one open request per sale, and every cancel closes
+ * all of them: the per-sale cancel lock (`lockSaleCancellation`, a
+ * transaction advisory lock) is the FIRST lock of every flow that creates or
+ * resolves a CANCELLATION request or cancels the sale through the POS / the
+ * bot (the inbox resolve takes it before the request row, see
+ * `lockSaleCancellationOfRequest`). A creator (the bot cancel) decides
+ * «already one open?» under it, and a canceller reads the open requests
+ * under it, so neither can miss a request committed by the other. Full
+ * order: sale-cancel lock → CANCELLATION requests → receipt requests →
+ * receipts → sale → the feed's per-tenant lock → customer groups (the group
+ * refresh is the LAST write: `closeCancellationRequestsOfCanceledSale`
+ * returns the customer keys instead of refreshing them).
  */
+import { Prisma } from '@prisma/client';
 import { CUSTOMER_REPLY_WINDOW_MS } from '../../delivery-zones/domain/delivery-zone.policy';
 import { enqueueClosedNotice } from '../../notifications/infrastructure/chatbot-request-notice.writer';
 import { enqueueSaleCancelApprovalPendingNotice } from '../../notifications/infrastructure/sale-cancel-approval-notice.writer';
@@ -30,7 +44,6 @@ import {
   allocateFolio,
   lockOpenWrapping,
   refreshCustomerGroup,
-  refreshCustomerGroups,
   type TenantClient,
 } from './chatbot-request-writes';
 import {
@@ -71,7 +84,46 @@ export async function findOpenCancellationRequest(
   });
 }
 
-/** Before the sale row lock: the sale's open CANCELLATION requests (id order). */
+/**
+ * The per-sale cancel lock (transaction-scoped advisory lock), the first lock
+ * of the bot cancel, the POS cancel and the inbox resolve of a CANCELLATION
+ * request. Re-entrant within a transaction.
+ */
+export async function lockSaleCancellation(
+  tx: TenantClient,
+  tenantId: string,
+  saleId: string,
+): Promise<void> {
+  const key = `sale-cancel:${tenantId}:${saleId}`;
+  // Prisma cannot decode `void`; the cast keeps the transaction-scoped lock.
+  await tx.$queryRaw(
+    Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`,
+  );
+}
+
+/**
+ * Before the request row lock of a resolve: the cancel lock of the sale a
+ * CANCELLATION request wraps (unlocked read of an immutable link; a no-op
+ * for any other request).
+ */
+export async function lockSaleCancellationOfRequest(
+  tx: TenantClient,
+  tenantId: string,
+  requestId: string,
+): Promise<void> {
+  const [row] = await tx.$queryRaw<{ saleId: string }[]>(Prisma.sql`
+    SELECT scr."saleId"
+    FROM "chatbot_requests" cr
+    JOIN "sale_cancellation_requests" scr
+      ON scr."tenantId" = cr."tenantId" AND scr."id" = cr."saleCancellationRequestId"
+    WHERE cr."tenantId" = ${tenantId} AND cr."id" = ${requestId}`);
+  if (row) await lockSaleCancellation(tx, tenantId, row.saleId);
+}
+
+/**
+ * Before the sale row lock (and after `lockSaleCancellation`): the sale's
+ * open CANCELLATION requests (id order).
+ */
 export function lockOpenCancellationRequests(
   tx: TenantClient,
   tenantId: string,
@@ -103,7 +155,8 @@ export interface NewCancellationRequest {
 /**
  * Inserts the wrapped row, the request (folio after every read), its CREATED
  * event, the approval notice and the customer group. The caller holds the
- * sale row lock (one open request per sale is decided under it).
+ * sale's cancel lock and its row lock and found no open request under them
+ * (one open request per sale is decided there).
  */
 export async function createCancellationRequest(
   tx: TenantClient,
@@ -217,6 +270,10 @@ export async function createCancellationRequest(
  * without an actor), whoever attended it hears it closed, its reminders
  * stop. No `request.cancelled` item: the bot learns it from
  * `sale.canceled_by_staff`.
+ *
+ * Returns the customer keys to refresh: the caller refreshes them LAST,
+ * after its feed items (an enqueuer never holds a group lock while it waits
+ * on the feed lock, chatbot-feed-writes.ts).
  */
 export async function closeCancellationRequestsOfCanceledSale(
   tx: TenantClient,
@@ -225,7 +282,7 @@ export async function closeCancellationRequestsOfCanceledSale(
   requests: readonly ChatbotRequestRow[],
   actorUserId: string | null,
   now: Date = new Date(),
-): Promise<void> {
+): Promise<string[]> {
   for (const request of requests) {
     const version = request.version + 1;
     const { count } = await tx.chatbotRequest.updateMany({
@@ -266,11 +323,7 @@ export async function closeCancellationRequestsOfCanceledSale(
       actorUserId ?? undefined,
     );
   }
-  await refreshCustomerGroups(
-    tx,
-    tenantId,
-    requests.map((request) => request.customerKey),
-  );
+  return requests.map((request) => request.customerKey);
 }
 
 /** A closed request stops reminding (the sweep also cleans it up). */

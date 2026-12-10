@@ -58,10 +58,15 @@ import {
   closeCancellationRequestsOfCanceledSale,
   createCancellationRequest,
   lockOpenCancellationRequests,
+  lockSaleCancellation,
   stopReminders,
 } from '../chatbot-requests/infrastructure/sale-cancellation-requests';
+import { refreshCustomerGroups } from '../chatbot-requests/infrastructure/chatbot-request-writes';
 import { enqueueSaleCancelRequestItem } from '../chatbot-requests/infrastructure/sale-feed-writes';
-import { formatFolio } from '../chatbot-requests/application/chatbot-request-commands.service';
+import {
+  formatFolio,
+  type ChatbotRequestRow,
+} from '../chatbot-requests/application/chatbot-request-commands.service';
 import { botCancelNeedsApproval } from '../pos-settings/domain/pos-settings';
 import {
   RefundDeductionError,
@@ -6752,10 +6757,14 @@ export class SalesService {
     return this.saleRepo.runInTransaction(async () => {
       const tenantId = this.tenantPrisma.getTenantId();
       const client = this.tenantPrisma.getClient();
-      // bot-sale-cancel / T2 — lock order: the sale's open CANCELLATION
-      // requests, then (T1, S5) the requests of its pending receipts and the
-      // receipts, then the sale row (an inbox resolve takes request → sale,
-      // a receipt confirmation request → receipt → sale).
+      // bot-sale-cancel / T2 — lock order: the sale's cancel lock (verifier
+      // follow-up: every creator / resolver of a CANCELLATION request takes
+      // it first, so the open requests read below are all of them), the
+      // sale's open CANCELLATION requests, then (T1, S5) the requests of its
+      // pending receipts and the receipts, then the sale row (an inbox
+      // resolve takes cancel lock → request → sale, a receipt confirmation
+      // request → receipt → sale).
+      await lockSaleCancellation(client, tenantId, saleId);
       const pendingApprovals = await lockOpenCancellationRequests(
         client,
         tenantId,
@@ -6778,6 +6787,12 @@ export class SalesService {
       }
 
       if (sale.status === 'CANCELED') {
+        // A request left open on a cancelled sale (legacy) closes now.
+        await this.closeCancellationRequestsOfCanceled(
+          saleId,
+          pendingApprovals,
+          actorId,
+        );
         const replayPayload = toPosCancelResult(
           await this.readCanceledFacts(sale),
         );
@@ -6794,9 +6809,11 @@ export class SalesService {
       // T6 (§4.5) — re-checked under the sale lock (the purchase locks it).
       await this.saleCancelShipmentGuard?.assertNoActiveShipment(saleId);
 
+      const groupKeys: string[] = [];
       const facts = await this.applyCancellation(sale, {
         actorId,
         reason: dto.reason,
+        groupKeys,
         // audit-fixes D8 — not part of the idempotency hash (like the D9
         // charge reason): a retry with an edited note replays.
         cancelNote: dto.cancelNote,
@@ -6816,13 +6833,16 @@ export class SalesService {
 
       // bot-sale-cancel / T2 (doc 74 §3, bot contract §6.3) — a CANCELLATION
       // request still open closes CANCELLED (SALE_CANCELED) by the system;
-      // the bot learns it from `sale.canceled_by_staff`.
-      await closeCancellationRequestsOfCanceledSale(
-        client,
-        tenantId,
-        saleId,
-        pendingApprovals,
-        actorId,
+      // the bot learns it from `sale.canceled_by_staff`. Its customer group
+      // refreshes last (below), after the feed item.
+      groupKeys.push(
+        ...(await closeCancellationRequestsOfCanceledSale(
+          client,
+          tenantId,
+          saleId,
+          pendingApprovals,
+          actorId,
+        )),
       );
 
       // bot-sale-cancel / T1 (S7, owner L6) — staff cancelled a sale the bot
@@ -6843,6 +6863,9 @@ export class SalesService {
           toBotRefundBlock(facts.refund),
         );
       }
+      // T2 verifier follow-up — the customer groups LAST: an enqueuer never
+      // holds a group lock while it waits on the feed lock.
+      await refreshCustomerGroups(client, tenantId, groupKeys);
 
       const payload = toPosCancelResult(facts);
       await this.saleRepo.markCancellationIdempotencySucceeded(
@@ -7034,7 +7057,10 @@ export class SalesService {
       };
 
       const client = this.tenantPrisma.getClient();
-      // Same lock order as the POS cancel (T2: CANCELLATION requests first).
+      // Same lock order as the POS cancel: the sale's cancel lock (one open
+      // CANCELLATION request per sale is decided under it), its open
+      // CANCELLATION requests, receipts, the sale.
+      await lockSaleCancellation(client, tenantId, input.saleId);
       const pendingApprovals = await lockOpenCancellationRequests(
         client,
         tenantId,
@@ -7046,6 +7072,11 @@ export class SalesService {
       if (!sale || sale.customerId !== owned.customerId) throw notFound();
 
       if (sale.status === 'CANCELED') {
+        await this.closeCancellationRequestsOfCanceled(
+          sale.id,
+          pendingApprovals,
+          null,
+        );
         return succeeded(toBotCancelResult(await this.readCanceledFacts(sale)));
       }
 
@@ -7115,14 +7146,17 @@ export class SalesService {
         );
       }
 
+      const groupKeys: string[] = [];
       const facts = await this.applyCancellation(sale, {
         actorId,
         reason: input.reason,
         stockActor: { kind: 'bot', userId: actorId },
         canceledVia: 'BOT',
         deductions: { canEdit: false, actor: null },
+        groupKeys,
       });
       await this.notifyBotRefundPending(sale, facts);
+      await refreshCustomerGroups(client, tenantId, groupKeys);
       return succeeded(toBotCancelResult(facts));
     });
   }
@@ -7258,9 +7292,11 @@ export class SalesService {
       }
       await this.saleCancelShipmentGuard?.assertNoActiveShipment(sale.id);
 
+      const groupKeys: string[] = [];
       const facts = await this.applyCancellation(sale, {
         actorId: input.actorUserId,
         reason: wrapped.reason,
+        groupKeys,
         stockActor: { kind: 'user', userId: input.actorUserId },
         canceledVia: 'BOT',
         deductions: {
@@ -7287,7 +7323,67 @@ export class SalesService {
           refund: toBotRefundBlock(facts.refund),
         },
       );
+      // The receipt requests' groups last, after the feed item.
+      await refreshCustomerGroups(client, tenantId, groupKeys);
     });
+  }
+
+  /**
+   * bot-sale-cancel / T2 verifier follow-up — CANCELLATION requests left
+   * open on a sale that is already CANCELED (a legacy race, or a cancel path
+   * that does not take them, e.g. the hold expiry): each closes CANCELLED
+   * (`SALE_CANCELED`) by the system, like a POS cancel would have done, and
+   * when staff cancelled the sale the bot gets `sale.canceled_by_staff`
+   * (once per sale). The caller holds the request rows (`requests`) on its
+   * transaction. Returns false (nothing written) when the sale is not
+   * CANCELED or there is nothing to close. Used by the inbox resolve (before
+   * an APPROVE / REJECT runs), the reminder sweep and the cancel replays.
+   */
+  async closeCancellationRequestsOfCanceled(
+    saleId: string,
+    requests: readonly ChatbotRequestRow[],
+    actorUserId: string | null,
+  ): Promise<boolean> {
+    if (requests.length === 0) return false;
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const sale = await client.sale.findFirst({
+      where: { tenantId, id: saleId },
+      select: {
+        id: true,
+        status: true,
+        folio: true,
+        customerId: true,
+        canceledAt: true,
+        cancelReason: true,
+        canceledVia: true,
+      },
+    });
+    if (!sale || sale.status !== 'CANCELED') return false;
+    const customerKeys = await closeCancellationRequestsOfCanceledSale(
+      client,
+      tenantId,
+      saleId,
+      requests,
+      actorUserId,
+    );
+    if (sale.canceledVia === 'POS') {
+      const stored = await this.saleRepo.findCancellationFacts(saleId);
+      await enqueueSaleCanceledByStaff(
+        client,
+        tenantId,
+        {
+          id: sale.id,
+          folio: sale.folio ?? null,
+          customerId: sale.customerId,
+          canceledAt: sale.canceledAt ?? new Date(),
+          cancelReason: sale.cancelReason ?? 'OTHER',
+        },
+        toBotRefundBlock(summarizeRefunds(stored?.refunds ?? [])),
+      );
+    }
+    await refreshCustomerGroups(client, tenantId, customerKeys);
+    return true;
   }
 
   /**
@@ -7389,6 +7485,13 @@ export class SalesService {
        * expiry). A different list needs `canEdit` and reasons.
        */
       deductions?: CancelDeductionsInput;
+      /**
+       * T2 verifier follow-up — collects the customer keys of the receipt
+       * requests it closes; the caller refreshes them LAST, after its own
+       * feed items. Omitted = refreshed here (the hold expiry paths, which
+       * never have a pending receipt).
+       */
+      groupKeys?: string[];
     },
   ): Promise<CanceledSaleFacts> {
     const tenantId = this.tenantPrisma.getTenantId();
@@ -7463,21 +7566,33 @@ export class SalesService {
       canceledVia: input.canceledVia,
     });
 
-    // bot-sale-cancel / T1 (S5) — nobody may approve a payment for a
-    // cancelled sale: its PENDING receipts are rejected (SALE_CANCELED) and
-    // their requests closed by the system.
-    await closePendingReceiptsOfCanceledSale(
-      this.tenantPrisma.getClient(),
-      tenantId,
-      saleId,
-      input.stockActor.kind === 'user' ? actorId : null,
-    );
-
     // pca-2d2 — return every capacity unit this sale claimed, in the same
     // ambient transaction, regardless of the monetary refund amount. A
     // restore rejection must reject the cancellation before the outbox and
     // the idempotency-success stamp, so the typed error is not caught here.
     await this.promotionUsageRepo.restoreForSale(saleId);
+
+    // bot-sale-cancel / T1 (S5) — nobody may approve a payment for a
+    // cancelled sale: its PENDING receipts are rejected (SALE_CANCELED) and
+    // their requests closed by the system. T2 verifier follow-up: after the
+    // promotion restore (its `request.cancelled` items take the feed lock,
+    // and nothing that waits on another row lock runs after that), and the
+    // customer groups are refreshed by the caller, last.
+    const closedReceipts = await closePendingReceiptsOfCanceledSale(
+      this.tenantPrisma.getClient(),
+      tenantId,
+      saleId,
+      input.stockActor.kind === 'user' ? actorId : null,
+    );
+    if (input.groupKeys) {
+      input.groupKeys.push(...closedReceipts.customerKeys);
+    } else {
+      await refreshCustomerGroups(
+        this.tenantPrisma.getClient(),
+        tenantId,
+        closedReceipts.customerKeys,
+      );
+    }
 
     const canceledAt = canceledSale.canceledAt ?? new Date();
     const facts: CanceledSaleFacts = {

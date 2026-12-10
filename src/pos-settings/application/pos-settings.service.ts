@@ -88,17 +88,37 @@ export class PosSettingsService {
   ): Promise<PosSettingsResponse> {
     assertValidPosSettings(input);
     // bot-sale-cancel / T2 — the four new keys are validated against what
-    // stays stored (THRESHOLD_REQUIRED looks at the result of the PUT).
+    // stays stored (THRESHOLD_REQUIRED looks at the result of the PUT). T2
+    // verifier follow-up: that row is read under its lock (`FOR UPDATE`,
+    // created first when missing) and written in the same transaction, so
+    // two concurrent PUTs (mode / threshold) cannot both pass on a stale read
+    // and lose one another's change.
     const touchesBotCancel =
       input.botCancelMode !== undefined ||
       input.botCancelApprovalThresholdCents !== undefined ||
       input.botCancelApprovalReminderHours !== undefined ||
       input.refundDeductionPolicy !== undefined;
-    let botCancel: BotCancelSettings | null = null;
-    if (touchesBotCancel) {
+    if (!touchesBotCancel) {
+      return toResponse(
+        await this.write(this.prisma, tenantId, actorUserId, input, null),
+      );
+    }
+    const row = await this.prisma.$transaction(async (tx) => {
+      // INSERT … ON CONFLICT DO NOTHING: concurrent first PUTs serialize on
+      // the key; a refused PUT rolls the default row back.
+      await tx.tenantPosSettings.createMany({
+        data: [{ tenantId, updatedById: actorUserId }],
+        skipDuplicates: true,
+      });
+      await tx.$queryRaw(Prisma.sql`
+        SELECT "tenantId" FROM "tenant_pos_settings"
+        WHERE "tenantId" = ${tenantId}
+        FOR UPDATE`);
       const checked = validateBotCancelSettings(
         input,
-        botCancelSettingsOf(await this.find(tenantId)),
+        botCancelSettingsOf(
+          await tx.tenantPosSettings.findUnique({ where: { tenantId } }),
+        ),
       );
       if (!checked.ok) {
         throw new BadRequestException({
@@ -108,8 +128,19 @@ export class PosSettingsService {
           fields: checked.fields,
         });
       }
-      botCancel = checked.value;
-    }
+      return this.write(tx, tenantId, actorUserId, input, checked.value);
+    });
+    return toResponse(row);
+  }
+
+  /** The upsert of a PUT (`botCancel`: the validated four keys, or null). */
+  private write(
+    db: Pick<Prisma.TransactionClient, 'tenantPosSettings'>,
+    tenantId: string,
+    actorUserId: string,
+    input: PosSettingsInput,
+    botCancel: BotCancelSettings | null,
+  ): Promise<TenantPosSettings> {
     const data = {
       manualPriceManagerApprovalPercent:
         input.manualPriceManagerApprovalPercent,
@@ -159,12 +190,11 @@ export class PosSettingsService {
         : {}),
       updatedById: actorUserId,
     };
-    const row = await this.prisma.tenantPosSettings.upsert({
+    return db.tenantPosSettings.upsert({
       where: { tenantId },
       create: { tenantId, ...data },
       update: data,
     });
-    return toResponse(row);
   }
 
   /** The approval threshold of the sucursal; null = never (default). */

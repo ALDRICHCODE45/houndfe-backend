@@ -169,6 +169,17 @@ export interface WrappedResolveInput {
  */
 export interface ChatbotRequestResolver {
   resolve(input: WrappedResolveInput): Promise<void>;
+  /**
+   * bot-sale-cancel / T2 verifier follow-up — before the resolve changes the
+   * request: a wrapped item that can no longer be decided (a CANCELLATION of
+   * a sale already CANCELED) is closed by the resolver itself; returns the
+   * request row as it is now (the command answers it), or null to resolve
+   * normally.
+   */
+  closeIfStale?(input: {
+    row: ChatbotRequestRow;
+    actor: StaffActor;
+  }): Promise<ChatbotRequestRow | null>;
   prepare?(input: {
     requestId: string;
     action: ResolveAction;
@@ -342,9 +353,11 @@ export interface ChatbotRequestCommandStore {
     failedMessages?: FailedStaffMessage[],
   ): Promise<void>;
   /**
-   * Takes the postal-code lock of a DELIVERY_ZONE request (a no-op for any
-   * other id). It must run before `lockRequest`: the legacy zone resolve and
-   * the bot intake take that lock first.
+   * Takes the postal-code lock of a DELIVERY_ZONE request and (bot-sale-cancel
+   * / T2 verifier follow-up) the per-sale cancel lock of a CANCELLATION
+   * request (a no-op for any other id). It must run before `lockRequest`: the
+   * legacy zone resolve and the bot intake take the postal-code lock first,
+   * and the bot / POS cancels take the sale's cancel lock first.
    */
   lockZoneOf(requestId: string): Promise<void>;
   /** Locks the open sibling requests of the zone (id order) and counts them. */
@@ -625,7 +638,7 @@ export class ChatbotRequestCommandsService {
       if (!result.ok) throw rejected(result.error);
 
       if (resolving) {
-        await this.resolveWrapped(
+        const closedInstead = await this.resolveWrapped(
           row,
           result,
           input,
@@ -633,6 +646,7 @@ export class ChatbotRequestCommandsService {
           resolving,
           prepared,
         );
+        if (closedInstead) return toView(closedInstead);
       } else if (input.command.kind === 'cancel') {
         // The staff cancellation notice joins the same transaction (§12.14),
         // after the state change and before the group refresh.
@@ -706,6 +720,9 @@ export class ChatbotRequestCommandsService {
    * Resolve (unit 3). The request and its siblings are closed first, then the
    * wrapped use case runs with its own `expectedVersion = 1` (R4), then the
    * groups refresh last. Any failure throws, which rolls everything back.
+   *
+   * bot-sale-cancel / T2 verifier follow-up: returns the request row when the
+   * resolver closed it instead (`closeIfStale`), else null.
    */
   private async resolveWrapped(
     row: ChatbotRequestRow,
@@ -714,7 +731,7 @@ export class ChatbotRequestCommandsService {
     actor: StaffActor,
     action: ResolveAction,
     prepared: unknown,
-  ): Promise<void> {
+  ): Promise<ChatbotRequestRow | null> {
     const current = () => ({
       version: row.version,
       status: row.status,
@@ -727,6 +744,8 @@ export class ChatbotRequestCommandsService {
         current(),
       );
     }
+    const closedInstead = await this.resolver.closeIfStale?.({ row, actor });
+    if (closedInstead) return closedInstead;
 
     let siblings: ChatbotRequestRow[] = [];
     if (
@@ -793,6 +812,7 @@ export class ChatbotRequestCommandsService {
       row.customerKey,
       ...siblings.map((sibling) => sibling.customerKey),
     ]);
+    return null;
   }
 
   /**
