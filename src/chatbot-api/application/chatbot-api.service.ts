@@ -1428,6 +1428,27 @@ function bulkOrderLine(
   };
 }
 
+/**
+ * Pickup vs delivery of an order for the bot: the bot's own
+ * `Sale.fulfillmentMode` when set, else derived from the POS
+ * `Sale.deliveryMethod` (STORE_PICKUP → PICKUP; CARRIER / OWN_ROUTE →
+ * DELIVERY), else `null` (old sales that recorded neither).
+ */
+function resolveOrderFulfillmentMode(
+  sale: Pick<OrderHistorySaleRecord, 'fulfillmentMode' | 'deliveryMethod'>,
+): OrderHistoryResponse['fulfillmentMode'] {
+  if (sale.fulfillmentMode != null) return sale.fulfillmentMode;
+  switch (sale.deliveryMethod) {
+    case 'STORE_PICKUP':
+      return 'PICKUP';
+    case 'CARRIER':
+    case 'OWN_ROUTE':
+      return 'DELIVERY';
+    default:
+      return null;
+  }
+}
+
 function toOrderHistoryResponse(
   sale: OrderHistorySaleRecord,
 ): OrderHistoryResponse {
@@ -1437,6 +1458,7 @@ function toOrderHistoryResponse(
     confirmedAt: sale.confirmedAt?.toISOString() ?? null,
     channel: sale.channel,
     deliveryStatus: sale.deliveryStatus,
+    fulfillmentMode: resolveOrderFulfillmentMode(sale),
     paymentStatus: sale.paymentStatus ?? null,
     totalCents: sale.totalCents,
     paidCents: sale.paidCents,

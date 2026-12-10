@@ -44,6 +44,12 @@ export interface OrderHistoryResponse {
   confirmedAt: string | null;
   channel: string;
   deliveryStatus: string;
+  /**
+   * Pickup vs delivery: `Sale.fulfillmentMode` (bot sales) when set, else
+   * derived from the POS `Sale.deliveryMethod` (STORE_PICKUP → PICKUP;
+   * CARRIER / OWN_ROUTE → DELIVERY), else `null` (old sales with neither).
+   */
+  fulfillmentMode: 'DELIVERY' | 'PICKUP' | null;
   paymentStatus: string | null;
   totalCents: number;
   paidCents: number;

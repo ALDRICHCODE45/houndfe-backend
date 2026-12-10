@@ -133,7 +133,7 @@ El bot manda el recordatorio **solo si `paymentState` es `PENDING`**; si no, ACK
 }
 ```
 
-**Historial de pedidos** `GET /chatbot-api/customers/by-phone/:phone/orders?phoneCountryCode=52` (scope `customers:read`): cada pedido gana los mismos dos campos arriba, con los mismos tipos. Todos los demás campos quedan igual. Es la lectura que usa el bot para los pedidos a domicilio (que no guardan `checkoutKey`).
+**Historial de pedidos** `GET /chatbot-api/customers/by-phone/:phone/orders?phoneCountryCode=52` (scope `customers:read`): cada pedido gana los mismos dos campos arriba, con los mismos tipos. Todos los demás campos quedan igual (después se sumó, aditivo, `fulfillmentMode: 'DELIVERY' | 'PICKUP' | null`; ver `docs/chatbot-handoff/customer-pets-bot-contract.md` §6.1). Es la lectura que usa el bot para los pedidos a domicilio (que no guardan `checkoutKey`).
 
 | Campo | Tipo | Notas |
 |---|---|---|

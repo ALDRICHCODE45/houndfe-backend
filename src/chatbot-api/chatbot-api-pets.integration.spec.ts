@@ -468,8 +468,11 @@ d('chatbot-api by-phone + order history with pets (PostgreSQL)', () => {
           // payment-reminders / T1 (S5): additive live payment fields.
           'paymentDueAt',
           'paymentState',
+          // additive: pickup vs delivery (null: seeded sale records neither).
+          'fulfillmentMode',
         ].sort(),
       );
+      expect(res.body[2].fulfillmentMode).toBeNull();
       expect(Object.keys(res.body[2].items[0]).sort()).toEqual(
         [
           'productId',
