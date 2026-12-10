@@ -354,7 +354,7 @@ type SupportedPaymentCollectionMethod =
   | 'transfer'
   | 'voucher'
   | 'other'
-  // bot-sale-cancel / S11 follow-up (owner 2026-12-10, doc 74 §13-16) —
+  // bot-sale-cancel / S11 follow-up (owner 2026-12-10, doc 74 §13-12) —
   // «Saldo a favor» on `POST /sales/:id/payments` (owner mode only).
   | 'store_credit';
 
@@ -9579,7 +9579,7 @@ export class SalesService {
       payments: paymentsToPersist,
     });
 
-    // bot-sale-cancel / S11 follow-up (doc 74 §13-16) — the `store_credit`
+    // bot-sale-cancel / S11 follow-up (doc 74 §13-12) — the `store_credit`
     // part is debited from the sale customer's balance in this transaction
     // (SALE_DEBIT, under the customer row lock the caller took first; 422
     // STORE_CREDIT_INSUFFICIENT {availableCents} rolls the payment rows

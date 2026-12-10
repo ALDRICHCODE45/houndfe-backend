@@ -326,7 +326,7 @@ d('store credit on abonos and customer delete guard (PostgreSQL)', () => {
 
   // ─────────────────────────────────────────────── customer delete guard ──
 
-  describe('DELETE /customers/:id while the customer has store credit (§13-12)', () => {
+  describe('DELETE /customers/:id while the customer has store credit (§13-16)', () => {
     it('409 CUSTOMER_HAS_STORE_CREDIT {balanceCents} and nothing deleted; once the balance is 0 the delete works', async () => {
       const s = await sucursal();
       await adjust(s, 12500);
@@ -360,7 +360,7 @@ d('store credit on abonos and customer delete guard (PostgreSQL)', () => {
 
   // ─────────────────────────────────────────── POST /sales/:id/payments ──
 
-  describe('«Registrar pago» with store_credit (§13-16)', () => {
+  describe('«Registrar pago» with store_credit (§13-12)', () => {
     it('partial abono with store credit + cash: SALE_DEBIT movement, STORE_CREDIT payment row, only the cash in the session', async () => {
       const s = await sucursal();
       await adjust(s, 20000);

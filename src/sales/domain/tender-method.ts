@@ -43,7 +43,7 @@ export type ChargeMethod = (typeof CHARGE_METHODS)[number];
 
 /**
  * bot-sale-cancel / S11 follow-up (owner 2026-12-10: «¿El saldo a favor se
- * puede usar para abonar a una deuda? — Sí»; doc 74 §13-16) — the tenders of
+ * puede usar para abonar a una deuda? — Sí»; doc 74 §13-12) — the tenders of
  * a later payment: «Registrar pago» (`POST /sales/:id/payments`) and «Cobrar
  * todo» (`POST /customers/:id/collections`) accept every tender plus the
  * fixed `store_credit` (debited from the sale customer's balance in the same

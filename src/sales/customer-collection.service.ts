@@ -42,7 +42,7 @@
  * Q4: anyone with `update:Sale` collects any sale of the customer (no
  * own-POS-sale rule). There is no reviewer (bot) entry point to this service.
  * Store credit (bot-sale-cancel / S11 follow-up, owner 2026-12-10, doc 74
- * §13-16): the fixed `store_credit` tender («Saldo a favor», no
+ * §13-12): the fixed `store_credit` tender («Saldo a favor», no
  * `paymentMethodId`) is accepted with the others. It is non-cash, so the
  * allocation consumes it before cash and it is never change. Apply locks the
  * customer row `FOR NO KEY UPDATE` (the ledger lock) BEFORE step 3 when a
