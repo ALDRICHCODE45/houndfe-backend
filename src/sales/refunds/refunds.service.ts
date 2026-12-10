@@ -15,11 +15,16 @@
  *            version stays.
  *   destination `PATCH /sales/refunds/:id/destination`: expectedVersion
  *            (409 VERSION_CONFLICT {currentVersion}), reason (DTO, 1–500),
- *            BANK_TRANSFER (422 CLABE_INVALID) — STORE_CREDIT is T4 (422
- *            STORE_CREDIT_NOT_AVAILABLE); a settled refund (something paid
- *            and nothing left) → 409 REFUND_ALREADY_SETTLED. Locks the refund
- *            row (`FOR UPDATE`, like a settlement), writes the columns,
- *            version + 1 and a DESTINATION_CHANGED history row.
+ *            BANK_TRANSFER (422 CLABE_INVALID) or STORE_CREDIT (T4: the whole
+ *            remainder is credited to the customer's store credit at once —
+ *            an automatic `store_credit` settlement, a REFUND_CREDIT
+ *            movement, a STORE_CREDITED history row — and the bot gets
+ *            `refund.settled` for a bot sale; no customer → 422
+ *            STORE_CREDIT_CUSTOMER_REQUIRED); a settled refund (something
+ *            paid and nothing left) → 409 REFUND_ALREADY_SETTLED. Locks the
+ *            customer (T4, FOR NO KEY UPDATE: order customer → refund) and
+ *            the refund row (`FOR UPDATE`, like a settlement), writes the
+ *            columns, version + 1 and a DESTINATION_CHANGED history row.
  *
  * Errors are the code-only staff envelope with every detail under `details`
  * (`refundHttpError`). Tenant isolation: every query pins `tenantId`.
@@ -30,10 +35,14 @@ import type { PermissionCheck } from '../../chatbot-requests/domain/resolve-perm
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { bankNameOfClabe } from '../domain/clabe';
 import {
+  destinationColumns,
   historyDestination,
   normalizeRefundDestination,
   type RefundDestinationInput,
 } from '../domain/refund-destination';
+import { lockStoreCreditBalance } from '../../customers/store-credit/store-credit-ledger';
+import { creditRefundToStoreCredit } from './refund-store-credit';
+import { enqueueRefundSettledIfBotSale } from './refund-settled-feed';
 import type { ListRefundsQueryDto } from '../dto/list-refunds-query.dto';
 import { refundHttpError } from './cancel-refund-policy';
 import {
@@ -270,13 +279,35 @@ export class RefundsService {
   async patchDestination(
     input: PatchRefundDestinationInput,
   ): Promise<RefundView> {
-    // Refused before any lock (nothing to write): STORE_CREDIT until T4, a
-    // bad CLABE.
+    // Refused before any lock (nothing to write): a bad CLABE.
     const next = normalizeRefundDestination(input.destination);
+    const nextColumns = destinationColumns(next);
     const reason = input.reason.trim();
     return this.tenantPrisma.runInTransaction(async () => {
       const tx = this.tenantPrisma.getClient();
       const tenantId = this.tenantPrisma.getTenantId();
+      // T4 — STORE_CREDIT credits the customer: its row first (the ledger's
+      // lock; order customer → refund, like the cancellation).
+      let customerId: string | null = null;
+      if (next.type === 'STORE_CREDIT') {
+        const owner = await tx.saleRefund.findFirst({
+          where: { tenantId, id: input.refundId },
+          select: { sale: { select: { customerId: true } } },
+        });
+        if (!owner) {
+          throw refundHttpError(HttpStatus.NOT_FOUND, 'REFUND_NOT_FOUND');
+        }
+        customerId = owner.sale.customerId;
+        if (
+          customerId === null ||
+          (await lockStoreCreditBalance(tx, tenantId, customerId)) === null
+        ) {
+          throw refundHttpError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'STORE_CREDIT_CUSTOMER_REQUIRED',
+          );
+        }
+      }
       const [locked] = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT "id" FROM "sale_refunds"
         WHERE "tenantId" = ${tenantId} AND "id" = ${input.refundId}
@@ -294,8 +325,21 @@ export class RefundsService {
           destinationType: true,
           destinationClabe: true,
           destinationHolderName: true,
+          saleId: true,
+          sale: { select: { customerId: true } },
         },
       });
+      if (
+        next.type === 'STORE_CREDIT' &&
+        refund.sale.customerId !== customerId
+      ) {
+        // The sale's customer changed between the unlocked read and the
+        // locks: retryable, nothing written.
+        throw refundHttpError(
+          HttpStatus.CONFLICT,
+          'CONCURRENT_UPDATE_CONFLICT',
+        );
+      }
       if (refund.version !== input.expectedVersion) {
         throw refundHttpError(HttpStatus.CONFLICT, 'VERSION_CONFLICT', {
           currentVersion: refund.version,
@@ -314,9 +358,9 @@ export class RefundsService {
       await tx.saleRefund.update({
         where: { id: refund.id, tenantId },
         data: {
-          destinationType: next.type,
-          destinationClabe: next.clabe,
-          destinationHolderName: next.holderName,
+          destinationType: nextColumns.type,
+          destinationClabe: nextColumns.clabe,
+          destinationHolderName: nextColumns.holderName,
           version: refund.version + 1,
         },
       });
@@ -335,9 +379,30 @@ export class RefundsService {
               holderName: refund.destinationHolderName,
             }),
           },
-          after: { destination: historyDestination(next) },
+          after: { destination: historyDestination(nextColumns) },
         },
       });
+      // T4 (doc 74 §5.5) — STORE_CREDIT: the whole remainder goes to the
+      // customer's store credit now; the refund is SETTLED and, for a bot
+      // sale, the bot tells the customer (`refund.settled`).
+      const remainingCents = refund.amountCents - refund.settledCents;
+      if (
+        next.type === 'STORE_CREDIT' &&
+        remainingCents > 0 &&
+        customerId !== null
+      ) {
+        await creditRefundToStoreCredit(tx, tenantId, {
+          refundId: refund.id,
+          customerId,
+          saleId: refund.saleId,
+          amountCents: remainingCents,
+          type: 'REFUND_CREDIT',
+          actor: { id: input.actorUserId, name: actor?.name ?? null },
+          atCreation: false,
+          now: new Date(),
+        });
+        await enqueueRefundSettledIfBotSale(tx, tenantId, refund.id);
+      }
       const view = await loadRefundView(tx, tenantId, refund.id, input.ability);
       if (!view) throw new Error('refund vanished under its row lock');
       return view;

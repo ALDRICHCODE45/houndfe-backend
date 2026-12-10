@@ -47,6 +47,8 @@ export interface CustomerListingRow {
   createdAt: string;
   /** audit-fixes D14: ISO instant when archived, null when active. */
   archivedAt: string | null;
+  /** bot-sale-cancel / T4 (S11, doc 74 §7) — store credit, ≥ 0. */
+  storeCreditBalanceCents: number;
   primaryAddress: CustomerListingPrimaryAddress | null;
   activePetsCount: number;
   petSpecies: string[];

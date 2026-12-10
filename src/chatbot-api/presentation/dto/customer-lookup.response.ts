@@ -32,6 +32,12 @@ export interface CustomerProfileResponse {
  */
 export interface CustomerLookupProfile extends CustomerProfileResponse {
   pets?: PetView[];
+  /**
+   * bot-sale-cancel / T4 (S11; bot contract §8.1) — the customer's store
+   * credit («saldo a favor», ≥ 0, never expires). Its presence is the bot's
+   * signal that store credit is available (destination, checkout).
+   */
+  storeCreditBalanceCents?: number;
 }
 
 export interface CustomerLookupResponse {

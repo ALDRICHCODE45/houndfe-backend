@@ -38,6 +38,8 @@ interface PageRecord extends Partial<CustomerSalesMetricsRecord> {
   createdAt: Date;
   /** audit-fixes D14 (absent in older unit doubles → null). */
   archivedAt?: Date | null;
+  /** bot-sale-cancel / T4 (absent in older unit doubles → 0). */
+  storeCreditBalanceCents?: number | null;
   addressId: string | null;
   addressNeighborhood: string | null;
   addressMunicipality: string | null;
@@ -157,6 +159,7 @@ function toRow(
     isTrusted: row.isTrusted,
     createdAt: row.createdAt.toISOString(),
     archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
+    storeCreditBalanceCents: Number(row.storeCreditBalanceCents ?? 0),
     primaryAddress: row.addressId
       ? {
           id: row.addressId,

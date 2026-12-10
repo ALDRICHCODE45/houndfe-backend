@@ -26,6 +26,11 @@
  * writes `amountCents` (= the new net), `deductions`, `version + 1` and one
  * DEDUCTIONS_CHANGED history row in one transaction. Unchanged items keep
  * their metadata (who / when / why).
+ *
+ * T4 (T3 verifier follow-up) — a new net equal to what was already returned
+ * (> 0) leaves the refund SETTLED: for a bot sale the bot gets
+ * `refund.settled` (once per refund), exactly as when the last settlement
+ * reaches zero.
  */
 import { Injectable } from '@nestjs/common';
 import { HttpStatus } from '@nestjs/common';
@@ -47,6 +52,7 @@ import {
 } from './cancel-refund-policy';
 import type { PermissionCheck } from '../../chatbot-requests/domain/resolve-permissions';
 import { loadRefundView, type RefundView } from './refund-view';
+import { enqueueRefundSettledIfBotSale } from './refund-settled-feed';
 
 export interface PatchRefundDeductionsInput {
   refundId: string;
@@ -199,6 +205,10 @@ export class RefundDeductionsService {
           },
         },
       });
+      // T4 (T3 verifier follow-up) — the edit itself settled it.
+      if (refund.settledCents > 0 && netCents === refund.settledCents) {
+        await enqueueRefundSettledIfBotSale(tx, tenantId, refund.id);
+      }
       // T3 — the full refund object of doc 74 §5.1.
       const view = await loadRefundView(tx, tenantId, refund.id, input.ability);
       if (!view) throw new Error('refund vanished under its row lock');

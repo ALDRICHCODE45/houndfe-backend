@@ -122,6 +122,13 @@ type MockTenantClient = {
     findMany: jest.Mock<Promise<MockPetRow[]>, [unknown?]>;
     findFirst: jest.Mock<Promise<{ id: string } | null>, [unknown?]>;
   };
+  // bot-sale-cancel / T4: the store credit balance of by-phone.
+  customer: {
+    findFirst: jest.Mock<
+      Promise<{ storeCreditBalanceCents: number } | null>,
+      [unknown?]
+    >;
+  };
 };
 
 type MockPetRow = Record<string, unknown>;
@@ -723,6 +730,11 @@ describe('ChatbotApiService', () => {
       customerPet: {
         findMany: jest.fn<Promise<MockPetRow[]>, [unknown?]>(),
         findFirst: jest.fn<Promise<{ id: string } | null>, [unknown?]>(),
+      },
+      customer: {
+        findFirst: jest
+          .fn<Promise<{ storeCreditBalanceCents: number } | null>, [unknown?]>()
+          .mockResolvedValue({ storeCreditBalanceCents: 0 }),
       },
     };
     tenantPrisma = {
@@ -1606,6 +1618,8 @@ describe('ChatbotApiService', () => {
           visualReferences: 'Blue gate',
           carrierPhone: '5511223344',
         },
+        // bot-sale-cancel / T4 (bot contract §8.1).
+        storeCreditBalanceCents: 0,
       },
     });
     expect(customerRepository.findByPhone.mock.calls[0]).toEqual([
@@ -2797,7 +2811,6 @@ describe('ChatbotApiService', () => {
     });
 
     it.each([
-      [{ type: 'STORE_CREDIT' as const }, 'STORE_CREDIT_NOT_AVAILABLE'],
       [
         {
           type: 'BANK_TRANSFER' as const,
@@ -3007,6 +3020,8 @@ describe('ChatbotApiService', () => {
             'phone',
             'preferredPaymentMethod',
             'address',
+            // bot-sale-cancel / T4 (bot contract §8.1).
+            'storeCreditBalanceCents',
           ]);
           expect(client.customerPet.findMany).not.toHaveBeenCalled();
         },

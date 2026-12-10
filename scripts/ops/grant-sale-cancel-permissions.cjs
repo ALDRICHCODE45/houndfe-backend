@@ -1,14 +1,16 @@
 // Ops › bot-sale-cancel role grants, for databases whose factory roles
 // predate bot-sale-cancel / T2–T3 (doc 74 §10, S9, S10, S12, S13, owner L6):
 // update:RefundDeduction, approve:SaleCancellation (T2), read:SaleRefund,
-// update:SaleRefund and read:RefundBankDetails (T3). «The factory Manager
+// update:SaleRefund and read:RefundBankDetails (T3), read:CustomerStoreCredit
+// and update:CustomerStoreCredit (T4, owner L5). «The factory Manager
 // gets them». prisma/seed.ts and TenantsService.create use the same
 // definitions (src/auth/authorization/domain/default-roles.ts
 // BOT_SALE_CANCEL_GRANTS; default-roles.spec.ts pins this file to it).
 //
 //   Grants (additive only), per tenant, to the factory role:
 //     Manager — update:RefundDeduction, approve:SaleCancellation,
-//               read:SaleRefund, update:SaleRefund, read:RefundBankDetails
+//               read:SaleRefund, update:SaleRefund, read:RefundBankDetails,
+//               read:CustomerStoreCredit, update:CustomerStoreCredit
 //   Nobody else (not the Cashier): removable / assignable from Admin → Roles.
 //
 //   Role matching: the system role with the exact name (isSystem = true);
@@ -66,6 +68,8 @@ const ROLE_GRANTS = {
     // bot-sale-cancel / T3 (doc 74 §10, owner L6).
     ...g('SaleRefund', 'read', 'update'),
     ...g('RefundBankDetails', 'read'),
+    // bot-sale-cancel / T4 (doc 74 §10, owner L5).
+    ...g('CustomerStoreCredit', 'read', 'update'),
   ],
 };
 

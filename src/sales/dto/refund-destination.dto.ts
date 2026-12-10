@@ -4,7 +4,8 @@
  * /sales/refunds/:id/destination`). Same rules as the bot's: `BANK_TRANSFER`
  * needs `clabe` (checked by the service → 422 CLABE_INVALID) and `holderName`
  * (2–120 characters after trimming, else 400); `STORE_CREDIT` carries nothing
- * (T4; until then 422 STORE_CREDIT_NOT_AVAILABLE). Unknown members are 400.
+ * (T4: the remainder goes to the customer's store credit at once). Unknown
+ * members are 400.
  */
 import { Transform, Type } from 'class-transformer';
 import {

@@ -163,6 +163,10 @@ export type AppSubjects =
   // bot-sale-cancel / T3 (S10, owner L6; doc 74 §5.3, §10) — seeing the full
   // CLABE of a refund destination (POST …/bank-details/reveal).
   | 'RefundBankDetails'
+  // bot-sale-cancel / T4 (S11, owner L5; doc 74 §8, §10) — the customer's
+  // store credit movements (read) and the manual adjustments / conversion to
+  // a bank transfer (update). The balance itself is visible with read:Customer.
+  | 'CustomerStoreCredit'
   | 'all';
 
 /**
@@ -1367,5 +1371,25 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'read',
     description:
       'Ver la CLABE completa de la cuenta del cliente para pagar un reembolso',
+  },
+
+  // bot-sale-cancel / T4 (S11, owner L5 «permiso propio y motivo
+  // obligatorio», doc 74 §8, §10). Granular rows, no manage row. Default
+  // role: factory Manager only (default-roles.ts BOT_SALE_CANCEL_GRANTS);
+  // existing databases: scripts/ops/grant-sale-cancel-permissions.cjs.
+  //   read:CustomerStoreCredit   — the store credit movements of a customer
+  //                                (GET /customers/:id/store-credit/movements)
+  //   update:CustomerStoreCredit — manual adjustments (add / subtract, with a
+  //                                reason) and the conversion to a transfer
+  {
+    subject: 'CustomerStoreCredit',
+    action: 'read',
+    description: 'Ver los movimientos del saldo a favor de los clientes',
+  },
+  {
+    subject: 'CustomerStoreCredit',
+    action: 'update',
+    description:
+      'Ajustar el saldo a favor de los clientes o convertirlo en transferencia',
   },
 ];

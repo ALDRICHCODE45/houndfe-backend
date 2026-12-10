@@ -34,6 +34,9 @@ const NEW_KEYS = [
   'read:SaleRefund',
   'update:SaleRefund',
   'read:RefundBankDetails',
+  // bot-sale-cancel / T4 (doc 74 §10, owner L5).
+  'read:CustomerStoreCredit',
+  'update:CustomerStoreCredit',
 ];
 
 const factory = (name) =>
@@ -58,7 +61,7 @@ const keysOf = (rows) => rows.map((r) => `${r.action}:${r.subject}`);
 const MANAGER_PRE = factory('Manager').map(idOf);
 const CASHIER_PRE = factory('Cashier').map(idOf);
 
-test('the delta is exactly the five sale-cancel permissions, Manager only (S9, S10, S12, S13)', () => {
+test('the delta is exactly the seven sale-cancel permissions, Manager only (S9, S10, S11, S12, S13)', () => {
   assert.deepEqual(
     Object.fromEntries(
       Object.entries(ROLE_GRANTS).map(([k, v]) => [k, keysOf(v)]),

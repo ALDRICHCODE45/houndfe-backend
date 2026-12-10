@@ -827,9 +827,12 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
     'SaleRefund:read',
     'SaleRefund:update',
     'RefundBankDetails:read',
+    // T4 (doc 74 §10, owner L5).
+    'CustomerStoreCredit:read',
+    'CustomerStoreCredit:update',
   ];
 
-  it('the delta is exactly the five permissions, Manager only', () => {
+  it('the delta is exactly the seven permissions, Manager only', () => {
     expect(
       Object.fromEntries(
         Object.entries(BOT_SALE_CANCEL_GRANTS).map(([k, v]) => [k, keys(v)]),
@@ -837,7 +840,7 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
     ).toEqual({ Manager: NEW_KEYS });
   });
 
-  it('they are every registered RefundDeduction / SaleCancellation / SaleRefund / RefundBankDetails permission', () => {
+  it('they are every registered RefundDeduction / SaleCancellation / SaleRefund / RefundBankDetails / CustomerStoreCredit permission', () => {
     expect(
       PERMISSION_REGISTRY.filter((p) =>
         [
@@ -845,6 +848,7 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
           'SaleCancellation',
           'SaleRefund',
           'RefundBankDetails',
+          'CustomerStoreCredit',
         ].includes(String(p.subject)),
       )
         .map(grantKey)

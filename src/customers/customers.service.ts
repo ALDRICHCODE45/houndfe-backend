@@ -544,6 +544,9 @@ export class CustomersService {
       // audit-fixes D14: null while active.
       archivedAt: data.archivedAt ? data.archivedAt.toISOString() : null,
       archivedBy: data.archivedBy ?? null,
+      // bot-sale-cancel / T4 (S11, doc 74 §7) — «saldo a favor», with the
+      // permission to read the customer (no extra grant).
+      storeCreditBalanceCents: data.storeCreditBalanceCents,
       // customer-pets / T1: only the detail read (`GET /customers/:id`) adds it.
       ...(options.withPetCount
         ? { activePetsCount: data._count?.pets ?? 0 }

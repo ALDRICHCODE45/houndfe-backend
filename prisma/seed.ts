@@ -1481,6 +1481,10 @@ async function main() {
       permissionKey('SaleRefund', 'read'),
       permissionKey('SaleRefund', 'update'),
       permissionKey('RefundBankDetails', 'read'),
+      // bot-sale-cancel / T4 (doc 74 §10, owner L5) — store credit
+      // movements and manual adjustments, Manager only.
+      permissionKey('CustomerStoreCredit', 'read'),
+      permissionKey('CustomerStoreCredit', 'update'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

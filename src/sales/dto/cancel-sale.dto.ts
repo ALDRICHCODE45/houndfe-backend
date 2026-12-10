@@ -75,8 +75,9 @@ export class CancelSaleDto {
 
   /**
    * bot-sale-cancel / T3 (S10, doc 74 §3) — optional: where the refund goes
-   * (`BANK_TRANSFER` with CLABE + holder; `STORE_CREDIT` is T4 → 422
-   * STORE_CREDIT_NOT_AVAILABLE). Omitted = no destination (paid at the
+   * (`BANK_TRANSFER` with CLABE + holder; `STORE_CREDIT`, T4: settled into
+   * the customer's store credit at once, 422 STORE_CREDIT_CUSTOMER_REQUIRED
+   * without customer). Omitted = no destination (paid at the
    * counter, as before). Not part of the cancel's idempotency hash.
    */
   @IsOptional()

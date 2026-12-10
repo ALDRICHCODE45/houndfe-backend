@@ -18,7 +18,7 @@ import type {
   OrderListFacts,
 } from '../orders/pos-order-read';
 import type { Prisma } from '@prisma/client';
-import type { StoredBankDestination } from './refund-destination';
+import type { StoredRefundDestination } from './refund-destination';
 
 /** sales-history-redesign S1 — one line of a `GET /sales` row preview. */
 export type SaleListItemPreview = {
@@ -34,7 +34,9 @@ export type PersistedChargePayment = {
     | 'card_debit'
     | 'transfer'
     | 'voucher'
-    | 'other';
+    | 'other'
+    // bot-sale-cancel / T4 (S11) — «Saldo a favor» (charge / bot checkout).
+    | 'store_credit';
   amountCents: number;
   reference?: string;
   // Custom Payment Methods (custom-payment-methods / WU2 — D7): the
@@ -54,7 +56,8 @@ export type PersistedSalePaymentRecord = {
     | 'card_debit'
     | 'transfer'
     | 'voucher'
-    | 'other';
+    | 'other'
+    | 'store_credit';
   amountCents: number;
   reference: string | null;
 };
@@ -68,7 +71,8 @@ export type PersistedSaleRefundRecord = {
     | 'transfer'
     | 'voucher'
     | 'other'
-    | 'credit';
+    | 'credit'
+    | 'store_credit';
   /** The NET owed (bot-sale-cancel / T2: gross − deductions). */
   amountCents: number;
   reason: NonNullable<ReturnType<Sale['toResponse']>['cancelReason']>;
@@ -77,7 +81,7 @@ export type PersistedSaleRefundRecord = {
   /** bot-sale-cancel / T2 (S12) — the applied deductions snapshot. */
   deductions?: ReadonlyArray<Record<string, unknown> | object>;
   /** bot-sale-cancel / T3 (S10) — where the money goes; omitted = none. */
-  destination?: StoredBankDestination | null;
+  destination?: StoredRefundDestination | null;
 };
 
 /**
@@ -93,7 +97,8 @@ export type SaleRefundMethod =
   | 'transfer'
   | 'voucher'
   | 'other'
-  | 'credit';
+  | 'credit'
+  | 'store_credit';
 
 /**
  * pending-refund-obligations / prf-2 — minimal read projection for a
@@ -160,6 +165,8 @@ export type DraftCustomerSummary = {
   id: string;
   firstName: string;
   lastName: string | null;
+  /** bot-sale-cancel / T4 (S11, doc 74 §7) — store credit, ≥ 0. */
+  storeCreditBalanceCents?: number;
 };
 
 export type DraftShippingAddressSummary = {
@@ -831,7 +838,12 @@ export interface ISaleRepository {
     stockMode?: 'AT_SALE' | 'AT_DELIVERY';
     /** reserved-stock / T2 (S7). Absent on older repository mocks. */
     hasStockShortage?: boolean;
-    customer: { id: string; name: string } | null;
+    /** bot-sale-cancel / T4 — `storeCreditBalanceCents` (doc 74 §7). */
+    customer: {
+      id: string;
+      name: string;
+      storeCreditBalanceCents?: number;
+    } | null;
     cashier: { id: string; name: string };
     seller: { id: string; name: string } | null;
     /**

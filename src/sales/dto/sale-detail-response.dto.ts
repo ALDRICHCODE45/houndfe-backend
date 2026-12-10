@@ -219,7 +219,12 @@ export interface SaleDetailResponseDto {
    * Optional only so older fixtures type-check.
    */
   hasStockShortage?: boolean;
-  customer: { id: string; name: string } | null;
+  /** bot-sale-cancel / T4 (S11, doc 74 §7) — + storeCreditBalanceCents. */
+  customer: {
+    id: string;
+    name: string;
+    storeCreditBalanceCents?: number;
+  } | null;
   cashier: { id: string; name: string };
   seller: { id: string; name: string } | null;
   /**

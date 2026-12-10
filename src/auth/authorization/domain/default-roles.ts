@@ -152,6 +152,10 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // Manager only; removable from Admin → Roles.
   ...g('SaleRefund', 'read', 'update'),
   ...g('RefundBankDetails', 'read'),
+  // bot-sale-cancel / T4 (S11; doc 74 §8, §10, owner L5) — store credit
+  // movements and manual adjustments. Manager only; removable from Admin →
+  // Roles.
+  ...g('CustomerStoreCredit', 'read', 'update'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -390,6 +394,8 @@ export const BOT_SALE_CANCEL_GRANTS: Readonly<
     // T3 (doc 74 §10) — the refunds screen and the full CLABE (L6).
     ...g('SaleRefund', 'read', 'update'),
     ...g('RefundBankDetails', 'read'),
+    // T4 (doc 74 §10) — store credit movements and adjustments (L5).
+    ...g('CustomerStoreCredit', 'read', 'update'),
   ],
 };
 

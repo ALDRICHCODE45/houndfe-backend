@@ -406,17 +406,14 @@ d(
         });
       });
 
-      it('CLABE_INVALID and STORE_CREDIT_NOT_AVAILABLE (T4) are 422; nothing written', async () => {
+      // T4 — STORE_CREDIT is accepted now (bot-sale-cancel-t4.integration.spec.ts).
+      it('CLABE_INVALID is 422; nothing written', async () => {
         const s = await sucursal();
         const saleId = await paidSale(s);
         const bad = await botCancel(s, saleId, {
           refundDestination: { ...BANK_DEST, clabe: '012180001234567890' },
         }).expect(422);
         expect(bad.body.error).toBe('CLABE_INVALID');
-        const credit = await botCancel(s, saleId, {
-          refundDestination: { type: 'STORE_CREDIT' },
-        }).expect(422);
-        expect(credit.body.error).toBe('STORE_CREDIT_NOT_AVAILABLE');
         await botCancel(s, saleId, {
           refundDestination: { ...BANK_DEST, holderName: ' ' },
         }).expect(400);
@@ -547,13 +544,6 @@ d(
             }).expect(422)
           ).body.error,
         ).toBe('CLABE_INVALID');
-        expect(
-          (
-            await posCancel(s, bad, {
-              refundDestination: { type: 'STORE_CREDIT' },
-            }).expect(422)
-          ).body.error,
-        ).toBe('STORE_CREDIT_NOT_AVAILABLE');
         expect((await saleRow(bad)).status).toBe('CONFIRMED');
         const none = await posCancel(s, bad).expect(200);
         expect(none.body.refund.destination).toBeNull();
@@ -852,7 +842,7 @@ d(
         expect(missing.body.error).toBe('REFUND_NOT_FOUND');
       });
 
-      it('PATCH destination: update:SaleRefund, reason, expectedVersion, CLABE_INVALID, STORE_CREDIT_NOT_AVAILABLE, history; settled → 409', async () => {
+      it('PATCH destination: update:SaleRefund, reason, expectedVersion, CLABE_INVALID, history; settled → 409', async () => {
         const s = await sucursal();
         const saleId = await paidSale(s, { channel: 'POS' });
         await posCancel(s, saleId).expect(200);
@@ -889,14 +879,6 @@ d(
             }).expect(422)
           ).body.error,
         ).toBe('CLABE_INVALID');
-        expect(
-          (
-            await patch(s.manager.token, {
-              ...body,
-              destination: { type: 'STORE_CREDIT' },
-            }).expect(422)
-          ).body.error,
-        ).toBe('STORE_CREDIT_NOT_AVAILABLE');
         const stale = await patch(s.manager.token, {
           ...body,
           expectedVersion: 9,

@@ -1,0 +1,137 @@
+/**
+ * bot-sale-cancel / T4 (S11; doc 74 §5.1, §5.5, bot contract §4.6, §5.1) —
+ * money of a refund that goes back to the customer's store credit:
+ *
+ *   - at cancellation (`planCancellationStoreCredit`): what the sale was paid
+ *     WITH store credit always comes back (SALE_CANCEL_RESTORE), whatever the
+ *     destination; with destination STORE_CREDIT the rest of the net too
+ *     (REFUND_CREDIT). Deductions come out of the part NOT paid with store
+ *     credit first, and only beyond it out of the store credit part (owner
+ *     open point, doc 74 §13-11 / bot contract §12-10);
+ *   - later, when staff change the destination to STORE_CREDIT (PATCH
+ *     …/destination): the whole remainder (REFUND_CREDIT).
+ *
+ * Each credit is one automatic settlement of the refund (`store_credit`,
+ * `settledByUserId` null, no reference), one ledger movement (under the
+ * customer row lock) and one STORE_CREDITED history row, on the caller's
+ * transaction (the refund row is created / locked by the caller).
+ */
+import type { StoreCreditMovementType } from '@prisma/client';
+import { applyStoreCreditMovement } from '../../customers/store-credit/store-credit-ledger';
+import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+
+type TenantClient = ReturnType<TenantPrismaService['getClient']>;
+
+export interface CancellationStoreCreditPlan {
+  /** SALE_CANCEL_RESTORE: the store credit part of the payments, after deductions. */
+  restoreCents: number;
+  /** REFUND_CREDIT: the rest of the net, only with destination STORE_CREDIT. */
+  refundCreditCents: number;
+}
+
+/**
+ * gross = what was paid (all tenders), storeCreditPaid = its STORE_CREDIT
+ * part, deductions = the applied total (≤ gross). Without a customer nothing
+ * can go to store credit (the callers refuse a STORE_CREDIT destination
+ * without one).
+ */
+export function planCancellationStoreCredit(input: {
+  grossCents: number;
+  storeCreditPaidCents: number;
+  deductionsCents: number;
+  destinationIsStoreCredit: boolean;
+  hasCustomer: boolean;
+}): CancellationStoreCreditPlan {
+  if (!input.hasCustomer || input.grossCents <= 0) {
+    return { restoreCents: 0, refundCreditCents: 0 };
+  }
+  const storeCreditPaid = Math.min(
+    Math.max(0, input.storeCreditPaidCents),
+    input.grossCents,
+  );
+  const otherPaid = input.grossCents - storeCreditPaid;
+  const deductions = Math.min(
+    Math.max(0, input.deductionsCents),
+    input.grossCents,
+  );
+  const fromOther = Math.min(deductions, otherPaid);
+  const restoreCents = storeCreditPaid - (deductions - fromOther);
+  const netCents = input.grossCents - deductions;
+  return {
+    restoreCents,
+    refundCreditCents: input.destinationIsStoreCredit
+      ? netCents - restoreCents
+      : 0,
+  };
+}
+
+/**
+ * Credits `amountCents` of the refund to the customer's store credit: ledger
+ * movement, automatic settlement, settled counter (+ `storeCreditedCents`
+ * when `atCreation`), STORE_CREDITED history row. Returns nothing; a zero
+ * amount is a no-op.
+ */
+export async function creditRefundToStoreCredit(
+  tx: TenantClient,
+  tenantId: string,
+  input: {
+    refundId: string;
+    customerId: string;
+    saleId: string | null;
+    amountCents: number;
+    type: Extract<
+      StoreCreditMovementType,
+      'REFUND_CREDIT' | 'SALE_CANCEL_RESTORE'
+    >;
+    /** Who caused it (history only; the settlement stays automatic). */
+    actor: { id: string; name: string | null } | null;
+    /** true at cancellation: also counts in `storeCreditedCents`. */
+    atCreation: boolean;
+    now: Date;
+  },
+): Promise<void> {
+  if (input.amountCents <= 0) return;
+  const movement = await applyStoreCreditMovement(tx, tenantId, {
+    customerId: input.customerId,
+    type: input.type,
+    amountCents: input.amountCents,
+    saleId: input.saleId,
+    refundId: input.refundId,
+    byUserId: input.actor?.id ?? null,
+  });
+  await tx.saleRefundSettlement.create({
+    data: {
+      tenantId,
+      saleRefundId: input.refundId,
+      settledByUserId: null,
+      amountCents: input.amountCents,
+      method: 'STORE_CREDIT',
+      reference: null,
+      settledAt: input.now,
+    },
+  });
+  await tx.saleRefund.update({
+    where: { id: input.refundId, tenantId },
+    data: {
+      settledCents: { increment: input.amountCents },
+      ...(input.atCreation
+        ? { storeCreditedCents: { increment: input.amountCents } }
+        : {}),
+    },
+  });
+  await tx.saleRefundEvent.create({
+    data: {
+      tenantId,
+      saleRefundId: input.refundId,
+      action: 'STORE_CREDITED',
+      actorUserId: input.actor?.id ?? null,
+      actorName: input.actor?.name ?? null,
+      after: {
+        amountCents: input.amountCents,
+        movement: input.type,
+        movementId: movement.id,
+        balanceAfterCents: movement.balanceAfterCents,
+      },
+    },
+  });
+}

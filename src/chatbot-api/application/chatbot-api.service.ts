@@ -510,6 +510,12 @@ export class ChatbotApiService {
 
     const profile: CustomerLookupProfile =
       await this.buildCustomerProfile(customer);
+    // bot-sale-cancel / T4 (S11; bot contract §8.1) — the store credit.
+    const balance = await this.tenantPrisma.getClient().customer.findFirst({
+      where: { id: customer.id, tenantId },
+      select: { storeCreditBalanceCents: true },
+    });
+    profile.storeCreditBalanceCents = balance?.storeCreditBalanceCents ?? 0;
     if (options.includePets) {
       profile.pets = await this.listActivePets(customer.id);
     }
@@ -1027,11 +1033,13 @@ export class ChatbotApiService {
    * 404 SALE_NOT_FOUND), resolves the actor (`cashierUserId`, else the sale's
    * cashier), applies the optional idempotency key and the S3 rules.
    *
-   * `refundDestination` is validated first (`STORE_CREDIT` → 422
-   * STORE_CREDIT_NOT_AVAILABLE until T4; a bad CLABE → 422 CLABE_INVALID,
-   * before ownership: it reveals nothing of the sale). T3 (S10): it is
-   * stored on the refund (or on the CANCELLATION request) and required when
-   * money is owed (422 REFUND_DESTINATION_REQUIRED, checked by the sale).
+   * `refundDestination` is validated first (a bad CLABE → 422
+   * CLABE_INVALID, before ownership: it reveals nothing of the sale). T3
+   * (S10): it is stored on the refund (or on the CANCELLATION request) and
+   * required when money is owed beyond what returns to store credit (422
+   * REFUND_DESTINATION_REQUIRED, checked by the sale). T4 (S11):
+   * `STORE_CREDIT` settles the refund into the customer's store credit at
+   * once.
    */
   async cancelBotSale(input: CancelBotSaleInput) {
     const destination = input.refundDestination

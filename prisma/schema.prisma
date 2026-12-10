@@ -160,6 +160,9 @@ enum SalePaymentIntent {
 
 // audit-fixes D31 / D11 — VOUCHER («Vales») and OTHER («Otro») are real
 // non-cash tenders (never physical cash in a cash session).
+// bot-sale-cancel / T4 (S11, doc 74 §8.4) — STORE_CREDIT is the fixed
+// «Saldo a favor» tender (POS charge, bot checkout): never cash, never in the
+// payment-method catalog; it debits the customer's store credit ledger.
 enum SalePaymentMethod {
   CASH
   CARD_CREDIT
@@ -168,6 +171,7 @@ enum SalePaymentMethod {
   CREDIT
   VOUCHER
   OTHER
+  STORE_CREDIT
 }
 
 enum SalePaymentStatus {
@@ -560,6 +564,7 @@ model Tenant {
   saleRefundSettlements     SaleRefundSettlement[]
   // bot-sale-cancel / T2
   saleRefundEvents          SaleRefundEvent[]
+  storeCreditMovements      CustomerStoreCreditMovement[]
   saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
@@ -2359,6 +2364,8 @@ model Sale {
   items              SaleItem[]
   payments           SalePayment[]
   refunds            SaleRefund[]
+  // bot-sale-cancel / T4 (S11) — store credit movements tied to this sale.
+  storeCreditMovements CustomerStoreCreditMovement[]
   // bot-sale-cancel / T2 (S9) — the bot's cancellation requests (CANCELLATION).
   cancellationRequests SaleCancellationRequest[]
   comments           SaleComment[]
@@ -2608,6 +2615,12 @@ model SaleRefund {
   destinationType       RefundDestinationType?
   destinationClabe      String?
   destinationHolderName String?
+  // bot-sale-cancel / T4 (S11; bot contract §4.6) — what went back to the
+  // customer's store credit when the refund was created (the part paid with
+  // store credit + the whole remainder with destination STORE_CREDIT), so a
+  // replayed cancel answers the same `storeCreditedCents` /
+  // `refundPendingCents`. 0 on every refund before T4.
+  storeCreditedCents    Int               @default(0)
   createdAt     DateTime          @default(now())
 
   tenant      Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -3170,12 +3183,70 @@ model Customer {
   creditOverdueAlerts  CustomerCreditOverdueAlert[]
   creditReminderStages CustomerCreditReminderStage[]
 
+  // bot-sale-cancel / T4 (S11, owner L5; doc 74 §7–§8) — «saldo a favor»:
+  // the current balance (never expires, never negative: CHECK
+  // `customers_store_credit_balance_chk`, migration-only) and its
+  // append-only movements. Written only by the store credit ledger
+  // (`src/customers/store-credit/store-credit-ledger.ts`) under the customer
+  // row lock (FOR NO KEY UPDATE; order customer → sale, like the credit
+  // charge), never by the profile writes.
+  storeCreditBalanceCents Int                           @default(0)
+  storeCreditMovements    CustomerStoreCreditMovement[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([tenantId])
   @@index([tenantId, phoneCountryCode, phone])
   @@map("customers")
+}
+
+// bot-sale-cancel / T4 (S11) — kind of a store credit movement:
+//   REFUND_CREDIT        + a refund with destination STORE_CREDIT
+//   SALE_DEBIT           − used as a tender (POS charge, bot checkout)
+//   SALE_CANCEL_RESTORE  + a cancelled sale gives back what it was paid with
+//                          store credit
+//   MANUAL_ADJUST        ± staff adjustment (update:CustomerStoreCredit, reason)
+//   PAYOUT_TO_TRANSFER   − converted into a bank-transfer refund (reserved:
+//                          the payout route is pending, see doc 74 «Diferencias (T4)»)
+enum StoreCreditMovementType {
+  REFUND_CREDIT
+  SALE_DEBIT
+  SALE_CANCEL_RESTORE
+  MANUAL_ADJUST
+  PAYOUT_TO_TRANSFER
+}
+
+// bot-sale-cancel / T4 (S11, owner L5) — append-only store credit ledger of a
+// customer (tenant-scoped). `amountCents` is signed (≠ 0), `balanceAfterCents`
+// is the balance right after it (≥ 0; CHECKs migration-only). Rows are never
+// updated or deleted (no updatedAt); the customer's cascade removes them.
+// `saleId` / `refundId` link the sale or refund behind it; `byUserId` is the
+// staff actor (null = automatic: cancellation, checkout of the bot).
+model CustomerStoreCreditMovement {
+  id                String                  @id @default(uuid())
+  // Insertion order (several movements of one transaction share createdAt):
+  // the history is newest first by `seq`, and its cursor is `seq`.
+  seq               Int                     @default(autoincrement())
+  tenantId          String
+  customerId        String
+  type              StoreCreditMovementType
+  amountCents       Int
+  balanceAfterCents Int
+  saleId            String?
+  refundId          String?
+  reason            String?
+  byUserId          String?
+  createdAt         DateTime                @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  sale     Sale?    @relation(fields: [saleId], references: [id], onDelete: SetNull)
+
+  @@unique([seq])
+  @@index([tenantId, customerId, seq])
+  @@index([saleId])
+  @@map("customer_store_credit_movements")
 }
 
 model CustomerAddress {

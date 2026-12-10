@@ -149,7 +149,7 @@ node scripts/ops/grant-sale-cancel-permissions.cjs [--tenant <slug>]          # 
 node scripts/ops/grant-sale-cancel-permissions.cjs [--tenant <slug>] --apply
 ```
 
-- It only adds grants, to the Manager only: `update:RefundDeduction`, `approve:SaleCancellation` (T2), `read:SaleRefund`, `update:SaleRefund` and `read:RefundBankDetails` (T3). Same role matching, rank report, fail-closed and idempotency rules as the credit script.
+- It only adds grants, to the Manager only: `update:RefundDeduction`, `approve:SaleCancellation` (T2), `read:SaleRefund`, `update:SaleRefund` and `read:RefundBankDetails` (T3), `read:CustomerStoreCredit` and `update:CustomerStoreCredit` (T4). Same role matching, rank report, fail-closed and idempotency rules as the credit script.
 - Offline planning test: `node --test scripts/ops/grant-sale-cancel-permissions.test.cjs`.
 
 ## check-barcode-duplicates.cjs

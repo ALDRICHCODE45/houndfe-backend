@@ -1706,7 +1706,15 @@ describe('PrismaSaleRepository', () => {
             status: { in: ['CONFIRMED', 'CANCELED'] },
           },
           include: expect.objectContaining({
-            customer: { select: { id: true, firstName: true, lastName: true } },
+            // bot-sale-cancel / T4 — + the store credit balance.
+            customer: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                storeCreditBalanceCents: true,
+              },
+            },
             user: { select: { id: true, name: true } },
             seller: { select: { id: true, name: true } },
             items: expect.any(Object),
@@ -4769,7 +4777,12 @@ describe('PrismaSaleRepository', () => {
           orderBy: { createdAt: 'desc' },
           include: expect.objectContaining({
             customer: {
-              select: { id: true, firstName: true, lastName: true },
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                storeCreditBalanceCents: true,
+              },
             },
             // pos-manager-approval / T2 — vetoes carry the exclusion detail.
             promotionVetoes: {
@@ -4805,6 +4818,8 @@ describe('PrismaSaleRepository', () => {
         id: 'cust-1',
         firstName: 'Rosa',
         lastName: 'Pérez',
+        // bot-sale-cancel / T4 (absent on the fixture row → 0).
+        storeCreditBalanceCents: 0,
       });
       expect(listed.shippingAddress).toEqual({
         id: 'addr-1',

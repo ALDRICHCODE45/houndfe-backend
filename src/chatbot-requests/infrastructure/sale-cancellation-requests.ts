@@ -53,7 +53,8 @@ import {
 import { SALE_CANCELED_REASON } from './sale-cancel-receipts';
 import {
   maskDestination,
-  type StoredBankDestination,
+  destinationColumns,
+  type StoredRefundDestination,
 } from '../../sales/domain/refund-destination';
 
 /** `chatbot_requests.source` of a backend-created CANCELLATION request. */
@@ -158,7 +159,8 @@ export interface NewCancellationRequest {
    * on the wrapped row, copied to the refund on approval; only its masked
    * form goes to the request `context`). Null = none (nothing owed).
    */
-  refundDestination?: StoredBankDestination | null;
+  /** T4 — BANK_TRANSFER (CLABE + holder) or STORE_CREDIT. */
+  refundDestination?: StoredRefundDestination | null;
   now: Date;
 }
 
@@ -195,11 +197,14 @@ export async function createCancellationRequest(
       requestedByUserId: input.requestedByUserId,
       nextReminderAt: new Date(now.getTime() + input.reminderHours * 3_600_000),
       ...(input.refundDestination
-        ? {
-            refundDestinationType: input.refundDestination.type,
-            refundClabe: input.refundDestination.clabe,
-            refundHolderName: input.refundDestination.holderName,
-          }
+        ? (() => {
+            const columns = destinationColumns(input.refundDestination);
+            return {
+              refundDestinationType: columns.type,
+              refundClabe: columns.clabe,
+              refundHolderName: columns.holderName,
+            };
+          })()
         : {}),
       createdAt: now,
     },
@@ -244,11 +249,9 @@ export async function createCancellationRequest(
         fulfillmentMode: sale.fulfillmentMode,
         refundPreview: input.refundPreview,
         // T3 — masked: the CLABE stays on the wrapped row.
-        destination: maskDestination({
-          type: input.refundDestination?.type ?? null,
-          clabe: input.refundDestination?.clabe ?? null,
-          holderName: input.refundDestination?.holderName ?? null,
-        }),
+        destination: maskDestination(
+          destinationColumns(input.refundDestination ?? null),
+        ),
       } as never,
       source: SALE_CANCEL_REQUEST_SOURCE,
       sourceRequestId: input.sourceRequestId,

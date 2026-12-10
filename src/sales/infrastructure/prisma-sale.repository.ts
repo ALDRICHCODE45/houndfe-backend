@@ -83,7 +83,13 @@ type SaleDeliveryMethodColumn = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
  * `GET /sales/drafts` list) — one constant so both shapes cannot drift.
  */
 const DRAFT_CUSTOMER_SUMMARY_INCLUDE = {
-  select: { id: true, firstName: true, lastName: true },
+  // bot-sale-cancel / T4 (S11, doc 74 §7) — + the store credit balance.
+  select: {
+    id: true,
+    firstName: true,
+    lastName: true,
+    storeCreditBalanceCents: true,
+  },
 } as const;
 
 /**
@@ -92,7 +98,12 @@ const DRAFT_CUSTOMER_SUMMARY_INCLUDE = {
  * shipping snapshot columns. `null` when there is no customer / no snapshot.
  */
 function toDraftSummaries(row: {
-  customer: { id: string; firstName: string; lastName: string | null } | null;
+  customer: {
+    id: string;
+    firstName: string;
+    lastName: string | null;
+    storeCreditBalanceCents?: number;
+  } | null;
   shippingAddressId: string | null;
   shippingStreet: string | null;
   shippingExteriorNumber: string | null;
@@ -109,6 +120,7 @@ function toDraftSummaries(row: {
           id: row.customer.id,
           firstName: row.customer.firstName,
           lastName: row.customer.lastName,
+          storeCreditBalanceCents: row.customer.storeCreditBalanceCents ?? 0,
         }
       : null,
     shippingAddress:
@@ -419,6 +431,8 @@ function toDomainRefundMethod(method: string): SaleRefundMethod {
       return 'other';
     case 'CREDIT':
       return 'credit';
+    case 'STORE_CREDIT':
+      return 'store_credit';
     default:
       throw new BusinessRuleViolationError(
         'UNSUPPORTED_SALE_REFUND_METHOD',
@@ -1710,7 +1724,8 @@ export class PrismaSaleRepository implements ISaleRepository {
             | 'TRANSFER'
             | 'VOUCHER'
             | 'OTHER'
-            | 'CREDIT',
+            | 'CREDIT'
+            | 'STORE_CREDIT',
           amountCents: refund.amountCents,
           reason: refund.reason,
           grossCents: refund.grossCents ?? refund.amountCents,
@@ -1718,11 +1733,14 @@ export class PrismaSaleRepository implements ISaleRepository {
             []) as unknown as Prisma.InputJsonArray,
           // bot-sale-cancel / T3 (S10) — the destination (none = NULLs).
           ...(refund.destination
-            ? {
-                destinationType: refund.destination.type,
-                destinationClabe: refund.destination.clabe,
-                destinationHolderName: refund.destination.holderName,
-              }
+            ? (() => {
+                const columns = destinationColumns(refund.destination);
+                return {
+                  destinationType: columns.type,
+                  destinationClabe: columns.clabe,
+                  destinationHolderName: columns.holderName,
+                };
+              })()
             : {}),
         },
         select: { id: true },
@@ -1777,6 +1795,8 @@ export class PrismaSaleRepository implements ISaleRepository {
           destinationType: true,
           destinationClabe: true,
           destinationHolderName: true,
+          // bot-sale-cancel / T4 (S11).
+          storeCreditedCents: true,
         },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       }),
@@ -2110,7 +2130,8 @@ export class PrismaSaleRepository implements ISaleRepository {
               | 'CARD_DEBIT'
               | 'TRANSFER'
               | 'VOUCHER'
-              | 'OTHER',
+              | 'OTHER'
+              | 'STORE_CREDIT',
             amountCents: payment.amountCents,
             reference: payment.reference ?? null,
             // Custom Payment Methods (custom-payment-methods / WU2 — D7):
@@ -2143,7 +2164,8 @@ export class PrismaSaleRepository implements ISaleRepository {
         | 'card_debit'
         | 'transfer'
         | 'voucher'
-        | 'other',
+        | 'other'
+        | 'store_credit',
       amountCents: payment.amountCents,
       reference: payment.reference,
     }));
@@ -3120,7 +3142,15 @@ export class PrismaSaleRepository implements ISaleRepository {
         sourceQuotation: { select: { id: true, folio: true } },
         // audit-fixes CLIENTES-07 — the sale's own price list.
         globalPriceList: { select: { id: true, name: true } },
-        customer: { select: { id: true, firstName: true, lastName: true } },
+        // bot-sale-cancel / T4 — + the store credit balance (doc 74 §7).
+        customer: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            storeCreditBalanceCents: true,
+          },
+        },
         user: { select: { id: true, name: true } },
         seller: { select: { id: true, name: true } },
         // Live source address, same query, only for `sourceStatus`.
@@ -3273,6 +3303,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             name: sale.customer.lastName
               ? `${sale.customer.firstName} ${sale.customer.lastName}`
               : sale.customer.firstName,
+            storeCreditBalanceCents: sale.customer.storeCreditBalanceCents,
           }
         : null,
       cashier: sale.user,

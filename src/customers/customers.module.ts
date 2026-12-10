@@ -18,6 +18,8 @@ import {
 import { CustomerBulkSelectionResolver } from './bulk/customer-bulk-selection.resolver';
 import { CustomersBulkExportService } from './bulk/customers-bulk-export.service';
 import { CustomersBulkController } from './bulk/customers-bulk.controller';
+import { StoreCreditController } from './store-credit/store-credit.controller';
+import { StoreCreditService } from './store-credit/store-credit.service';
 
 @Module({
   imports: [AuthModule], // Provides JwtAuthGuard, PermissionsGuard, CaslAbilityFactory
@@ -27,6 +29,8 @@ import { CustomersBulkController } from './bulk/customers-bulk.controller';
   controllers: [
     CustomersListingController,
     CustomersBulkController,
+    // bot-sale-cancel / T4 (S11) — `/customers/:id/store-credit/*`.
+    StoreCreditController,
     CustomersController,
   ],
   providers: [
@@ -49,6 +53,7 @@ import { CustomersBulkController } from './bulk/customers-bulk.controller';
     },
     CustomerBulkSelectionResolver,
     CustomersBulkExportService,
+    StoreCreditService,
   ],
   exports: [CustomersService, CustomerBulkSelectionResolver],
 })

@@ -67,6 +67,10 @@ export const TENANT_SCOPED_MODELS = new Set([
   // of a CANCELLATION chatbot request; same fail-open allowlist semantics.
   'SaleRefundEvent',
   'SaleCancellationRequest',
+  // bot-sale-cancel / T4 (S11) — the customer store credit ledger; same
+  // fail-open allowlist semantics (without it a movement read through
+  // TenantPrismaService would not inject `tenantId`).
+  'CustomerStoreCreditMovement',
   // customer-collection / T2 — «Cobrar todo» collections. Same fail-open
   // allowlist semantics: without this entry a collection read through
   // TenantPrismaService would not inject `tenantId` and could leak.

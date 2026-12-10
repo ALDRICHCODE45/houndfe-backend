@@ -17,7 +17,7 @@ import type { SaleCancelReason } from '../../../sales/domain/sale.entity';
  * and validated from T1 (it is stored and required from T3): `type`
  * `BANK_TRANSFER` (`clabe` 18 digits, checked by the service → 422
  * CLABE_INVALID; `holderName` 2–120 characters after trimming) or
- * `STORE_CREDIT` (T4; before → 422 STORE_CREDIT_NOT_AVAILABLE). Unknown
+ * `STORE_CREDIT` (T4: settled into the store credit at once). Unknown
  * members are 400 (the global pipe forbids them).
  */
 export class CancelBotSaleRefundDestinationDto {

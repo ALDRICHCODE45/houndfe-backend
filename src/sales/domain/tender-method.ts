@@ -25,8 +25,18 @@ export const TENDER_METHODS = [
 
 export type TenderMethod = (typeof TENDER_METHODS)[number];
 
-/** Charge accepts every tender plus the credit-only («a crédito») charge. */
-export const CHARGE_METHODS = [...TENDER_METHODS, 'credit'] as const;
+/**
+ * Charge accepts every tender plus the credit-only («a crédito») charge and
+ * (bot-sale-cancel / T4, doc 74 §8.4) the fixed `store_credit` tender
+ * («Saldo a favor»): only with a customer, debited from the customer's store
+ * credit in the charge transaction, never cash, never change, never in the
+ * payment-method catalog. Not a collection tender (abonos keep TENDER_METHODS).
+ */
+export const CHARGE_METHODS = [
+  ...TENDER_METHODS,
+  'credit',
+  'store_credit',
+] as const;
 
 export type ChargeMethod = (typeof CHARGE_METHODS)[number];
 
