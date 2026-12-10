@@ -311,6 +311,9 @@ describeIfDb('bot requests HTTP routes (PostgreSQL)', () => {
     it('wraps a RESTOCK and returns the legacy projection next to the request', async () => {
       const b = await bot();
       const id = randomUUID();
+      const product = await prisma.product.create({
+        data: { tenantId: b.tenantId, name: 'Croquetas' },
+      });
 
       const response = await post(b, {
         sourceRequestId: id,
@@ -319,7 +322,7 @@ describeIfDb('bot requests HTTP routes (PostgreSQL)', () => {
         detail: {
           sourceRequestId: id,
           type: 'RESTOCK',
-          productId: randomUUID(),
+          productId: product.id,
           productName: 'Croquetas',
         },
       });
@@ -334,6 +337,190 @@ describeIfDb('bot requests HTTP routes (PostgreSQL)', () => {
           where: { tenantId: b.tenantId, subtype: 'RESTOCK' },
         }),
       ).toBe(1);
+    });
+
+    describe('RESTOCK catalog references (variant-level restock)', () => {
+      /** A product with variants A (stock 5) and B (sold out) in the bot's branch. */
+      async function catalog(tenantId: string) {
+        const product = await prisma.product.create({
+          data: { tenantId, name: 'Croquetas', hasVariants: true },
+        });
+        const variantA = await prisma.variant.create({
+          data: { tenantId, productId: product.id, name: '4 kg', quantity: 5 },
+        });
+        const variantB = await prisma.variant.create({
+          data: {
+            tenantId,
+            productId: product.id,
+            name: '18 kg',
+            quantity: 0,
+          },
+        });
+        const simple = await prisma.product.create({
+          data: { tenantId, name: 'Shampoo' },
+        });
+        const other = await prisma.product.create({
+          data: { tenantId, name: 'Arena', hasVariants: true },
+        });
+        const otherVariant = await prisma.variant.create({
+          data: { tenantId, productId: other.id, name: '10 kg' },
+        });
+        return {
+          productId: product.id,
+          variantA: variantA.id,
+          variantB: variantB.id,
+          simpleId: simple.id,
+          otherVariant: otherVariant.id,
+        };
+      }
+
+      const restockDetail = (
+        id: string,
+        productId: string,
+        variantId: string | null,
+      ) => ({
+        sourceRequestId: id,
+        type: 'RESTOCK',
+        productId,
+        productName: 'Croquetas',
+        variantId,
+        requestedQuantity: 2,
+        observedStockAtRequest: 0,
+        stockObservedAt: RECENT,
+      });
+
+      const wrapped = (
+        b: { token: string; tenantId: string },
+        productId: string,
+        variantId: string | null,
+      ) => {
+        const id = randomUUID();
+        return post(b, {
+          sourceRequestId: id,
+          subtype: 'RESTOCK',
+          customer: PHONE,
+          detail: restockDetail(id, productId, variantId),
+        });
+      };
+
+      const legacyRoute = (
+        b: { token: string },
+        productId: string,
+        variantId: string | null,
+      ) => {
+        const id = randomUUID();
+        return request(app.getHttpServer())
+          .post('/chatbot-api/human-decisions')
+          .set('Authorization', `Bearer ${b.token}`)
+          .set('X-Idempotency-Key', id)
+          .send(restockDetail(id, productId, variantId));
+      };
+
+      const stored = async (tenantId: string) => ({
+        requests: await prisma.chatbotRequest.count({ where: { tenantId } }),
+        decisions: await prisma.humanDecision.count({ where: { tenantId } }),
+      });
+
+      it('POST /chatbot-api/requests: 422 PRODUCT_NOT_FOUND / VARIANT_NOT_FOUND / VARIANT_NOT_OF_PRODUCT, storing nothing', async () => {
+        const b = await bot();
+        const foreign = await bot();
+        const c = await catalog(b.tenantId);
+        const foreignCatalog = await catalog(foreign.tenantId);
+
+        const cases: Array<[string, string, string | null]> = [
+          ['PRODUCT_NOT_FOUND', randomUUID(), null],
+          // Another branch's product is "not found" in this one.
+          ['PRODUCT_NOT_FOUND', foreignCatalog.productId, null],
+          ['VARIANT_NOT_FOUND', c.productId, randomUUID()],
+          ['VARIANT_NOT_FOUND', c.productId, foreignCatalog.variantB],
+          ['VARIANT_NOT_OF_PRODUCT', c.productId, c.otherVariant],
+          ['VARIANT_NOT_OF_PRODUCT', c.simpleId, c.variantB],
+        ];
+        for (const [code, productId, variantId] of cases) {
+          const response = await wrapped(b, productId, variantId);
+          expect({
+            code,
+            status: response.status,
+            body: response.body,
+          }).toEqual({
+            code,
+            status: 422,
+            body: expect.objectContaining({ statusCode: 422, code }),
+          });
+        }
+        expect(await stored(b.tenantId)).toEqual({ requests: 0, decisions: 0 });
+      });
+
+      it('POST /chatbot-api/requests: accepts the sold-out variant B while its sibling A has stock, and replays it', async () => {
+        const b = await bot();
+        const c = await catalog(b.tenantId);
+        const id = randomUUID();
+        const body = {
+          sourceRequestId: id,
+          subtype: 'RESTOCK',
+          customer: PHONE,
+          detail: restockDetail(id, c.productId, c.variantB),
+        };
+
+        const created = await post(b, body);
+        const replay = await post(b, body);
+
+        expect(created.status).toBe(201);
+        expect(created.body.legacy).toMatchObject({
+          status: 'PENDING',
+          snapshot: expect.objectContaining({
+            productId: c.productId,
+            variantId: c.variantB,
+            observedStockAtRequest: 0,
+          }),
+        });
+        expect(replay.status).toBe(200);
+        expect(replay.body).toMatchObject({
+          id: created.body.id,
+          outcome: 'REPLAYED',
+        });
+        expect(await stored(b.tenantId)).toEqual({ requests: 1, decisions: 1 });
+      });
+
+      it('legacy POST /chatbot-api/human-decisions: the same 422 codes in the RESTOCK envelope, storing nothing; a valid variant still creates and replays', async () => {
+        const b = await bot({ scopes: ['human-decisions:create'] });
+        const c = await catalog(b.tenantId);
+
+        const cases: Array<[string, string, string | null]> = [
+          ['PRODUCT_NOT_FOUND', randomUUID(), null],
+          ['VARIANT_NOT_FOUND', c.productId, randomUUID()],
+          ['VARIANT_NOT_OF_PRODUCT', c.productId, c.otherVariant],
+          ['VARIANT_NOT_OF_PRODUCT', c.simpleId, c.variantB],
+        ];
+        for (const [code, productId, variantId] of cases) {
+          const response = await legacyRoute(b, productId, variantId);
+          expect({
+            code,
+            status: response.status,
+            body: response.body,
+          }).toEqual({
+            code,
+            status: 422,
+            body: {
+              statusCode: 422,
+              code,
+              message: expect.any(String),
+            },
+          });
+        }
+        expect(await stored(b.tenantId)).toEqual({ requests: 0, decisions: 0 });
+
+        const id = randomUUID();
+        const send = () =>
+          request(app.getHttpServer())
+            .post('/chatbot-api/human-decisions')
+            .set('Authorization', `Bearer ${b.token}`)
+            .set('X-Idempotency-Key', id)
+            .send(restockDetail(id, c.productId, c.variantB));
+        expect((await send()).status).toBe(201);
+        expect((await send()).status).toBe(200);
+        expect((await stored(b.tenantId)).decisions).toBe(1);
+      });
     });
 
     it('answers the open limit as 409 with {limit, open}', async () => {
@@ -523,8 +710,12 @@ describeIfDb('bot requests HTTP routes (PostgreSQL)', () => {
     });
 
     describe('human-decision routes have their own bucket (owner decision M1)', () => {
-      const intake = (b: { token: string; tenantId: string }) => {
+      const intake = async (b: { token: string; tenantId: string }) => {
         const id = randomUUID();
+        // The RESTOCK intake checks the product exists in the branch.
+        const product = await prisma.product.create({
+          data: { tenantId: b.tenantId, name: 'Croquetas' },
+        });
         return request(app.getHttpServer())
           .post('/chatbot-api/human-decisions')
           .set('Authorization', `Bearer ${b.token}`)
@@ -532,7 +723,7 @@ describeIfDb('bot requests HTTP routes (PostgreSQL)', () => {
           .send({
             sourceRequestId: id,
             type: 'RESTOCK',
-            productId: randomUUID(),
+            productId: product.id,
             productName: 'Croquetas',
           });
       };

@@ -382,6 +382,9 @@ export type ChatbotRequestCommandErrorCode =
   // shipping quote engine's codes, same status and details as its routes.
   | ShippingQuoteErrorCode
   | 'VARIANT_NOT_FOUND'
+  // RESTOCK intake catalog references (also PRODUCT_NOT_FOUND, VARIANT_NOT_FOUND).
+  | 'PRODUCT_NOT_FOUND'
+  | 'VARIANT_NOT_OF_PRODUCT'
   | 'CUSTOMER_NOT_FOUND'
   | 'PRICE_OUT_OF_DATE'
   | 'PACKAGING_DATA_MISSING'

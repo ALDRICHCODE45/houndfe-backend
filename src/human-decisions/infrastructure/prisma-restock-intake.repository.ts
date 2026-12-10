@@ -153,6 +153,15 @@ export class PrismaRestockIntakeRepository implements IRestockIntakeRepository {
           );
         }
 
+        // After the replay and predecessor checks: an exact replay never
+        // depends on the current catalog, and a bad predecessor keeps its 404.
+        await this.assertCatalogReferences(
+          db,
+          tenantId,
+          request.productId,
+          request.variantId,
+        );
+
         const tenant = await db.tenant.findUnique({
           where: { id: tenantId },
           select: { id: true, name: true },
@@ -230,6 +239,42 @@ export class PrismaRestockIntakeRepository implements IRestockIntakeRepository {
       'IDEMPOTENCY_CONFLICT',
       'A different RESTOCK payload was already submitted for this idempotency key',
     );
+  }
+
+  /**
+   * The product must exist in this tenant; a sent variant must exist in this
+   * tenant and belong to that product (which must have variants). Only the
+   * reference is checked: a sibling variant's stock, or the parent's, is
+   * irrelevant (a variant is restocked on its own). Explicit `tenantId`
+   * predicates make another sucursal's rows indistinguishable from missing.
+   */
+  private async assertCatalogReferences(
+    db: TenantScopedClient,
+    tenantId: string,
+    productId: string,
+    variantId: string | null,
+  ): Promise<void> {
+    const product = await db.product.findFirst({
+      where: { id: productId, tenantId },
+      select: { id: true, hasVariants: true },
+    });
+    if (!product) {
+      throw new RestockIntakeError('PRODUCT_NOT_FOUND', 'Product not found');
+    }
+    if (variantId === null) return;
+    const variant = await db.variant.findFirst({
+      where: { id: variantId, tenantId },
+      select: { productId: true },
+    });
+    if (!variant) {
+      throw new RestockIntakeError('VARIANT_NOT_FOUND', 'Variant not found');
+    }
+    if (!product.hasVariants || variant.productId !== product.id) {
+      throw new RestockIntakeError(
+        'VARIANT_NOT_OF_PRODUCT',
+        'Variant does not belong to the product',
+      );
+    }
   }
 
   private async assertPredecessorEligible(

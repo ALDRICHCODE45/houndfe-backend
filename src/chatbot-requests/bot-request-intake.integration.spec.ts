@@ -22,6 +22,7 @@ import {
 import { PrismaDeliveryZoneBotRepository } from '../delivery-zones/infrastructure/prisma-delivery-zone-bot.repository';
 import { PrismaExpirationIntakeRepository } from '../human-decisions/infrastructure/prisma-expiration-intake.repository';
 import { PrismaRestockIntakeRepository } from '../human-decisions/infrastructure/prisma-restock-intake.repository';
+import { withSeededRestockCatalog } from '../human-decisions/test-support/restock-catalog';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface';
 import {
@@ -59,7 +60,12 @@ describeIfDb('bot request intake (PostgreSQL)', () => {
   const wrapper = new ChatbotRequestWrapper(tenantPrisma);
   const store = new PrismaBotIntakeStore(tenantPrisma);
   const legacy = new LegacyIntakeAdapter(
-    new PrismaRestockIntakeRepository(tenantPrisma, wrapper),
+    // The RESTOCK details reference made-up products: seed them (catalog check).
+    withSeededRestockCatalog(
+      new PrismaRestockIntakeRepository(tenantPrisma, wrapper),
+      prisma,
+      tenantPrisma,
+    ),
     new PrismaExpirationIntakeRepository(tenantPrisma, wrapper),
     new PrismaDeliveryZoneBotRepository(tenantPrisma, wrapper),
   );

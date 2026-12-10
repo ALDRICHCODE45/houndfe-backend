@@ -90,6 +90,8 @@ const MESSAGES: Record<string, string> = {
   INVALID_SHIPPING_DESTINATION: 'Invalid shipping destination',
   PRODUCT_NOT_FOUND: 'Product not found',
   VARIANT_NOT_FOUND: 'Variant not found',
+  // RESTOCK intake (variant-level restock): the variant is of another product.
+  VARIANT_NOT_OF_PRODUCT: 'The variant does not belong to the product',
   CUSTOMER_NOT_FOUND: 'Customer not found',
   CUSTOMER_PHONE_AMBIGUOUS: 'The phone matches more than one customer',
   SHIPPING_ADDRESS_NOT_FOUND: 'Shipping address not found',

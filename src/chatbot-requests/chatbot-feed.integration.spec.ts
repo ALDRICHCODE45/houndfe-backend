@@ -41,6 +41,7 @@ import { PrismaDeliveryZoneBotRepository } from '../delivery-zones/infrastructur
 import { PrismaDeliveryZoneValidationRepository } from '../delivery-zones/infrastructure/prisma-delivery-zone-validation.repository';
 import { PrismaHumanDecisionReviewResolveRepository } from '../human-decisions/infrastructure/prisma-human-decision-review-resolve.repository';
 import { PrismaRestockIntakeRepository } from '../human-decisions/infrastructure/prisma-restock-intake.repository';
+import { withSeededRestockCatalog } from '../human-decisions/test-support/restock-catalog';
 import { ReceiptUploadService } from '../receipts/application/receipt-upload.service';
 import { PrismaReceiptReviewRepository } from '../sales/review/infrastructure/prisma-receipt-review.repository';
 import {
@@ -98,9 +99,11 @@ describeIfDb('chatbot feed (PostgreSQL)', () => {
     cls,
   );
   const wrapper = new ChatbotRequestWrapper(tenantPrisma);
-  const restockIntake = new PrismaRestockIntakeRepository(
+  // The RESTOCK details reference made-up products: seed them (catalog check).
+  const restockIntake = withSeededRestockCatalog(
+    new PrismaRestockIntakeRepository(tenantPrisma, wrapper),
+    prisma,
     tenantPrisma,
-    wrapper,
   );
   const zoneBot = new PrismaDeliveryZoneBotRepository(tenantPrisma, wrapper);
   const decisions = new PrismaHumanDecisionReviewResolveRepository(

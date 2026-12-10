@@ -36,6 +36,7 @@ import { EXPIRATION_TYPE } from '../human-decisions/domain/expiration-intake.req
 import { PrismaExpirationIntakeRepository } from '../human-decisions/infrastructure/prisma-expiration-intake.repository';
 import { PrismaHumanDecisionReviewResolveRepository } from '../human-decisions/infrastructure/prisma-human-decision-review-resolve.repository';
 import { PrismaRestockIntakeRepository } from '../human-decisions/infrastructure/prisma-restock-intake.repository';
+import { withSeededRestockCatalog } from '../human-decisions/test-support/restock-catalog';
 import { ReceiptUploadService } from '../receipts/application/receipt-upload.service';
 import { PrismaReceiptReviewRepository } from '../sales/review/infrastructure/prisma-receipt-review.repository';
 import { ReceiptReviewService } from '../sales/review/receipt-review.service';
@@ -71,9 +72,11 @@ describeIfDb('chatbot request wrapping (PostgreSQL)', () => {
   );
   const wrapper = new ChatbotRequestWrapper(tenantPrisma);
 
-  const restockIntake = new PrismaRestockIntakeRepository(
+  // The RESTOCK details reference made-up products: seed them (catalog check).
+  const restockIntake = withSeededRestockCatalog(
+    new PrismaRestockIntakeRepository(tenantPrisma, wrapper),
+    prisma,
     tenantPrisma,
-    wrapper,
   );
   const expirationIntake = new PrismaExpirationIntakeRepository(
     tenantPrisma,
@@ -472,9 +475,13 @@ describeIfDb('chatbot request wrapping (PostgreSQL)', () => {
 
     it('rolls the wrapped insert back when the wrapper fails, and the folio with it', async () => {
       const tenantId = await newTenant();
-      const failing = new PrismaRestockIntakeRepository(tenantPrisma, {
-        wrapHumanDecision: () => Promise.reject(new Error('wrapper down')),
-      } as unknown as ChatbotRequestWrapper);
+      const failing = withSeededRestockCatalog(
+        new PrismaRestockIntakeRepository(tenantPrisma, {
+          wrapHumanDecision: () => Promise.reject(new Error('wrapper down')),
+        } as unknown as ChatbotRequestWrapper),
+        prisma,
+        tenantPrisma,
+      );
       await expect(
         inTenant(tenantId, () =>
           failing.submit({

@@ -21,6 +21,8 @@
  * Mapping:
  *   RestockIntakeError NOT_FOUND                              -> 404 NOT_FOUND
  *   RestockIntakeError IDEMPOTENCY_CONFLICT/VERSION_CONFLICT  -> 409 (same code)
+ *   RestockIntakeError PRODUCT_NOT_FOUND/VARIANT_NOT_FOUND/
+ *     VARIANT_NOT_OF_PRODUCT                                  -> 422 (same code)
  *   ExpirationIntakeError VALIDATION_ERROR                    -> 400 VALIDATION_ERROR
  *   ExpirationIntakeError NOT_FOUND                           -> 404 NOT_FOUND
  *   ExpirationIntakeError IDEMPOTENCY_CONFLICT                -> 409 IDEMPOTENCY_CONFLICT
@@ -77,6 +79,9 @@ export type HumanDecisionErrorCode =
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
   | 'NOT_FOUND'
+  | 'PRODUCT_NOT_FOUND'
+  | 'VARIANT_NOT_FOUND'
+  | 'VARIANT_NOT_OF_PRODUCT'
   | 'IDEMPOTENCY_CONFLICT'
   | 'VERSION_CONFLICT'
   | 'ALREADY_RESOLVED'
@@ -102,6 +107,9 @@ const FIXED_MESSAGES: Record<HumanDecisionErrorCode, string> = {
   UNAUTHORIZED: 'Unauthorized',
   FORBIDDEN: 'Forbidden',
   NOT_FOUND: 'Not found',
+  PRODUCT_NOT_FOUND: 'Product not found',
+  VARIANT_NOT_FOUND: 'Variant not found',
+  VARIANT_NOT_OF_PRODUCT: 'The variant does not belong to the product',
   IDEMPOTENCY_CONFLICT: 'Request conflicts with a previous submission',
   VERSION_CONFLICT: 'Human decision was modified by another reviewer',
   ALREADY_RESOLVED: 'Human decision was already resolved',
@@ -190,6 +198,10 @@ export class HumanDecisionHttpFilter implements ExceptionFilter {
         return this.build(HttpStatus.CONFLICT, 'IDEMPOTENCY_CONFLICT');
       case 'VERSION_CONFLICT':
         return this.build(HttpStatus.CONFLICT, 'VERSION_CONFLICT');
+      case 'PRODUCT_NOT_FOUND':
+      case 'VARIANT_NOT_FOUND':
+      case 'VARIANT_NOT_OF_PRODUCT':
+        return this.build(HttpStatus.UNPROCESSABLE_ENTITY, error.code);
       default:
         return this.build(HttpStatus.INTERNAL_SERVER_ERROR, 'INTERNAL_ERROR');
     }

@@ -44,11 +44,15 @@ import { ChatbotRequestCommandError } from '../application/chatbot-request-comma
 import type { WrappedSubtype } from '../domain/bot-request-envelope';
 import { shippingChargeCommandError } from './shipping-charge-command-error';
 
-const LEGACY_ERRORS: Record<string, 400 | 404 | 409> = {
+const LEGACY_ERRORS: Record<string, 400 | 404 | 409 | 422> = {
   VALIDATION_ERROR: 400,
   NOT_FOUND: 404,
   IDEMPOTENCY_CONFLICT: 409,
   VERSION_CONFLICT: 409,
+  // RESTOCK catalog references (the same status on the legacy route).
+  PRODUCT_NOT_FOUND: 422,
+  VARIANT_NOT_FOUND: 422,
+  VARIANT_NOT_OF_PRODUCT: 422,
 };
 
 @Injectable()

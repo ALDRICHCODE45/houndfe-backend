@@ -54,6 +54,27 @@ WAITING | RESERVED ──(customer or staff cancel)──▶ CANCELLED (terminal
 
 Only one backorder per customer + product + variant can be **active** (`WAITING` or `RESERVED`) at a time.
 
+### 1.1 One variant at a time (variant-level restock and backorder)
+
+Owner: «esa limitación de la que hablas es importante… eso debe existir». You can ask for a restock of, and schedule a backorder for, **one sold-out variant while its sibling variants of the same product have stock**. There is no rule tied to the parent product's stock.
+
+- **Each variant is evaluated on its own. The stock of a sibling variant (or the parent product's `quantity`) does not matter.** The RESTOCK intake does not look at stock at all. `STOCK_AVAILABLE_NOW` (§6.1) compares the variant's own sellable `quantity`. Stock arriving for variant A only serves A's queue: a `WAITING` backorder of B stays `WAITING` until B's own stock goes up (§4).
+- **RESTOCK for a variant.** In the RESTOCK detail (`POST /chatbot-api/requests` with `subtype: "RESTOCK"` and `detail`, or the legacy `POST /chatbot-api/human-decisions`), send `productId` = the parent product, `variantId` = **that** variant, `sku` = that variant's SKU (or `null`) and `observedStockAtRequest` / `stockObservedAt` = **that variant's** stock figure as the catalog showed it (both or neither). Never send the product total or a sibling's figure. Send one RESTOCK per variant. The intake does not yet refuse a product-level RESTOCK (`variantId: null`) on a product with variants, but that decision can never back a backorder (the backorder needs a variant: `VARIANT_REQUIRED`, and the decision must match it: `SOURCE_DECISION_NOT_FOUND`).
+- **RESTOCK catalog references (new).** Inside the intake transaction the backend checks that `productId` exists in the credential's sucursal and that a sent `variantId` exists in the sucursal and belongs to that product. When a check fails, nothing is stored (no decision, no request, no folio):
+
+  | Status | `code` | When |
+  | --- | --- | --- |
+  | 422 | `PRODUCT_NOT_FOUND` | `productId` is not a product of this sucursal (unknown, or another sucursal's) |
+  | 422 | `VARIANT_NOT_FOUND` | `variantId` is not a variant of this sucursal (unknown, or another sucursal's) |
+  | 422 | `VARIANT_NOT_OF_PRODUCT` | `variantId` belongs to another product, or `productId` has no variants |
+
+  Both routes answer with their usual envelope, `{statusCode, code, message}`. All three codes are `422`: the body is well formed but its references are wrong. On the legacy route `404 NOT_FOUND` still only means "the `supersedesDecisionId` predecessor was not found". The checks run **after** the idempotency lookup and the predecessor check, so an exact replay still answers `200` with the stored receipt even if the catalog changed since, and a bad predecessor still answers `404`. Re-read the catalog, fix the reference and send it again (nothing was stored for the refused body). Note that the backorder route keeps its own statuses for its `PRODUCT_NOT_FOUND` / `VARIANT_NOT_FOUND` (`404`, §6.1).
+- **`sourceDecisionId` must be the RESTOCK decision of the same variant.** A sibling's decision (or a product-level one) answers `404 SOURCE_DECISION_NOT_FOUND`. The decision is checked **before** the stock, so using A's decision for B never reaches `STOCK_AVAILABLE_NOW`.
+- **Bulk products (sold by kg / l) with or without variants.** In the RESTOCK detail, `requestedQuantity` and `observedStockAtRequest` are integers in **base units** (grams / millilitres), the same figure the catalog stock shows. The backorder `quantity` (§6.1) is in **kg / l** (up to 3 decimals). The backend stores and returns it in grams (`quantity`, plus `quantityScale`, `displayUnit`, `quantityDisplay`), and `STOCK_AVAILABLE_NOW.availableToSell` is in grams. Example: the customer wants 2.5 kg of the sold-out 18 kg variant → RESTOCK `requestedQuantity: 2500`, `observedStockAtRequest: 0`; backorder `quantity: 2.5` → `quantity: 2500, quantityDisplay: "2.500"`.
+- **A `BulkPresentation` is never a restock / backorder target.** Neither route has a presentation field. Use the presentation's parent: `productId`, plus `variantId` when the presentation belongs to a variant. Convert the customer's request into the base quantity: presentations × the presentation's `baseQuantity` grams for RESTOCK, the same amount in kg for the backorder.
+
+Source (variant-level): `src/backorders/variant-level-backorder.integration.spec.ts` (end to end: RESTOCK for B → estimate → backorder B WAITING; A refused; arrivals per variant; `variantName` in the feed item and the staff notice; bulk case), `src/human-decisions/infrastructure/prisma-restock-intake.repository.ts` (catalog references), `src/chatbot-requests/bot-requests.controller.integration.spec.ts` (the new codes on both routes).
+
 ## 2. Customer resolution
 
 `PUT /chatbot-api/customers/by-phone` needs an address, so scheduling resolves the customer like checkout's `createIfAbsent`: `customer: { "mode": "existing", "customerId" }` or `{ "mode": "createIfAbsent", "firstName", "lastName"? }`, plus `phoneCountryCode` / `phone` (same rules and same phone lock as checkout: `^[0-9]{1,10}$` and `^[0-9]{1,20}$`, exact match, no canonicalization). **No address** is needed until checkout.
