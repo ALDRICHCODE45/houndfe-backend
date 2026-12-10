@@ -26,7 +26,9 @@
     "seed:editorial-vocabulary": "ts-node prisma/editorial-vocabulary-seed.ts",
     "seed:editorial-labels": "ts-node prisma/editorial-vocabulary-labels-apply.ts",
     "seed:editorial-descriptions": "ts-node prisma/editorial-vocabulary-descriptions-apply.ts",
-    "seed:showcase": "node scripts/dev-showcase/seed.cjs"
+    "seed:showcase": "node scripts/dev-showcase/seed.cjs",
+    "seed:chatbot-sim": "node scripts/chatbot-sim/seed.cjs",
+    "chatbot-sim:staff": "node scripts/chatbot-sim/staff.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1035.0",

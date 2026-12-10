@@ -48,6 +48,56 @@ services:
       - postgres_test_data:/var/lib/postgresql/data
     restart: unless-stopped
 
+  # ── Chatbot simulator object storage (profile `chatbot-sim`) ──────────────
+  # Only with the profile, e.g.
+  #   docker compose --profile chatbot-sim up -d minio-sim-certs minio-sim
+  # (a plain `docker compose up` never starts these). Local MinIO over HTTPS
+  # (the backend requires an https PRIVATE_MEDIA_ENDPOINT) with a self-signed
+  # cert written to ./.tmp/chatbot-sim/minio-certs (gitignored); the backend
+  # trusts it with NODE_EXTRA_CA_CERTS. Host ports 9010 (S3 API) and 9011
+  # (console). MinIO is built from source (pinned release, see the
+  # Dockerfile): the official images are no longer pullable. Buckets are
+  # created by `pnpm seed:chatbot-sim`. Env values: scripts/chatbot-sim/README.md.
+  minio-sim-certs:
+    image: alpine/openssl:latest
+    profiles: ['chatbot-sim']
+    user: '${CHATBOT_SIM_UID:-1000}:${CHATBOT_SIM_GID:-1000}'
+    volumes:
+      - ./.tmp/chatbot-sim/minio-certs:/certs
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - >-
+        test -s /certs/public.crt && test -s /certs/private.key ||
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650
+        -subj '/CN=localhost'
+        -addext 'subjectAltName=DNS:localhost,DNS:houndfe-sim.localhost,DNS:houndfe-sim-receipts.localhost,DNS:houndfe-sim-private.localhost,IP:127.0.0.1,IP:0:0:0:0:0:0:0:1'
+        -keyout /certs/private.key -out /certs/public.crt
+
+  minio-sim:
+    build:
+      context: ./scripts/chatbot-sim/minio
+    image: houndfe-minio-sim:RELEASE.2025-10-15T17-29-55Z
+    container_name: houndfe-minio-sim
+    profiles: ['chatbot-sim']
+    depends_on:
+      minio-sim-certs:
+        condition: service_completed_successfully
+    command: ['server', '/data', '--address', ':9000', '--console-address', ':9001', '--certs-dir', '/certs']
+    environment:
+      MINIO_ROOT_USER: houndfe-sim
+      MINIO_ROOT_PASSWORD: houndfe-sim-secret
+      # Virtual-hosted buckets (<bucket>.localhost): the backend's S3 clients
+      # do not force path-style requests.
+      MINIO_DOMAIN: localhost
+    ports:
+      - '9010:9000'
+      - '9011:9001'
+    volumes:
+      - minio_sim_data:/data
+      - ./.tmp/chatbot-sim/minio-certs:/certs:ro
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   postgres_test_data:
+  minio_sim_data:
