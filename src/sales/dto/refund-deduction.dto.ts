@@ -81,4 +81,19 @@ export class PatchRefundDeductionsDto {
   @ValidateNested({ each: true })
   @Type(() => RefundDeductionItemDto)
   deductions!: RefundDeductionItemDto[];
+
+  /**
+   * bot-sale-cancel / T3 (FE request; doc 74 §5.4) — optional, for symmetry
+   * with the cancel / approve: each item names a deduction present before
+   * the PATCH and absent from `deductions` (else 400
+   * REFUND_DEDUCTION_INVALID), with its own reason (else 400
+   * REFUND_DEDUCTION_REASON_REQUIRED), recorded per item in the history.
+   * Omitted = the plain full replacement.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_REFUND_DEDUCTIONS)
+  @ValidateNested({ each: true })
+  @Type(() => RemovedRefundDeductionDto)
+  removedDeductions?: RemovedRefundDeductionDto[];
 }

@@ -160,6 +160,9 @@ export type AppSubjects =
   // refund deductions, and resolving a bot CANCELLATION request.
   | 'RefundDeduction'
   | 'SaleCancellation'
+  // bot-sale-cancel / T3 (S10, owner L6; doc 74 §5.3, §10) — seeing the full
+  // CLABE of a refund destination (POST …/bank-details/reveal).
+  | 'RefundBankDetails'
   | 'all';
 
 /**
@@ -502,8 +505,10 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
   // Refund rows are created by the sale-cancellation flow, so this subject
   // intentionally never exposes `create`, `delete`, `batch_delete`, or
   // `manage`: cancellation keeps ownership of refund creation. `update` is
-  // the least-privilege action that authorizes recording a settlement, and
-  // no tenant role receives either grant automatically.
+  // the least-privilege action that authorizes recording a settlement (and,
+  // bot-sale-cancel / T3, changing the destination). bot-sale-cancel / T3
+  // (doc 74 §10): the factory Manager receives both by default
+  // (BOT_SALE_CANCEL_GRANTS); no other role does.
   {
     subject: 'SaleRefund',
     action: 'read',
@@ -1348,5 +1353,19 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'approve',
     description:
       'Aprobar o rechazar las solicitudes de cancelación de pedidos del chatbot',
+  },
+
+  // bot-sale-cancel / T3 (S10, owner L6 «Gerente por defecto», doc 74 §5.3,
+  // §10). Granular row, no manage row. Default role: factory Manager only
+  // (default-roles.ts BOT_SALE_CANCEL_GRANTS); existing databases:
+  // scripts/ops/grant-sale-cancel-permissions.cjs.
+  //   read:RefundBankDetails — see the full CLABE of a refund destination
+  //                            (POST /sales/refunds/:id/bank-details/reveal,
+  //                            audited in the refund history).
+  {
+    subject: 'RefundBankDetails',
+    action: 'read',
+    description:
+      'Ver la CLABE completa de la cuenta del cliente para pagar un reembolso',
   },
 ];

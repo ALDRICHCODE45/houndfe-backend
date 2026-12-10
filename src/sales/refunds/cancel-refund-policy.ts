@@ -123,9 +123,11 @@ export const deductionErrorStatus = (error: RefundDeductionError) =>
   DEDUCTION_STATUS[error.code];
 
 /**
- * A refused deduction on the staff `/sales` routes: the code-only envelope
- * (`{statusCode, error, message}`, `error === message`) plus its details
- * (`grossCents` of DEDUCTIONS_EXCEED_GROSS).
+ * A refused refund operation on the staff `/sales` routes: the code-only
+ * envelope (`{statusCode, error, message}`, `error === message`) plus its
+ * details (`grossCents` of DEDUCTIONS_EXCEED_GROSS, `currentVersion` of
+ * VERSION_CONFLICT, …). bot-sale-cancel / T3 — every detail goes under
+ * `details`; it stays mirrored at the root for the T2 readers.
  */
 export function refundHttpError(
   status: HttpStatus,
@@ -133,7 +135,13 @@ export function refundHttpError(
   details: Record<string, unknown> = {},
 ): HttpException {
   return new HttpException(
-    { statusCode: status, error: code, message: code, ...details },
+    {
+      statusCode: status,
+      error: code,
+      message: code,
+      ...details,
+      ...(Object.keys(details).length > 0 ? { details } : {}),
+    },
     status,
   );
 }

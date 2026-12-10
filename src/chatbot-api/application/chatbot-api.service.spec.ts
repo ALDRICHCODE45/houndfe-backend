@@ -2787,6 +2787,12 @@ describe('ChatbotApiService', () => {
         cashierUserId: 'cashier-1',
         reason: 'ORDER_ERROR',
         idempotency: { credentialId: 'cred-1', key: 'k-1' },
+        // bot-sale-cancel / T3 (S10) — the validated destination is stored.
+        refundDestination: {
+          type: 'BANK_TRANSFER',
+          clabe: '012180001234567899',
+          holderName: 'Juan',
+        },
       });
     });
 

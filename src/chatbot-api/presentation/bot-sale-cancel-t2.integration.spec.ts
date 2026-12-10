@@ -76,6 +76,19 @@ const MANAGER_GRANTS = [
   'SaleRefund:read',
 ];
 
+/** bot-sale-cancel / T3 (S10) — paid bot cancels need a destination. */
+const REFUND_DESTINATION = {
+  type: 'BANK_TRANSFER',
+  clabe: '012180001234567899',
+  holderName: 'Rosa Pérez',
+};
+const MASKED_DESTINATION = {
+  type: 'BANK_TRANSFER',
+  holderName: 'Rosa Pérez',
+  bankName: 'BBVA MEXICO',
+  clabeLast4: '7899',
+};
+
 d('bot sale cancel T2 — approval modes and deductions (PostgreSQL)', () => {
   const prisma = worldPrisma();
   const credentials = new BotCredentials();
@@ -303,7 +316,12 @@ d('bot sale cancel T2 — approval modes and deductions (PostgreSQL)', () => {
       .post(`/chatbot-api/sales/${saleId}/cancel`)
       .set('Authorization', `Bearer ${s.token}`);
     if (key !== undefined) req.set('X-Idempotency-Key', key);
-    return req.send({ ...PHONE, reason: 'CUSTOMER_REQUEST', ...body });
+    return req.send({
+      ...PHONE,
+      reason: 'CUSTOMER_REQUEST',
+      refundDestination: REFUND_DESTINATION,
+      ...body,
+    });
   };
 
   const posCancel = (
@@ -733,7 +751,8 @@ d('bot sale cancel T2 — approval modes and deductions (PostgreSQL)', () => {
             { kind: 'SHIPPING', amountCents: SHIPPING, percent: null },
           ],
           expectedNetCents: PRICE - SHIPPING,
-          destination: null,
+          // T3 (S10) — the destination of the request, masked.
+          destination: MASKED_DESTINATION,
         },
       });
       expect(req.summary).toContain(sale.folio as string);

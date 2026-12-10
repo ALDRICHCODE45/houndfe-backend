@@ -25,6 +25,9 @@ import {
   buildSaleCancelRejectedPayload,
   buildSaleCancelStillPendingPayload,
   buildSaleCanceledByStaffPayload,
+  buildRefundSettledPayload,
+  type MaskedFeedDestination,
+  type RefundSettledSettlement,
   type SaleCancelRequestRef,
   buildPaymentReminderPayload,
   buildPickupExpiredPayload,
@@ -411,5 +414,57 @@ export async function enqueueSaleCancelRequestItem(
         requestedAt: item.requestedAt,
       });
     },
+  );
+}
+
+/** What `refund.settled` needs (read on the settlement's transaction). */
+export interface RefundSettledFeedInput {
+  sale: CancelRequestFeedSale;
+  refundId: string;
+  amountCents: number;
+  last: RefundSettledSettlement;
+  destination: MaskedFeedDestination | null;
+  settlements: RefundSettledSettlement[];
+}
+
+/**
+ * bot-sale-cancel / T3 (S13; bot contract §7.5) — `refund.settled`: the refund
+ * of a bot sale reached zero. On the settlement's transaction (the refund row
+ * is locked; the feed lock comes after it). Exactly once per refund: the
+ * partial unique index `chatbot_feed_items_refund_settled_uq` (migration
+ * 20270106000000) with `ON CONFLICT DO NOTHING` (`false` when it existed).
+ */
+export async function enqueueRefundSettled(
+  tx: TenantClient,
+  tenantId: string,
+  input: RefundSettledFeedInput,
+): Promise<boolean> {
+  const { sale } = input;
+  const customer = sale.customerId
+    ? await tx.customer.findFirst({
+        where: { tenantId, id: sale.customerId },
+        select: { firstName: true, phoneCountryCode: true, phone: true },
+      })
+    : null;
+  return enqueueSaleItem(
+    tx,
+    tenantId,
+    { ...sale, holdExpiresAt: null },
+    FEED_TYPE.refundSettled,
+    (context) =>
+      buildRefundSettledPayload({
+        saleId: sale.id,
+        folio: sale.folio,
+        branchName: context.branchName,
+        customerFirstName: customer?.firstName ?? null,
+        phoneCountryCode: customer?.phoneCountryCode ?? null,
+        phone: customer?.phone ?? null,
+        conversationRef: context.conversationRef,
+        refundId: input.refundId,
+        amountCents: input.amountCents,
+        last: input.last,
+        destination: input.destination,
+        settlements: input.settlements,
+      }),
   );
 }

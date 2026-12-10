@@ -54,6 +54,19 @@ const SCOPES = [
   'sales:write',
 ];
 
+/** bot-sale-cancel / T3 (S10) — paid bot cancels need a destination. */
+const REFUND_DESTINATION = {
+  type: 'BANK_TRANSFER',
+  clabe: '012180001234567899',
+  holderName: 'Rosa Pérez',
+};
+const MASKED_DESTINATION = {
+  type: 'BANK_TRANSFER',
+  holderName: 'Rosa Pérez',
+  bankName: 'BBVA MEXICO',
+  clabeLast4: '7899',
+};
+
 d('bot sale cancel (PostgreSQL)', () => {
   const prisma = worldPrisma();
   const credentials = new BotCredentials();
@@ -358,7 +371,12 @@ d('bot sale cancel (PostgreSQL)', () => {
       .post(`/chatbot-api/sales/${saleId}/cancel`)
       .set('Authorization', `Bearer ${s.token}`);
     if (key !== undefined) req.set('X-Idempotency-Key', key);
-    return req.send({ ...PHONE, reason: 'CUSTOMER_REQUEST', ...body });
+    return req.send({
+      ...PHONE,
+      reason: 'CUSTOMER_REQUEST',
+      refundDestination: REFUND_DESTINATION,
+      ...body,
+    });
   };
 
   const posCancel = (s: Sucursal, saleId: string) =>
@@ -525,7 +543,8 @@ d('bot sale cancel (PostgreSQL)', () => {
           netCents: PRICE,
           storeCreditedCents: 0,
           refundPendingCents: PRICE,
-          destination: null,
+          // T3 (S10) — the masked destination.
+          destination: MASKED_DESTINATION,
         },
       });
 

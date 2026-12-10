@@ -142,14 +142,14 @@ node scripts/ops/grant-customer-credit-permissions.cjs [--tenant <slug>] --apply
 
 ## grant-sale-cancel-permissions.cjs
 
-Bot sale cancellations and refund deductions (bot-sale-cancel / T2, doc 74 §10, S9, S12, owner L6) for databases whose factory roles predate it. Same definitions as `prisma/seed.ts` and new sucursales (`BOT_SALE_CANCEL_GRANTS` in `src/auth/authorization/domain/default-roles.ts`, pinned by `default-roles.spec.ts`). Run it after the API booted once with this release and after `grant-customer-credit-permissions.cjs` (and the scripts that one requires first).
+Bot sale cancellations, refund deductions and the refunds screen (bot-sale-cancel / T2–T3, doc 74 §10, S9, S10, S12, S13, owner L6) for databases whose factory roles predate it. Same definitions as `prisma/seed.ts` and new sucursales (`BOT_SALE_CANCEL_GRANTS` in `src/auth/authorization/domain/default-roles.ts`, pinned by `default-roles.spec.ts`). Run it after the API booted once with this release and after `grant-customer-credit-permissions.cjs` (and the scripts that one requires first).
 
 ```sh
 node scripts/ops/grant-sale-cancel-permissions.cjs [--tenant <slug>]          # dry run
 node scripts/ops/grant-sale-cancel-permissions.cjs [--tenant <slug>] --apply
 ```
 
-- It only adds grants, to the Manager only: `update:RefundDeduction` and `approve:SaleCancellation`. Same role matching, rank report, fail-closed and idempotency rules as the credit script.
+- It only adds grants, to the Manager only: `update:RefundDeduction`, `approve:SaleCancellation` (T2), `read:SaleRefund`, `update:SaleRefund` and `read:RefundBankDetails` (T3). Same role matching, rank report, fail-closed and idempotency rules as the credit script.
 - Offline planning test: `node --test scripts/ops/grant-sale-cancel-permissions.test.cjs`.
 
 ## check-barcode-duplicates.cjs

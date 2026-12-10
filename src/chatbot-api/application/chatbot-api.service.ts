@@ -96,7 +96,7 @@ import {
   scaledLineCents,
 } from '../../products/domain/bulk-line';
 import { salePaymentState } from '../../sales/domain/sale-payment-state';
-import { isValidClabe } from '../../sales/domain/clabe';
+import { normalizeRefundDestination } from '../../sales/domain/refund-destination';
 import { formatFolio } from '../../chatbot-requests/application/chatbot-request-commands.service';
 import {
   INACTIVE_SHIPMENT_STATUSES,
@@ -150,7 +150,7 @@ export type CancelBotSaleInput = {
   reason: import('../../sales/domain/sale.entity').SaleCancelReason;
   /** S1 — optional; omitted = the sale's cashier. */
   cashierUserId?: string;
-  /** Validated from T1 (§4.3), stored from T3. */
+  /** Validated from T1 (§4.3), stored and required from T3 (S10). */
   refundDestination?: {
     type: 'BANK_TRANSFER' | 'STORE_CREDIT';
     clabe?: string;
@@ -1027,24 +1027,16 @@ export class ChatbotApiService {
    * 404 SALE_NOT_FOUND), resolves the actor (`cashierUserId`, else the sale's
    * cashier), applies the optional idempotency key and the S3 rules.
    *
-   * `refundDestination` is validated from T1 (`STORE_CREDIT` → 422
-   * STORE_CREDIT_NOT_AVAILABLE until T4; a bad CLABE → 422 CLABE_INVALID)
-   * but not stored until T3.
+   * `refundDestination` is validated first (`STORE_CREDIT` → 422
+   * STORE_CREDIT_NOT_AVAILABLE until T4; a bad CLABE → 422 CLABE_INVALID,
+   * before ownership: it reveals nothing of the sale). T3 (S10): it is
+   * stored on the refund (or on the CANCELLATION request) and required when
+   * money is owed (422 REFUND_DESTINATION_REQUIRED, checked by the sale).
    */
   async cancelBotSale(input: CancelBotSaleInput) {
-    const destination = input.refundDestination;
-    if (destination?.type === 'STORE_CREDIT') {
-      throw new BusinessRuleViolationError(
-        'STORE_CREDIT_NOT_AVAILABLE',
-        'STORE_CREDIT_NOT_AVAILABLE',
-      );
-    }
-    if (
-      destination?.type === 'BANK_TRANSFER' &&
-      !isValidClabe(destination.clabe ?? '')
-    ) {
-      throw new BusinessRuleViolationError('CLABE_INVALID', 'CLABE_INVALID');
-    }
+    const destination = input.refundDestination
+      ? normalizeRefundDestination(input.refundDestination)
+      : undefined;
     return this.salesService.cancelSaleForBot({
       saleId: input.saleId,
       phoneCountryCode: input.phoneCountryCode,
@@ -1054,6 +1046,7 @@ export class ChatbotApiService {
         ? { cashierUserId: input.cashierUserId }
         : {}),
       ...(input.idempotency ? { idempotency: input.idempotency } : {}),
+      ...(destination ? { refundDestination: destination } : {}),
     });
   }
 

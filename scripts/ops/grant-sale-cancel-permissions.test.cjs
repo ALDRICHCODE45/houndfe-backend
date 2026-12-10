@@ -27,7 +27,14 @@ const {
   ROLE_GRANTS: CREDIT_GRANTS,
 } = require('./grant-customer-credit-permissions.cjs');
 
-const NEW_KEYS = ['update:RefundDeduction', 'approve:SaleCancellation'];
+const NEW_KEYS = [
+  'update:RefundDeduction',
+  'approve:SaleCancellation',
+  // bot-sale-cancel / T3 (doc 74 §10).
+  'read:SaleRefund',
+  'update:SaleRefund',
+  'read:RefundBankDetails',
+];
 
 const factory = (name) =>
   FACTORY_PRE_SALE_CANCEL_ROLES.find((r) => r.name === name).grants;
@@ -51,7 +58,7 @@ const keysOf = (rows) => rows.map((r) => `${r.action}:${r.subject}`);
 const MANAGER_PRE = factory('Manager').map(idOf);
 const CASHIER_PRE = factory('Cashier').map(idOf);
 
-test('the delta is exactly the two sale-cancel permissions, Manager only (S9, S12)', () => {
+test('the delta is exactly the five sale-cancel permissions, Manager only (S9, S10, S12, S13)', () => {
   assert.deepEqual(
     Object.fromEntries(
       Object.entries(ROLE_GRANTS).map(([k, v]) => [k, keysOf(v)]),
@@ -78,7 +85,7 @@ test('factory pre-sale-cancel roles = wave-1 + r2 + barcode + receiving + transf
   }
 });
 
-test('the Manager gets both rows; the Cashier is untouched; a re-run adds nothing', () => {
+test('the Manager gets every new row; the Cashier is untouched; a re-run adds nothing', () => {
   const plan = planGrants({
     tenants: [
       tenant('centro', [
@@ -92,7 +99,7 @@ test('the Manager gets both rows; the Cashier is untouched; a re-run adds nothin
     plan.tenants[0].roles.map((r) => [r.role, keysOf(r.add)]),
     [['Manager', NEW_KEYS]],
   );
-  assert.equal(plan.totals.add, 2);
+  assert.equal(plan.totals.add, NEW_KEYS.length);
   assert.equal(plan.totals.rank, 0);
 
   const again = planGrants({

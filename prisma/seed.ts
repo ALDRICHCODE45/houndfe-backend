@@ -1476,6 +1476,11 @@ async function main() {
       // the bot's cancellation requests, Manager only.
       permissionKey('RefundDeduction', 'update'),
       permissionKey('SaleCancellation', 'approve'),
+      // bot-sale-cancel / T3 (doc 74 §10, owner L6) — the refunds screen
+      // and the full CLABE, Manager only.
+      permissionKey('SaleRefund', 'read'),
+      permissionKey('SaleRefund', 'update'),
+      permissionKey('RefundBankDetails', 'read'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

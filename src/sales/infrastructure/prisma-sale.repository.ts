@@ -61,6 +61,10 @@ import type {
 } from '../dto/sales-list-filter.types';
 import { ListSalesShipmentStatus } from '../dto/list-sales-query.dto';
 import { toStaffSaleHoldView } from '../domain/sale-hold';
+import {
+  destinationColumns,
+  historyDestination,
+} from '../domain/refund-destination';
 import { paymentDueAtFor } from '../domain/payment-reminder';
 import { readPaymentDeadlineHours } from '../../chatbot-requests/infrastructure/chatbot-sla-policy';
 import {
@@ -551,8 +555,11 @@ export class PrismaSaleRepository implements ISaleRepository {
     return tenantId;
   }
 
-  private failSettlement(code: string): never {
-    throw new BusinessRuleViolationError(code, code);
+  private failSettlement(
+    code: string,
+    details?: Record<string, unknown>,
+  ): never {
+    throw new BusinessRuleViolationError(code, code, details);
   }
 
   /**
@@ -1709,6 +1716,14 @@ export class PrismaSaleRepository implements ISaleRepository {
           grossCents: refund.grossCents ?? refund.amountCents,
           deductions: (refund.deductions ??
             []) as unknown as Prisma.InputJsonArray,
+          // bot-sale-cancel / T3 (S10) — the destination (none = NULLs).
+          ...(refund.destination
+            ? {
+                destinationType: refund.destination.type,
+                destinationClabe: refund.destination.clabe,
+                destinationHolderName: refund.destination.holderName,
+              }
+            : {}),
         },
         select: { id: true },
       });
@@ -1732,6 +1747,10 @@ export class PrismaSaleRepository implements ISaleRepository {
                 percent: d.percent ?? null,
               };
             }),
+            // T3 — type + last four digits only (never the full CLABE).
+            destination: historyDestination(
+              destinationColumns(refund.destination ?? null),
+            ),
           },
         },
       });
@@ -1755,6 +1774,9 @@ export class PrismaSaleRepository implements ISaleRepository {
           settledCents: true,
           grossCents: true,
           deductions: true,
+          destinationType: true,
+          destinationClabe: true,
+          destinationHolderName: true,
         },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       }),
@@ -3016,8 +3038,14 @@ export class PrismaSaleRepository implements ISaleRepository {
     const outstandingCents = obligation.amountCents - settledCents;
 
     if (outstandingCents <= 0) this.failSettlement('REFUND_ALREADY_SETTLED');
+    // bot-sale-cancel / T3 (doc 74 §5.6) — the remaining amount travels with
+    // the error, under `details` (mirrored at the root, like every detail of
+    // the filter's flat envelope).
     if (input.amountCents > outstandingCents)
-      this.failSettlement('SETTLEMENT_EXCEEDS_REFUND');
+      this.failSettlement('SETTLEMENT_EXCEEDS_REFUND', {
+        remainingCents: outstandingCents,
+        details: { remainingCents: outstandingCents },
+      });
 
     const settlementId = randomUUID();
     await prisma.saleRefundSettlement.create({
@@ -3034,17 +3062,41 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'TRANSFER'
           | 'VOUCHER'
           | 'OTHER'
-          | 'CREDIT',
+          | 'CREDIT'
+          | 'BANK_TRANSFER',
         reference: input.reference,
         settledAt: input.settledAt,
       },
     });
 
+    // bot-sale-cancel / T3 (doc 74 §5.3) — the SETTLEMENT history row.
+    const actor = input.settledByUserId
+      ? await prisma.user.findUnique({
+          where: { id: input.settledByUserId },
+          select: { name: true },
+        })
+      : null;
+    await prisma.saleRefundEvent.create({
+      data: {
+        tenantId,
+        saleRefundId: input.refundId,
+        action: 'SETTLEMENT',
+        actorUserId: input.settledByUserId,
+        actorName: actor?.name ?? null,
+        after: {
+          amountCents: input.amountCents,
+          method: input.method,
+          reference: input.reference,
+        },
+      },
+    });
+
     const cumulativeSettledCents = settledCents + input.amountCents;
     // bot-sale-cancel / T2 — every change moves the refund's version.
-    await prisma.saleRefund.update({
+    const updated = await prisma.saleRefund.update({
       where: { id: input.refundId, tenantId },
       data: { settledCents: cumulativeSettledCents, version: { increment: 1 } },
+      select: { version: true },
     });
 
     return {
@@ -3052,6 +3104,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       saleId: obligation.saleId,
       settledCents: cumulativeSettledCents,
       outstandingCents: obligation.amountCents - cumulativeSettledCents,
+      version: updated.version,
     };
   }
 

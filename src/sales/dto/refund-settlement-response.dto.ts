@@ -1,7 +1,7 @@
 import { isUUID } from 'class-validator';
 import { isCuid } from '../../shared/pipes/parse-cuid.pipe';
-import type { SaleRefundMethod } from '../domain/sale.repository';
-import { MAX_CENTS, SALE_REFUND_METHODS } from './settle-refund.dto';
+import type { RefundSettlementMethod } from '../domain/sale.repository';
+import { MAX_CENTS, REFUND_SETTLEMENT_METHODS } from './settle-refund.dto';
 
 /**
  * rfs-3a — replayable response contract for one persisted refund settlement.
@@ -14,11 +14,17 @@ export interface RefundSettlementResponseDto {
   refundId: string;
   saleId: string;
   amountCents: number;
-  method: SaleRefundMethod;
+  method: RefundSettlementMethod;
   reference: string | null;
   settledAt: string;
   settledCents: number;
   outstandingCents: number;
+  /**
+   * bot-sale-cancel / T3 (doc 74 §5.6) — the refund's status and version
+   * after this settlement (absent on settlements stored before T3).
+   */
+  status?: 'PARTIALLY_SETTLED' | 'SETTLED';
+  version?: number;
 }
 
 /**
@@ -40,8 +46,8 @@ const isInstallmentAmount = (value: unknown): value is number =>
 const isBalanceCents = (value: unknown): value is number =>
   isInteger(value) && value >= 0 && value <= MAX_CENTS;
 
-const isSaleRefundMethod = (value: unknown): value is SaleRefundMethod =>
-  SALE_REFUND_METHODS.some((method) => method === value);
+const isSaleRefundMethod = (value: unknown): value is RefundSettlementMethod =>
+  REFUND_SETTLEMENT_METHODS.some((method) => method === value);
 
 /** Accepts only the canonical `Date.prototype.toISOString()` rendering. */
 const isCanonicalIsoTimestamp = (value: unknown): value is string => {

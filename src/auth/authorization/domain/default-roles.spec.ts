@@ -820,9 +820,16 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
         grants: Array<{ subject: string; action: string }>;
       }>;
     };
-  const NEW_KEYS = ['RefundDeduction:update', 'SaleCancellation:approve'];
+  const NEW_KEYS = [
+    'RefundDeduction:update',
+    'SaleCancellation:approve',
+    // T3 (doc 74 §10, owner L6).
+    'SaleRefund:read',
+    'SaleRefund:update',
+    'RefundBankDetails:read',
+  ];
 
-  it('the delta is exactly the two permissions, Manager only', () => {
+  it('the delta is exactly the five permissions, Manager only', () => {
     expect(
       Object.fromEntries(
         Object.entries(BOT_SALE_CANCEL_GRANTS).map(([k, v]) => [k, keys(v)]),
@@ -830,10 +837,15 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
     ).toEqual({ Manager: NEW_KEYS });
   });
 
-  it('they are every registered RefundDeduction / SaleCancellation permission', () => {
+  it('they are every registered RefundDeduction / SaleCancellation / SaleRefund / RefundBankDetails permission', () => {
     expect(
       PERMISSION_REGISTRY.filter((p) =>
-        ['RefundDeduction', 'SaleCancellation'].includes(String(p.subject)),
+        [
+          'RefundDeduction',
+          'SaleCancellation',
+          'SaleRefund',
+          'RefundBankDetails',
+        ].includes(String(p.subject)),
       )
         .map(grantKey)
         .sort(),
@@ -848,7 +860,7 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
     }
   });
 
-  it('prisma/seed.ts gives the Manager both', () => {
+  it('prisma/seed.ts gives the Manager all of them', () => {
     const manager = seedArray('managerPermissionKeys');
     for (const key of NEW_KEYS) expect(manager).toContain(key);
   });

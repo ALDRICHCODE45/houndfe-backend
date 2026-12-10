@@ -14,6 +14,7 @@ import {
   Header,
   Param,
   Patch,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { RequirePermissions } from '../../auth/authorization/decorators/require-permissions.decorator';
@@ -25,6 +26,7 @@ import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
 import { ParseCuidPipe } from '../../shared/pipes/parse-cuid.pipe';
 import { PatchRefundDeductionsDto } from '../dto/refund-deduction.dto';
 import { RefundDeductionsService } from './refund-deductions.service';
+import { abilityOf, type RequestWithAbility } from './refund-request-ability';
 
 @Controller('sales/refunds')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -38,6 +40,7 @@ export class RefundDeductionsController {
     @Param('refundId', new ParseCuidPipe()) refundId: string,
     @Body() dto: PatchRefundDeductionsDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req?: RequestWithAbility,
   ) {
     return this.refundDeductions.patchDeductions({
       refundId,
@@ -45,6 +48,10 @@ export class RefundDeductionsController {
       expectedVersion: dto.expectedVersion,
       reason: dto.reason,
       deductions: dto.deductions,
+      ...(dto.removedDeductions !== undefined
+        ? { removedDeductions: dto.removedDeductions }
+        : {}),
+      ability: abilityOf(req),
     });
   }
 }

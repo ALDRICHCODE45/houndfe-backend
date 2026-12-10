@@ -51,6 +51,10 @@ import {
   normalizedPhone,
 } from './chatbot-request-wrapper';
 import { SALE_CANCELED_REASON } from './sale-cancel-receipts';
+import {
+  maskDestination,
+  type StoredBankDestination,
+} from '../../sales/domain/refund-destination';
 
 /** `chatbot_requests.source` of a backend-created CANCELLATION request. */
 export const SALE_CANCEL_REQUEST_SOURCE = 'BOT:SALE_CANCEL';
@@ -149,6 +153,12 @@ export interface NewCancellationRequest {
   /** The `refundPreview` of the 202 (snapshot in `context`). */
   refundPreview: Record<string, unknown>;
   reminderHours: number;
+  /**
+   * bot-sale-cancel / T3 (S10) — the destination the customer gave (stored
+   * on the wrapped row, copied to the refund on approval; only its masked
+   * form goes to the request `context`). Null = none (nothing owed).
+   */
+  refundDestination?: StoredBankDestination | null;
   now: Date;
 }
 
@@ -184,6 +194,13 @@ export async function createCancellationRequest(
       reason: input.reason as 'CUSTOMER_REQUEST',
       requestedByUserId: input.requestedByUserId,
       nextReminderAt: new Date(now.getTime() + input.reminderHours * 3_600_000),
+      ...(input.refundDestination
+        ? {
+            refundDestinationType: input.refundDestination.type,
+            refundClabe: input.refundDestination.clabe,
+            refundHolderName: input.refundDestination.holderName,
+          }
+        : {}),
       createdAt: now,
     },
     select: { id: true },
@@ -226,7 +243,12 @@ export async function createCancellationRequest(
         deliveryStatus: sale.deliveryStatus,
         fulfillmentMode: sale.fulfillmentMode,
         refundPreview: input.refundPreview,
-        destination: null,
+        // T3 — masked: the CLABE stays on the wrapped row.
+        destination: maskDestination({
+          type: input.refundDestination?.type ?? null,
+          clabe: input.refundDestination?.clabe ?? null,
+          holderName: input.refundDestination?.holderName ?? null,
+        }),
       } as never,
       source: SALE_CANCEL_REQUEST_SOURCE,
       sourceRequestId: input.sourceRequestId,

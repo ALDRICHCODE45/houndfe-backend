@@ -76,6 +76,13 @@ const MANAGER_GRANTS = [
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** bot-sale-cancel / T3 (S10) — paid bot cancels need a destination. */
+const REFUND_DESTINATION = {
+  type: 'BANK_TRANSFER',
+  clabe: '012180001234567899',
+  holderName: 'Rosa Pérez',
+};
+
 d('bot sale cancel — concurrency follow-up (PostgreSQL)', () => {
   jest.setTimeout(60_000);
   const prisma = worldPrisma();
@@ -271,7 +278,11 @@ d('bot sale cancel — concurrency follow-up (PostgreSQL)', () => {
     http()
       .post(`/chatbot-api/sales/${saleId}/cancel`)
       .set('Authorization', `Bearer ${s.token}`)
-      .send({ ...PHONE, reason: 'CUSTOMER_REQUEST' });
+      .send({
+        ...PHONE,
+        reason: 'CUSTOMER_REQUEST',
+        refundDestination: REFUND_DESTINATION,
+      });
 
   const posCancel = (s: Sucursal, saleId: string) =>
     http()

@@ -71,7 +71,9 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'CreditLimitOverride' &&
         // bot-sale-cancel / T2 (S9, S12): additive permissions.
         String(p.subject) !== 'RefundDeduction' &&
-        String(p.subject) !== 'SaleCancellation',
+        String(p.subject) !== 'SaleCancellation' &&
+        // bot-sale-cancel / T3 (S10): additive read:RefundBankDetails.
+        String(p.subject) !== 'RefundBankDetails',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

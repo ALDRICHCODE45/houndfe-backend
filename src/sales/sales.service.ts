@@ -52,6 +52,14 @@ import {
   lockReceiptRequestsOfSale,
 } from '../chatbot-requests/infrastructure/sale-cancel-receipts';
 import { enqueueSaleCanceledByStaff } from '../chatbot-requests/infrastructure/sale-feed-writes';
+import {
+  maskDestination,
+  normalizeRefundDestination,
+  type MaskedRefundDestination,
+  type RefundDestinationInput,
+  type StoredBankDestination,
+} from './domain/refund-destination';
+import { enqueueRefundSettledIfBotSale } from './refunds/refund-settled-feed';
 import type { SaleCancelRefundBlock } from '../chatbot-requests/domain/chatbot-feed';
 import { enqueueRefundBotCancelPendingNotice } from '../notifications/infrastructure/refund-notice.writer';
 import {
@@ -441,6 +449,8 @@ type CancelSaleDto = {
   /** bot-sale-cancel / T2 (S12, doc 74 §3.2) — omitted = the expected ones. */
   deductions?: RequestedDeduction[];
   removedDeductions?: RemovedDeduction[];
+  /** bot-sale-cancel / T3 (S10, doc 74 §3) — optional destination. */
+  refundDestination?: RefundDestinationInput;
 };
 
 /**
@@ -499,7 +509,8 @@ type CancelSaleResult = {
     deductions: AppliedDeduction[];
     netCents: number;
     remainingCents: number;
-    destination: null;
+    /** bot-sale-cancel / T3 (S10) — masked; null without destination. */
+    destination: MaskedRefundDestination | null;
   } | null;
 };
 
@@ -537,7 +548,8 @@ export type BotCancelPendingResult = {
     paidCents: number;
     expectedDeductions: ExpectedDeduction[];
     expectedNetCents: number;
-    destination: null;
+    /** bot-sale-cancel / T3 (S10) — the destination of the request, masked. */
+    destination: MaskedRefundDestination | null;
   };
 };
 
@@ -578,6 +590,12 @@ export type BotCancelSaleInput = {
   cashierUserId?: string;
   /** The credential-scoped `X-Idempotency-Key`, when the bot sent one. */
   idempotency?: { credentialId: string; key: string };
+  /**
+   * bot-sale-cancel / T3 (S10) — the validated destination (the caller
+   * already refused STORE_CREDIT / a bad CLABE). Required when the sale has
+   * payments and the expected net is above zero.
+   */
+  refundDestination?: StoredBankDestination;
 };
 
 /**
@@ -603,6 +621,8 @@ type CanceledSaleFacts = {
     grossCents: number;
     settledCents: number;
     deductions: AppliedDeduction[];
+    /** bot-sale-cancel / T3 (S10) — masked (never the CLABE). */
+    destination: MaskedRefundDestination | null;
   } | null;
 };
 
@@ -617,6 +637,9 @@ function summarizeRefunds(
     settledCents: number;
     grossCents?: number | null;
     deductions?: unknown;
+    destinationType?: 'BANK_TRANSFER' | 'STORE_CREDIT' | null;
+    destinationClabe?: string | null;
+    destinationHolderName?: string | null;
   }>,
 ): CanceledSaleFacts['refund'] {
   if (rows.length === 0) return null;
@@ -630,6 +653,14 @@ function summarizeRefunds(
     settledCents: rows.reduce((sum, row) => sum + row.settledCents, 0),
     deductions:
       rows.length === 1 ? readAppliedDeductions(rows[0].deductions) : [],
+    destination:
+      rows.length === 1
+        ? maskDestination({
+            type: rows[0].destinationType ?? null,
+            clabe: rows[0].destinationClabe ?? null,
+            holderName: rows[0].destinationHolderName ?? null,
+          })
+        : null,
   };
 }
 
@@ -651,7 +682,7 @@ function toPosCancelResult(facts: CanceledSaleFacts): CancelSaleResult {
             0,
             facts.refund.amountCents - facts.refund.settledCents,
           ),
-          destination: null,
+          destination: facts.refund.destination,
         }
       : null,
   };
@@ -673,7 +704,7 @@ function toBotRefundBlock(
     netCents: refund.amountCents,
     storeCreditedCents: 0,
     refundPendingCents: refund.amountCents,
-    destination: null,
+    destination: refund.destination,
   };
 }
 
@@ -746,6 +777,7 @@ function buildCancellationRefunds(
   refundedCents: number,
   reason: SaleCancelReason,
   deductions: AppliedDeduction[] = [],
+  destination: StoredBankDestination | null = null,
 ): PersistedSaleRefundRecord[] {
   const paid = payments.filter((payment) => payment.amountCents > 0);
   const coveredCents = paid.reduce(
@@ -769,6 +801,7 @@ function buildCancellationRefunds(
       reason,
       grossCents: refundedCents,
       deductions,
+      destination,
     },
   ];
 }
@@ -4006,10 +4039,14 @@ export class SalesService {
     // legacy behavior when no session is supplied; a session-bound credit
     // refund is rejected before the acquire, so it leaves no money effect
     // and no idempotency row. The narrowed method is what the ledger records.
+    // bot-sale-cancel / T3 — a `bank_transfer` settlement is a non-cash
+    // transfer for the cash ledger.
     const boundMethod =
       cashSessionId === undefined
         ? null
-        : requireLedgerPaymentMethod(dto.method);
+        : requireLedgerPaymentMethod(
+            dto.method === 'bank_transfer' ? 'transfer' : dto.method,
+          );
 
     // Actor participates in the hash: the same key sent by a different
     // user is a different request (conflict), never a silent replay.
@@ -4090,7 +4127,24 @@ export class SalesService {
         settledAt: settledAtIso,
         settledCents: settlement.settledCents,
         outstandingCents: settlement.outstandingCents,
+        // bot-sale-cancel / T3 (doc 74 §5.6) — the refund after this payment.
+        status:
+          settlement.outstandingCents === 0 ? 'SETTLED' : 'PARTIALLY_SETTLED',
+        ...(settlement.version !== undefined
+          ? { version: settlement.version }
+          : {}),
       };
+
+      // bot-sale-cancel / T3 (S13; bot contract §7.5) — the refund of a bot
+      // sale reached zero: `refund.settled` (once per refund). Partial
+      // settlements tell the bot nothing.
+      if (settlement.outstandingCents === 0) {
+        await enqueueRefundSettledIfBotSale(
+          this.tenantPrisma.getClient(),
+          this.tenantPrisma.getTenantId(),
+          refundId,
+        );
+      }
 
       // Cash-register closing / T4 — record the ACTUAL settlement (not the
       // pending obligation) keyed by its settlement id, with the client's
@@ -6685,6 +6739,11 @@ export class SalesService {
     dto: CancelSaleDto,
     options: { canEditDeductions?: boolean } = {},
   ): Promise<CancelSaleResult> {
+    // bot-sale-cancel / T3 (S10, doc 74 §3) — refused before anything
+    // (STORE_CREDIT until T4, a bad CLABE): no idempotency slot is taken.
+    const refundDestination = dto.refundDestination
+      ? normalizeRefundDestination(dto.refundDestination)
+      : null;
     const idempotencyKey = `sale:cancel:${saleId}`;
     const requestHash = createHash('sha256')
       .update(JSON.stringify({ saleId, actorId, reason: dto.reason }))
@@ -6722,6 +6781,7 @@ export class SalesService {
         dto,
         options.canEditDeductions === true,
         idempotency.token,
+        refundDestination,
       );
     } catch (error) {
       // T6 — a label bought between the pre-check and the lock: the
@@ -6752,6 +6812,7 @@ export class SalesService {
     dto: CancelSaleDto,
     canEditDeductions: boolean,
     token: string,
+    refundDestination: StoredBankDestination | null = null,
   ): Promise<CancelSaleResult> {
     const idempotency = { token };
     return this.saleRepo.runInTransaction(async () => {
@@ -6819,6 +6880,7 @@ export class SalesService {
         cancelNote: dto.cancelNote,
         stockActor: { kind: 'user', userId: actorId },
         canceledVia: 'POS',
+        refundDestination,
         deductions: {
           ...(dto.deductions !== undefined
             ? { requested: dto.deductions }
@@ -7097,21 +7159,65 @@ export class SalesService {
       if (pendingApprovals.length > 0) {
         const open = await client.chatbotRequest.findFirstOrThrow({
           where: { tenantId, id: pendingApprovals[0].id },
-          select: { id: true, folio: true, createdAt: true },
+          select: {
+            id: true,
+            folio: true,
+            createdAt: true,
+            saleCancellationRequest: {
+              select: {
+                refundDestinationType: true,
+                refundClabe: true,
+                refundHolderName: true,
+              },
+            },
+          },
         });
+        // T3 — the destination given with that request (a new one is
+        // ignored: the open request answers as it is).
+        const stored = open.saleCancellationRequest;
         return succeeded(
-          await this.pendingApprovalResult(sale, open, settings),
+          await this.pendingApprovalResult(
+            sale,
+            open,
+            settings,
+            undefined,
+            maskDestination({
+              type: stored?.refundDestinationType ?? null,
+              clabe: stored?.refundClabe ?? null,
+              holderName: stored?.refundHolderName ?? null,
+            }),
+          ),
         );
       }
-      // T2 rule 7 — the branch mode.
-      if (botCancelNeedsApproval(settings, sale.paidCents)) {
-        const preview = await computeRefundPreview(
-          client,
-          tenantId,
-          sale.id,
-          sale.paidCents,
-          settings,
+      // T3 rule 7 (S10, contract §4.4) — money to give back (paid, and the
+      // policy's expected net above zero) needs where to send it.
+      const preview =
+        sale.paidCents > 0
+          ? await computeRefundPreview(
+              client,
+              tenantId,
+              sale.id,
+              sale.paidCents,
+              settings,
+            )
+          : null;
+      if (
+        preview !== null &&
+        preview.expectedNetCents > 0 &&
+        input.refundDestination === undefined
+      ) {
+        throw new BusinessRuleViolationError(
+          'REFUND_DESTINATION_REQUIRED',
+          'REFUND_DESTINATION_REQUIRED',
         );
+      }
+      const refundDestination =
+        sale.paidCents > 0 ? (input.refundDestination ?? null) : null;
+      // T2 rule 8 — the branch mode.
+      if (
+        preview !== null &&
+        botCancelNeedsApproval(settings, sale.paidCents)
+      ) {
         const record = await client.sale.findFirstOrThrow({
           where: { tenantId, id: sale.id },
           select: { fulfillmentMode: true },
@@ -7139,10 +7245,21 @@ export class SalesService {
             expectedNetCents: preview.expectedNetCents,
           },
           reminderHours: settings.botCancelApprovalReminderHours,
+          refundDestination,
           now: new Date(),
         });
         return succeeded(
-          await this.pendingApprovalResult(sale, created, settings, preview),
+          await this.pendingApprovalResult(
+            sale,
+            created,
+            settings,
+            preview,
+            maskDestination({
+              type: refundDestination?.type ?? null,
+              clabe: refundDestination?.clabe ?? null,
+              holderName: refundDestination?.holderName ?? null,
+            }),
+          ),
         );
       }
 
@@ -7152,6 +7269,7 @@ export class SalesService {
         reason: input.reason,
         stockActor: { kind: 'bot', userId: actorId },
         canceledVia: 'BOT',
+        refundDestination,
         deductions: { canEdit: false, actor: null },
         groupKeys,
       });
@@ -7167,6 +7285,7 @@ export class SalesService {
     request: { id: string; folio: number; createdAt: Date },
     settings: Awaited<ReturnType<typeof readBotCancelSettings>>,
     preview?: RefundPreview,
+    destination: MaskedRefundDestination | null = null,
   ): Promise<BotCancelPendingResult> {
     const refund =
       preview ??
@@ -7189,7 +7308,7 @@ export class SalesService {
         paidCents: refund.paidCents,
         expectedDeductions: refund.expectedDeductions,
         expectedNetCents: refund.expectedNetCents,
-        destination: null,
+        destination,
       },
     };
   }
@@ -7254,7 +7373,14 @@ export class SalesService {
       const client = this.tenantPrisma.getClient();
       const wrapped = await client.saleCancellationRequest.findFirst({
         where: { tenantId, id: input.saleCancellationRequestId },
-        select: { saleId: true, reason: true },
+        select: {
+          saleId: true,
+          reason: true,
+          // T3 (S10) — the destination the customer gave with the request.
+          refundDestinationType: true,
+          refundClabe: true,
+          refundHolderName: true,
+        },
       });
       if (!wrapped) throw new Error('CANCELLATION request without its row');
       await stopReminders(client, tenantId, input.saleCancellationRequestId);
@@ -7299,6 +7425,16 @@ export class SalesService {
         groupKeys,
         stockActor: { kind: 'user', userId: input.actorUserId },
         canceledVia: 'BOT',
+        refundDestination:
+          wrapped.refundDestinationType === 'BANK_TRANSFER' &&
+          wrapped.refundClabe !== null &&
+          wrapped.refundHolderName !== null
+            ? {
+                type: 'BANK_TRANSFER',
+                clabe: wrapped.refundClabe,
+                holderName: wrapped.refundHolderName,
+              }
+            : null,
         deductions: {
           ...(input.deductions !== undefined
             ? { requested: input.deductions }
@@ -7479,6 +7615,8 @@ export class SalesService {
       stockActor: SaleStockActor;
       /** bot-sale-cancel / T1 (S6). */
       canceledVia: SaleCancelChannel;
+      /** bot-sale-cancel / T3 (S10) — where the refund goes (none = null). */
+      refundDestination?: StoredBankDestination | null;
       /**
        * bot-sale-cancel / T2 (S12, owner L6) — omitted = the branch policy's
        * expected deductions, applied without asking (the hold sweep, staff
@@ -7559,6 +7697,7 @@ export class SalesService {
             refundedCents,
             reason,
             deductions,
+            input.refundDestination ?? null,
           );
 
     await this.saleRepo.persistCancellation(canceledSale, refunds, {

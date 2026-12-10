@@ -1364,6 +1364,8 @@ describe('PrismaSaleRepository', () => {
 
     beforeEach(() => {
       mocks = writePathMocks(prisma);
+      // bot-sale-cancel / T3 — the version after the settlement is returned.
+      mocks.saleRefund.update.mockResolvedValue({ version: 2 });
       mocks.$queryRaw.mockResolvedValue([lockedObligation()]);
       mocks.saleRefundSettlement.aggregate.mockResolvedValue({
         _sum: { amountCents: null },
@@ -1459,6 +1461,22 @@ describe('PrismaSaleRepository', () => {
         where: { id: 'refund-1', tenantId: 'tenant-1' },
         // bot-sale-cancel / T2 — every settlement moves the refund version.
         data: { settledCents: 700, version: { increment: 1 } },
+        select: { version: true },
+      });
+      // bot-sale-cancel / T3 — the version and the SETTLEMENT history row.
+      expect(result.version).toBe(2);
+      const events = (
+        prisma as unknown as { saleRefundEvent: { create: jest.Mock } }
+      ).saleRefundEvent;
+      const [[call]] = events.create.mock.calls as [
+        [{ data: Record<string, unknown> }],
+      ];
+      expect(call.data).toMatchObject({
+        tenantId: 'tenant-1',
+        saleRefundId: 'refund-1',
+        action: 'SETTLEMENT',
+        actorUserId: 'user-1',
+        after: { amountCents: 400, method: 'credit', reference: 'CREDIT-REF' },
       });
     });
 
@@ -1479,6 +1497,7 @@ describe('PrismaSaleRepository', () => {
       expect(mocks.saleRefund.update).toHaveBeenLastCalledWith({
         where: { id: 'refund-1', tenantId: 'tenant-1' },
         data: { settledCents: 1000, version: { increment: 1 } },
+        select: { version: true },
       });
     });
 

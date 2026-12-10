@@ -14,6 +14,7 @@ import {
   RefundDeductionItemDto,
   RemovedRefundDeductionDto,
 } from './refund-deduction.dto';
+import { RefundDestinationDto } from './refund-destination.dto';
 
 /** audit-fixes D8 — longest free-text note stored next to the reason. */
 export const CANCEL_NOTE_MAX_LENGTH = 500;
@@ -71,4 +72,15 @@ export class CancelSaleDto {
   @ValidateNested({ each: true })
   @Type(() => RemovedRefundDeductionDto)
   removedDeductions?: RemovedRefundDeductionDto[];
+
+  /**
+   * bot-sale-cancel / T3 (S10, doc 74 §3) — optional: where the refund goes
+   * (`BANK_TRANSFER` with CLABE + holder; `STORE_CREDIT` is T4 → 422
+   * STORE_CREDIT_NOT_AVAILABLE). Omitted = no destination (paid at the
+   * counter, as before). Not part of the cancel's idempotency hash.
+   */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => RefundDestinationDto)
+  refundDestination?: RefundDestinationDto;
 }

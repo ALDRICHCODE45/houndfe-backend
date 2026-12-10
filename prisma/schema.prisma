@@ -2598,6 +2598,16 @@ model SaleRefund {
   grossCents    Int?
   deductions    Json              @default("[]")
   version       Int               @default(1)
+  // bot-sale-cancel / T3 (S10, doc 74 §5.1, §5.3) — where the money goes:
+  // BANK_TRANSFER (CLABE + holder; the bank name is derived from the CLABE
+  // prefix at read time) or STORE_CREDIT (T4); NULL = no destination (paid at
+  // the counter, legacy rows). The CLABE is private data stored as entered
+  // (no field-encryption helper exists in the repo): every read masks it
+  // (`clabeLast4`) and only POST …/bank-details/reveal returns it. CHECK
+  // `sale_refunds_destination_chk` (migration-only).
+  destinationType       RefundDestinationType?
+  destinationClabe      String?
+  destinationHolderName String?
   createdAt     DateTime          @default(now())
 
   tenant      Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -2627,7 +2637,10 @@ model SaleRefundSettlement {
   saleRefundId    String
   settledByUserId String?
   amountCents     Int
-  method          SalePaymentMethod
+  // bot-sale-cancel / T3 — its own enum (the sale tenders + BANK_TRANSFER,
+  // and STORE_CREDIT reserved for T4), so the sale payment enum stays the
+  // vocabulary of what a sale can be paid with.
+  method          SaleRefundSettlementMethod
   reference       String?
   settledAt       DateTime
   createdAt       DateTime          @default(now())
@@ -2681,6 +2694,13 @@ model SaleCancellationRequest {
   reminderCount     Int              @default(0)
   lastReminderAt    DateTime?
   nextReminderAt    DateTime?
+  // bot-sale-cancel / T3 (S10) — the refund destination the customer gave
+  // with the request (private data, never in the request `context`); copied
+  // to the refund when the cancellation is approved. CHECK
+  // `sale_cancellation_requests_refund_destination_chk` (migration-only).
+  refundDestinationType RefundDestinationType?
+  refundClabe           String?
+  refundHolderName      String?
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
 
@@ -6402,6 +6422,28 @@ enum RefundDeductionType {
   NONE
   SHIPPING
   PERCENT
+}
+
+// bot-sale-cancel / T3 (S10; doc 74 §5.1) — where a refund goes.
+enum RefundDestinationType {
+  BANK_TRANSFER
+  STORE_CREDIT
+}
+
+// bot-sale-cancel / T3 (doc 74 §5.6) — how a refund installment was paid:
+// the sale tenders (and the legacy CREDIT), BANK_TRANSFER (SPEI to the
+// customer's CLABE) and STORE_CREDIT (automatic, T4; never accepted on the
+// settlement route).
+enum SaleRefundSettlementMethod {
+  CASH
+  CARD_CREDIT
+  CARD_DEBIT
+  TRANSFER
+  CREDIT
+  VOUCHER
+  OTHER
+  BANK_TRANSFER
+  STORE_CREDIT
 }
 
 model TenantPosSettings {

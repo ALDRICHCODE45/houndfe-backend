@@ -12,6 +12,7 @@ import type { ZoneImpactView } from '../application/chatbot-request-commands.ser
 import type { ChatbotRequestSubtype } from '../domain/chatbot-request.commands';
 import { readZoneImpact, type TenantClient } from './chatbot-request-writes';
 import { computeRefundPreview } from '../../sales/refunds/cancel-refund-policy';
+import { maskDestination } from '../../sales/domain/refund-destination';
 import {
   INACTIVE_SHIPMENT_STATUSES,
   botCancelBlockReason,
@@ -156,6 +157,10 @@ export async function readDecision(
         reason: true,
         reminderCount: true,
         lastReminderAt: true,
+        // T3 (S10) — masked below (the CLABE never leaves).
+        refundDestinationType: true,
+        refundClabe: true,
+        refundHolderName: true,
         sale: {
           select: {
             folio: true,
@@ -208,7 +213,11 @@ export async function readDecision(
           expectedNetCents: preview.expectedNetCents,
           deductions: null,
           netCents: null,
-          destination: null,
+          destination: maskDestination({
+            type: wrapped.refundDestinationType,
+            clabe: wrapped.refundClabe,
+            holderName: wrapped.refundHolderName,
+          }),
         },
         reminderCount: wrapped.reminderCount,
         lastReminderAt: iso(wrapped.lastReminderAt),

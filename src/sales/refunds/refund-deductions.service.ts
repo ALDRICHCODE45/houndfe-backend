@@ -15,6 +15,13 @@
  *   - Σ > gross → 422 DEDUCTIONS_EXCEED_GROSS {grossCents}; the new net below
  *     what was already returned → 422 REFUND_NET_BELOW_SETTLED {settledCents}.
  *
+ * T3 (FE request) — optional `removedDeductions[]` {kind, reason}: each must
+ * name a kind present before the PATCH and absent from the new list (else
+ * 400 REFUND_DEDUCTION_INVALID {removedKind}; one item per kind), with its
+ * own reason (blank → 400 REFUND_DEDUCTION_REASON_REQUIRED). The history row
+ * records them per item (`after.removed[]` {kind, amountCents, percent,
+ * reason}). Omitted = the plain full replacement, unchanged.
+ *
  * The refund row is locked (`FOR UPDATE`, like a settlement) and the change
  * writes `amountCents` (= the new net), `deductions`, `version + 1` and one
  * DEDUCTIONS_CHANGED history row in one transaction. Unchanged items keep
@@ -30,6 +37,7 @@ import {
   resolveDeductions,
   sumDeductions,
   type AppliedDeduction,
+  type RemovedDeduction,
   type RequestedDeduction,
 } from '../domain/refund-deductions';
 import {
@@ -37,7 +45,8 @@ import {
   readShippingChargeCents,
   refundHttpError,
 } from './cancel-refund-policy';
-import { refundView, type RefundView } from './refund-view';
+import type { PermissionCheck } from '../../chatbot-requests/domain/resolve-permissions';
+import { loadRefundView, type RefundView } from './refund-view';
 
 export interface PatchRefundDeductionsInput {
   refundId: string;
@@ -45,6 +54,10 @@ export interface PatchRefundDeductionsInput {
   expectedVersion: number;
   reason: string;
   deductions: RequestedDeduction[];
+  /** T3 (FE request) — removed items with their own reason (optional). */
+  removedDeductions?: RemovedDeduction[];
+  /** T3 — the caller's ability (the customer phone of the refund view). */
+  ability: PermissionCheck;
 }
 
 @Injectable()
@@ -91,11 +104,13 @@ export class RefundDeductionsService {
         where: { id: input.actorUserId },
         select: { id: true, name: true },
       });
+      const removed = input.removedDeductions ?? [];
       let next: AppliedDeduction[];
       try {
         next = resolveDeductions({
           baseline: current,
           requested: input.deductions,
+          removed,
           defaultReason: reason,
           facts: {
             paidCents: grossCents,
@@ -115,6 +130,31 @@ export class RefundDeductionsService {
         }
         throw error;
       }
+      const removedItems = removed.map((item) => {
+        const removedReason = (item.reason ?? '').trim();
+        if (removedReason.length === 0) {
+          throw refundHttpError(
+            HttpStatus.BAD_REQUEST,
+            'REFUND_DEDUCTION_REASON_REQUIRED',
+          );
+        }
+        const before = current.find((d) => d.kind === item.kind);
+        const repeated =
+          removed.filter((other) => other.kind === item.kind).length > 1;
+        if (!before || repeated || next.some((d) => d.kind === item.kind)) {
+          throw refundHttpError(
+            HttpStatus.BAD_REQUEST,
+            'REFUND_DEDUCTION_INVALID',
+            { removedKind: item.kind },
+          );
+        }
+        return {
+          kind: before.kind,
+          amountCents: before.amountCents,
+          percent: before.percent ?? null,
+          reason: removedReason,
+        };
+      });
       const netCents = grossCents - sumDeductions(next);
       if (netCents < refund.settledCents) {
         throw refundHttpError(
@@ -123,7 +163,7 @@ export class RefundDeductionsService {
           { settledCents: refund.settledCents },
         );
       }
-      const updated = await tx.saleRefund.update({
+      await tx.saleRefund.update({
         where: { id: refund.id, tenantId },
         data: {
           amountCents: netCents,
@@ -155,10 +195,14 @@ export class RefundDeductionsService {
               percent,
             })),
             netCents,
+            ...(removedItems.length > 0 ? { removed: removedItems } : {}),
           },
         },
       });
-      return refundView(updated);
+      // T3 — the full refund object of doc 74 §5.1.
+      const view = await loadRefundView(tx, tenantId, refund.id, input.ability);
+      if (!view) throw new Error('refund vanished under its row lock');
+      return view;
     });
   }
 }

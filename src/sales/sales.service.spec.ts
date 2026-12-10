@@ -5686,6 +5686,8 @@ describe('SalesService', () => {
             reason: 'ORDER_ERROR',
             grossCents: 4500,
             deductions: [],
+            // bot-sale-cancel / T3 (S10) — no destination sent.
+            destination: null,
           },
         ],
         { canceledVia: 'POS' },
@@ -15553,18 +15555,27 @@ describe('SalesService — settleRefund', () => {
 
   const expectedResponse = (
     overrides: Partial<RefundSettlementResponseDto> = {},
-  ): RefundSettlementResponseDto => ({
-    settlementId: SETTLEMENT_ID,
-    refundId: REFUND_ID,
-    saleId: SALE_ID,
-    amountCents: 2500,
-    method: 'cash',
-    reference: REFERENCE,
-    settledAt: SETTLED_AT,
-    settledCents: 2500,
-    outstandingCents: 500,
-    ...overrides,
-  });
+  ): RefundSettlementResponseDto => {
+    const response: RefundSettlementResponseDto = {
+      settlementId: SETTLEMENT_ID,
+      refundId: REFUND_ID,
+      saleId: SALE_ID,
+      amountCents: 2500,
+      method: 'cash',
+      reference: REFERENCE,
+      settledAt: SETTLED_AT,
+      settledCents: 2500,
+      outstandingCents: 500,
+      ...overrides,
+    };
+    // bot-sale-cancel / T3 (doc 74 §5.6) — the refund status after it.
+    return {
+      ...response,
+      status:
+        overrides.status ??
+        (response.outstandingCents === 0 ? 'SETTLED' : 'PARTIALLY_SETTLED'),
+    };
+  };
 
   /** Records a write and whether it ran inside the tx callback. */
   const noteWrite = (name: string): void => {

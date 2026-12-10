@@ -18,6 +18,7 @@ import type {
   OrderListFacts,
 } from '../orders/pos-order-read';
 import type { Prisma } from '@prisma/client';
+import type { StoredBankDestination } from './refund-destination';
 
 /** sales-history-redesign S1 — one line of a `GET /sales` row preview. */
 export type SaleListItemPreview = {
@@ -75,6 +76,8 @@ export type PersistedSaleRefundRecord = {
   grossCents?: number;
   /** bot-sale-cancel / T2 (S12) — the applied deductions snapshot. */
   deductions?: ReadonlyArray<Record<string, unknown> | object>;
+  /** bot-sale-cancel / T3 (S10) — where the money goes; omitted = none. */
+  destination?: StoredBankDestination | null;
 };
 
 /**
@@ -125,11 +128,19 @@ export type PendingRefundPageInput = {
 
 /** rfs-2 — write input for one real money return; `settledAt` is the required
  * client cash-event date and method/reference belong to this installment. */
+/**
+ * bot-sale-cancel / T3 (doc 74 §5.6) — how a refund installment is paid: the
+ * refund tenders plus `bank_transfer` (SPEI to the customer's CLABE).
+ * `store_credit` is reserved for the automatic T4 settlements and never
+ * accepted on the settlement route.
+ */
+export type RefundSettlementMethod = SaleRefundMethod | 'bank_transfer';
+
 export type SettleRefundInput = {
   refundId: string;
   settledByUserId: string | null;
   amountCents: number;
-  method: SaleRefundMethod;
+  method: RefundSettlementMethod;
   reference: string | null;
   settledAt: Date;
 };
@@ -141,6 +152,8 @@ export type RefundSettlementResult = {
   saleId: string;
   settledCents: number;
   outstandingCents: number;
+  /** bot-sale-cancel / T3 — the refund's version after the settlement. */
+  version?: number;
 };
 
 export type DraftCustomerSummary = {
@@ -572,7 +585,15 @@ export interface ISaleRepository {
    */
   findCancellationFacts(saleId: string): Promise<{
     canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
-    refunds: Array<{ id: string; amountCents: number; settledCents: number }>;
+    refunds: Array<{
+      id: string;
+      amountCents: number;
+      settledCents: number;
+      /** bot-sale-cancel / T3 — the destination columns. */
+      destinationType?: 'BANK_TRANSFER' | 'STORE_CREDIT' | null;
+      destinationClabe?: string | null;
+      destinationHolderName?: string | null;
+    }>;
   }>;
 
   persistCollectedPayment(input: {

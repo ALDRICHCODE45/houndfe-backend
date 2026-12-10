@@ -49,6 +49,11 @@ export const FEED_TYPE = {
   saleCancelRejected: 'sale.cancel_rejected',
   saleCancelStillPending: 'sale.cancel_still_pending',
   /**
+   * bot-sale-cancel / T3 (S13; bot contract §7.5): the refund of a bot sale
+   * reached zero (staff registered the last settlement). Once per refund.
+   */
+  refundSettled: 'refund.settled',
+  /**
    * customer-credit / T2 (S8): the only CUSTOMER-level item (`customerId`
    * set; no request, sale or backorder): one reminder listing every open
    * debt of the customer.
@@ -76,6 +81,7 @@ const SALE_FEED_TYPES: readonly string[] = [
   FEED_TYPE.saleCancelApproved,
   FEED_TYPE.saleCancelRejected,
   FEED_TYPE.saleCancelStillPending,
+  FEED_TYPE.refundSettled,
 ];
 
 /** A sale-level item: it has a `saleId` and no request (no request audit). */
@@ -1206,8 +1212,23 @@ export interface SaleCancelRefundBlock {
   netCents: number;
   storeCreditedCents: number;
   refundPendingCents: number;
-  destination: null;
+  /** T3 — the masked destination (never the full CLABE), or null. */
+  destination: MaskedFeedDestination | null;
 }
+
+/**
+ * bot-sale-cancel / T3 (bot contract §4.3) — a refund destination as the bot
+ * sees it: the CLABE never travels, only its last four digits and the bank
+ * derived from its prefix.
+ */
+export type MaskedFeedDestination =
+  | {
+      type: 'BANK_TRANSFER';
+      holderName: string | null;
+      bankName: string | null;
+      clabeLast4: string;
+    }
+  | { type: 'STORE_CREDIT' };
 
 /** Common fields of every sale cancellation item (bot contract §7). */
 export interface SaleCancelItemBase {
@@ -1306,5 +1327,47 @@ function saleCancelBase(input: SaleCancelItemBase): Record<string, unknown> {
     phoneCountryCode: input.phoneCountryCode,
     phone: input.phone,
     conversationRef: input.conversationRef,
+  };
+}
+
+/** One settlement of a `refund.settled` item (bot contract §7.5). */
+export interface RefundSettledSettlement {
+  amountCents: number;
+  /** The POS method in upper case (`BANK_TRANSFER`, `CASH`, …). */
+  method: string;
+  reference: string | null;
+  settledAt: Date;
+}
+
+/**
+ * `refund.settled` (bot-sale-cancel / T3, S13; bot contract §7.5): the refund
+ * of a bot sale reached zero. `amountCents` = the final net; `method`,
+ * `reference`, `settledAt` = the settlement that completed it; `settlements`
+ * = every settlement, in order; `destination` = the final one, masked.
+ */
+export function buildRefundSettledPayload(
+  input: SaleCancelItemBase & {
+    refundId: string;
+    amountCents: number;
+    last: RefundSettledSettlement;
+    destination: MaskedFeedDestination | null;
+    settlements: RefundSettledSettlement[];
+  },
+): Record<string, unknown> {
+  const settlement = (row: RefundSettledSettlement) => ({
+    amountCents: row.amountCents,
+    method: row.method,
+    reference: row.reference,
+    settledAt: row.settledAt.toISOString(),
+  });
+  return {
+    ...saleCancelBase(input),
+    refundId: input.refundId,
+    amountCents: input.amountCents,
+    method: input.last.method,
+    reference: input.last.reference,
+    settledAt: input.last.settledAt.toISOString(),
+    destination: input.destination,
+    settlements: input.settlements.map(settlement),
   };
 }
