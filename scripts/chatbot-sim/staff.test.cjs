@@ -97,3 +97,185 @@ test('cachedTokenUsable: same API/user/sucursal and more than 60 s left', () => 
   assert.equal(cachedTokenUsable(null, wanted, now), false);
   assert.equal(cachedTokenUsable({ ...cache, token: 'garbage' }, wanted, now), false);
 });
+
+const {
+  extractFlags,
+  classifyRequestRef,
+  classifySaleRef,
+  groupRows,
+  requestDecision,
+  cancelSettingsBody,
+  restoreCommand,
+  cancellationResolveBody,
+} = require('./staff.cjs');
+
+const RID = '0b6f1c1e-3a4b-4c5d-8e9f-0a1b2c3d4e5f';
+
+test('parseCommand: set-cancel-mode modes, IMMEDIATE alias, threshold and reminder hours', () => {
+  assert.deepEqual(parseCommand(['set-cancel-mode', 'IMMEDIATE']), {
+    command: 'set-cancel-mode',
+    mode: 'INSTANT',
+  });
+  assert.deepEqual(parseCommand(['set-cancel-mode', 'always_approval']), {
+    command: 'set-cancel-mode',
+    mode: 'ALWAYS_APPROVAL',
+  });
+  assert.deepEqual(
+    parseCommand(['set-cancel-mode', 'APPROVAL_ABOVE_THRESHOLD', '50000', '--reminder-hours', '2']),
+    {
+      command: 'set-cancel-mode',
+      mode: 'APPROVAL_ABOVE_THRESHOLD',
+      thresholdCents: 50000,
+      reminderHours: 2,
+    },
+  );
+  assert.equal(parseCommand(['set-cancel-mode', 'INSTANT', 'null']).thresholdCents, null);
+  assert.equal(
+    parseCommand(['set-cancel-mode', '--reminder-hours', '168', 'INSTANT']).reminderHours,
+    168,
+  );
+  assert.throws(() => parseCommand(['set-cancel-mode']), /modo/);
+  assert.throws(() => parseCommand(['set-cancel-mode', 'NEVER']), /desconocido/);
+  assert.throws(() => parseCommand(['set-cancel-mode', 'INSTANT', '-1']), /entero/);
+  assert.throws(() => parseCommand(['set-cancel-mode', 'INSTANT', '1.5']), /entero/);
+  assert.throws(
+    () => parseCommand(['set-cancel-mode', 'INSTANT', '--reminder-hours', '169']),
+    /1 a 168/,
+  );
+  assert.throws(() => parseCommand(['set-cancel-mode', 'INSTANT', '--reminder-hours']), /valor/);
+  assert.throws(() => parseCommand(['set-cancel-mode', 'INSTANT', '--nope', 'x']), /desconocida/);
+});
+
+test('parseCommand: approve / reject cancellation by id, S-folio or sale folio', () => {
+  assert.deepEqual(parseCommand(['approve-cancellation', RID]), {
+    command: 'approve-cancellation',
+    ref: { kind: 'id', id: RID },
+  });
+  assert.deepEqual(parseCommand(['approve-cancellation', 's-241', '--reason', 'ok']), {
+    command: 'approve-cancellation',
+    ref: { kind: 'requestFolio', folio: 241, q: 's-241' },
+    reason: 'ok',
+  });
+  assert.throws(() => parseCommand(['approve-cancellation']), /falta/);
+  assert.throws(() => parseCommand(['approve-cancellation', RID, 'extra']), /sobran/);
+  assert.deepEqual(
+    parseCommand(['reject-cancellation', 'A-202612-000041', 'Ya salió a ruta', '--reason', 'interno']),
+    {
+      command: 'reject-cancellation',
+      ref: { kind: 'saleFolio', saleFolio: 'A-202612-000041' },
+      reason: 'interno',
+      customerReason: 'Ya salió a ruta',
+    },
+  );
+  assert.equal(
+    parseCommand(['reject-cancellation', RID, 'Tu', 'pedido', 'sigue']).customerReason,
+    'Tu pedido sigue',
+  );
+  assert.throws(() => parseCommand(['reject-cancellation', RID]), /motivo/);
+  assert.throws(() => parseCommand(['reject-cancellation', RID, 'x'.repeat(301)]), /1 a 300/);
+});
+
+test('parseCommand: remind-cancellation and cancel-sale', () => {
+  assert.deepEqual(parseCommand(['remind-cancellation', 'S-000007']), {
+    command: 'remind-cancellation',
+    ref: { kind: 'requestFolio', folio: 7, q: 'S-000007' },
+  });
+  assert.throws(() => parseCommand(['remind-cancellation', 'A-202612-000041']), /S-000123/);
+  assert.throws(() => parseCommand(['remind-cancellation']), /requestId/);
+  assert.deepEqual(parseCommand(['cancel-sale', 'A-202612-000041']), {
+    command: 'cancel-sale',
+    ref: { kind: 'folio', folio: 'A-202612-000041' },
+    reason: 'CUSTOMER_REQUEST',
+  });
+  assert.deepEqual(parseCommand(['cancel-sale', RID, '--reason', 'out_of_stock', '--note', ' sin stock ']), {
+    command: 'cancel-sale',
+    ref: { kind: 'id', id: RID },
+    reason: 'OUT_OF_STOCK',
+    note: 'sin stock',
+  });
+  assert.throws(() => parseCommand(['cancel-sale', RID, '--reason', 'HOLD_EXPIRED']), /CUSTOMER_REQUEST/);
+  assert.throws(() => parseCommand(['cancel-sale']), /saleId/);
+});
+
+test('helpers: refs, flags, groups and decision', () => {
+  assert.equal(classifyRequestRef(' S-0 ').kind, 'saleFolio');
+  assert.equal(classifyRequestRef(RID.toUpperCase()).kind, 'id');
+  assert.deepEqual(classifySaleRef('A-1'), { kind: 'folio', folio: 'A-1' });
+  assert.deepEqual(extractFlags(['a', '--reason', 'r', 'b'], ['reason'], 'x'), {
+    flags: { reason: 'r' },
+    positional: ['a', 'b'],
+  });
+  assert.deepEqual(
+    groupRows({ items: [{ requests: [{ id: 1 }] }, { requests: [{ id: 2 }, { id: 3 }] }, {}] }).map(
+      (r) => r.id,
+    ),
+    [1, 2, 3],
+  );
+  assert.deepEqual(groupRows(null), []);
+  assert.equal(requestDecision({ decision: { saleFolio: 'A' } }).saleFolio, 'A');
+  assert.equal(requestDecision({ request: { decision: { saleFolio: 'B' } } }).saleFolio, 'B');
+  assert.equal(requestDecision({}), null);
+});
+
+test('cancelSettingsBody keeps absent fields; restoreCommand prints the previous values', () => {
+  assert.deepEqual(cancelSettingsBody({ mode: 'ALWAYS_APPROVAL' }), {
+    manualPriceManagerApprovalPercent: null,
+    botCancelMode: 'ALWAYS_APPROVAL',
+  });
+  // manualPriceManagerApprovalPercent is mandatory on the PUT: sent back as read.
+  assert.deepEqual(
+    cancelSettingsBody(
+      { mode: 'INSTANT', thresholdCents: null, reminderHours: 24 },
+      { manualPriceManagerApprovalPercent: 15, botCancelMode: 'ALWAYS_APPROVAL' },
+    ),
+    {
+      manualPriceManagerApprovalPercent: 15,
+      botCancelMode: 'INSTANT',
+      botCancelApprovalThresholdCents: null,
+      botCancelApprovalReminderHours: 24,
+    },
+  );
+  const previous = {
+    botCancelMode: 'INSTANT',
+    botCancelApprovalThresholdCents: null,
+    botCancelApprovalReminderHours: 24,
+  };
+  assert.equal(
+    restoreCommand(previous, {}),
+    'pnpm chatbot-sim:staff set-cancel-mode INSTANT null --reminder-hours 24',
+  );
+  assert.equal(
+    restoreCommand(
+      { ...previous, botCancelMode: 'APPROVAL_ABOVE_THRESHOLD', botCancelApprovalThresholdCents: 50000 },
+      { CHATBOT_SIM_API_URL: 'http://localhost:3013' },
+    ),
+    'CHATBOT_SIM_API_URL=http://localhost:3013 pnpm chatbot-sim:staff set-cancel-mode APPROVAL_ABOVE_THRESHOLD 50000 --reminder-hours 24',
+  );
+  // The restore command parses back to the same settings.
+  const plan = parseCommand(restoreCommand(previous, {}).split(' ').slice(2));
+  assert.deepEqual(cancelSettingsBody(plan), {
+    manualPriceManagerApprovalPercent: null,
+    botCancelMode: 'INSTANT',
+    botCancelApprovalThresholdCents: null,
+    botCancelApprovalReminderHours: 24,
+  });
+});
+
+test('cancellationResolveBody: approve (optional note) and reject (reason defaulted)', () => {
+  assert.deepEqual(cancellationResolveBody({ command: 'approve-cancellation' }, 3), {
+    expectedVersion: 3,
+    action: 'APPROVE_CANCELLATION',
+  });
+  assert.equal(
+    cancellationResolveBody({ command: 'approve-cancellation', reason: 'ok' }, 3).reason,
+    'ok',
+  );
+  const reject = cancellationResolveBody(
+    { command: 'reject-cancellation', customerReason: 'Ya va en camino' },
+    4,
+  );
+  assert.equal(reject.action, 'REJECT_CANCELLATION');
+  assert.equal(reject.expectedVersion, 4);
+  assert.equal(reject.customerReason, 'Ya va en camino');
+  assert.match(reject.reason, /simulador/);
+});
