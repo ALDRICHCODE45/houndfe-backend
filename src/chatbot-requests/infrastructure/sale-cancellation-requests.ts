@@ -20,7 +20,8 @@
  * request rows (`lockOpenCancellationRequests`) BEFORE the sale row, like the
  * inbox resolve (request → sale) does, so the POS cancel, the bot cancel and
  * an APPROVE_CANCELLATION never cross. Everything runs on the caller's
- * transaction.
+ * transaction. bot-sale-cancel / T4 — every one of them takes the sale's
+ * customer row before all of this (follow-up D1 for the inbox resolve).
  *
  * T2 verifier follow-up — one open request per sale, and every cancel closes
  * all of them: the per-sale cancel lock (`lockSaleCancellation`, a
@@ -30,7 +31,7 @@
  * `lockSaleCancellationOfRequest`). A creator (the bot cancel) decides
  * «already one open?» under it, and a canceller reads the open requests
  * under it, so neither can miss a request committed by the other. Full
- * order: sale-cancel lock → CANCELLATION requests → receipt requests →
+ * order: customer (T4) → sale-cancel lock → CANCELLATION requests → receipt requests →
  * receipts → sale → the feed's per-tenant lock → customer groups (the group
  * refresh is the LAST write: `closeCancellationRequestsOfCanceledSale`
  * returns the customer keys instead of refreshing them).
@@ -107,9 +108,18 @@ export async function lockSaleCancellation(
 }
 
 /**
- * Before the request row lock of a resolve: the cancel lock of the sale a
- * CANCELLATION request wraps (unlocked read of an immutable link; a no-op
- * for any other request).
+ * Before the request row lock of a resolve: the sale's customer row
+ * (`FOR NO KEY UPDATE`), then the cancel lock of the sale a CANCELLATION
+ * request wraps (unlocked read of an immutable link; a no-op for any other
+ * request).
+ *
+ * bot-sale-cancel / T4 follow-up D1 — the POS cancel and the bot cancel take
+ * customer → sale-cancel lock → open requests (the store credit ledger locks
+ * the customer first); the APPROVE used to take sale-cancel lock → request
+ * → customer and deadlocked with them (40P01). The customer comes first here
+ * too, so every path is customer → sale-cancel lock → request → … → sale.
+ * The resolve re-locks the (current) customer of the sale later
+ * (`lockDraftCustomer`), a no-op when it did not change.
  */
 export async function lockSaleCancellationOfRequest(
   tx: TenantClient,
@@ -122,7 +132,18 @@ export async function lockSaleCancellationOfRequest(
     JOIN "sale_cancellation_requests" scr
       ON scr."tenantId" = cr."tenantId" AND scr."id" = cr."saleCancellationRequestId"
     WHERE cr."tenantId" = ${tenantId} AND cr."id" = ${requestId}`);
-  if (row) await lockSaleCancellation(tx, tenantId, row.saleId);
+  if (!row) return;
+  // Same statement as SaleCreditService.lockDraftCustomer (customer → sale).
+  await tx.$queryRaw(Prisma.sql`
+    SELECT c."id"
+    FROM "customers" c
+    WHERE c."tenantId" = ${tenantId}
+      AND c."id" = (
+        SELECT s."customerId" FROM "sales" s
+        WHERE s."id" = ${row.saleId} AND s."tenantId" = ${tenantId}
+      )
+    FOR NO KEY UPDATE OF c`);
+  await lockSaleCancellation(tx, tenantId, row.saleId);
 }
 
 /**

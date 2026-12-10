@@ -430,6 +430,52 @@ describeIfDb(
       });
     });
 
+    // bot-sale-cancel / T4 follow-up D3 — money paid with store credit is
+    // not new money (it was counted when the customer first paid): the
+    // STORE_CREDIT payments of a sale come out of `collectedCents`, while
+    // gross/net/debt/count stay as they are.
+    it('D3: collectedCents excludes the amounts paid with store credit', async () => {
+      const repo = createRepository(BASELINE_TENANT_ID);
+      const mid = '2026-07-01T18:00:00.000Z';
+      // 1 000 total: 600 store credit + 400 cash → collected 400.
+      const mixedId = await seedSale([mid, 1000, 1000, 1000, 0]);
+      // 500 total fully paid with store credit → collected 0.
+      const creditOnlyId = await seedSale([mid, 500, 500, 500, 0]);
+      // 300 total, cash only → collected 300.
+      const cashId = await seedSale([mid, 300, 300, 300, 0]);
+      // A canceled sale paid with store credit never counted as collected.
+      const canceledId = await seedSale([mid, 200, 200, 200, 0, 'CANCELED']);
+      const pay = async (
+        saleId: string,
+        method: 'CASH' | 'STORE_CREDIT',
+        amountCents: number,
+      ) =>
+        prisma.salePayment.create({
+          data: {
+            id: randomUUID(),
+            saleId,
+            userId,
+            tenantId: BASELINE_TENANT_ID,
+            method,
+            amountCents,
+          },
+        });
+      await pay(mixedId, 'STORE_CREDIT', 600);
+      await pay(mixedId, 'CASH', 400);
+      await pay(creditOnlyId, 'STORE_CREDIT', 500);
+      await pay(cashId, 'CASH', 300);
+      await pay(canceledId, 'STORE_CREDIT', 200);
+
+      await expect(repo.aggregate(STANDARD_2026)).resolves.toMatchObject({
+        grossSalesCents: 2000,
+        returnsCents: 200,
+        netSalesCents: 1800,
+        collectedCents: 700,
+        outstandingDebtCents: 0,
+        saleCount: 3,
+      });
+    });
+
     it('returns all metrics as zero for an empty range', async () => {
       const repo = createRepository(BASELINE_TENANT_ID);
 

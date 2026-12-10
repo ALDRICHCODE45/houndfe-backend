@@ -305,7 +305,9 @@ export class PrismaChatbotRequestCommandStore implements ChatbotRequestCommandSt
     const zone = await findZoneOf(this.tx, this.tenantId, requestId);
     if (zone) await lockZipCode(this.tx, this.tenantId, zone.zipCode);
     // bot-sale-cancel / T2 verifier follow-up — a CANCELLATION resolve takes
-    // the sale's cancel lock before the request row, like the cancels.
+    // the sale's cancel lock before the request row, like the cancels; T4
+    // follow-up D1 — preceded by the sale's customer row (customer → cancel
+    // lock → request, the order of the POS and bot cancels).
     await lockSaleCancellationOfRequest(this.tx, this.tenantId, requestId);
   }
 

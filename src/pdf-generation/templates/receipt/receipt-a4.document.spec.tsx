@@ -316,6 +316,17 @@ describe('ReceiptA4Document', () => {
       expect(textOf({ ...receipt, items: [] })).toContain('---');
     });
 
+    // bot-sale-cancel / T4 follow-up D2.
+    it('prints a store credit payment as «Saldo a favor»', () => {
+      const text = textOf({
+        ...receipt,
+        payments: [{ method: 'STORE_CREDIT', amountCents: 30_000 }],
+      });
+
+      expect(text).toContain('Saldo a favor');
+      expect(text).not.toContain('STORE_CREDIT');
+    });
+
     it('prints payments by method name, reference/subtitle, time and amount', () => {
       const text = textOf({
         ...receipt,

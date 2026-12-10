@@ -454,6 +454,64 @@ d('bot sale cancel — concurrency follow-up (PostgreSQL)', () => {
     });
   });
 
+  // ──────── 1b. customer → cancel lock → request on every path (T4 D1) ──
+
+  describe('lock order: customer before the cancel lock on the inbox APPROVE', () => {
+    /**
+     * T4 follow-up D1 — the POS cancel takes customer → sale-cancel lock;
+     * the APPROVE used to take sale-cancel lock → request row → customer.
+     * The blocker holds the request row so the APPROVE waits there (holding
+     * whatever it took before it) while the POS cancel queues behind it;
+     * on release the old order crossed (40P01). Now the APPROVE takes the
+     * customer first, so the POS cancel simply waits for it.
+     */
+    it('APPROVE vs POS cancel of the same sale: no deadlock; the approval cancels, the POS cancel replays it', async () => {
+      const s = await sucursal();
+      await settings(s, { botCancelMode: 'ALWAYS_APPROVAL' }).expect(200);
+      const saleId = await paidSale(s);
+      const requestId = (await botCancel(s, saleId).expect(202)).body
+        .requestId as string;
+
+      const blocker = await hold((tx) =>
+        tx.$queryRaw(Prisma.sql`
+          SELECT "id" FROM "chatbot_requests"
+          WHERE "id" = ${requestId} FOR NO KEY UPDATE`),
+      );
+      let approve: Promise<request.Response>;
+      let pos: Promise<request.Response>;
+      try {
+        approve = start(
+          resolve(s.manager.token, requestId, {
+            expectedVersion: 1,
+            action: 'APPROVE_CANCELLATION',
+            reason: 'Procede',
+          }),
+        );
+        await waitForWaiters(blocker.pid, 1);
+        pos = start(posCancel(s, saleId));
+        await waitForWaiters(blocker.pid, 2);
+      } finally {
+        await blocker.release();
+      }
+      const [approveRes, posRes] = await Promise.all([approve, pos]);
+
+      expect(JSON.stringify([approveRes.body, posRes.body])).not.toMatch(
+        /40P01|deadlock/i,
+      );
+      expect(approveRes.status).toBe(200);
+      // The POS cancel ran after the approval committed: an already
+      // cancelled sale answers its stored cancellation (200 replay).
+      expect(posRes.status).toBe(200);
+      expect(
+        await prisma.sale.findUniqueOrThrow({ where: { id: saleId } }),
+      ).toMatchObject({ status: 'CANCELED', canceledVia: 'BOT' });
+      expect(await prisma.saleRefund.count({ where: { saleId } })).toBe(1);
+      expect(await requestRow(requestId)).toMatchObject({
+        status: 'RESOLVED',
+      });
+    });
+  });
+
   // ──────────────────────────────── 2. feed lock before the group lock ──
 
   describe('lock order: feed lock before the customer-group lock', () => {

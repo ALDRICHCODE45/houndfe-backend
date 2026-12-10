@@ -7535,6 +7535,9 @@ export class SalesService {
       }
 
       // T4 — the customer before the receipts and the sale (store credit).
+      // Follow-up D1: the command store already locked it before the cancel
+      // lock and the request row (lockSaleCancellationOfRequest), so this is
+      // a re-entrant no-op unless the sale's customer changed meanwhile.
       await this.saleCredit?.lockDraftCustomer(wrapped.saleId);
       await lockReceiptRequestsOfSale(client, tenantId, wrapped.saleId);
       const sale = await this.saleRepo.findByIdForUpdate(wrapped.saleId);

@@ -303,6 +303,8 @@ function formatMethod(method: string): string {
     TRANSFER: 'Transferencia',
     CHECK: 'Cheque',
     CREDIT: 'Crédito',
+    // bot-sale-cancel / T4 follow-up D2 — the fixed store credit tender.
+    STORE_CREDIT: 'Saldo a favor',
   };
   return map[method.toUpperCase()] ?? method;
 }

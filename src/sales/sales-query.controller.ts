@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -68,6 +69,9 @@ export class SalesQueryController {
    */
   @Get('refunds/pending')
   @RequirePermissions(['read', 'SaleRefund'])
+  // bot-sale-cancel / T4 follow-up (doc 74 T3-5) — every refund response
+  // is no-store, like the refunds controller.
+  @Header('Cache-Control', 'no-store')
   listPendingRefunds(@Query() query: ListPendingRefundsQueryDto) {
     return this.salesService.listPendingRefunds(query);
   }
@@ -88,6 +92,7 @@ export class SalesQueryController {
   @Post('refunds/:refundId/settlements')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(['update', 'SaleRefund'])
+  @Header('Cache-Control', 'no-store')
   settleRefund(
     @Param('refundId', new ParseCuidPipe()) refundId: string,
     @Body() dto: SettleRefundDto,

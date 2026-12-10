@@ -96,7 +96,7 @@ Owner rule: «Brutas = productos; netas = brutas − descuentos − devoluciones
 | `returnsCents`                                          | **New.** Devoluciones: products minus discounts of the cohort sales that were cancelled after confirming      |
 | `netSalesCents`                                         | Ventas netas: **gross − discounts − returns**. Always ≤ gross. **Never includes shipping.**                   |
 | `shippingCents`                                         | **New.** Shipping charged on sales that are still confirmed. Show it on its own line, not inside net.         |
-| `collectedCents` / `outstandingDebtCents`               | Paid and owed on sales that are still confirmed. Unchanged, and they include shipping because they are money. |
+| `collectedCents` / `outstandingDebtCents`               | Paid and owed on sales that are still confirmed. They include shipping because they are money. `collectedCents` **excludes** what was paid with store credit (see the note below). |
 | `saleCount`                                             | Sales that are still confirmed. Unchanged.                                                                    |
 | `averageTicketCents`                                    | `round(netSalesCents / saleCount)`. It is now a product ticket without shipping.                              |
 | `settledRefundsCents` / `pendingRefundObligationsCents` | Unchanged. These are refund money flows, not devoluciones of merchandise.                                     |
@@ -111,3 +111,5 @@ What changed for the screen:
 - Not changed: the seller report (`GET /analytics/sales/sellers/:sellerUserId/report` and its PDF) still reports `netSalesCents` as Σ `totalCents`, which includes shipping.
 
 Suggested labels: «Ventas brutas (productos)», «Descuentos», «Devoluciones», «Ventas netas», «Envíos (aparte)».
+
+**Store credit (bot-sale-cancel T4 follow-up, doc 74 «Diferencias (T4)» punto 12).** `collectedCents` (summary and each timeseries point) is the paid amount of the still-confirmed sales **minus** their `STORE_CREDIT` («Saldo a favor») payments: paying with store credit is not new money, it was already collected when the customer first paid. A sale of $1,000 paid $600 with store credit and $400 in cash adds $400 to `collectedCents`. `grossSalesCents`, `netSalesCents`, `outstandingDebtCents` and `saleCount` are unchanged (the sale still counts in full). So `collectedCents + outstandingDebtCents` can be less than what the confirmed sales total.

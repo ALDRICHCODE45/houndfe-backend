@@ -231,6 +231,45 @@ describeIfDb(
       ]);
     });
 
+    // bot-sale-cancel / T4 follow-up D3 — same rule as the summary: the
+    // STORE_CREDIT payments of a sale are not new money.
+    it('D3: per-day collectedCents excludes the amounts paid with store credit', async () => {
+      const day = '2026-01-02T18:00:00.000Z';
+      const saleId = randomUUID();
+      await prisma.sale.create({
+        data: {
+          id: saleId,
+          userId,
+          tenantId: BASELINE_TENANT_ID,
+          status: 'CONFIRMED',
+          subtotalCents: 1000,
+          totalCents: 1000,
+          paidCents: 1000,
+          debtCents: 0,
+          confirmedAt: new Date(day),
+        },
+      });
+      for (const [method, amountCents] of [
+        ['STORE_CREDIT', 600],
+        ['CASH', 400],
+      ] as const) {
+        await prisma.salePayment.create({
+          data: {
+            id: randomUUID(),
+            saleId,
+            userId,
+            tenantId: BASELINE_TENANT_ID,
+            method,
+            amountCents,
+          },
+        });
+      }
+
+      const rows =
+        await repoFor(BASELINE_TENANT_ID).findDailyAggregates(JAN_2026);
+      expect(compact(rows)).toEqual(['2026-01-02|1000|0|0|1000|0|400|0|1']);
+    });
+
     it('is host-timezone and DateStyle independent across a Mexico DST-era range', async () => {
       await seedSale('2021-07-01T05:00:00.000Z', 500, 500, 500, 0);
       await seedSale('2021-07-02T04:59:59.999Z', 1, 2, 3, 4);

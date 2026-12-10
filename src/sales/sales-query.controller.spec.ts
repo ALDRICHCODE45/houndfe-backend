@@ -733,6 +733,9 @@ describe('SalesQueryController HTTP integration', () => {
       page: 1,
       limit: 20,
     });
+    // bot-sale-cancel / T4 follow-up (doc 74 T3-5) — every refund response
+    // is no-store.
+    expect(res.headers['cache-control']).toBe('no-store');
   });
 
   it('GET /sales/refunds/pending returns an empty page with 200, never 404', async () => {
@@ -813,6 +816,8 @@ describe('SalesQueryController HTTP integration', () => {
       .set('idempotency-key', '  key-1  ')
       .send(settleBody)
       .expect(200)
+      // bot-sale-cancel / T4 follow-up (doc 74 T3-5) — no-store.
+      .expect('Cache-Control', 'no-store')
       .expect(({ body }: { body: unknown }) => {
         // The trimmed key reaches the service; the ISO string crosses the
         // wire unchanged (settledAt is already a canonical string).

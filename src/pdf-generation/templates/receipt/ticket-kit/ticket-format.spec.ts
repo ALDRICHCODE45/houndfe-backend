@@ -82,6 +82,12 @@ describe('ticket-format', () => {
       expect(formatTicketMethod('OTHER')).toBe('Otro');
       expect(formatTicketMethod('other')).toBe('Otro');
     });
+
+    // bot-sale-cancel / T4 follow-up D2 — the store credit tender.
+    it('labels STORE_CREDIT «Saldo a favor» (never the raw code)', () => {
+      expect(formatTicketMethod('STORE_CREDIT')).toBe('Saldo a favor');
+      expect(formatTicketMethod('store_credit')).toBe('Saldo a favor');
+    });
   });
 
   describe('softBreakLongTokens', () => {

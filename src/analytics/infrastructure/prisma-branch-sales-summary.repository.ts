@@ -6,8 +6,9 @@
  * and refund obligations, produced by ONE parameterized `$queryRaw`. Raw SQL
  * bypasses the CLS tenant extension, so every tenant-sensitive source carries
  * explicit `"tenantId" = $N`. Boundaries use `<date>::timestamp AT TIME ZONE
- * ANALYTICS_TIME_ZONE` (half-open `[from,to)`). `sale_payments` and
- * `SaleRefund.settledCents` are never read; the ledger is authoritative.
+ * ANALYTICS_TIME_ZONE` (half-open `[from,to)`). `SaleRefund.settledCents` is
+ * never read (the ledger is authoritative) and `sale_payments` only for the
+ * STORE_CREDIT tender (D3 below).
  *
  * D22 (AUTH-RRHH-10): the sales cohort is every sale CONFIRMED in range,
  * including those canceled afterwards (returns). gross = Σ subtotal (products
@@ -16,6 +17,12 @@
  * products actually sold, after discounts); shipping = Σ shippingChargeCents
  * of the still-confirmed sales, reported apart and never inside net.
  * collected/debt/count stay CONFIRMED-only.
+ *
+ * bot-sale-cancel / T4 follow-up D3 — collected = Σ paidCents minus the
+ * STORE_CREDIT `sale_payments` of those sales: money paid with store credit
+ * is not new money (it was counted when the customer first paid). This is
+ * the only `sale_payments` read, filtered to that one tender (never cash
+ * tendered).
  */
 import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
@@ -61,7 +68,14 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
       ),
       cohort AS (
         SELECT "status", "subtotalCents", "discountCents", "shippingChargeCents",
-               "paidCents", "debtCents"
+               "paidCents", "debtCents",
+               COALESCE((
+                 SELECT SUM(sp."amountCents")
+                 FROM "sale_payments" sp
+                 WHERE sp."tenantId" = ${tenantId}
+                   AND sp."saleId" = "sales"."id"
+                   AND sp."method" = 'STORE_CREDIT'
+               ), 0) AS "storeCreditPaidCents"
         FROM "sales"
         WHERE "tenantId" = ${tenantId}
           AND "status" IN ('CONFIRMED', 'CANCELED')
@@ -77,7 +91,7 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
             FILTER (WHERE "status" = 'CANCELED'), 0)::bigint AS "returnsCents",
           COALESCE(SUM("shippingChargeCents")
             FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "shippingCents",
-          COALESCE(SUM("paidCents")
+          COALESCE(SUM(GREATEST("paidCents" - "storeCreditPaidCents", 0))
             FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "collectedCents",
           COALESCE(SUM("debtCents")
             FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "outstandingDebtCents",

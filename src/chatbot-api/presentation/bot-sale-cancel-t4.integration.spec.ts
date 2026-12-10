@@ -1479,6 +1479,8 @@ d('bot sale cancel T4 — store credit (PostgreSQL)', () => {
       expect(
         pending.body.data.find((r: any) => r.id === refundId),
       ).toMatchObject({ saleId: null, outstandingCents: 20000 });
+      // T4 follow-up (doc 74 T3-5) — every refund response is no-store.
+      expect(pending.headers['cache-control']).toBe('no-store');
 
       const sessionId = await openSession(s.tenantId, s.manager.userId);
       const res = await settle(s.manager.token, refundId, {
@@ -1486,6 +1488,7 @@ d('bot sale cancel T4 — store credit (PostgreSQL)', () => {
         method: 'cash',
         cashSessionId: sessionId,
       }).expect(200);
+      expect(res.headers['cache-control']).toBe('no-store');
       const moves = await prisma.cashMovement.findMany({
         where: { sessionId },
       });
