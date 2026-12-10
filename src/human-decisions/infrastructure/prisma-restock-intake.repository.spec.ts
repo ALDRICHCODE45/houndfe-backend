@@ -116,12 +116,23 @@ function uniqueViolation(): Prisma.PrismaClientKnownRequestError {
 interface ClientMock {
   humanDecision: { findFirst: jest.Mock; create: jest.Mock };
   tenant: { findUnique: jest.Mock };
+  product: { findFirst: jest.Mock };
+  variant: { findFirst: jest.Mock };
 }
 
+/** By default the referenced catalog rows exist (VARIANT_ID of PRODUCT_ID). */
 function makeClient(): ClientMock {
   return {
     humanDecision: { findFirst: jest.fn(), create: jest.fn() },
     tenant: { findUnique: jest.fn() },
+    product: {
+      findFirst: jest.fn(() =>
+        Promise.resolve({ id: PRODUCT_ID, hasVariants: true }),
+      ),
+    },
+    variant: {
+      findFirst: jest.fn(() => Promise.resolve({ productId: PRODUCT_ID })),
+    },
   };
 }
 
@@ -151,6 +162,84 @@ function arrangeCreate(client: ClientMock, record = makeRecord()): void {
 }
 
 describe('PrismaRestockIntakeRepository', () => {
+  describe('catalog references (variant-level restock)', () => {
+    async function codeOf(client: ClientMock, input = baseInput()) {
+      const { repo } = makeRepo(client);
+      const error: unknown = await repo.submit(input).catch((e: unknown) => e);
+      return error instanceof RestockIntakeError ? error.code : error;
+    }
+
+    it('PRODUCT_NOT_FOUND when the product is not in the tenant, with no insert', async () => {
+      const client = makeClient();
+      arrangeCreate(client);
+      client.product.findFirst.mockResolvedValue(null);
+
+      expect(await codeOf(client)).toBe('PRODUCT_NOT_FOUND');
+      expect(client.product.findFirst).toHaveBeenCalledWith({
+        where: { id: PRODUCT_ID, tenantId: TENANT_ID },
+        select: { id: true, hasVariants: true },
+      });
+      expect(client.humanDecision.create).not.toHaveBeenCalled();
+    });
+
+    it('VARIANT_NOT_FOUND when the variant is not in the tenant', async () => {
+      const client = makeClient();
+      arrangeCreate(client);
+      client.variant.findFirst.mockResolvedValue(null);
+
+      expect(await codeOf(client)).toBe('VARIANT_NOT_FOUND');
+      expect(client.variant.findFirst).toHaveBeenCalledWith({
+        where: { id: VARIANT_ID, tenantId: TENANT_ID },
+        select: { productId: true },
+      });
+      expect(client.humanDecision.create).not.toHaveBeenCalled();
+    });
+
+    it('VARIANT_NOT_OF_PRODUCT for a variant of another product or a product without variants', async () => {
+      const other = makeClient();
+      arrangeCreate(other);
+      other.variant.findFirst.mockResolvedValue({ productId: 'other' });
+      const simple = makeClient();
+      arrangeCreate(simple);
+      simple.product.findFirst.mockResolvedValue({
+        id: PRODUCT_ID,
+        hasVariants: false,
+      });
+
+      expect(await codeOf(other)).toBe('VARIANT_NOT_OF_PRODUCT');
+      expect(await codeOf(simple)).toBe('VARIANT_NOT_OF_PRODUCT');
+      expect(other.humanDecision.create).not.toHaveBeenCalled();
+      expect(simple.humanDecision.create).not.toHaveBeenCalled();
+    });
+
+    it('a product without variants and no variantId reads no variant', async () => {
+      const client = makeClient();
+      arrangeCreate(client);
+      client.product.findFirst.mockResolvedValue({
+        id: PRODUCT_ID,
+        hasVariants: false,
+      });
+      const { repo } = makeRepo(client);
+
+      await repo.submit(baseInput({ variantId: null }));
+
+      expect(client.variant.findFirst).not.toHaveBeenCalled();
+      expect(client.humanDecision.create).toHaveBeenCalled();
+    });
+
+    it('an exact replay answers before the catalog is read', async () => {
+      const client = makeClient();
+      client.humanDecision.findFirst.mockResolvedValue(makeRecord());
+      client.product.findFirst.mockResolvedValue(null);
+      const { repo } = makeRepo(client);
+
+      const result = await repo.submit(baseInput());
+
+      expect(result.status).toBe('replayed');
+      expect(client.product.findFirst).not.toHaveBeenCalled();
+    });
+  });
+
   describe('create', () => {
     it('creates a PENDING v1 decision with a tenant-derived branch snapshot', async () => {
       const client = makeClient();

@@ -558,10 +558,14 @@ describeIfDb('DELIVERY_ZONE bot cycle + store validation (PostgreSQL)', () => {
 
   it('keeps RESTOCK intake and poll unchanged next to DELIVERY_ZONE rows', async () => {
     await intake(botA, intakeBody()).expect(201);
+    // The RESTOCK intake checks the product exists in the sucursal.
+    const product = await worldPrisma().product.create({
+      data: { tenantId: tenantA, name: 'Cafe de altura' },
+    });
     const restock = {
       sourceRequestId: randomUUID(),
       type: 'RESTOCK',
-      productId: randomUUID(),
+      productId: product.id,
       productName: 'Cafe de altura',
       variantId: null,
       sku: 'SKU-1',

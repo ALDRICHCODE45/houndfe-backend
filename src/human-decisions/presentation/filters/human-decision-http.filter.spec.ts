@@ -117,6 +117,20 @@ describe('HumanDecisionHttpFilter', () => {
     expect(JSON.stringify(response.body)).not.toContain('internal detail');
   });
 
+  it.each([
+    ['PRODUCT_NOT_FOUND', 'Product not found'],
+    ['VARIANT_NOT_FOUND', 'Variant not found'],
+    ['VARIANT_NOT_OF_PRODUCT', 'The variant does not belong to the product'],
+  ] as const)(
+    'maps the catalog reference code %s to 422 with a fixed message',
+    (code, message) => {
+      const response = run(new RestockIntakeError(code, 'detail id-123'));
+
+      expectEnvelope(response, HttpStatus.UNPROCESSABLE_ENTITY, code, message);
+      expect(JSON.stringify(response.body)).not.toContain('id-123');
+    },
+  );
+
   it('maps IDEMPOTENCY_CONFLICT to 409 with its own sanitized code', () => {
     const response = run(
       new RestockIntakeError('IDEMPOTENCY_CONFLICT', 'hash mismatch for xyz'),

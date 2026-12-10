@@ -33,8 +33,10 @@ import {
 } from '../domain/restock-request-canonicalizer';
 import {
   RestockIntakeError,
+  type IRestockIntakeRepository,
   type RestockIntakeInput,
 } from '../domain/restock-intake.repository';
+import { withSeededRestockCatalog } from '../test-support/restock-catalog';
 import { PrismaRestockIntakeRepository } from './prisma-restock-intake.repository';
 
 const SKIP_INTEGRATION =
@@ -47,8 +49,20 @@ const PREDECESSOR_RESOLVED_AT = new Date('2026-09-25T00:00:00.000Z');
 const PREDECESSOR_ACK_AT = new Date('2026-09-25T00:10:00.000Z');
 
 interface RepositoryHarness {
-  repo: PrismaRestockIntakeRepository;
+  /** Seeds the referenced catalog product first (the intake checks it exists). */
+  repo: IRestockIntakeRepository;
+  /** The bare adapter, for the catalog-reference checks themselves. */
+  bare: PrismaRestockIntakeRepository;
   tenantPrisma: TenantPrismaService;
+}
+
+function harnessOf(tenantPrisma: TenantPrismaService): RepositoryHarness {
+  const bare = new PrismaRestockIntakeRepository(tenantPrisma);
+  return {
+    repo: withSeededRestockCatalog(bare, integrationPrisma(), tenantPrisma),
+    bare,
+    tenantPrisma,
+  };
 }
 
 /**
@@ -74,10 +88,7 @@ function makeHarness(tenantId: string | null): RepositoryHarness {
     integrationPrisma(),
   );
   const tenantPrisma = new TenantPrismaService(prisma, cls);
-  return {
-    repo: new PrismaRestockIntakeRepository(tenantPrisma),
-    tenantPrisma,
-  };
+  return harnessOf(tenantPrisma);
 }
 
 /** Tenant-scoped Prisma client shape returned by the real service. */
@@ -235,6 +246,15 @@ class BarrierTenantPrismaService extends TenantPrismaService {
         findUnique: (args: Prisma.TenantFindUniqueArgs) =>
           client.tenant.findUnique(args),
       },
+      // The catalog-reference reads pass straight through.
+      product: {
+        findFirst: (args: Prisma.ProductFindFirstArgs) =>
+          client.product.findFirst(args),
+      },
+      variant: {
+        findFirst: (args: Prisma.VariantFindFirstArgs) =>
+          client.variant.findFirst(args),
+      },
     };
     return instrumented as unknown as TenantScopedClient;
   }
@@ -264,10 +284,7 @@ function makeBarrierHarness(
     barrier,
     observations,
   );
-  return {
-    repo: new PrismaRestockIntakeRepository(tenantPrisma),
-    tenantPrisma,
-  };
+  return harnessOf(tenantPrisma);
 }
 
 function baseInput(
@@ -629,6 +646,84 @@ describeIfDb('PrismaRestockIntakeRepository (PostgreSQL integration)', () => {
     });
   });
 
+  describe('catalog references (variant-level restock)', () => {
+    async function catalog(tenantId: string) {
+      const db = integrationPrisma();
+      const product = await db.product.create({
+        data: { tenantId, name: 'Croquetas', hasVariants: true },
+      });
+      const soldOut = await db.variant.create({
+        data: { tenantId, productId: product.id, name: '18 kg', quantity: 0 },
+      });
+      // A sibling with stock does not matter.
+      await db.variant.create({
+        data: { tenantId, productId: product.id, name: '4 kg', quantity: 5 },
+      });
+      const simple = await db.product.create({
+        data: { tenantId, name: 'Shampoo' },
+      });
+      return { productId: product.id, soldOut: soldOut.id, simple: simple.id };
+    }
+
+    it('rejects unknown products/variants and foreign variants, writing no row', async () => {
+      const tenantId = await seedTenant('Catalog Tenant');
+      const other = await seedTenant('Other Catalog Tenant');
+      const c = await catalog(tenantId);
+      const foreign = await catalog(other);
+      const { bare } = makeHarness(tenantId);
+
+      const cases: Array<[string, Partial<RestockIntakeInput>]> = [
+        ['PRODUCT_NOT_FOUND', { productId: crypto.randomUUID() }],
+        ['PRODUCT_NOT_FOUND', { productId: foreign.productId }],
+        [
+          'VARIANT_NOT_FOUND',
+          { productId: c.productId, variantId: crypto.randomUUID() },
+        ],
+        [
+          'VARIANT_NOT_FOUND',
+          { productId: c.productId, variantId: foreign.soldOut },
+        ],
+        [
+          'VARIANT_NOT_OF_PRODUCT',
+          { productId: c.simple, variantId: c.soldOut },
+        ],
+      ];
+      for (const [code, over] of cases) {
+        const error: unknown = await bare
+          .submit(baseInput(over))
+          .catch((e: unknown) => e);
+        expect([code, errorCodeOf(error)]).toEqual([code, code]);
+      }
+      expect(
+        await integrationPrisma().humanDecision.count({ where: { tenantId } }),
+      ).toBe(0);
+    });
+
+    it('accepts the sold-out variant while a sibling has stock, and replays it after the catalog row is gone', async () => {
+      const tenantId = await seedTenant('Catalog Replay Tenant');
+      const c = await catalog(tenantId);
+      const { bare } = makeHarness(tenantId);
+      const input = baseInput({ productId: c.productId, variantId: c.soldOut });
+
+      const created = await bare.submit(input);
+      // The decision is a snapshot: deleting the catalog rows does not
+      // affect an exact replay (it is answered before the catalog check).
+      await integrationPrisma().product.delete({ where: { id: c.productId } });
+      const replayed = await bare.submit(input);
+
+      expect(created.status).toBe('created');
+      expect(created.request.snapshot).toMatchObject({
+        productId: c.productId,
+        variantId: c.soldOut,
+        observedStockAtRequest: 0,
+      });
+      expect(replayed).toEqual({
+        status: 'replayed',
+        request: created.request,
+      });
+    });
+  });
+
   describe('tenant isolation of the intake identity', () => {
     it('keeps the same sourceRequestId as separate rows per tenant', async () => {
       const tenantA = await seedTenant('Tenant A');
@@ -636,7 +731,11 @@ describeIfDb('PrismaRestockIntakeRepository (PostgreSQL integration)', () => {
       const input = baseInput();
 
       const resultA = await makeHarness(tenantA).repo.submit(input);
-      const resultB = await makeHarness(tenantB).repo.submit(input);
+      // Each branch references its own catalog product.
+      const resultB = await makeHarness(tenantB).repo.submit({
+        ...input,
+        productId: crypto.randomUUID(),
+      });
 
       expect(resultA.status).toBe('created');
       expect(resultB.status).toBe('created');

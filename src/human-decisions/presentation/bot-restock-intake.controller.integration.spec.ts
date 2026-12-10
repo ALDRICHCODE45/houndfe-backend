@@ -83,6 +83,7 @@ import { BotRestockIntakeController } from './bot-restock-intake.controller';
 import type { BotExpirationIntakeResponse } from './dto/bot-expiration-intake.response';
 import type { BotRestockIntakeResponse } from './dto/bot-restock-intake.response';
 import { HumanDecisionHttpFilter } from './filters/human-decision-http.filter';
+import { seedRestockCatalog } from '../test-support/restock-catalog';
 
 const INTAKE_URL = '/chatbot-api/human-decisions';
 
@@ -259,6 +260,15 @@ async function seedTenant(name: string): Promise<string> {
     data: { id, name, slug: `restock-intake-${id}` },
   });
   return id;
+}
+
+/** The catalog product a RESTOCK body references (the intake checks it exists). */
+async function seedRestockProduct(
+  tenantId: string,
+  body: RestockIntakeBody,
+): Promise<RestockIntakeBody> {
+  await seedRestockCatalog(integrationPrisma(), tenantId, body);
+  return body;
 }
 
 function hashToken(token: string): string {
@@ -525,7 +535,7 @@ describeIfDb('Bot restock intake HTTP integration (HD-03b3)', () => {
         tenantId,
         token: 'svc_hd03b3_tenant_a',
       });
-      const body = validBody();
+      const body = await seedRestockProduct(tenantId, validBody());
 
       const response = await post(body, 'svc_hd03b3_tenant_a').expect(201);
       const receipt = receiptOf(response);
@@ -596,7 +606,7 @@ describeIfDb('Bot restock intake HTTP integration (HD-03b3)', () => {
         tenantId,
         token: 'svc_rotation_original',
       });
-      const body = validBody();
+      const body = await seedRestockProduct(tenantId, validBody());
 
       const created = await post(body, 'svc_rotation_original').expect(201);
       const createdReceipt = receiptOf(created);
@@ -631,7 +641,7 @@ describeIfDb('Bot restock intake HTTP integration (HD-03b3)', () => {
     it('rejects a changed product/stock under the same key with a 409 envelope and no DB mutation', async () => {
       const tenantId = await seedTenant('Conflict Tenant');
       registerCredential({ tenantId, token: 'svc_conflict' });
-      const body = validBody();
+      const body = await seedRestockProduct(tenantId, validBody());
 
       const created = await post(body, 'svc_conflict').expect(201);
       const before = await findDecisionOrFail(receiptOf(created).id);
@@ -698,7 +708,10 @@ describeIfDb('Bot restock intake HTTP integration (HD-03b3)', () => {
       registerCredential({ tenantId: tenantB, token: 'svc_pred_b' });
 
       // A real predecessor owned by tenant B.
-      const foreignCreated = await post(validBody(), 'svc_pred_b').expect(201);
+      const foreignCreated = await post(
+        await seedRestockProduct(tenantB, validBody()),
+        'svc_pred_b',
+      ).expect(201);
       const foreignRow = await findDecisionOrFail(receiptOf(foreignCreated).id);
       expect(foreignRow.tenantId).toBe(tenantB);
 
@@ -748,10 +761,15 @@ describeIfDb('Bot restock intake HTTP integration (HD-03b3)', () => {
         tenantId: tenantB,
         token: 'svc_cls_b',
       });
-      const body = validBody();
+      const body = await seedRestockProduct(tenantA, validBody());
+      // Same sourceRequestId; each branch references its own catalog product.
+      const bodyB = await seedRestockProduct(
+        tenantB,
+        validBody({ sourceRequestId: body.sourceRequestId }),
+      );
 
       const responseA = await post(body, 'svc_cls_a').expect(201);
-      const responseB = await post(body, 'svc_cls_b').expect(201);
+      const responseB = await post(bodyB, 'svc_cls_b').expect(201);
       const receiptA = receiptOf(responseA);
       const receiptB = receiptOf(responseB);
 

@@ -46,11 +46,22 @@ import {
  * Sanitized conflict codes the intake adapter can raise. They map 1:1 onto
  * the scoped RESTOCK error envelope (`NOT_FOUND` -> 404,
  * `IDEMPOTENCY_CONFLICT` / `VERSION_CONFLICT` -> 409) that HD-03 owns.
+ *
+ * Catalog references (variant-level restock): the product must exist in the
+ * active tenant (`PRODUCT_NOT_FOUND`), a sent `variantId` must exist in the
+ * tenant (`VARIANT_NOT_FOUND`) and belong to that product, which must have
+ * variants (`VARIANT_NOT_OF_PRODUCT`). All three are 422: the body is valid,
+ * its references are not, and `NOT_FOUND` (404) keeps meaning the referenced
+ * predecessor decision. Checked AFTER the replay lookup, so an exact replay
+ * is never affected by later catalog changes.
  */
 export type RestockIntakeErrorCode =
   | 'IDEMPOTENCY_CONFLICT'
   | 'VERSION_CONFLICT'
-  | 'NOT_FOUND';
+  | 'NOT_FOUND'
+  | 'PRODUCT_NOT_FOUND'
+  | 'VARIANT_NOT_FOUND'
+  | 'VARIANT_NOT_OF_PRODUCT';
 
 /** Value-free intake failure. Never carries payload values in `message`. */
 export class RestockIntakeError extends DomainError {
