@@ -35,7 +35,15 @@ export interface SaleListRowDto {
   debtCents: number;
   confirmedAt: Date | null;
   dueDate: string | null;
-  customer: { id: string; name: string } | null;
+  /**
+   * bot-sale-cancel / T4.1 (doc 74 Adiciones T4.1-1) — + the customer's
+   * store credit balance (≥ 0). Absent on older repository mocks.
+   */
+  customer: {
+    id: string;
+    name: string;
+    storeCreditBalanceCents?: number;
+  } | null;
   cashier: { id: string; name: string };
   seller: { id: string; name: string } | null;
   paymentMethods: string[];

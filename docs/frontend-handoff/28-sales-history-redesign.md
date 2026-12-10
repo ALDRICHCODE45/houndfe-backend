@@ -245,3 +245,7 @@ Every row of `confirmed.rows[]` and `canceled.rows[]` gains `customer: { id, nam
 | 422 | `SELLER_REPORT_ROW_LIMIT_EXCEEDED` | seller report and PDF, unchanged |
 
 Existing `GET /sales` errors (`PET_FILTER_REQUIRES_CUSTOMER`, `PET_NOT_FOUND`, listing range errors) are unchanged.
+
+## Addition (bot-sale-cancel T4.1)
+
+Every `GET /sales` row's `customer` gains `storeCreditBalanceCents` (integer ≥ 0, the customer's **current** store credit balance): `customer: { id, name, storeCreditBalanceCents } | null` (`null` without a customer, unchanged). Details in doc 74 «Adiciones (T4.1)».

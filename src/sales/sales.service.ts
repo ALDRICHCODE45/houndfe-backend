@@ -573,6 +573,17 @@ export type BotCancelPendingResult = {
     expectedNetCents: number;
     /** bot-sale-cancel / T3 (S10) — the destination of the request, masked. */
     destination: MaskedRefundDestination | null;
+    /**
+     * bot-sale-cancel / T4.1 (bot contract Adiciones T4.1-2) — the expected
+     * split of `expectedNetCents`, named after the 200's
+     * `refund.storeCreditedCents` / `refund.refundPendingCents`: what goes
+     * back to the store credit (the part paid with it and, with destination
+     * STORE_CREDIT, the rest of the net) and what staff must send to the
+     * destination. `expectedNetCents = expectedStoreCreditedCents +
+     * expectedRefundPendingCents`.
+     */
+    expectedStoreCreditedCents: number;
+    expectedRefundPendingCents: number;
   };
 };
 
@@ -7440,15 +7451,37 @@ export class SalesService {
     preview?: RefundPreview,
     destination: MaskedRefundDestination | null = null,
   ): Promise<BotCancelPendingResult> {
+    const client = this.tenantPrisma.getClient();
+    const tenantId = this.tenantPrisma.getTenantId();
     const refund =
       preview ??
       (await computeRefundPreview(
-        this.tenantPrisma.getClient(),
-        this.tenantPrisma.getTenantId(),
+        client,
+        tenantId,
         sale.id,
         sale.paidCents,
         settings,
       ));
+    // T4.1 — the split the approval would write (same plan as
+    // `applyCancellation`, with the expected deductions).
+    const storeCreditPaid =
+      refund.paidCents > 0 && sale.customerId
+        ? ((
+            await client.salePayment.aggregate({
+              where: { tenantId, saleId: sale.id, method: 'STORE_CREDIT' },
+              _sum: { amountCents: true },
+            })
+          )._sum.amountCents ?? 0)
+        : 0;
+    const plan = planCancellationStoreCredit({
+      grossCents: refund.paidCents,
+      storeCreditPaidCents: storeCreditPaid,
+      deductionsCents: refund.paidCents - refund.expectedNetCents,
+      destinationIsStoreCredit: destination?.type === 'STORE_CREDIT',
+      hasCustomer: sale.customerId !== null,
+    });
+    const expectedStoreCreditedCents =
+      plan.restoreCents + plan.refundCreditCents;
     return {
       outcome: 'PENDING_APPROVAL',
       saleId: sale.id,
@@ -7462,6 +7495,9 @@ export class SalesService {
         expectedDeductions: refund.expectedDeductions,
         expectedNetCents: refund.expectedNetCents,
         destination,
+        expectedStoreCreditedCents,
+        expectedRefundPendingCents:
+          refund.expectedNetCents - expectedStoreCreditedCents,
       },
     };
   }
