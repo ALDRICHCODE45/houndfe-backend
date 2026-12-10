@@ -96,6 +96,12 @@ import {
   scaledLineCents,
 } from '../../products/domain/bulk-line';
 import { salePaymentState } from '../../sales/domain/sale-payment-state';
+import { normalizeRefundDestination } from '../../sales/domain/refund-destination';
+import { formatFolio } from '../../chatbot-requests/application/chatbot-request-commands.service';
+import {
+  INACTIVE_SHIPMENT_STATUSES,
+  botCancelBlockReason,
+} from '../../sales/domain/sale-cancel-eligibility';
 
 // ── Bot Sale Input Types ────────────────────────────────────────────────────
 
@@ -138,8 +144,20 @@ export type SetDeliveryMetadataInput = {
 
 export type CancelBotSaleInput = {
   saleId: string;
+  /** S1 — the customer the sale must belong to (exact, like the checkout). */
+  phoneCountryCode: string;
+  phone: string;
   reason: import('../../sales/domain/sale.entity').SaleCancelReason;
-  cashierUserId: string;
+  /** S1 — optional; omitted = the sale's cashier. */
+  cashierUserId?: string;
+  /** Validated from T1 (§4.3), stored and required from T3 (S10). */
+  refundDestination?: {
+    type: 'BANK_TRANSFER' | 'STORE_CREDIT';
+    clabe?: string;
+    holderName?: string;
+  };
+  /** S2 — the credential-scoped optional `X-Idempotency-Key`. */
+  idempotency?: { credentialId: string; key: string };
 };
 
 export type GetOrderHistoryInput = {
@@ -167,6 +185,21 @@ const ORDER_HISTORY_INCLUDE = {
   receiptEvidences: {
     where: { status: 'PENDING' },
     select: { id: true },
+    take: 1,
+  },
+  // bot-sale-cancel / T1 (S3): a live carrier label (SHIPMENT_ACTIVE).
+  shipments: {
+    where: { status: { notIn: [...INACTIVE_SHIPMENT_STATUSES] } },
+    select: { id: true },
+    take: 1,
+  },
+  // bot-sale-cancel / T2 (S9): the open CANCELLATION request, if any.
+  cancellationRequests: {
+    where: { chatbotRequest: { status: { in: ['NEW', 'IN_PROGRESS'] } } },
+    select: {
+      chatbotRequest: { select: { id: true, folio: true, createdAt: true } },
+    },
+    orderBy: { createdAt: 'asc' },
     take: 1,
   },
 } satisfies Prisma.SaleInclude;
@@ -477,6 +510,12 @@ export class ChatbotApiService {
 
     const profile: CustomerLookupProfile =
       await this.buildCustomerProfile(customer);
+    // bot-sale-cancel / T4 (S11; bot contract §8.1) — the store credit.
+    const balance = await this.tenantPrisma.getClient().customer.findFirst({
+      where: { id: customer.id, tenantId },
+      select: { storeCreditBalanceCents: true },
+    });
+    profile.storeCreditBalanceCents = balance?.storeCreditBalanceCents ?? 0;
     if (options.includePets) {
       profile.pets = await this.listActivePets(customer.id);
     }
@@ -988,16 +1027,35 @@ export class ChatbotApiService {
   }
 
   /**
-   * Cancel a bot-created sale. Delegates to SalesService.cancelSale.
-   * The cashierUserId must match the sale's original creator (userId FK).
+   * bot-sale-cancel / T1 — the customer cancels one of THEIR sales through
+   * the bot (contract §4). Delegates to `SalesService.cancelSaleForBot`,
+   * which checks ownership (the sale's customer has exactly this phone; else
+   * 404 SALE_NOT_FOUND), resolves the actor (`cashierUserId`, else the sale's
+   * cashier), applies the optional idempotency key and the S3 rules.
+   *
+   * `refundDestination` is validated first (a bad CLABE → 422
+   * CLABE_INVALID, before ownership: it reveals nothing of the sale). T3
+   * (S10): it is stored on the refund (or on the CANCELLATION request) and
+   * required when money is owed beyond what returns to store credit (422
+   * REFUND_DESTINATION_REQUIRED, checked by the sale). T4 (S11):
+   * `STORE_CREDIT` settles the refund into the customer's store credit at
+   * once.
    */
   async cancelBotSale(input: CancelBotSaleInput) {
-    return this.salesService.cancelSale(
-      input.saleId,
-      input.cashierUserId,
-      { reason: input.reason },
-      { origin: 'bot' },
-    );
+    const destination = input.refundDestination
+      ? normalizeRefundDestination(input.refundDestination)
+      : undefined;
+    return this.salesService.cancelSaleForBot({
+      saleId: input.saleId,
+      phoneCountryCode: input.phoneCountryCode,
+      phone: input.phone,
+      reason: input.reason,
+      ...(input.cashierUserId !== undefined
+        ? { cashierUserId: input.cashierUserId }
+        : {}),
+      ...(input.idempotency ? { idempotency: input.idempotency } : {}),
+      ...(destination ? { refundDestination: destination } : {}),
+    });
   }
 
   /**
@@ -1497,6 +1555,39 @@ function toOrderHistoryResponse(
       paidCents: sale.paidCents,
       pendingReceipt: (sale.receiptEvidences ?? []).length > 0,
     }),
+    ...cancelFlags(sale),
+  };
+}
+
+/**
+ * bot-sale-cancel / T1 (S3; contract §2) — whether `POST …/cancel` would pass
+ * the state and delivery rules now (the same `botCancelBlockReason` the
+ * cancel uses). `pendingCancellation` is T2: always null until then.
+ */
+function cancelFlags(
+  sale: OrderHistorySaleRecord,
+): Pick<
+  OrderHistoryResponse,
+  'cancellable' | 'cancelBlockReason' | 'pendingCancellation'
+> {
+  const open = (sale.cancellationRequests ?? [])[0]?.chatbotRequest ?? null;
+  const cancelBlockReason = botCancelBlockReason({
+    status: sale.status,
+    deliveryStatus: sale.deliveryStatus,
+    hasActiveShipment: (sale.shipments ?? []).length > 0,
+    // T2 (S9) — an open CANCELLATION request (after every other reason).
+    hasPendingCancellation: open !== null,
+  });
+  return {
+    cancellable: cancelBlockReason === null,
+    cancelBlockReason,
+    pendingCancellation: open
+      ? {
+          requestId: open.id,
+          folio: formatFolio(open.folio),
+          requestedAt: open.createdAt.toISOString(),
+        }
+      : null,
   };
 }
 

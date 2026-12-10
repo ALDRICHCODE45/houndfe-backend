@@ -89,8 +89,16 @@ export function policyFromSettings(
   };
 }
 
+/**
+ * bot-sale-cancel / T2 — subtypes outside the attention settings (no SLA
+ * entry): a CANCELLATION request has no clock at all (owner L5: it never
+ * expires; the approval reminder replaces the SLA).
+ */
+export type SlaSubtype = SettingsSubtype | 'CANCELLATION';
+const NO_SLA = { claimMinutes: null, resolveMinutes: null } as const;
+
 export interface SlaAnchors {
-  subtype: SettingsSubtype;
+  subtype: SlaSubtype;
   /** The status the request has AFTER the change being computed. */
   status: 'NEW' | 'IN_PROGRESS';
   createdAt: Date;
@@ -115,7 +123,10 @@ function computeClocks(policy: SlaPolicy, anchors: SlaAnchors) {
   const { calendar } = policy;
   const start = later(anchors.createdAt, anchors.scheduledFor);
   const claimStart = later(start, anchors.lastReleasedAt);
-  const { claimMinutes, resolveMinutes } = policy.slas[anchors.subtype];
+  const { claimMinutes, resolveMinutes } =
+    anchors.subtype === 'CANCELLATION'
+      ? NO_SLA
+      : (policy.slas[anchors.subtype] ?? NO_SLA);
   const claimDeadline =
     claimMinutes === null
       ? null

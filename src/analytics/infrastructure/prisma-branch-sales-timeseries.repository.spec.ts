@@ -63,10 +63,12 @@ describe('PrismaBranchSalesTimeseriesRepository.findDailyAggregates', () => {
     const { calls } = await run();
     const { text, values } = calls[0];
     expect(calls).toHaveLength(1);
-    expect(values.filter((v) => v === TENANT)).toHaveLength(1);
+    // T4 follow-up D3 — + the store credit payments subquery.
+    expect(values.filter((v) => v === TENANT)).toHaveLength(2);
     expect(values.filter((v) => v === ANALYTICS_TIME_ZONE)).toHaveLength(3);
     expect(values).toEqual(expect.arrayContaining([FROM, TO]));
-    expect(text.match(/\(?"tenantId" = /g)).toHaveLength(1);
+    expect(text.match(/\(?"tenantId" = /g)).toHaveLength(2);
+    expect(text).toMatch(/sp\."method" = 'STORE_CREDIT'/);
     expect(text.match(/::date::timestamp AT TIME ZONE /g)).toHaveLength(2);
     expect(text.match(/AT TIME ZONE 'UTC'/g)).toHaveLength(3);
     expect(text.match(/\) AT TIME ZONE 'UTC'\)/g)).toHaveLength(2);
@@ -80,8 +82,10 @@ describe('PrismaBranchSalesTimeseriesRepository.findDailyAggregates', () => {
     expect(text).not.toMatch(/"totalCents"/);
     expect(text).toMatch(/"confirmedAt" IS NOT NULL/);
     expect(text).not.toMatch(
-      /AVG|average|sale_payments|sale_refunds|sale_refund_settlements/,
+      /AVG|average|sale_refunds|sale_refund_settlements/,
     );
+    // `sale_payments` only for the STORE_CREDIT tender (D3).
+    expect(text.match(/"sale_payments"/g)).toHaveLength(1);
     expect(ANALYTICS_TIME_ZONE).toBe('America/Mexico_City');
   });
 

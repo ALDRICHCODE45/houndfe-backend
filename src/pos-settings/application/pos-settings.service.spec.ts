@@ -24,8 +24,22 @@ function harness(row: unknown) {
         }),
     ),
   };
-  const prisma = { tenantPosSettings } as unknown as PrismaService;
-  return { service: new PosSettingsService(prisma), tenantPosSettings };
+  // T2 verifier follow-up: a PUT of the bot-cancel keys runs in a
+  // transaction (row created if missing, read under FOR UPDATE).
+  const tx = {
+    tenantPosSettings: {
+      ...tenantPosSettings,
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
+    },
+    $queryRaw: jest.fn().mockResolvedValue([]),
+  };
+  const prisma = {
+    tenantPosSettings,
+    $transaction: jest.fn((work: (client: typeof tx) => Promise<unknown>) =>
+      work(tx),
+    ),
+  } as unknown as PrismaService;
+  return { service: new PosSettingsService(prisma), tenantPosSettings, tx };
 }
 
 describe('PosSettingsService (S1)', () => {
@@ -44,6 +58,11 @@ describe('PosSettingsService (S1)', () => {
       // customer-credit / T2 (S8) — customer reminders OFF by default.
       creditRemindersEnabled: false,
       creditReminderOffsetsDays: [-3, 0, 7],
+      // bot-sale-cancel / T2 — paid bot cancels at once, no deductions.
+      botCancelMode: 'INSTANT',
+      botCancelApprovalThresholdCents: null,
+      botCancelApprovalReminderHours: 24,
+      refundDeductionPolicy: { type: 'NONE', percent: null },
       updatedAt: null,
     });
     expect(h.tenantPosSettings.findUnique).toHaveBeenCalledWith({
@@ -59,6 +78,8 @@ describe('PosSettingsService (S1)', () => {
     });
     await expect(h.service.get('t1')).resolves.toEqual({
       manualPriceManagerApprovalPercent: 20,
+      // bot-sale-cancel / T2 — read from the (partial) row.
+      refundDeductionPolicy: expect.any(Object) as unknown,
       updatedAt: UPDATED.toISOString(),
     });
     await expect(h.service.thresholdPercent('t1')).resolves.toBe(20);
@@ -190,6 +211,8 @@ describe('PosSettingsService (S1)', () => {
       h.service.put('t1', 'actor', { manualPriceManagerApprovalPercent: 15 }),
     ).resolves.toEqual({
       manualPriceManagerApprovalPercent: 15,
+      // bot-sale-cancel / T2 — read from the (partial) row.
+      refundDeductionPolicy: expect.any(Object) as unknown,
       updatedAt: UPDATED.toISOString(),
     });
     expect(h.tenantPosSettings.upsert).toHaveBeenCalledWith({
@@ -222,4 +245,42 @@ describe('PosSettingsService (S1)', () => {
       expect(h.tenantPosSettings.upsert).not.toHaveBeenCalled();
     },
   );
+
+  it('bot-sale-cancel T2: the four new keys are validated against the stored row and saved', async () => {
+    const h = harness(null);
+    await expect(
+      h.service.put('t1', 'actor', {
+        manualPriceManagerApprovalPercent: null,
+        botCancelMode: 'APPROVAL_ABOVE_THRESHOLD',
+      }),
+    ).rejects.toMatchObject({
+      response: {
+        error: 'VALIDATION',
+        fields: { botCancelApprovalThresholdCents: 'THRESHOLD_REQUIRED' },
+      },
+    });
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      botCancelMode: 'APPROVAL_ABOVE_THRESHOLD',
+      botCancelApprovalThresholdCents: 50000,
+      botCancelApprovalReminderHours: 6,
+      refundDeductionPolicy: { type: 'PERCENT', percent: 12.5 },
+    });
+    const call = h.tenantPosSettings.upsert.mock.lastCall as unknown as [
+      { update: Record<string, unknown> },
+    ];
+    expect(call[0].update).toMatchObject({
+      botCancelMode: 'APPROVAL_ABOVE_THRESHOLD',
+      botCancelApprovalThresholdCents: 50000,
+      botCancelApprovalReminderHours: 6,
+      refundDeductionType: 'PERCENT',
+    });
+    expect(String(call[0].update.refundDeductionPercent)).toBe('12.5');
+    // Validated on the row read under its lock, inside the transaction.
+    expect(h.tx.tenantPosSettings.createMany).toHaveBeenCalledWith({
+      data: [{ tenantId: 't1', updatedById: 'actor' }],
+      skipDuplicates: true,
+    });
+    expect(h.tx.$queryRaw).toHaveBeenCalled();
+  });
 });

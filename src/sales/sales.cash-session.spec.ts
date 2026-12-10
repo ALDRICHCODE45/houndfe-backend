@@ -131,6 +131,9 @@ function buildHarness(options: { withoutLedger?: boolean } = {}) {
           globalPriceList: {
             findFirst: jest.fn().mockResolvedValue({ id: 'gpl-1' }),
           },
+          // bot-sale-cancel / T3 — a settled refund looks for its bot sale
+          // (refund.settled); none here.
+          saleRefund: { findFirst: jest.fn().mockResolvedValue(null) },
         }) as never,
     ),
     isInTransaction: jest.fn(() => ambientDepth > 0),

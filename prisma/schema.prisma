@@ -142,6 +142,16 @@ enum SaleCancelReason {
   HOLD_EXPIRED
 }
 
+// bot-sale-cancel / T1 (S6) — who cancelled a sale: the customer through the
+// bot (`BOT`, also when staff approve its request in T2), staff at the POS
+// (`POS`, «Vencer apartado ahora» included) or the hold sweep (`SYSTEM`).
+// `Sale.canceledVia` is NULL on sales cancelled before T1 (no backfill).
+enum SaleCancelChannel {
+  BOT
+  POS
+  SYSTEM
+}
+
 // pay-in-store-pickup / T1 — how the customer said they will pay. Null on
 // every sale that never declared an intent (POS and legacy bot sales).
 enum SalePaymentIntent {
@@ -150,6 +160,9 @@ enum SalePaymentIntent {
 
 // audit-fixes D31 / D11 — VOUCHER («Vales») and OTHER («Otro») are real
 // non-cash tenders (never physical cash in a cash session).
+// bot-sale-cancel / T4 (S11, doc 74 §8.4) — STORE_CREDIT is the fixed
+// «Saldo a favor» tender (POS charge, bot checkout): never cash, never in the
+// payment-method catalog; it debits the customer's store credit ledger.
 enum SalePaymentMethod {
   CASH
   CARD_CREDIT
@@ -158,6 +171,7 @@ enum SalePaymentMethod {
   CREDIT
   VOUCHER
   OTHER
+  STORE_CREDIT
 }
 
 enum SalePaymentStatus {
@@ -548,6 +562,10 @@ model Tenant {
   salePayments              SalePayment[]
   saleRefunds               SaleRefund[]
   saleRefundSettlements     SaleRefundSettlement[]
+  // bot-sale-cancel / T2
+  saleRefundEvents          SaleRefundEvent[]
+  storeCreditMovements      CustomerStoreCreditMovement[]
+  saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
   saleCollections           SaleCollection[]
@@ -2281,6 +2299,9 @@ model Sale {
   canceledByUserId    String?
   // audit-fixes D8 — optional free-text note typed next to `cancelReason`.
   cancelNote          String?
+  // bot-sale-cancel / T1 (S6) — channel of the cancellation; NULL = not
+  // cancelled or cancelled before T1.
+  canceledVia         SaleCancelChannel?
   // Delivery metadata — set for bot-created ONLINE sales when dispatched
   carrierName         String?
   trackingRef         String?
@@ -2343,6 +2364,10 @@ model Sale {
   items              SaleItem[]
   payments           SalePayment[]
   refunds            SaleRefund[]
+  // bot-sale-cancel / T4 (S11) — store credit movements tied to this sale.
+  storeCreditMovements CustomerStoreCreditMovement[]
+  // bot-sale-cancel / T2 (S9) — the bot's cancellation requests (CANCELLATION).
+  cancellationRequests SaleCancellationRequest[]
   comments           SaleComment[]
   idempotencyRecords SaleIdempotency[]
   receiptEvidences   ReceiptEvidence[]
@@ -2563,22 +2588,61 @@ model SaleCollection {
 model SaleRefund {
   id            String            @id @default(cuid())
   tenantId      String
-  saleId        String
+  // bot-sale-cancel / T4 (S11, doc 74 §8.3) — NULL only for a store credit
+  // payout (origin STORE_CREDIT_PAYOUT): money owed to a customer with no
+  // sale behind it. CHECK `sale_refunds_origin_chk` (migration-only).
+  saleId        String?
   salePaymentId String?
   method        SalePaymentMethod
   amountCents   Int
   reason        SaleCancelReason
   status        SaleRefundStatus  @default(PENDING)
   settledCents  Int               @default(0)
+  // bot-sale-cancel / T2 (S12, doc 74 §5.1) — `amountCents` is the NET owed
+  // (gross − deductions; what settlements pay down). `grossCents` = what was
+  // paid (NULL on refunds created before T2: gross = amountCents). The
+  // applied `deductions` snapshot: [{kind SHIPPING|PERCENT|MANUAL,
+  // amountCents, percent, reason, byUser {id,name}|null, at}] (byUser null =
+  // the branch policy at cancel time). `version` moves on every change
+  // (deductions edit, settlement) for `expectedVersion`.
+  grossCents    Int?
+  deductions    Json              @default("[]")
+  version       Int               @default(1)
+  // bot-sale-cancel / T3 (S10, doc 74 §5.1, §5.3) — where the money goes:
+  // BANK_TRANSFER (CLABE + holder; the bank name is derived from the CLABE
+  // prefix at read time) or STORE_CREDIT (T4); NULL = no destination (paid at
+  // the counter, legacy rows). The CLABE is private data stored as entered
+  // (no field-encryption helper exists in the repo): every read masks it
+  // (`clabeLast4`) and only POST …/bank-details/reveal returns it. CHECK
+  // `sale_refunds_destination_chk` (migration-only).
+  destinationType       RefundDestinationType?
+  destinationClabe      String?
+  destinationHolderName String?
+  // bot-sale-cancel / T4 (S11; bot contract §4.6) — what went back to the
+  // customer's store credit when the refund was created (the part paid with
+  // store credit + the whole remainder with destination STORE_CREDIT), so a
+  // replayed cancel answers the same `storeCreditedCents` /
+  // `refundPendingCents`. 0 on every refund before T4.
+  storeCreditedCents    Int               @default(0)
+  // bot-sale-cancel / T4 (doc 74 §5.1, §8.3) — SALE_CANCEL (every row
+  // before T4) or STORE_CREDIT_PAYOUT (store credit converted to a bank
+  // transfer: no sale, `customerId` set, destination BANK_TRANSFER).
+  origin                SaleRefundOrigin  @default(SALE_CANCEL)
+  customerId            String?
   createdAt     DateTime          @default(now())
 
   tenant      Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  sale        Sale                   @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  sale        Sale?                  @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  // Restrict: a customer with a payout (money owed to them) cannot be
+  // deleted (the payout CHECK needs its customer).
+  customer    Customer?              @relation(fields: [customerId], references: [id], onDelete: Restrict)
   salePayment SalePayment?           @relation(fields: [salePaymentId], references: [id], onDelete: SetNull)
   settlements SaleRefundSettlement[]
+  events      SaleRefundEvent[]
 
   @@unique([tenantId, id])
   @@index([tenantId, saleId])
+  @@index([tenantId, customerId])
   @@index([tenantId, createdAt])
   @@map("sale_refunds")
 }
@@ -2598,7 +2662,10 @@ model SaleRefundSettlement {
   saleRefundId    String
   settledByUserId String?
   amountCents     Int
-  method          SalePaymentMethod
+  // bot-sale-cancel / T3 — its own enum (the sale tenders + BANK_TRANSFER,
+  // and STORE_CREDIT reserved for T4), so the sale payment enum stays the
+  // vocabulary of what a sale can be paid with.
+  method          SaleRefundSettlementMethod
   reference       String?
   settledAt       DateTime
   createdAt       DateTime          @default(now())
@@ -2610,6 +2677,65 @@ model SaleRefundSettlement {
   @@index([tenantId, saleRefundId])
   @@index([tenantId, settledAt])
   @@map("sale_refund_settlements")
+}
+
+// bot-sale-cancel / T2 (S12, doc 74 §5.3) — append-only history of a refund:
+// CREATED, DEDUCTIONS_CHANGED (T3 adds DESTINATION_CHANGED, SETTLEMENT, …).
+// `before` / `after` are small snapshots (never bank details).
+model SaleRefundEvent {
+  id           String   @id @default(uuid())
+  tenantId     String
+  saleRefundId String
+  action       String
+  actorUserId  String?
+  actorName    String?
+  reason       String?
+  before       Json?
+  after        Json?
+  createdAt    DateTime @default(now())
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  saleRefund SaleRefund @relation(fields: [tenantId, saleRefundId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, saleRefundId, createdAt])
+  @@map("sale_refund_events")
+}
+
+// bot-sale-cancel / T2 (S9; bot contract §6, doc 74 §4) — the wrapped row of a
+// CANCELLATION chatbot request: the bot asked to cancel a paid sale and the
+// branch requires approval. The inbox status lives on `chatbot_requests`
+// (tenant-consistent 1:1 link `saleCancellationRequestId`). Reminders (L5,
+// L6): `nextReminderAt` drives the sweep (NULL once the request closed),
+// `reminderCount` / `lastReminderAt` are shown on the request. Migration-only
+// partial index `sale_cancellation_requests_reminder_due_idx`
+// ("nextReminderAt") WHERE "nextReminderAt" IS NOT NULL.
+model SaleCancellationRequest {
+  id                String           @id @default(uuid())
+  tenantId          String
+  saleId            String
+  reason            SaleCancelReason
+  // The bot actor of the request (`cashierUserId`, else the sale cashier).
+  requestedByUserId String?
+  reminderCount     Int              @default(0)
+  lastReminderAt    DateTime?
+  nextReminderAt    DateTime?
+  // bot-sale-cancel / T3 (S10) — the refund destination the customer gave
+  // with the request (private data, never in the request `context`); copied
+  // to the refund when the cancellation is approved. CHECK
+  // `sale_cancellation_requests_refund_destination_chk` (migration-only).
+  refundDestinationType RefundDestinationType?
+  refundClabe           String?
+  refundHolderName      String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale           Sale            @relation(fields: [tenantId, saleId], references: [tenantId, id], onDelete: Cascade)
+  chatbotRequest ChatbotRequest?
+
+  @@unique([tenantId, id])
+  @@index([tenantId, saleId])
+  @@map("sale_cancellation_requests")
 }
 
 model SaleComment {
@@ -3069,12 +3195,72 @@ model Customer {
   creditOverdueAlerts  CustomerCreditOverdueAlert[]
   creditReminderStages CustomerCreditReminderStage[]
 
+  // bot-sale-cancel / T4 (S11, owner L5; doc 74 §7–§8) — «saldo a favor»:
+  // the current balance (never expires, never negative: CHECK
+  // `customers_store_credit_balance_chk`, migration-only) and its
+  // append-only movements. Written only by the store credit ledger
+  // (`src/customers/store-credit/store-credit-ledger.ts`) under the customer
+  // row lock (FOR NO KEY UPDATE; order customer → sale, like the credit
+  // charge), never by the profile writes.
+  storeCreditBalanceCents Int                           @default(0)
+  storeCreditMovements    CustomerStoreCreditMovement[]
+  // bot-sale-cancel / T4 (doc 74 §8.3) — store credit payouts (refunds).
+  storeCreditPayouts      SaleRefund[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([tenantId])
   @@index([tenantId, phoneCountryCode, phone])
   @@map("customers")
+}
+
+// bot-sale-cancel / T4 (S11) — kind of a store credit movement:
+//   REFUND_CREDIT        + a refund with destination STORE_CREDIT
+//   SALE_DEBIT           − used as a tender (POS charge, bot checkout)
+//   SALE_CANCEL_RESTORE  + a cancelled sale gives back what it was paid with
+//                          store credit
+//   MANUAL_ADJUST        ± staff adjustment (update:CustomerStoreCredit, reason)
+//   PAYOUT_TO_TRANSFER   − converted into a bank-transfer refund (origin
+//                          STORE_CREDIT_PAYOUT, doc 74 §8.3)
+enum StoreCreditMovementType {
+  REFUND_CREDIT
+  SALE_DEBIT
+  SALE_CANCEL_RESTORE
+  MANUAL_ADJUST
+  PAYOUT_TO_TRANSFER
+}
+
+// bot-sale-cancel / T4 (S11, owner L5) — append-only store credit ledger of a
+// customer (tenant-scoped). `amountCents` is signed (≠ 0), `balanceAfterCents`
+// is the balance right after it (≥ 0; CHECKs migration-only). Rows are never
+// updated or deleted (no updatedAt); the customer's cascade removes them.
+// `saleId` / `refundId` link the sale or refund behind it; `byUserId` is the
+// staff actor (null = automatic: cancellation, checkout of the bot).
+model CustomerStoreCreditMovement {
+  id                String                  @id @default(uuid())
+  // Insertion order (several movements of one transaction share createdAt):
+  // the history is newest first by `seq`, and its cursor is `seq`.
+  seq               Int                     @default(autoincrement())
+  tenantId          String
+  customerId        String
+  type              StoreCreditMovementType
+  amountCents       Int
+  balanceAfterCents Int
+  saleId            String?
+  refundId          String?
+  reason            String?
+  byUserId          String?
+  createdAt         DateTime                @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  sale     Sale?    @relation(fields: [saleId], references: [id], onDelete: SetNull)
+
+  @@unique([seq])
+  @@index([tenantId, customerId, seq])
+  @@index([saleId])
+  @@map("customer_store_credit_movements")
 }
 
 model CustomerAddress {
@@ -5300,6 +5486,8 @@ enum ChatbotRequestSubtype {
   DISCOUNT
   // shipping-support-policy / T5b — wraps a `shipping_charge_requests` row.
   SHIPPING_CHARGE
+  // bot-sale-cancel / T2 (S9) — wraps a `sale_cancellation_requests` row.
+  CANCELLATION
 }
 
 enum ChatbotRequestStatus {
@@ -5314,6 +5502,9 @@ enum ChatbotRequestCancelReason {
   SUPERSEDED
   AUTO_RESOLVED
   STAFF
+  // bot-sale-cancel / T1 (S5) — the system closed the TRANSFER_RECEIPT request
+  // of a PENDING receipt because its sale was cancelled.
+  SALE_CANCELED
 }
 
 enum ChatbotRequestStaffCancelReason {
@@ -5418,6 +5609,9 @@ model ChatbotRequest {
   // shipping-support-policy / T5b: tenant-consistent FK (tenantId, id); 1:1
   // through @@unique([tenantId, shippingChargeRequestId]).
   shippingChargeRequestId String?
+  // bot-sale-cancel / T2: tenant-consistent FK (tenantId, id) to
+  // `sale_cancellation_requests`; 1:1 like SHIPPING_CHARGE.
+  saleCancellationRequestId String?
 
   // A staff clarification reply stores `{action: 'REPLY', replyId, text}` here
   // (unit 10); migration-only unique index `chatbot_requests_reply_id_uq` on
@@ -5450,6 +5644,7 @@ model ChatbotRequest {
   deliveryZoneRequest   DeliveryZoneRequest?   @relation(fields: [deliveryZoneRequestId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   receiptEvidence       ReceiptEvidence?       @relation(fields: [receiptEvidenceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   shippingChargeRequest ShippingChargeRequest? @relation(fields: [tenantId, shippingChargeRequestId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  saleCancellationRequest SaleCancellationRequest? @relation(fields: [tenantId, saleCancellationRequestId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
   events                ChatbotRequestEvent[]
   feedItems             ChatbotFeedItem[]
   liveSessions          ChatbotLiveSession[]
@@ -5461,6 +5656,7 @@ model ChatbotRequest {
   @@unique([tenantId, folio])
   @@unique([tenantId, source, sourceRequestId])
   @@unique([tenantId, shippingChargeRequestId])
+  @@unique([tenantId, saleCancellationRequestId])
   @@index([tenantId, customerKey, status])
   @@index([customerId])
   // §3.8 history filters; the main history order index is partial (migration).
@@ -5637,6 +5833,9 @@ model ChatbotFeedItem {
   // `chatbot_feed_items_customer_reminder_uq`, UNIQUE ("customerId", "type",
   // (payload->>'reminderKey')) WHERE "customerId" IS NOT NULL — one
   // `customer.credit_reminder` per customer and stage set.
+  // Migration-only (20270104000000_bot_sale_cancel):
+  // `chatbot_feed_items_sale_canceled_by_staff_uq`, UNIQUE ("tenantId",
+  // "saleId") WHERE "type" = 'sale.canceled_by_staff' — one per sale.
   @@index([tenantId, cursor])
   @@index([tenantId, requestId])
   @@index([createdAt])
@@ -6296,6 +6495,48 @@ model ShipmentTrackingEvent {
 // S1 — per-sucursal POS settings. No row = defaults
 // (`manualPriceManagerApprovalPercent` null = never require approval). The
 // 1–99 range is also a CHECK constraint in the migration.
+// bot-sale-cancel / T2 (S9) — when a paid bot cancellation needs approval.
+enum BotCancelMode {
+  INSTANT
+  APPROVAL_ABOVE_THRESHOLD
+  ALWAYS_APPROVAL
+}
+
+// bot-sale-cancel / T2 (S12) — the branch refund deduction policy.
+enum RefundDeductionType {
+  NONE
+  SHIPPING
+  PERCENT
+}
+
+// bot-sale-cancel / T4 (S11; doc 74 §5.1, §8.3) — why a refund exists.
+enum SaleRefundOrigin {
+  SALE_CANCEL
+  STORE_CREDIT_PAYOUT
+}
+
+// bot-sale-cancel / T3 (S10; doc 74 §5.1) — where a refund goes.
+enum RefundDestinationType {
+  BANK_TRANSFER
+  STORE_CREDIT
+}
+
+// bot-sale-cancel / T3 (doc 74 §5.6) — how a refund installment was paid:
+// the sale tenders (and the legacy CREDIT), BANK_TRANSFER (SPEI to the
+// customer's CLABE) and STORE_CREDIT (automatic, T4; never accepted on the
+// settlement route).
+enum SaleRefundSettlementMethod {
+  CASH
+  CARD_CREDIT
+  CARD_DEBIT
+  TRANSFER
+  CREDIT
+  VOUCHER
+  OTHER
+  BANK_TRANSFER
+  STORE_CREDIT
+}
+
 model TenantPosSettings {
   tenantId                          String   @id
   manualPriceManagerApprovalPercent Int?
@@ -6313,6 +6554,16 @@ model TenantPosSettings {
   // template. Offsets in days relative to the due day (-30..90, unique, ≤ 5).
   creditRemindersEnabled            Boolean               @default(false)
   creditReminderOffsetsDays         Int[]                 @default([-3, 0, 7])
+  // bot-sale-cancel / T2 (S9, S12; doc 74 §2) — paid bot cancellations
+  // (INSTANT default = as before; approval when paid ≥ threshold or always),
+  // the approval reminder period (1..168 h, CHECK in the migration) and the
+  // refund deduction policy (percent 0.01..100, 2 decimals, only with
+  // PERCENT; CHECKs in the migration).
+  botCancelMode                     BotCancelMode         @default(INSTANT)
+  botCancelApprovalThresholdCents   Int?
+  botCancelApprovalReminderHours    Int                   @default(24)
+  refundDeductionType               RefundDeductionType   @default(NONE)
+  refundDeductionPercent            Decimal?              @db.Decimal(5, 2)
   updatedById                       String?
   createdAt                         DateTime @default(now())
   updatedAt                         DateTime @updatedAt

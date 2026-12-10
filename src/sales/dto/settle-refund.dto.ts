@@ -9,7 +9,10 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
-import type { SaleRefundMethod } from '../domain/sale.repository';
+import type {
+  RefundSettlementMethod,
+  SaleRefundMethod,
+} from '../domain/sale.repository';
 
 /**
  * rfs-3a — runtime mirror of the domain `SaleRefundMethod` union.
@@ -26,6 +29,16 @@ export const SALE_REFUND_METHODS = [
   'other',
   'credit',
 ] as const satisfies readonly SaleRefundMethod[];
+
+/**
+ * bot-sale-cancel / T3 (doc 74 §5.6) — what a settlement accepts: the refund
+ * tenders plus `bank_transfer` (SPEI to the customer's CLABE). `store_credit`
+ * is NOT accepted here (400): the T4 store-credit destination settles itself.
+ */
+export const REFUND_SETTLEMENT_METHODS = [
+  ...SALE_REFUND_METHODS,
+  'bank_transfer',
+] as const satisfies readonly RefundSettlementMethod[];
 
 /** PostgreSQL/Prisma `Int` ceiling — cents can never exceed 2147483647. */
 export const MAX_CENTS = 2147483647;
@@ -47,8 +60,8 @@ export class SettleRefundDto {
   @Max(MAX_CENTS)
   amountCents: number;
 
-  @IsIn(SALE_REFUND_METHODS)
-  method: SaleRefundMethod;
+  @IsIn(REFUND_SETTLEMENT_METHODS)
+  method: RefundSettlementMethod;
 
   // Optional but string-only: unlike `UpdateSalePaymentReferenceDto` (whose
   // `null` clears the value), a settlement gains nothing from `null`, so an

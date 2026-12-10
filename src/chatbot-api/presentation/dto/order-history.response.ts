@@ -1,3 +1,4 @@
+import type { SaleCancelBlockReason } from '../../../sales/domain/sale-cancel-eligibility';
 import type { SalePaymentState } from '../../../sales/domain/sale-payment-state';
 
 /**
@@ -67,4 +68,18 @@ export interface OrderHistoryResponse {
   paymentDueAt: string | null;
   /** payment-reminders / T1 (S5) — live payment state (see `salePaymentState`). */
   paymentState: SalePaymentState;
+  /**
+   * bot-sale-cancel / T1 (S3; bot contract §2) — `POST
+   * /chatbot-api/sales/:saleId/cancel` would pass the state and delivery
+   * rules now.
+   */
+  cancellable: boolean;
+  /** `null` when `cancellable`; otherwise the first reason that applies. */
+  cancelBlockReason: SaleCancelBlockReason | null;
+  /** T2 (open CANCELLATION request); always `null` before T2. */
+  pendingCancellation: {
+    requestId: string;
+    folio: string;
+    requestedAt: string;
+  } | null;
 }

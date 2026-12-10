@@ -240,3 +240,9 @@ describe('TENANT_SCOPED_MODELS — customer credit reminders (customer-credit T2
     },
   );
 });
+
+describe('TENANT_SCOPED_MODELS — bot-sale-cancel T4 registration (S11)', () => {
+  it('registers the customer store credit ledger', () => {
+    expect(TENANT_SCOPED_MODELS.has('CustomerStoreCreditMovement')).toBe(true);
+  });
+});

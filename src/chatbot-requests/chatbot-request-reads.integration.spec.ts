@@ -673,6 +673,19 @@ describeIfDb('chatbot request staff reads (PostgreSQL)', () => {
         openGroups: 4,
         // S9: open requests with no assignee (the two NEW ones).
         unassigned: 2,
+        // bot-sale-cancel / T2: open requests per subtype (every key, 0 default).
+        bySubtype: {
+          RESTOCK: 0,
+          EXPIRATION: 0,
+          DELIVERY_ZONE: 0,
+          TRANSFER_RECEIPT: 0,
+          TALK_TO_HUMAN: 1,
+          COMPLAINT: 0,
+          UNKNOWN_QUESTION: 3,
+          DISCOUNT: 0,
+          SHIPPING_CHARGE: 0,
+          CANCELLATION: 0,
+        },
       });
       expect(claimed.id).toBeDefined();
       await prisma.tenant.delete({ where: { id: t } });

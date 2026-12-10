@@ -15,8 +15,15 @@
  * resolution and `applyBefore`. Its approval is signed by `prepare`, before
  * the command's transaction; the quote engine's codes keep their status and
  * details (`SHIPPING_CHARGE_OUT_OF_RANGE {costCents}`, …).
+ *
+ * bot-sale-cancel / T2 (S9): CANCELLATION resolves through
+ * `SalesService.resolveBotCancellation` (APPROVE runs the cancellation,
+ * REJECT keeps the order); its refusals (a sale shipped meanwhile, a refused
+ * deduction list) become the staff envelope with the same codes as the POS.
+ * T2 verifier follow-up: a CANCELLATION of a sale already CANCELED is not
+ * resolved: `closeIfStale` closes it CANCELLED (SALE_CANCELED) instead.
  */
-import { Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable } from '@nestjs/common';
 import {
   BusinessRuleViolationError,
   InvalidArgumentError,
@@ -51,11 +58,17 @@ import {
   type ShippingChargeResolveRequest,
 } from '../../human-decisions/domain/shipping-charge-resolve.request';
 import { ReceiptReviewService } from '../../sales/review/receipt-review.service';
+import { SalesService } from '../../sales/sales.service';
+import { RefundDeductionError } from '../../sales/domain/refund-deductions';
+import { deductionErrorStatus } from '../../sales/refunds/cancel-refund-policy';
 import {
   ChatbotRequestCommandError,
   type ChatbotRequestResolver,
+  type ChatbotRequestRow,
   type WrappedResolveInput,
 } from '../application/chatbot-request-commands.service';
+import type { StaffActor } from '../domain/chatbot-request.commands';
+import { lockRequestRow } from './chatbot-request-writes';
 import { ChatbotRequestWrapper } from './chatbot-request-wrapper';
 import { shippingChargeCommandError } from './shipping-charge-command-error';
 
@@ -100,7 +113,35 @@ function translate(error: unknown): Error {
   ) {
     return mapCode(error.code) ?? error;
   }
+  // bot-sale-cancel / T2 — APPROVE_CANCELLATION refusals.
+  if (error instanceof RefundDeductionError) {
+    return new ChatbotRequestCommandError(
+      error.code === 'REFUND_DEDUCTION_INVALID'
+        ? 'VALIDATION_ERROR'
+        : error.code,
+      deductionErrorStatus(error) as 400 | 403 | 422,
+      undefined,
+      error.details,
+    );
+  }
+  if (error instanceof HttpException) {
+    const body = error.getResponse() as {
+      error?: unknown;
+      details?: { shipmentId?: unknown };
+    };
+    if (body?.error === 'SHIPMENT_ACTIVE') {
+      return new ChatbotRequestCommandError('SHIPMENT_ACTIVE', 409, undefined, {
+        shipmentId: body.details?.shipmentId ?? null,
+      });
+    }
+  }
   if (error instanceof BusinessRuleViolationError) {
+    if (
+      error.code === 'SALE_NOT_CANCELLABLE' ||
+      error.code === 'SALE_DELIVERED_CANNOT_CANCEL'
+    ) {
+      return new ChatbotRequestCommandError(error.code, 409);
+    }
     if (error.code === 'RECEIPT_NOT_ACTIONABLE') {
       return new ChatbotRequestCommandError('REQUEST_CLOSED', 409);
     }
@@ -126,6 +167,7 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     private readonly tenantPrisma: TenantPrismaService,
     @Inject(SHIPPING_CHARGE_REPOSITORY)
     private readonly shippingCharges: IShippingChargeRepository,
+    private readonly sales: SalesService,
   ) {}
 
   async resolve(input: WrappedResolveInput): Promise<void> {
@@ -163,6 +205,37 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     }
   }
 
+  /**
+   * bot-sale-cancel / T2 verifier follow-up — a CANCELLATION request whose
+   * sale is already CANCELED (left open by a legacy race) is neither
+   * approved (it would 409 forever) nor rejected (a wrong
+   * `sale.cancel_rejected`): it closes CANCELLED (`SALE_CANCELED`) by the
+   * system and the command answers the closed request. The caller holds the
+   * sale's cancel lock and the request row. Null for anything else.
+   */
+  async closeIfStale(input: {
+    row: ChatbotRequestRow;
+    actor: StaffActor;
+  }): Promise<ChatbotRequestRow | null> {
+    const { row, actor } = input;
+    if (row.subtype !== 'CANCELLATION' || !row.saleCancellationRequestId) {
+      return null;
+    }
+    const tx = this.tenantPrisma.getClient();
+    const tenantId = this.tenantPrisma.getTenantId();
+    const wrapped = await tx.saleCancellationRequest.findFirst({
+      where: { tenantId, id: row.saleCancellationRequestId },
+      select: { saleId: true },
+    });
+    if (!wrapped) return null;
+    const closed = await this.sales.closeCancellationRequestsOfCanceled(
+      wrapped.saleId,
+      [row],
+      actor.userId,
+    );
+    return closed ? lockRequestRow(tx, tenantId, row.id) : null;
+  }
+
   private async prepareShippingCharge(input: {
     requestId: string;
     action: WrappedResolveInput['action'];
@@ -191,6 +264,7 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
     actorIsSuperAdmin,
     resolutionKey,
     prepared,
+    actorCanEditRefundDeductions,
   }: WrappedResolveInput): Promise<void> {
     const who = { actorUserId: actor.userId, actorIsSuperAdmin };
     switch (action.type) {
@@ -241,6 +315,37 @@ export class WrappedRequestResolver implements ChatbotRequestResolver {
           },
           (prepared as PreparedShippingChargeApproval | null | undefined) ??
             null,
+        );
+        return;
+      }
+      case 'APPROVE_CANCELLATION':
+      case 'REJECT_CANCELLATION': {
+        const base = {
+          requestId: row.id,
+          requestFolio: row.folio,
+          saleCancellationRequestId: this.required(
+            row.saleCancellationRequestId ?? null,
+          ),
+        };
+        await this.sales.resolveBotCancellation(
+          action.type === 'APPROVE_CANCELLATION'
+            ? {
+                ...base,
+                action: 'APPROVE',
+                actorUserId: actor.userId,
+                canEditDeductions: actorCanEditRefundDeductions === true,
+                ...(action.deductions !== undefined
+                  ? { deductions: action.deductions }
+                  : {}),
+                ...(action.removedDeductions !== undefined
+                  ? { removedDeductions: action.removedDeductions }
+                  : {}),
+              }
+            : {
+                ...base,
+                action: 'REJECT',
+                customerReason: action.customerReason,
+              },
         );
         return;
       }

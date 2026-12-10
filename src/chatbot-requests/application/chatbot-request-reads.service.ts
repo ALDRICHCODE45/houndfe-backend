@@ -272,6 +272,12 @@ export interface InboxCounts {
   openGroups: number;
   /** S9: open requests with no assignee (the «Sin responsable» filter's total). */
   unassigned: number;
+  /**
+   * bot-sale-cancel / T2 (doc 74 §4.3): open requests per subtype (every
+   * subtype present, 0 when none), e.g. `bySubtype.CANCELLATION` for the
+   * «Cancelaciones» menu badge.
+   */
+  bySubtype: Record<ChatbotRequestSubtype, number>;
 }
 
 interface PageQuery {

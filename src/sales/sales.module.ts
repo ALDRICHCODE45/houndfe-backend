@@ -52,6 +52,14 @@ import { SaleHoldExpireService } from './sale-hold-expire.service';
 import { SaleHoldSweepScheduler } from './sale-hold-sweep.scheduler';
 import { PaymentReminderSweepStore } from './payment-reminder-sweep.store';
 import { CustomerCreditSweepStore } from './credit/customer-credit-sweep.store';
+import { CancelApprovalReminderSweepStore } from './cancel-approval-reminder-sweep.store';
+import { RefundDeductionsService } from './refunds/refund-deductions.service';
+import { RefundDeductionsController } from './refunds/refund-deductions.controller';
+import {
+  RefundsController,
+  RefundsListController,
+} from './refunds/refunds.controller';
+import { RefundsService } from './refunds/refunds.service';
 import { SaleHoldSweepStore } from './sale-hold-sweep.store';
 import { TenantModule } from '../shared/tenant/tenant.module';
 import { OutboxModule } from '../shared/outbox/outbox.module';
@@ -104,8 +112,15 @@ import {
   ],
   controllers: [
     SalesController,
+    // bot-sale-cancel / T2 (S12) — PATCH /sales/refunds/:id/deductions.
+    RefundDeductionsController,
     SalesCatalogController,
+    // bot-sale-cancel / T3 — GET /sales/refunds BEFORE `GET /sales/:id`.
+    RefundsListController,
     SalesQueryController,
+    // bot-sale-cancel / T3 — the `/sales/refunds/:refundId` routes AFTER the
+    // legacy `GET /sales/refunds/pending` (SalesQueryController).
+    RefundsController,
     SalesPaymentsController,
     // pay-in-store-pickup / T1 — PATCH /sales/:id/hold.
     SaleHoldController,
@@ -162,6 +177,14 @@ import {
     // payment-reminders / T1 — payment reminder sweep (on the hold clock).
     PaymentReminderSweepStore,
     CustomerCreditSweepStore,
+    // bot-sale-cancel / T2 (L5, L6) — CANCELLATION approval reminders, on
+    // the hold sweep's clock.
+    CancelApprovalReminderSweepStore,
+    // bot-sale-cancel / T2 (S12) — PATCH /sales/refunds/:id/deductions.
+    RefundDeductionsService,
+    // bot-sale-cancel / T3 (S10, S13) — refunds list / detail / reveal /
+    // destination.
+    RefundsService,
     SaleHoldExpireService,
     SaleStockService,
     // customer-credit / T1 (S4-S6) — charge credit check + effective term.

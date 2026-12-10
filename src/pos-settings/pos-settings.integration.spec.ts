@@ -127,6 +127,11 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
       // customer-credit / T2 (S8) — customer reminders OFF by default.
       creditRemindersEnabled: false,
       creditReminderOffsetsDays: [-3, 0, 7],
+      // bot-sale-cancel / T2 — defaults.
+      botCancelMode: 'INSTANT',
+      botCancelApprovalThresholdCents: null,
+      botCancelApprovalReminderHours: 24,
+      refundDeductionPolicy: { type: 'NONE', percent: null },
       updatedAt: null,
     });
     await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 15 });

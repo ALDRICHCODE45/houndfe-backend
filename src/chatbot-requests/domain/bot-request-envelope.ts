@@ -24,7 +24,13 @@ export const DIRECT_SUBTYPES = [
   'COMPLAINT',
 ] as const;
 /** Known but not created through this route (§3.2, §7.1): 422 SUBTYPE_DISABLED. */
-const DISABLED_SUBTYPES = ['TRANSFER_RECEIPT', 'DISCOUNT'] as const;
+// bot-sale-cancel / T2: CANCELLATION is created by `POST
+// /chatbot-api/sales/:saleId/cancel` only (bot contract §6.2).
+const DISABLED_SUBTYPES = [
+  'TRANSFER_RECEIPT',
+  'DISCOUNT',
+  'CANCELLATION',
+] as const;
 
 export type WrappedSubtype = (typeof WRAPPED_SUBTYPES)[number];
 export type DirectSubtype = (typeof DIRECT_SUBTYPES)[number];

@@ -398,6 +398,8 @@ const CUSTOMER_COLUMNS = [
   'isTrusted',
   'createdAt',
   'archivedAt',
+  // bot-sale-cancel / T4 (S11, doc 74 §7) — the store credit balance.
+  'storeCreditBalanceCents',
 ] as const;
 
 const METRIC_COLUMNS = [

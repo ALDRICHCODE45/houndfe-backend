@@ -219,7 +219,12 @@ export interface SaleDetailResponseDto {
    * Optional only so older fixtures type-check.
    */
   hasStockShortage?: boolean;
-  customer: { id: string; name: string } | null;
+  /** bot-sale-cancel / T4 (S11, doc 74 §7) — + storeCreditBalanceCents. */
+  customer: {
+    id: string;
+    name: string;
+    storeCreditBalanceCents?: number;
+  } | null;
   cashier: { id: string; name: string };
   seller: { id: string; name: string } | null;
   /**
@@ -261,6 +266,8 @@ export interface SaleDetailResponseDto {
   cancelReason: SaleCancelReason | null;
   /** audit-fixes D8 — optional free text typed beside `cancelReason`. */
   cancelNote: string | null;
+  /** bot-sale-cancel / T1 (S6) — null when not canceled or before T1. */
+  canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
   canceledBy: { id: string; name: string } | null;
   refunds: SaleDetailRefundDto[];
 }

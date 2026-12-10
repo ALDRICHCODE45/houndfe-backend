@@ -303,7 +303,7 @@ export function receiptWrap(
   };
 }
 
-function normalizedPhone(
+export function normalizedPhone(
   countryCode: string,
   phone: string,
 ): Pick<CustomerLink, 'customerKey' | 'phoneCountryCode' | 'phone'> | null {

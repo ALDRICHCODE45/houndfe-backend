@@ -21,12 +21,21 @@
  */
 import { canonicalPhone } from '../domain/canonical-phone';
 import {
+  buildSaleCancelApprovedPayload,
+  buildSaleCancelRejectedPayload,
+  buildSaleCancelStillPendingPayload,
+  buildSaleCanceledByStaffPayload,
+  buildRefundSettledPayload,
+  type MaskedFeedDestination,
+  type RefundSettledSettlement,
+  type SaleCancelRequestRef,
   buildPaymentReminderPayload,
   buildPickupExpiredPayload,
   buildPickupExpiredReviewPayload,
   buildPickupExtendedPayload,
   buildPickupReminderPayload,
   FEED_TYPE,
+  type SaleCancelRefundBlock,
 } from '../domain/chatbot-feed';
 import { insertFeedItems } from './chatbot-feed-writes';
 import type { TenantClient } from './chatbot-request-writes';
@@ -267,4 +276,195 @@ export async function enqueuePaymentReminder(
     { skipDuplicates: true },
   );
   return inserted > 0;
+}
+
+/** What `sale.canceled_by_staff` needs of the sale (under the cancel lock). */
+export interface CanceledByStaffFeedSale {
+  id: string;
+  folio: string | null;
+  customerId: string | null;
+  canceledAt: Date;
+  cancelReason: string;
+}
+
+/**
+ * `sale.canceled_by_staff` (bot-sale-cancel / T1, S7; bot contract §7.4):
+ * staff cancelled from the POS a sale the bot created. On the cancel's
+ * transaction (the sale row is already locked; the feed lock comes after it,
+ * like every sale item). Exactly once per sale: the partial unique index
+ * `chatbot_feed_items_sale_canceled_by_staff_uq` (migration 20270104000000)
+ * with `ON CONFLICT DO NOTHING`, so a replay is a no-op (`false`).
+ */
+export async function enqueueSaleCanceledByStaff(
+  tx: TenantClient,
+  tenantId: string,
+  sale: CanceledByStaffFeedSale,
+  refund: SaleCancelRefundBlock | null,
+): Promise<boolean> {
+  const customer = sale.customerId
+    ? await tx.customer.findFirst({
+        where: { tenantId, id: sale.customerId },
+        select: { firstName: true, phoneCountryCode: true, phone: true },
+      })
+    : null;
+  return enqueueSaleItem(
+    tx,
+    tenantId,
+    {
+      id: sale.id,
+      folio: sale.folio,
+      holdExpiresAt: null,
+      customerId: sale.customerId,
+    },
+    FEED_TYPE.saleCanceledByStaff,
+    (context) =>
+      buildSaleCanceledByStaffPayload({
+        saleId: sale.id,
+        folio: sale.folio,
+        branchName: context.branchName,
+        customerFirstName: customer?.firstName ?? null,
+        phoneCountryCode: customer?.phoneCountryCode ?? null,
+        phone: customer?.phone ?? null,
+        conversationRef: context.conversationRef,
+        canceledAt: sale.canceledAt,
+        cancelReason: sale.cancelReason,
+        refund,
+      }),
+  );
+}
+
+/** What a CANCELLATION outcome item needs of the sale. */
+export interface CancelRequestFeedSale {
+  id: string;
+  folio: string | null;
+  customerId: string | null;
+}
+
+type CancelRequestItem =
+  | {
+      type: 'approved';
+      canceledAt: Date;
+      cancelReason: string;
+      refund: SaleCancelRefundBlock | null;
+    }
+  | { type: 'rejected'; rejectedAt: Date; customerReason: string }
+  | { type: 'still_pending'; requestedAt: Date };
+
+/**
+ * bot-sale-cancel / T2 (S9; bot contract §7.1–§7.3) — `sale.cancel_approved`,
+ * `sale.cancel_rejected` and `sale.cancel_still_pending`: sale items (no
+ * request on the envelope; `requestId` / `requestFolio` in the payload). On
+ * the caller's transaction (the resolve, or the reminder sweep). Exactly once
+ * per (request, type): the partial unique index
+ * `chatbot_feed_items_sale_cancel_request_uq` (migration 20270105000100) with
+ * `ON CONFLICT DO NOTHING` (`false` when it already existed).
+ */
+export async function enqueueSaleCancelRequestItem(
+  tx: TenantClient,
+  tenantId: string,
+  sale: CancelRequestFeedSale,
+  request: SaleCancelRequestRef,
+  item: CancelRequestItem,
+): Promise<boolean> {
+  const customer = sale.customerId
+    ? await tx.customer.findFirst({
+        where: { tenantId, id: sale.customerId },
+        select: { firstName: true, phoneCountryCode: true, phone: true },
+      })
+    : null;
+  const type =
+    item.type === 'approved'
+      ? FEED_TYPE.saleCancelApproved
+      : item.type === 'rejected'
+        ? FEED_TYPE.saleCancelRejected
+        : FEED_TYPE.saleCancelStillPending;
+  return enqueueSaleItem(
+    tx,
+    tenantId,
+    { ...sale, holdExpiresAt: null },
+    type,
+    (context) => {
+      const base = {
+        saleId: sale.id,
+        folio: sale.folio,
+        branchName: context.branchName,
+        customerFirstName: customer?.firstName ?? null,
+        phoneCountryCode: customer?.phoneCountryCode ?? null,
+        phone: customer?.phone ?? null,
+        conversationRef: context.conversationRef,
+        ...request,
+      };
+      if (item.type === 'approved') {
+        return buildSaleCancelApprovedPayload({
+          ...base,
+          canceledAt: item.canceledAt,
+          cancelReason: item.cancelReason,
+          refund: item.refund,
+        });
+      }
+      if (item.type === 'rejected') {
+        return buildSaleCancelRejectedPayload({
+          ...base,
+          rejectedAt: item.rejectedAt,
+          customerReason: item.customerReason,
+        });
+      }
+      return buildSaleCancelStillPendingPayload({
+        ...base,
+        requestedAt: item.requestedAt,
+      });
+    },
+  );
+}
+
+/** What `refund.settled` needs (read on the settlement's transaction). */
+export interface RefundSettledFeedInput {
+  sale: CancelRequestFeedSale;
+  refundId: string;
+  amountCents: number;
+  last: RefundSettledSettlement;
+  destination: MaskedFeedDestination | null;
+  settlements: RefundSettledSettlement[];
+}
+
+/**
+ * bot-sale-cancel / T3 (S13; bot contract §7.5) — `refund.settled`: the refund
+ * of a bot sale reached zero. On the settlement's transaction (the refund row
+ * is locked; the feed lock comes after it). Exactly once per refund: the
+ * partial unique index `chatbot_feed_items_refund_settled_uq` (migration
+ * 20270106000000) with `ON CONFLICT DO NOTHING` (`false` when it existed).
+ */
+export async function enqueueRefundSettled(
+  tx: TenantClient,
+  tenantId: string,
+  input: RefundSettledFeedInput,
+): Promise<boolean> {
+  const { sale } = input;
+  const customer = sale.customerId
+    ? await tx.customer.findFirst({
+        where: { tenantId, id: sale.customerId },
+        select: { firstName: true, phoneCountryCode: true, phone: true },
+      })
+    : null;
+  return enqueueSaleItem(
+    tx,
+    tenantId,
+    { ...sale, holdExpiresAt: null },
+    FEED_TYPE.refundSettled,
+    (context) =>
+      buildRefundSettledPayload({
+        saleId: sale.id,
+        folio: sale.folio,
+        branchName: context.branchName,
+        customerFirstName: customer?.firstName ?? null,
+        phoneCountryCode: customer?.phoneCountryCode ?? null,
+        phone: customer?.phone ?? null,
+        conversationRef: context.conversationRef,
+        refundId: input.refundId,
+        amountCents: input.amountCents,
+        last: input.last,
+        destination: input.destination,
+        settlements: input.settlements,
+      }),
+  );
 }

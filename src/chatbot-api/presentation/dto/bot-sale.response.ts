@@ -27,4 +27,11 @@ export interface BotSaleResponse {
   fulfillmentMode?: 'DELIVERY' | 'PICKUP';
   /** POST /chatbot-api/sales pickup only (checkouts put it at the top level). */
   pickupLocation?: PickupLocation;
+  /**
+   * bot-sale-cancel / T4 (S11; bot contract §8.2) — checkouts with
+   * `sale.storeCreditCents` only: what was applied (a STORE_CREDIT payment)
+   * and the customer's store credit after it.
+   */
+  storeCreditAppliedCents?: number;
+  storeCreditBalanceCents?: number;
 }

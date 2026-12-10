@@ -36,6 +36,24 @@ export const FEED_TYPE = {
   /** payment-reminders / T1 (S4): unpaid bot sale, AFTER_ORDER / BEFORE_DUE. */
   paymentReminder: 'sale.payment_reminder',
   /**
+   * bot-sale-cancel / T1 (S7): staff cancelled a sale created by the bot
+   * (origin POS). Once per sale; a bot cancel never produces it.
+   */
+  saleCanceledByStaff: 'sale.canceled_by_staff',
+  /**
+   * bot-sale-cancel / T2 (S9; bot contract §7.1–§7.3): the outcome of a
+   * CANCELLATION request (approved → the sale was cancelled; rejected → it
+   * stays active) and the first approval reminder. Once per (request, type).
+   */
+  saleCancelApproved: 'sale.cancel_approved',
+  saleCancelRejected: 'sale.cancel_rejected',
+  saleCancelStillPending: 'sale.cancel_still_pending',
+  /**
+   * bot-sale-cancel / T3 (S13; bot contract §7.5): the refund of a bot sale
+   * reached zero (staff registered the last settlement). Once per refund.
+   */
+  refundSettled: 'refund.settled',
+  /**
    * customer-credit / T2 (S8): the only CUSTOMER-level item (`customerId`
    * set; no request, sale or backorder): one reminder listing every open
    * debt of the customer.
@@ -59,6 +77,11 @@ const SALE_FEED_TYPES: readonly string[] = [
   FEED_TYPE.pickupExtended,
   FEED_TYPE.pickupExpiredReview,
   FEED_TYPE.paymentReminder,
+  FEED_TYPE.saleCanceledByStaff,
+  FEED_TYPE.saleCancelApproved,
+  FEED_TYPE.saleCancelRejected,
+  FEED_TYPE.saleCancelStillPending,
+  FEED_TYPE.refundSettled,
 ];
 
 /** A sale-level item: it has a `saleId` and no request (no request audit). */
@@ -637,11 +660,16 @@ export function buildCancelPayload(input: {
   requestId: string;
   reason: string;
   customerNote?: string;
+  /**
+   * bot-sale-cancel / T1 (S5): `SYSTEM` when the system closed the request
+   * (its sale was cancelled, reason `SALE_CANCELED`); staff otherwise.
+   */
+  cancelledBy?: 'STAFF' | 'SYSTEM';
 }): Record<string, unknown> {
   return {
     requestId: input.requestId,
     reason: input.reason,
-    cancelledBy: 'STAFF',
+    cancelledBy: input.cancelledBy ?? 'STAFF',
     ...(input.customerNote ? { customerNote: input.customerNote } : {}),
   };
 }
@@ -1163,5 +1191,183 @@ export function buildBackorderReservationLostPayload(
     reason: 'LOT_EXPIRED',
     queuePosition: input.queuePosition,
     estimatedAt: input.estimatedAt.toISOString(),
+  };
+}
+
+/**
+ * bot-sale-cancel / T1 — the `refund` block of the sale cancellation items
+ * and of the bot's cancel response (bot contract §4.6): what was paid, the
+ * deductions (none before T2), the net, what already went back to store
+ * credit (0 before T4) and what staff still owe (`netCents =
+ * storeCreditedCents + refundPendingCents`). `destination` is null before T3.
+ */
+export interface SaleCancelRefundBlock {
+  refundId: string;
+  paidCents: number;
+  deductions: Array<{
+    kind: 'SHIPPING' | 'PERCENT' | 'MANUAL';
+    amountCents: number;
+    percent: number | null;
+  }>;
+  netCents: number;
+  storeCreditedCents: number;
+  refundPendingCents: number;
+  /** T3 — the masked destination (never the full CLABE), or null. */
+  destination: MaskedFeedDestination | null;
+}
+
+/**
+ * bot-sale-cancel / T3 (bot contract §4.3) — a refund destination as the bot
+ * sees it: the CLABE never travels, only its last four digits and the bank
+ * derived from its prefix.
+ */
+export type MaskedFeedDestination =
+  | {
+      type: 'BANK_TRANSFER';
+      holderName: string | null;
+      bankName: string | null;
+      clabeLast4: string;
+    }
+  | { type: 'STORE_CREDIT' };
+
+/** Common fields of every sale cancellation item (bot contract §7). */
+export interface SaleCancelItemBase {
+  saleId: string;
+  folio: string | null;
+  branchName: string | null;
+  customerFirstName: string | null;
+  phoneCountryCode: string | null;
+  phone: string | null;
+  conversationRef: string | null;
+}
+
+/**
+ * `sale.canceled_by_staff` (bot-sale-cancel / T1, S7; bot contract §7.4):
+ * staff cancelled from the POS a sale the bot created. The staff note
+ * (`cancelNote`) never travels; the phone is personal data (never logged).
+ */
+export function buildSaleCanceledByStaffPayload(
+  input: SaleCancelItemBase & {
+    canceledAt: Date;
+    cancelReason: string;
+    refund: SaleCancelRefundBlock | null;
+  },
+): Record<string, unknown> {
+  return {
+    saleId: input.saleId,
+    folio: input.folio,
+    branchName: input.branchName,
+    customerFirstName: input.customerFirstName,
+    phoneCountryCode: input.phoneCountryCode,
+    phone: input.phone,
+    conversationRef: input.conversationRef,
+    canceledAt: input.canceledAt.toISOString(),
+    cancelReason: input.cancelReason,
+    refund: input.refund,
+  };
+}
+
+/** bot-sale-cancel / T2 — the CANCELLATION request named by a sale item. */
+export interface SaleCancelRequestRef {
+  requestId: string;
+  requestFolio: string;
+}
+
+/** `sale.cancel_approved` (bot contract §7.1): staff approved; the sale is cancelled. */
+export function buildSaleCancelApprovedPayload(
+  input: SaleCancelItemBase &
+    SaleCancelRequestRef & {
+      canceledAt: Date;
+      cancelReason: string;
+      refund: SaleCancelRefundBlock | null;
+    },
+): Record<string, unknown> {
+  return {
+    ...saleCancelBase(input),
+    requestId: input.requestId,
+    requestFolio: input.requestFolio,
+    canceledAt: input.canceledAt.toISOString(),
+    cancelReason: input.cancelReason,
+    refund: input.refund,
+  };
+}
+
+/** `sale.cancel_rejected` (bot contract §7.2): the order stays active. */
+export function buildSaleCancelRejectedPayload(
+  input: SaleCancelItemBase &
+    SaleCancelRequestRef & { rejectedAt: Date; customerReason: string },
+): Record<string, unknown> {
+  return {
+    ...saleCancelBase(input),
+    requestId: input.requestId,
+    requestFolio: input.requestFolio,
+    rejectedAt: input.rejectedAt.toISOString(),
+    customerReason: input.customerReason,
+  };
+}
+
+/** `sale.cancel_still_pending` (bot contract §7.3): the first reminder only. */
+export function buildSaleCancelStillPendingPayload(
+  input: SaleCancelItemBase & SaleCancelRequestRef & { requestedAt: Date },
+): Record<string, unknown> {
+  return {
+    ...saleCancelBase(input),
+    requestId: input.requestId,
+    requestFolio: input.requestFolio,
+    requestedAt: input.requestedAt.toISOString(),
+  };
+}
+
+function saleCancelBase(input: SaleCancelItemBase): Record<string, unknown> {
+  return {
+    saleId: input.saleId,
+    folio: input.folio,
+    branchName: input.branchName,
+    customerFirstName: input.customerFirstName,
+    phoneCountryCode: input.phoneCountryCode,
+    phone: input.phone,
+    conversationRef: input.conversationRef,
+  };
+}
+
+/** One settlement of a `refund.settled` item (bot contract §7.5). */
+export interface RefundSettledSettlement {
+  amountCents: number;
+  /** The POS method in upper case (`BANK_TRANSFER`, `CASH`, …). */
+  method: string;
+  reference: string | null;
+  settledAt: Date;
+}
+
+/**
+ * `refund.settled` (bot-sale-cancel / T3, S13; bot contract §7.5): the refund
+ * of a bot sale reached zero. `amountCents` = the final net; `method`,
+ * `reference`, `settledAt` = the settlement that completed it; `settlements`
+ * = every settlement, in order; `destination` = the final one, masked.
+ */
+export function buildRefundSettledPayload(
+  input: SaleCancelItemBase & {
+    refundId: string;
+    amountCents: number;
+    last: RefundSettledSettlement;
+    destination: MaskedFeedDestination | null;
+    settlements: RefundSettledSettlement[];
+  },
+): Record<string, unknown> {
+  const settlement = (row: RefundSettledSettlement) => ({
+    amountCents: row.amountCents,
+    method: row.method,
+    reference: row.reference,
+    settledAt: row.settledAt.toISOString(),
+  });
+  return {
+    ...saleCancelBase(input),
+    refundId: input.refundId,
+    amountCents: input.amountCents,
+    method: input.last.method,
+    reference: input.last.reference,
+    settledAt: input.last.settledAt.toISOString(),
+    destination: input.destination,
+    settlements: input.settlements.map(settlement),
   };
 }

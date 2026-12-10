@@ -11,6 +11,12 @@ import { readDestinationCheck } from '../../receipts/domain/receipt-destination-
 import type { ZoneImpactView } from '../application/chatbot-request-commands.service';
 import type { ChatbotRequestSubtype } from '../domain/chatbot-request.commands';
 import { readZoneImpact, type TenantClient } from './chatbot-request-writes';
+import { computeRefundPreview } from '../../sales/refunds/cancel-refund-policy';
+import { maskDestination } from '../../sales/domain/refund-destination';
+import {
+  INACTIVE_SHIPMENT_STATUSES,
+  botCancelBlockReason,
+} from '../../sales/domain/sale-cancel-eligibility';
 
 export interface WrappedLinks {
   humanDecisionId: string | null;
@@ -18,6 +24,8 @@ export interface WrappedLinks {
   receiptEvidenceId: string | null;
   /** T5b; absent on callers that predate it. */
   shippingChargeRequestId?: string | null;
+  /** bot-sale-cancel / T2; absent on callers that predate it. */
+  saleCancellationRequestId?: string | null;
 }
 
 export interface DecisionRead {
@@ -136,6 +144,86 @@ export async function readDecision(
     // `subtype` already says it; `type` is the T5 screen's own key.
     delete decision.type;
     return { decision, zoneImpact: null };
+  }
+  // bot-sale-cancel / T2 (doc 74 §4.1): the sale as it is NOW (cancellable,
+  // the policy's expected deductions on what is paid now), the customer's
+  // reason and the reminder bookkeeping. `deductions` / `netCents` stay null:
+  // staff fix them when approving (the request holds no edited list).
+  if (subtype === 'CANCELLATION' && links.saleCancellationRequestId) {
+    const wrapped = await db.saleCancellationRequest.findFirst({
+      where: { tenantId, id: links.saleCancellationRequestId },
+      select: {
+        saleId: true,
+        reason: true,
+        reminderCount: true,
+        lastReminderAt: true,
+        // T3 (S10) — masked below (the CLABE never leaves).
+        refundDestinationType: true,
+        refundClabe: true,
+        refundHolderName: true,
+        sale: {
+          select: {
+            folio: true,
+            status: true,
+            totalCents: true,
+            paidCents: true,
+            deliveryStatus: true,
+            deliveryMethod: true,
+            fulfillmentMode: true,
+            shipments: {
+              where: { status: { notIn: [...INACTIVE_SHIPMENT_STATUSES] } },
+              select: { id: true },
+              take: 1,
+            },
+          },
+        },
+      },
+    });
+    if (!wrapped) return NONE;
+    const { sale } = wrapped;
+    const cancelBlockReason = botCancelBlockReason({
+      status: sale.status,
+      deliveryStatus: sale.deliveryStatus,
+      hasActiveShipment: sale.shipments.length > 0,
+    });
+    const paidCents = sale.status === 'CONFIRMED' ? sale.paidCents : 0;
+    const preview = await computeRefundPreview(
+      db,
+      tenantId,
+      wrapped.saleId,
+      paidCents,
+    );
+    return {
+      decision: {
+        subtype,
+        saleId: wrapped.saleId,
+        saleFolio: sale.folio,
+        reason: wrapped.reason,
+        saleTotalCents: sale.totalCents,
+        salePaidCents: sale.paidCents,
+        saleStatus: sale.status,
+        deliveryStatus: sale.deliveryStatus,
+        deliveryMethod: sale.deliveryMethod,
+        fulfillmentMode: sale.fulfillmentMode,
+        cancellable: cancelBlockReason === null,
+        cancelBlockReason,
+        refundPreview: {
+          grossCents: preview.paidCents,
+          expectedDeductions: preview.expectedDeductions,
+          expectedNetCents: preview.expectedNetCents,
+          deductions: null,
+          netCents: null,
+          destination: maskDestination({
+            type: wrapped.refundDestinationType,
+            clabe: wrapped.refundClabe,
+            holderName: wrapped.refundHolderName,
+          }),
+        },
+        reminderCount: wrapped.reminderCount,
+        lastReminderAt: iso(wrapped.lastReminderAt),
+      },
+      zoneImpact: null,
+    };
   }
   if (subtype === 'TRANSFER_RECEIPT' && links.receiptEvidenceId) {
     const receipt = await db.receiptEvidence.findFirst({

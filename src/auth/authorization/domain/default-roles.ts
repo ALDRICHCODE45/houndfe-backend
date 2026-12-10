@@ -142,6 +142,20 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // Admin → Roles.
   ...g('CustomerCredit', 'read', 'update'),
   ...g('CreditLimitOverride', 'approve'),
+  // bot-sale-cancel (S9, S12, owner L6) — change refund deductions and
+  // resolve the bot's cancellation requests. Manager only; removable from
+  // Admin → Roles.
+  ...g('RefundDeduction', 'update'),
+  ...g('SaleCancellation', 'approve'),
+  // bot-sale-cancel / T3 (S10, S13; doc 74 §10, owner L6) — the refunds
+  // screen (list / detail, settlements, destination) and the full CLABE.
+  // Manager only; removable from Admin → Roles.
+  ...g('SaleRefund', 'read', 'update'),
+  ...g('RefundBankDetails', 'read'),
+  // bot-sale-cancel / T4 (S11; doc 74 §8, §10, owner L5) — store credit
+  // movements and manual adjustments. Manager only; removable from Admin →
+  // Roles.
+  ...g('CustomerStoreCredit', 'read', 'update'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -360,6 +374,28 @@ export const CUSTOMER_CREDIT_GRANTS: Readonly<
   Manager: [
     ...g('CustomerCredit', 'read', 'update'),
     ...g('CreditLimitOverride', 'approve'),
+  ],
+};
+
+/**
+ * bot-sale-cancel / T2 delta for EXISTING databases (S9, S12, owner L6: the
+ * factory Manager gets them) = new defaults − credit defaults (pinned by
+ * default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-sale-cancel-permissions.cjs AFTER the credit script; same
+ * role matching. The Manager is the top factory role, so nothing propagates
+ * (custom roles above it are reported).
+ */
+export const BOT_SALE_CANCEL_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g('RefundDeduction', 'update'),
+    ...g('SaleCancellation', 'approve'),
+    // T3 (doc 74 §10) — the refunds screen and the full CLABE (L6).
+    ...g('SaleRefund', 'read', 'update'),
+    ...g('RefundBankDetails', 'read'),
+    // T4 (doc 74 §10) — store credit movements and adjustments (L5).
+    ...g('CustomerStoreCredit', 'read', 'update'),
   ],
 };
 

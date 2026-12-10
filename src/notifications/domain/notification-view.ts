@@ -41,6 +41,16 @@ import {
   saleHoldReviewText,
   type SaleHoldReviewPayload,
 } from './sale-hold-notice';
+import {
+  isSaleCancelApprovalNoticeType,
+  saleCancelApprovalText,
+  type SaleCancelApprovalPayload,
+} from './sale-cancel-approval-notice';
+import {
+  isRefundNoticeType,
+  refundNoticeText,
+  type RefundBotCancelPendingPayload,
+} from './refund-notice';
 
 export interface NotificationView {
   id: string;
@@ -69,6 +79,14 @@ export interface NotificationView {
    * `credit.bot_over_limit`) points at; `null` otherwise.
    */
   customerId: string | null;
+  /**
+   * bot-sale-cancel / T1 (doc 74 §9): the refund, the amount and the
+   * cancellation channel of `refund.bot_cancel_pending`; `null` on every
+   * other notice.
+   */
+  refundId: string | null;
+  amountCents: number | null;
+  canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
   createdAt: string;
   readAt: string | null;
   /**
@@ -117,6 +135,9 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
   if (isTransferNoticeType(row.type))
     return toTransferNoticeView(row, row.type);
   if (isCreditNoticeType(row.type)) return toCreditNoticeView(row, row.type);
+  if (isRefundNoticeType(row.type)) return toRefundNoticeView(row);
+  if (isSaleCancelApprovalNoticeType(row.type))
+    return toSaleCancelApprovalView(row);
   const payload = payloadOf(row.payload);
   const reason = (NOTICE_REASONS as readonly unknown[]).includes(
     payload?.reason,
@@ -132,6 +153,9 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
     backorderId: null,
     transferId: null,
     customerId: null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio:
@@ -164,6 +188,9 @@ function toSaleNoticeView(row: NotificationViewRow): NotificationView {
     backorderId: null,
     transferId: null,
     customerId: null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
@@ -192,6 +219,9 @@ function toBackorderNoticeView(
       typeof payload.backorderId === 'string' ? payload.backorderId : null,
     transferId: null,
     customerId: null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.folio === 'string' ? payload.folio : null,
@@ -220,6 +250,9 @@ function toTransferNoticeView(
     transferId:
       typeof payload.transferId === 'string' ? payload.transferId : null,
     customerId: null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.folio === 'string' ? payload.folio : null,
@@ -252,10 +285,78 @@ function toCreditNoticeView(
     transferId: null,
     customerId:
       typeof payload.customerId === 'string' ? payload.customerId : null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
     subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/**
+ * bot-sale-cancel / T1 (S6): `refund.bot_cancel_pending`. The sale, its folio,
+ * the customer, the refund and the amount still owed from the payload.
+ */
+function toRefundNoticeView(row: NotificationViewRow): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<RefundBotCancelPendingPayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...refundNoticeText(payload),
+    requestId: null,
+    saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
+    backorderId: null,
+    transferId: null,
+    customerId:
+      typeof payload.customerId === 'string' ? payload.customerId : null,
+    refundId: typeof payload.refundId === 'string' ? payload.refundId : null,
+    amountCents:
+      typeof payload.amountCents === 'number' ? payload.amountCents : null,
+    canceledVia: payload.canceledVia === 'BOT' ? 'BOT' : null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
+    subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/**
+ * bot-sale-cancel / T2 (S9, doc 74 §9): `sale.cancel_approval_pending` /
+ * `_reminder`. `requestId` is the CANCELLATION request (from the payload),
+ * `folio` the SALE folio, `amountCents` what was paid.
+ */
+function toSaleCancelApprovalView(row: NotificationViewRow): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<SaleCancelApprovalPayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...saleCancelApprovalText(row.type, payload, row.createdAt),
+    requestId: typeof payload.requestId === 'string' ? payload.requestId : null,
+    saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
+    backorderId: null,
+    transferId: null,
+    customerId:
+      typeof payload.customerId === 'string' ? payload.customerId : null,
+    refundId: null,
+    amountCents:
+      typeof payload.amountCents === 'number' ? payload.amountCents : null,
+    canceledVia: null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
+    subtype: 'CANCELLATION',
     cause: null,
     reason: null,
     requestOpen: null,

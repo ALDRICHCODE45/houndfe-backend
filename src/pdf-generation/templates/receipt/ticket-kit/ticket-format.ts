@@ -17,6 +17,8 @@ const METHOD_LABELS: Readonly<Record<string, string>> = {
   // D31 — non-cash tenders «Vales» and «Otro».
   VOUCHER: 'Vales',
   OTHER: 'Otro',
+  // bot-sale-cancel / T4 follow-up D2 — the fixed store credit tender.
+  STORE_CREDIT: 'Saldo a favor',
 };
 
 /** Humanize a payment-method code; unknown codes are printed as-is. */

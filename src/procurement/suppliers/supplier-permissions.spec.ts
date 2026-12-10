@@ -49,7 +49,9 @@ describe('supplier permission registry', () => {
         // customers-bulk-actions / T1: additive export:Customer row only.
         !(String(p.subject) === 'Customer' && String(p.action) === 'export') &&
         // audit-decisions-r2 / T1 (S3): additive start:DeliveryRoute row only.
-        !(String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start') &&
+        !(
+          String(p.subject) === 'DeliveryRoute' && String(p.action) === 'start'
+        ) &&
         // audit-decisions-r2 / T7 (S9): additive driver cash permissions.
         String(p.subject) !== 'DriverCashHandover' &&
         String(p.subject) !== 'DriverCashCustody' &&
@@ -66,7 +68,14 @@ describe('supplier permission registry', () => {
         String(p.subject) !== 'BranchTransferSettings' &&
         // customer-credit / T1 (S9): additive credit permissions.
         String(p.subject) !== 'CustomerCredit' &&
-        String(p.subject) !== 'CreditLimitOverride',
+        String(p.subject) !== 'CreditLimitOverride' &&
+        // bot-sale-cancel / T2 (S9, S12): additive permissions.
+        String(p.subject) !== 'RefundDeduction' &&
+        String(p.subject) !== 'SaleCancellation' &&
+        // bot-sale-cancel / T3 (S10): additive read:RefundBankDetails.
+        String(p.subject) !== 'RefundBankDetails' &&
+        // bot-sale-cancel / T4 (S11): additive read/update:CustomerStoreCredit.
+        String(p.subject) !== 'CustomerStoreCredit',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

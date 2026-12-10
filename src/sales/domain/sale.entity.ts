@@ -491,10 +491,11 @@ export class Sale {
     }
 
     const canceledAt = actor.canceledAt ?? new Date();
-    const refundedCents =
-      this.paymentStatus === 'CREDIT' || this.paidCents === 0
-        ? 0
-        : this.paidCents;
+    // bot-sale-cancel / T1 (S4, L2) — what was paid is refunded whatever the
+    // payment status: a CREDIT sale that received abonos (paidCents > 0)
+    // refunds them, for every origin (bot, POS, system). Its remaining debt
+    // is annulled below.
+    const refundedCents = this.paidCents > 0 ? this.paidCents : 0;
     const resultingDebtCents =
       this.paymentStatus === 'CREDIT' || this.paidCents === 0
         ? 0

@@ -46,6 +46,10 @@ import {
   type StaffCancelReason,
 } from '../domain/chatbot-request.commands';
 import type { ShippingQuoteErrorCode } from '../../shipping/quotes/domain/shipping-quote.errors';
+import type {
+  RemovedDeduction,
+  RequestedDeduction,
+} from '../../sales/domain/refund-deductions';
 import { isLiveSubtype } from '../domain/live-session';
 import { legacyResolvePermission } from '../domain/resolve-permissions';
 
@@ -82,7 +86,18 @@ export type ResolveAction =
       type: 'APPROVE_SHIPPING_CHARGE';
       approval: { customerChargeCents: number } | { supportCents: number };
     }
-  | { type: 'REJECT_SHIPPING_CHARGE' };
+  | { type: 'REJECT_SHIPPING_CHARGE' }
+  // bot-sale-cancel / T2 (S9; doc 74 §4.2): the CANCELLATION request. APPROVE
+  // runs the cancellation (optional internal `reason`, optional edited
+  // deductions under `update:RefundDeduction`); REJECT keeps the order active
+  // (`reason` internal, `customerReason` for the bot).
+  | {
+      type: 'APPROVE_CANCELLATION';
+      reason?: string;
+      deductions?: RequestedDeduction[];
+      removedDeductions?: RemovedDeduction[];
+    }
+  | { type: 'REJECT_CANCELLATION'; reason: string; customerReason: string };
 
 const ACTION_SUBTYPE: Record<ResolveAction['type'], ChatbotRequestSubtype> = {
   PROVIDE_RESTOCK_ESTIMATE: 'RESTOCK',
@@ -95,6 +110,8 @@ const ACTION_SUBTYPE: Record<ResolveAction['type'], ChatbotRequestSubtype> = {
   REJECT_RECEIPT: 'TRANSFER_RECEIPT',
   APPROVE_SHIPPING_CHARGE: 'SHIPPING_CHARGE',
   REJECT_SHIPPING_CHARGE: 'SHIPPING_CHARGE',
+  APPROVE_CANCELLATION: 'CANCELLATION',
+  REJECT_CANCELLATION: 'CANCELLATION',
 };
 
 /** Staff-visible `resolution` column: the option and its parameters (§2.1). */
@@ -134,6 +151,8 @@ export interface WrappedResolveInput {
   resolutionKey: string;
   /** T5b: what `prepare` returned before the transaction opened, if anything. */
   prepared?: unknown;
+  /** bot-sale-cancel / T2: `update:RefundDeduction` of the caller. */
+  actorCanEditRefundDeductions?: boolean;
 }
 
 /**
@@ -150,6 +169,17 @@ export interface WrappedResolveInput {
  */
 export interface ChatbotRequestResolver {
   resolve(input: WrappedResolveInput): Promise<void>;
+  /**
+   * bot-sale-cancel / T2 verifier follow-up — before the resolve changes the
+   * request: a wrapped item that can no longer be decided (a CANCELLATION of
+   * a sale already CANCELED) is closed by the resolver itself; returns the
+   * request row as it is now (the command answers it), or null to resolve
+   * normally.
+   */
+  closeIfStale?(input: {
+    row: ChatbotRequestRow;
+    actor: StaffActor;
+  }): Promise<ChatbotRequestRow | null>;
   prepare?(input: {
     requestId: string;
     action: ResolveAction;
@@ -185,6 +215,11 @@ export interface StaffCommandInput {
    * of that subtype (`canResolveSubtype`). Missing means denied.
    */
   actorCanResolveSubtype?: (subtype: ChatbotRequestSubtype) => boolean;
+  /**
+   * bot-sale-cancel / T2: `update:RefundDeduction` of the caller (an
+   * APPROVE_CANCELLATION with edited deductions needs it).
+   */
+  actorCanEditRefundDeductions?: boolean;
   idempotencyKey: string;
   expectedVersion: number;
   command: StaffCommand;
@@ -210,6 +245,8 @@ export interface ChatbotRequestRow {
   receiptEvidenceId: string | null;
   /** T5b: the wrapped SHIPPING_CHARGE review; absent on rows built in specs. */
   shippingChargeRequestId?: string | null;
+  /** bot-sale-cancel / T2: the wrapped CANCELLATION row; absent in specs. */
+  saleCancellationRequestId?: string | null;
   /** Unit 14: the booked time and its monotonic version (S20 6). */
   scheduledFor?: Date | null;
   scheduleVersion?: number;
@@ -316,9 +353,11 @@ export interface ChatbotRequestCommandStore {
     failedMessages?: FailedStaffMessage[],
   ): Promise<void>;
   /**
-   * Takes the postal-code lock of a DELIVERY_ZONE request (a no-op for any
-   * other id). It must run before `lockRequest`: the legacy zone resolve and
-   * the bot intake take that lock first.
+   * Takes the postal-code lock of a DELIVERY_ZONE request and (bot-sale-cancel
+   * / T2 verifier follow-up) the per-sale cancel lock of a CANCELLATION
+   * request (a no-op for any other id). It must run before `lockRequest`: the
+   * legacy zone resolve and the bot intake take the postal-code lock first,
+   * and the bot / POS cancels take the sale's cancel lock first.
    */
   lockZoneOf(requestId: string): Promise<void>;
   /** Locks the open sibling requests of the zone (id order) and counts them. */
@@ -389,7 +428,14 @@ export type ChatbotRequestCommandErrorCode =
   | 'PRICE_OUT_OF_DATE'
   | 'PACKAGING_DATA_MISSING'
   | 'NO_SHIPPING_BOX_FITS'
-  | 'SHIPPING_QUOTE_UNAVAILABLE';
+  | 'SHIPPING_QUOTE_UNAVAILABLE'
+  // bot-sale-cancel / T2 (doc 74 §4.2, §11): APPROVE_CANCELLATION.
+  | 'REFUND_DEDUCTION_FORBIDDEN'
+  | 'REFUND_DEDUCTION_REASON_REQUIRED'
+  | 'DEDUCTIONS_EXCEED_GROSS'
+  | 'SALE_NOT_CANCELLABLE'
+  | 'SALE_DELIVERED_CANNOT_CANCEL'
+  | 'SHIPMENT_ACTIVE';
 
 /** §3.8: `ZONE_SET_CHANGED` also carries the new `zoneImpact`. */
 export type ChatbotRequestCommandCurrent = ChatbotRequestError['current'] & {
@@ -592,7 +638,7 @@ export class ChatbotRequestCommandsService {
       if (!result.ok) throw rejected(result.error);
 
       if (resolving) {
-        await this.resolveWrapped(
+        const closedInstead = await this.resolveWrapped(
           row,
           result,
           input,
@@ -600,6 +646,7 @@ export class ChatbotRequestCommandsService {
           resolving,
           prepared,
         );
+        if (closedInstead) return toView(closedInstead);
       } else if (input.command.kind === 'cancel') {
         // The staff cancellation notice joins the same transaction (§12.14),
         // after the state change and before the group refresh.
@@ -673,6 +720,9 @@ export class ChatbotRequestCommandsService {
    * Resolve (unit 3). The request and its siblings are closed first, then the
    * wrapped use case runs with its own `expectedVersion = 1` (R4), then the
    * groups refresh last. Any failure throws, which rolls everything back.
+   *
+   * bot-sale-cancel / T2 verifier follow-up: returns the request row when the
+   * resolver closed it instead (`closeIfStale`), else null.
    */
   private async resolveWrapped(
     row: ChatbotRequestRow,
@@ -681,7 +731,7 @@ export class ChatbotRequestCommandsService {
     actor: StaffActor,
     action: ResolveAction,
     prepared: unknown,
-  ): Promise<void> {
+  ): Promise<ChatbotRequestRow | null> {
     const current = () => ({
       version: row.version,
       status: row.status,
@@ -694,6 +744,8 @@ export class ChatbotRequestCommandsService {
         current(),
       );
     }
+    const closedInstead = await this.resolver.closeIfStale?.({ row, actor });
+    if (closedInstead) return closedInstead;
 
     let siblings: ChatbotRequestRow[] = [];
     if (
@@ -733,6 +785,8 @@ export class ChatbotRequestCommandsService {
         actorIsSuperAdmin: input.actorIsSuperAdmin === true,
         resolutionKey: input.idempotencyKey,
         ...(prepared === undefined ? {} : { prepared }),
+        actorCanEditRefundDeductions:
+          input.actorCanEditRefundDeductions === true,
       });
     } catch (error) {
       if (error instanceof ChatbotRequestCommandError && !error.current) {
@@ -745,14 +799,20 @@ export class ChatbotRequestCommandsService {
       throw error;
     }
     // One answer per customer (R9), after the wrapped row was written.
-    await this.store.enqueueAnswered([
-      row.id,
-      ...siblings.map((sibling) => sibling.id),
-    ]);
+    // bot-sale-cancel / T2: a CANCELLATION answers with its sale items
+    // (`sale.cancel_approved` / `_rejected`, written by the resolver), never
+    // `request.answered` (bot contract §6.3).
+    if (row.subtype !== 'CANCELLATION') {
+      await this.store.enqueueAnswered([
+        row.id,
+        ...siblings.map((sibling) => sibling.id),
+      ]);
+    }
     await this.store.refreshGroups([
       row.customerKey,
       ...siblings.map((sibling) => sibling.customerKey),
     ]);
+    return null;
   }
 
   /**

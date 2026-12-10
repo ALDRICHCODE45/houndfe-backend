@@ -24,12 +24,16 @@ describe('PERMISSION_REGISTRY — ReservedStockOverride (reserved-stock T2)', ()
     expect(rows[0].description.length).toBeGreaterThan(10);
   });
 
-  it('the approve verb is used only by the PIN approvals (customer-credit adds CreditLimitOverride)', () => {
+  it('the approve verb: the PIN approvals (customer-credit adds CreditLimitOverride) and bot-sale-cancel SaleCancellation', () => {
     expect(
       PERMISSION_REGISTRY.filter((p) => p.action === 'approve').map(
         (p) => p.subject,
       ),
-    ).toEqual(['ReservedStockOverride', 'CreditLimitOverride']);
+    ).toEqual([
+      'ReservedStockOverride',
+      'CreditLimitOverride',
+      'SaleCancellation',
+    ]);
   });
 
   it('is granted by no factory role', () => {

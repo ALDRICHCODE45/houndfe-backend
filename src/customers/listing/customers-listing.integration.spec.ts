@@ -67,6 +67,7 @@ const ROW_KEYS = [
   'isTrusted',
   'createdAt',
   'archivedAt', // audit-fixes D14
+  'storeCreditBalanceCents', // bot-sale-cancel / T4 (S11)
   'primaryAddress',
   'activePetsCount',
   'petSpecies',

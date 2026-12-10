@@ -65,6 +65,8 @@ const ROW_KEYS = [
   'status',
   'channel',
   'cancelReason',
+  // bot-sale-cancel / T1 (S6) — BOT | POS | SYSTEM, null unless canceled.
+  'canceledVia',
   // reserved-stock / T2 (S7) — «falta stock» row flag.
   'hasStockShortage',
   'paymentStatus',

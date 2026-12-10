@@ -28,9 +28,17 @@ describe('SettleRefundDto', () => {
       'card_debit',
       'transfer',
       'credit',
+      // bot-sale-cancel / T3 (doc 74 §5.6).
+      'bank_transfer',
     ]) {
       expect(await validate(toDto({ method }))).toHaveLength(0);
     }
+  });
+
+  it('rejects store_credit (reserved for the automatic T4 settlements)', async () => {
+    expect(await errorProperties({ method: 'store_credit' })).toEqual([
+      'method',
+    ]);
   });
 
   it('accepts an omitted reference and keeps settledAt untransformed', async () => {

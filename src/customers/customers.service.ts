@@ -303,7 +303,9 @@ export class CustomersService {
 
   /**
    * 409 `CUSTOMER_HAS_OPEN_DEBT` while the customer owes money (audit-fixes
-   * D14, checked inside the repository's delete transaction).
+   * D14, checked inside the repository's delete transaction), then 409
+   * `CUSTOMER_HAS_STORE_CREDIT` {balanceCents} while it has store credit
+   * (bot-sale-cancel / S11, owner 2026-12-10).
    */
   async remove(id: string): Promise<void> {
     const customer = await this.customerRepo.findById(id);
@@ -544,6 +546,9 @@ export class CustomersService {
       // audit-fixes D14: null while active.
       archivedAt: data.archivedAt ? data.archivedAt.toISOString() : null,
       archivedBy: data.archivedBy ?? null,
+      // bot-sale-cancel / T4 (S11, doc 74 §7) — «saldo a favor», with the
+      // permission to read the customer (no extra grant).
+      storeCreditBalanceCents: data.storeCreditBalanceCents,
       // customer-pets / T1: only the detail read (`GET /customers/:id`) adds it.
       ...(options.withPetCount
         ? { activePetsCount: data._count?.pets ?? 0 }

@@ -171,7 +171,7 @@ const REQUEST_ROW = Prisma.sql`
          cr."version", cr."customerKey", cr."conversationRef", cr."assigneeUserId",
          cr."assigneeDisplayName", cr."claimedAt", cr."overdueAt", cr."closedAt",
          cr."humanDecisionId", cr."deliveryZoneRequestId", cr."receiptEvidenceId",
-         cr."shippingChargeRequestId",
+         cr."shippingChargeRequestId", cr."saleCancellationRequestId",
          cr."scheduledFor", cr."scheduleVersion", cr."needsReschedule",
          -- Unit 11: the request-level session state of §4.2/§12.4. An ENDED
          -- session on an open request is WAITING (reverted or released).
@@ -231,7 +231,9 @@ export type WrappedLink =
   | { receiptEvidenceId: string }
   | { validationId: string }
   // shipping-support-policy / T5b: one request per review.
-  | { shippingChargeRequestId: string };
+  | { shippingChargeRequestId: string }
+  // bot-sale-cancel / T2: the CANCELLATION requests of a sale.
+  | { cancellationOfSaleId: string };
 
 /**
  * Locks the OPEN requests that wrap a legacy row (id order, §12.11). A zone
@@ -250,7 +252,12 @@ export async function lockOpenWrapping(
         ? Prisma.sql`cr."receiptEvidenceId" = ${link.receiptEvidenceId}`
         : 'shippingChargeRequestId' in link
           ? Prisma.sql`cr."shippingChargeRequestId" = ${link.shippingChargeRequestId}`
-          : Prisma.sql`cr."deliveryZoneRequestId" IN (
+          : 'cancellationOfSaleId' in link
+            ? Prisma.sql`cr."saleCancellationRequestId" IN (
+            SELECT scr."id" FROM "sale_cancellation_requests" scr
+            WHERE scr."tenantId" = ${tenantId}
+              AND scr."saleId" = ${link.cancellationOfSaleId})`
+            : Prisma.sql`cr."deliveryZoneRequestId" IN (
             SELECT dzr."id" FROM "delivery_zone_requests" dzr
             WHERE dzr."tenantId" = ${tenantId}
               AND dzr."validationId" = ${link.validationId})`;

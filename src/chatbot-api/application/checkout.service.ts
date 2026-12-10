@@ -115,6 +115,10 @@ export function computeCheckoutRequestHash(input: CheckoutRequestDto): string {
           expectedTotalCents: input.sale.expectedTotalCents,
           // Legacy members hash exactly as before T7 (stored receipts replay).
           shipping: canonicalShipping(classifyBotShipping(input.sale.shipping)),
+          // bot-sale-cancel / T4: joins the hash ONLY when present.
+          ...(input.sale.storeCreditCents !== undefined
+            ? { storeCreditCents: input.sale.storeCreditCents }
+            : {}),
         },
       }),
     )
@@ -424,6 +428,10 @@ export class CheckoutService {
           shippingAddressId: pickup ? null : (address?.id ?? null),
           items: input.sale.items,
           expectedTotalCents: input.sale.expectedTotalCents,
+          // bot-sale-cancel / T4 (S11) — store credit applied as a tender.
+          ...(input.sale.storeCreditCents !== undefined
+            ? { storeCreditCents: input.sale.storeCreditCents }
+            : {}),
           // Match the not_found quote even though the customer now has an ID.
           ...(customerResolution === 'created'
             ? { excludeRegisteredOnlyPromotions: true }

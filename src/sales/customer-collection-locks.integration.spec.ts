@@ -427,7 +427,9 @@ describeIfDb('«Cobrar todo» lock order (PostgreSQL)', () => {
           r.amountCents,
           r.status,
         ]),
-      ).toEqual([[b.A, aPayments[0].id, 'CARD_DEBIT', 300, 'PENDING']]);
+        // bot-sale-cancel / T1 (S8) — one refund per sale, not tied to a
+        // payment (salePaymentId null).
+      ).toEqual([[b.A, null, 'CARD_DEBIT', 300, 'PENDING']]);
       // the collection and its change stay untouched
       expect(after.collections).toEqual([
         expect.objectContaining({ appliedCents: 800, changeDueCents: 100 }),

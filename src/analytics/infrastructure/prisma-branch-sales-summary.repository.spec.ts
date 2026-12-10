@@ -115,8 +115,10 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
   it('binds the tenant into every tenant-sensitive SQL source', async () => {
     const { calls } = await run();
     expect(calls).toHaveLength(1);
-    expect(calls[0].values.filter((v) => v === TENANT)).toHaveLength(4);
-    expect(calls[0].sql.match(/"tenantId" = \$\d+/g)).toHaveLength(4);
+    // bot-sale-cancel / T4 — + the payout exclusion subquery (5 sources);
+    // follow-up D3 — + the store credit payments of the cohort (6).
+    expect(calls[0].values.filter((v) => v === TENANT)).toHaveLength(6);
+    expect(calls[0].sql.match(/"tenantId" = \$\d+/g)).toHaveLength(6);
   });
 
   it('derives both boundaries from Mexico City in SQL', async () => {
@@ -133,7 +135,13 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
 
   it('never reads tendered payments or the cached refund counter', async () => {
     const { calls } = await run();
-    expect(calls[0].text).not.toMatch(/sale_payments/);
+    // T4 follow-up D3 — `sale_payments` only for the STORE_CREDIT tender,
+    // subtracted from collected (never cash tendered).
+    expect(calls[0].text.match(/"sale_payments"/g)).toHaveLength(1);
+    expect(calls[0].text).toMatch(/sp\."method" = 'STORE_CREDIT'/);
+    expect(calls[0].text).toMatch(
+      /SUM\(GREATEST\("paidCents" - "storeCreditPaidCents", 0\)\)\s+FILTER \(WHERE "status" = 'CONFIRMED'\)/,
+    );
     expect(calls[0].text).not.toMatch(/settledCents/);
   });
 

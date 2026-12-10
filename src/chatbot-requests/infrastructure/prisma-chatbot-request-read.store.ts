@@ -34,7 +34,10 @@ import { phoneLookupPairs } from '../domain/canonical-phone';
 import { closedWindowCutoff } from '../domain/staff-inbox';
 import { windowClosingSoonRange } from '../domain/window-closing-soon';
 import { actorDisplayName } from '../domain/actor-display-name';
-import { MERGEABLE_SUBTYPES } from '../domain/chatbot-request.commands';
+import {
+  ALL_REQUEST_SUBTYPES,
+  MERGEABLE_SUBTYPES,
+} from '../domain/chatbot-request.commands';
 import type { CandidateRecord } from '../application/chatbot-request-reads.service';
 
 /** Requests inside one group of the grouped inbox (§3.8). */
@@ -477,8 +480,28 @@ export class PrismaChatbotRequestReadStore implements ChatbotRequestReadStore {
         ${closed7d('CANCELLED')} AS "cancelled7d",
         (SELECT count(*)::int FROM "chatbot_customer_groups" g
           WHERE g."tenantId" = ${t}) AS "openGroups",
-        ${open(Prisma.sql`r."assigneeUserId" IS NULL`)} AS "unassigned"`);
-    return row;
+        ${open(Prisma.sql`r."assigneeUserId" IS NULL`)} AS "unassigned",
+        -- bot-sale-cancel / T2 (doc 74 §4.3): open requests per subtype,
+        -- one plain count per subtype on (tenantId, subtype, closedAt): an
+        -- open row has no closedAt (no GROUP BY / Sort over the table).
+        jsonb_build_object(${Prisma.join(
+          ALL_REQUEST_SUBTYPES.map(
+            (subtype) => Prisma.sql`${subtype}::text, (
+              SELECT count(*)::int FROM "chatbot_requests" r
+              WHERE r."tenantId" = ${t}
+                AND r."subtype" = ${subtype}::"ChatbotRequestSubtype"
+                AND r."closedAt" IS NULL AND ${OPEN})`,
+          ),
+        )}) AS "bySubtype"`);
+    return {
+      ...row,
+      bySubtype: Object.fromEntries(
+        ALL_REQUEST_SUBTYPES.map((subtype) => [
+          subtype,
+          Number((row.bySubtype as Record<string, unknown>)[subtype] ?? 0),
+        ]),
+      ) as InboxCounts['bySubtype'],
+    };
   }
 
   history(q: HistoryQuery): Promise<RequestRecord[]> {
@@ -514,16 +537,18 @@ export class PrismaChatbotRequestReadStore implements ChatbotRequestReadStore {
       Prisma.sql`
       SELECT ${COLUMNS}, r."needs", r."context", r."resolution", r."resolvedAt",
              r."ambiguousCustomer", r."humanDecisionId", r."deliveryZoneRequestId",
-             r."receiptEvidenceId", r."shippingChargeRequestId"
+             r."receiptEvidenceId", r."shippingChargeRequestId",
+             r."saleCancellationRequestId"
       FROM "chatbot_requests" r WHERE r."tenantId" = ${tenantId} AND r."id" = ${id}`,
     );
     if (!request) return null;
-    // SAFETY: the detail select adds exactly these four link columns.
+    // SAFETY: the detail select adds exactly these five link columns.
     const links = request as unknown as {
       humanDecisionId: string | null;
       deliveryZoneRequestId: string | null;
       receiptEvidenceId: string | null;
       shippingChargeRequestId: string | null;
+      saleCancellationRequestId: string | null;
     };
     const customerId = request.customerId;
     const [

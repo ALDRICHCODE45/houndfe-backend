@@ -345,6 +345,17 @@ describe('ReceiptTicketDocument', () => {
       expect(text).toContain('Ref: SPEI-1');
     });
 
+    // bot-sale-cancel / T4 follow-up D2.
+    it('prints a store credit payment as «Saldo a favor»', () => {
+      const text = textOf({
+        ...receipt,
+        payments: [{ method: 'STORE_CREDIT', amountCents: 30_000 }],
+      });
+
+      expect(text).toContain('Saldo a favor');
+      expect(text).not.toContain('STORE_CREDIT');
+    });
+
     it('prints the empty-payments placeholder and the closing notes', () => {
       const text = textOf({ ...receipt, payments: [] });
 

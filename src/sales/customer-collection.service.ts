@@ -41,6 +41,17 @@
  *
  * Q4: anyone with `update:Sale` collects any sale of the customer (no
  * own-POS-sale rule). There is no reviewer (bot) entry point to this service.
+ * Store credit (bot-sale-cancel / S11 follow-up, owner 2026-12-10, doc 74
+ * §13-12): the fixed `store_credit` tender («Saldo a favor», no
+ * `paymentMethodId`) is accepted with the others. It is non-cash, so the
+ * allocation consumes it before cash and it is never change. Apply locks the
+ * customer row `FOR NO KEY UPDATE` (the ledger lock) BEFORE step 3 when a
+ * store credit tender is present, refuses 422 STORE_CREDIT_INSUFFICIENT
+ * {availableCents} under that lock before any write, and writes one
+ * SALE_DEBIT movement per sale for its store credit parts (so cancelling a
+ * sale gives back exactly its part). Store credit rows never reach the cash
+ * ledger. The preview checks the balance without locks.
+ *
  * S4/Q6: no listener notifies the CUSTOMER on `sale.payment.received` /
  * `sale.fully.paid` today (only the audit log listener), so the per-sale
  * events stay as they are and `customer.collection.recorded` is the single
@@ -59,6 +70,11 @@ import {
   type ICashLedger,
 } from '../cash-register/cash-ledger.port';
 import { businessToday } from '../inventory/domain/fefo-allocator';
+import {
+  applyStoreCreditMovement,
+  lockStoreCreditBalance,
+  storeCreditInsufficient,
+} from '../customers/store-credit/store-credit-ledger';
 import { BusinessRuleViolationError } from '../shared/domain/domain-error';
 import { OutboxWriterService } from '../shared/outbox/outbox-writer.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
@@ -114,6 +130,15 @@ interface ResolvedTender extends RequestTender {
 
 type Allocation = CollectionAllocation<CollectionSaleRow>;
 
+/** Σ of the `store_credit` tenders (0: none). */
+function storeCreditTendered(tenders: readonly RequestTender[]): number {
+  return tenders.reduce(
+    (sum, tender) =>
+      tender.method === 'store_credit' ? sum + tender.amountCents : sum,
+    0,
+  );
+}
+
 function ruleError(
   code: string,
   details?: Record<string, unknown>,
@@ -124,6 +149,16 @@ function ruleError(
 function toRequestTenders(
   payments: ReadonlyArray<RequestTender> | undefined,
 ): RequestTender[] {
+  // The fixed store credit tender is not in the payment-method catalog.
+  if (
+    (payments ?? []).some(
+      (payment) =>
+        payment.method === 'store_credit' &&
+        payment.paymentMethodId !== undefined,
+    )
+  ) {
+    throw ruleError('PAYMENT_METHOD_NOT_SUPPORTED');
+  }
   return (payments ?? []).map((payment) => ({
     method: payment.method,
     amountCents: payment.amountCents,
@@ -171,6 +206,7 @@ export class CustomerCollectionService {
     );
     const tenders = toRequestTenders(dto.payments);
     const allocation = allocateCollection(candidates, tenders);
+    await this.assertStoreCredit(customerId, tenders, false);
     const resolved = await this.resolveTenders(tenders);
     return this.buildPreview(customer, allocation, resolved, dto.saleIds);
   }
@@ -212,6 +248,17 @@ export class CustomerCollectionService {
       const ledger = this.requireCashLedger();
       await ledger.assertOpenSession(cashSessionId, actorId);
 
+      // Store credit: the customer row `FOR NO KEY UPDATE` first (the ledger
+      // lock, taken before the weaker KEY SHARE of `requireCustomer` so the
+      // transaction never upgrades a shared lock), so two collections /
+      // abonos cannot spend the same balance.
+      if (storeCreditTendered(tenders) > 0) {
+        await lockStoreCreditBalance(
+          this.tenantPrisma.getClient(),
+          this.tenantPrisma.getTenantId(),
+          customerId,
+        );
+      }
       const customer = await this.requireCustomer(customerId, true);
       const { candidates, fitsLockedSet } =
         dto.saleIds === undefined
@@ -227,6 +274,7 @@ export class CustomerCollectionService {
       // Allocation errors under the lock (NO_OPEN_DEBT, EXCEEDS_DEBT,
       // SALE_NOT_ELIGIBLE) answer before the debt-changed checks.
       const allocation = allocateCollection(candidates, tenders);
+      await this.assertStoreCredit(customerId, tenders, true);
       const resolved = await this.resolveTenders(tenders);
 
       if (
@@ -326,7 +374,25 @@ export class CustomerCollectionService {
         throw new Error(`COLLECTION_LEDGER_MISMATCH: sale ${sale.saleId}`);
       }
 
+      // Store credit: one SALE_DEBIT per sale (the customer row is locked
+      // since the start of the apply). Never money of the cash session.
+      const saleStoreCreditCents = rows.reduce(
+        (sum, payment) =>
+          payment.method === 'store_credit' ? sum + payment.amountCents : sum,
+        0,
+      );
+      if (saleStoreCreditCents > 0) {
+        await applyStoreCreditMovement(client, tenantId, {
+          customerId: customer.id,
+          type: 'SALE_DEBIT',
+          amountCents: -saleStoreCreditCents,
+          saleId: sale.saleId,
+          byUserId: actorId,
+        });
+      }
+
       rows.forEach((payment, index) => {
+        if (payment.method === 'store_credit') return;
         ledgerPayments.push({
           paymentId: updated.paymentIds[index],
           method: payment.method,
@@ -442,6 +508,31 @@ export class CustomerCollectionService {
   }
 
   // ─────────────────────────────── helpers ───────────────────────────────
+
+  /**
+   * 422 STORE_CREDIT_INSUFFICIENT {availableCents} when the store credit
+   * tenders exceed the customer's balance (apply: read under the lock taken
+   * first; preview: a plain read).
+   */
+  private async assertStoreCredit(
+    customerId: string,
+    tenders: readonly RequestTender[],
+    locked: boolean,
+  ): Promise<void> {
+    const wanted = storeCreditTendered(tenders);
+    if (wanted === 0) return;
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const available = locked
+      ? ((await lockStoreCreditBalance(client, tenantId, customerId)) ?? 0)
+      : ((
+          await client.customer.findFirst({
+            where: { id: customerId, tenantId },
+            select: { storeCreditBalanceCents: true },
+          })
+        )?.storeCreditBalanceCents ?? 0);
+    if (wanted > available) throw storeCreditInsufficient(available);
+  }
 
   private requireCashLedger(): ICashLedger {
     if (!this.cashLedger) {

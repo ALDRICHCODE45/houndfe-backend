@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -30,6 +31,7 @@ import { SettleRefundDto } from './dto/settle-refund.dto';
 import { UpdateSaleDueDateDto } from './dto/update-sale-due-date.dto';
 import { AssignSellerDto } from './dto/assign-seller.dto';
 import { CancelSaleDto } from './dto/cancel-sale.dto';
+
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import type { OrderCaller } from './orders/pos-order-read';
@@ -37,6 +39,11 @@ import type { OrderCaller } from './orders/pos-order-read';
 /** The permissions guard attaches the caller's CASL ability. */
 interface RequestWithAbility {
   ability?: OrderCaller;
+}
+
+/** bot-sale-cancel / T2 — the CASL ability of the caller (guard-built). */
+interface RequestWithCan {
+  ability?: { can(action: string, subject: string): boolean };
 }
 
 @Controller('sales')
@@ -62,6 +69,9 @@ export class SalesQueryController {
    */
   @Get('refunds/pending')
   @RequirePermissions(['read', 'SaleRefund'])
+  // bot-sale-cancel / T4 follow-up (doc 74 T3-5) — every refund response
+  // is no-store, like the refunds controller.
+  @Header('Cache-Control', 'no-store')
   listPendingRefunds(@Query() query: ListPendingRefundsQueryDto) {
     return this.salesService.listPendingRefunds(query);
   }
@@ -82,6 +92,7 @@ export class SalesQueryController {
   @Post('refunds/:refundId/settlements')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(['update', 'SaleRefund'])
+  @Header('Cache-Control', 'no-store')
   settleRefund(
     @Param('refundId', new ParseCuidPipe()) refundId: string,
     @Body() dto: SettleRefundDto,
@@ -100,6 +111,17 @@ export class SalesQueryController {
       dto,
       normalizedIdempotencyKey,
     );
+  }
+
+  /**
+   * bot-sale-cancel / T2 (S12, doc 74 §3.2) — GET /sales/:id/cancel-preview:
+   * the POS cancel dialog pre-filled (cancellable, expected deductions on
+   * what was paid). Same permission as cancelling (`delete:Sale`).
+   */
+  @Get(':id/cancel-preview')
+  @RequirePermissions(['delete', 'Sale'])
+  cancelPreview(@Param('id', new ParseUUIDPipe()) id: string) {
+    return this.salesService.getCancelPreview(id);
   }
 
   @Get(':id')
@@ -155,7 +177,14 @@ export class SalesQueryController {
     @Param('id', new ParseUUIDPipe()) id: string,
     @Body() dto: CancelSaleDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req?: RequestWithCan,
   ) {
-    return this.salesService.cancelSale(id, user.userId, dto);
+    // bot-sale-cancel / T2 (S12) — `deductions[]` different from the
+    // expected ones needs update:RefundDeduction (checked by the service
+    // against the expected list, under the sale lock).
+    return this.salesService.cancelSale(id, user.userId, dto, {
+      canEditDeductions:
+        req?.ability?.can('update', 'RefundDeduction') === true,
+    });
   }
 }

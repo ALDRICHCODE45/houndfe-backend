@@ -1561,7 +1561,11 @@ describe('ChatbotApiController', () => {
   it('POST /chatbot-api/sales/:saleId/cancel returns 401 without credentials', async () => {
     await request(httpServer())
       .post(`/chatbot-api/sales/${saleId}/cancel`)
-      .send({ reason: 'CUSTOMER_REQUEST', cashierUserId: cashierUserId })
+      .send({
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        reason: 'CUSTOMER_REQUEST',
+      })
       .expect(401);
   });
 
@@ -1569,7 +1573,11 @@ describe('ChatbotApiController', () => {
     await request(httpServer())
       .post(`/chatbot-api/sales/${saleId}/cancel`)
       .set('Authorization', 'Bearer svc_valid-key')
-      .send({ reason: 'CUSTOMER_REQUEST', cashierUserId: cashierUserId })
+      .send({
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        reason: 'CUSTOMER_REQUEST',
+      })
       .expect(403);
   });
 
@@ -1577,11 +1585,18 @@ describe('ChatbotApiController', () => {
     await request(httpServer())
       .post(`/chatbot-api/sales/${saleId}/cancel`)
       .set('Authorization', 'Bearer svc_sales-key')
-      .send({ reason: 'CUSTOMER_REQUEST', cashierUserId: cashierUserId })
+      .send({
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        reason: 'CUSTOMER_REQUEST',
+        cashierUserId: cashierUserId,
+      })
       .expect(200)
       .expect(({ body }: { body: unknown }) => {
         expect(service.cancelBotSale).toHaveBeenCalledWith({
           saleId,
+          phoneCountryCode: '52',
+          phone: '5512349901',
           reason: 'CUSTOMER_REQUEST',
           cashierUserId,
         });
@@ -1594,21 +1609,123 @@ describe('ChatbotApiController', () => {
       });
   });
 
+  // bot-sale-cancel / T1 (S1, S2; contract §4.1, §4.2).
+  it('POST /chatbot-api/sales/:saleId/cancel: cashierUserId is optional; the X-Idempotency-Key travels scoped to the credential', async () => {
+    await request(httpServer())
+      .post(`/chatbot-api/sales/${saleId}/cancel`)
+      .set('Authorization', 'Bearer svc_sales-key')
+      .set('X-Idempotency-Key', 'intento-1')
+      .send({
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        reason: 'CUSTOMER_REQUEST',
+        refundDestination: {
+          type: 'BANK_TRANSFER',
+          clabe: '012180001234567899',
+          holderName: '  Juan Pérez López ',
+        },
+      })
+      .expect(200);
+    expect(service.cancelBotSale).toHaveBeenLastCalledWith({
+      saleId,
+      phoneCountryCode: '52',
+      phone: '5512349901',
+      reason: 'CUSTOMER_REQUEST',
+      refundDestination: {
+        type: 'BANK_TRANSFER',
+        clabe: '012180001234567899',
+        holderName: 'Juan Pérez López',
+      },
+      idempotency: {
+        credentialId: expect.any(String) as unknown,
+        key: 'intento-1',
+      },
+    });
+  });
+
+  it.each([
+    ['empty', ''],
+    ['blank', '   '],
+    ['too long', 'k'.repeat(129)],
+    ['with a control character (tab)', 'a\tb'],
+  ])(
+    'POST /chatbot-api/sales/:saleId/cancel: a %s X-Idempotency-Key → 400 INVALID_IDEMPOTENCY_KEY',
+    async (_label, key) => {
+      service.cancelBotSale.mockClear();
+      const res = await request(httpServer())
+        .post(`/chatbot-api/sales/${saleId}/cancel`)
+        .set('Authorization', 'Bearer svc_sales-key')
+        .set('X-Idempotency-Key', key)
+        .send({
+          phoneCountryCode: '52',
+          phone: '5512349901',
+          reason: 'CUSTOMER_REQUEST',
+        });
+      expect(res.status).toBe(400);
+      expect((res.body as { error: string }).error).toBe(
+        'INVALID_IDEMPOTENCY_KEY',
+      );
+      expect(service.cancelBotSale).not.toHaveBeenCalled();
+    },
+  );
+
   it('POST /chatbot-api/sales/:saleId/cancel returns 400 for invalid reason', async () => {
     await request(httpServer())
       .post(`/chatbot-api/sales/${saleId}/cancel`)
       .set('Authorization', 'Bearer svc_sales-key')
-      .send({ reason: 'INVALID_REASON', cashierUserId: cashierUserId })
+      .send({
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        reason: 'INVALID_REASON',
+      })
       .expect(400);
   });
 
-  it('POST /chatbot-api/sales/:saleId/cancel returns 400 for missing cashierUserId', async () => {
-    await request(httpServer())
-      .post(`/chatbot-api/sales/${saleId}/cancel`)
-      .set('Authorization', 'Bearer svc_sales-key')
-      .send({ reason: 'CUSTOMER_REQUEST' })
-      .expect(400);
-  });
+  it.each([
+    ['missing phone fields', {}],
+    ['a phone with symbols', { phoneCountryCode: '52', phone: '55-1234' }],
+    [
+      'a country code too long',
+      { phoneCountryCode: '12345678901', phone: '5512349901' },
+    ],
+    [
+      'a non-uuid cashierUserId',
+      { phoneCountryCode: '52', phone: '5512349901', cashierUserId: 'x' },
+    ],
+    [
+      'an unknown member',
+      { phoneCountryCode: '52', phone: '5512349901', extra: 1 },
+    ],
+    [
+      'an unknown refundDestination type',
+      {
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        refundDestination: { type: 'CASH' },
+      },
+    ],
+    [
+      'a blank holderName',
+      {
+        phoneCountryCode: '52',
+        phone: '5512349901',
+        refundDestination: {
+          type: 'BANK_TRANSFER',
+          clabe: '012180001234567899',
+          holderName: '  a ',
+        },
+      },
+    ],
+  ])(
+    'POST /chatbot-api/sales/:saleId/cancel returns 400 for %s',
+    async (_label, body) => {
+      await request(httpServer())
+        .post(`/chatbot-api/sales/${saleId}/cancel`)
+        .set('Authorization', 'Bearer svc_sales-key')
+        .send({ reason: 'CUSTOMER_REQUEST', ...body })
+        .expect(400);
+    },
+  );
 
   // ── Q1 / WU1 — GET /chatbot-api/payment-details ────────────────────────
 

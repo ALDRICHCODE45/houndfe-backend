@@ -108,9 +108,14 @@ const at = (v: string) => new Date(v);
 const folioText = (n: number) => `S-${String(n).padStart(6, '0')}`;
 
 const ITEM_KEYS = [
+  // bot-sale-cancel / T1 (doc 74 §9): `amountCents`, `canceledVia` and
+  // `refundId` are additive, null on every notice but
+  // `refund.bot_cancel_pending`.
+  'amountCents',
   // restock-backorder / T2b: additive, null on every request and sale notice.
   'backorderId',
   'body',
+  'canceledVia',
   'cause',
   'createdAt',
   // customer-credit / T2: additive, null on every non-credit notice.
@@ -120,6 +125,7 @@ const ITEM_KEYS = [
   'level',
   'readAt',
   'reason',
+  'refundId',
   'requestId',
   'requestOpen',
   // pay-in-store-pickup / T2: additive, null on every request notice.

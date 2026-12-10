@@ -17,7 +17,8 @@ import type { SaleRefundMethod } from '../domain/sale.repository';
  */
 export interface PendingRefundRowDto {
   id: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout (doc 74 §8.3). */
+  saleId: string | null;
   method: SaleRefundMethod;
   amountCents: number;
   settledCents: number;

@@ -392,6 +392,90 @@ describeIfDb(
       expect(result.netSalesCents).toBeLessThanOrEqual(result.grossSalesCents);
     });
 
+    // bot-sale-cancel / T4 (doc 74 §8.3) — a store credit payout is a
+    // refund row without sale: neither a settled sale refund nor an
+    // obligation of the sales summary (the store credit was already counted
+    // when it was credited).
+    it('ignores store credit payouts (pending and settled)', async () => {
+      const repo = createRepository(BASELINE_TENANT_ID);
+      const customerId = randomUUID();
+      await prisma.customer.create({
+        data: { id: customerId, tenantId: BASELINE_TENANT_ID, firstName: 'P' },
+      });
+      const pendingId = randomUUID();
+      const settledId = randomUUID();
+      for (const id of [pendingId, settledId]) {
+        await prisma.saleRefund.create({
+          data: {
+            id,
+            tenantId: BASELINE_TENANT_ID,
+            origin: 'STORE_CREDIT_PAYOUT',
+            saleId: null,
+            customerId,
+            method: 'TRANSFER',
+            amountCents: 1000,
+            reason: 'OTHER',
+            destinationType: 'BANK_TRANSFER',
+            destinationClabe: '012180001234567899',
+            destinationHolderName: 'Titular',
+            createdAt: new Date('2026-07-01T12:00:00.000Z'),
+          },
+        });
+      }
+      await seedSettlement(settledId, 1000, '2026-07-01T23:00:00.000Z');
+
+      await expect(repo.aggregate(STANDARD_2026)).resolves.toMatchObject({
+        settledRefundsCents: 0,
+        pendingRefundObligationsCents: 0,
+      });
+    });
+
+    // bot-sale-cancel / T4 follow-up D3 — money paid with store credit is
+    // not new money (it was counted when the customer first paid): the
+    // STORE_CREDIT payments of a sale come out of `collectedCents`, while
+    // gross/net/debt/count stay as they are.
+    it('D3: collectedCents excludes the amounts paid with store credit', async () => {
+      const repo = createRepository(BASELINE_TENANT_ID);
+      const mid = '2026-07-01T18:00:00.000Z';
+      // 1 000 total: 600 store credit + 400 cash → collected 400.
+      const mixedId = await seedSale([mid, 1000, 1000, 1000, 0]);
+      // 500 total fully paid with store credit → collected 0.
+      const creditOnlyId = await seedSale([mid, 500, 500, 500, 0]);
+      // 300 total, cash only → collected 300.
+      const cashId = await seedSale([mid, 300, 300, 300, 0]);
+      // A canceled sale paid with store credit never counted as collected.
+      const canceledId = await seedSale([mid, 200, 200, 200, 0, 'CANCELED']);
+      const pay = async (
+        saleId: string,
+        method: 'CASH' | 'STORE_CREDIT',
+        amountCents: number,
+      ) =>
+        prisma.salePayment.create({
+          data: {
+            id: randomUUID(),
+            saleId,
+            userId,
+            tenantId: BASELINE_TENANT_ID,
+            method,
+            amountCents,
+          },
+        });
+      await pay(mixedId, 'STORE_CREDIT', 600);
+      await pay(mixedId, 'CASH', 400);
+      await pay(creditOnlyId, 'STORE_CREDIT', 500);
+      await pay(cashId, 'CASH', 300);
+      await pay(canceledId, 'STORE_CREDIT', 200);
+
+      await expect(repo.aggregate(STANDARD_2026)).resolves.toMatchObject({
+        grossSalesCents: 2000,
+        returnsCents: 200,
+        netSalesCents: 1800,
+        collectedCents: 700,
+        outstandingDebtCents: 0,
+        saleCount: 3,
+      });
+    });
+
     it('returns all metrics as zero for an empty range', async () => {
       const repo = createRepository(BASELINE_TENANT_ID);
 

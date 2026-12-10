@@ -15,6 +15,7 @@ import {
   checkoutError,
 } from '../application/checkout.service';
 import {
+  BusinessRuleViolationError,
   DomainError,
   InvalidArgumentError,
 } from '../../shared/domain/domain-error';
@@ -55,6 +56,11 @@ const MISSING = new Set([
   'SHIPPING_QUOTE_NOT_FOUND',
 ]);
 const MISMATCH_PARTS = new Set(['CUSTOMER', 'LINES', 'DESTINATION']);
+/** bot-sale-cancel / T4 — the detail member kept on each store credit code. */
+const STORE_CREDIT_DETAIL: Readonly<Record<string, string>> = {
+  STORE_CREDIT_INSUFFICIENT: 'availableCents',
+  STORE_CREDIT_EXCEEDS_TOTAL: 'totalCents',
+};
 
 /** New boundary only: never persist or return raw driver/domain message/details. */
 function safeError(error: unknown): HttpException {
@@ -74,6 +80,26 @@ function safeError(error: unknown): HttpException {
   // PET_ARCHIVED 422, code-only like every checkout error.
   if (error instanceof CustomerPetError) {
     return checkoutError(error.status, error.code);
+  }
+  // bot-sale-cancel / T4 (bot contract §8.2): the store credit refusals keep
+  // their one numeric detail (root + `details`, like every T3/T4 detail).
+  if (
+    error instanceof BusinessRuleViolationError &&
+    STORE_CREDIT_DETAIL[error.code] !== undefined
+  ) {
+    const key = STORE_CREDIT_DETAIL[error.code];
+    const value = error.details?.[key];
+    return new HttpException(
+      {
+        statusCode: 422,
+        error: error.code,
+        message: error.code,
+        ...(typeof value === 'number'
+          ? { [key]: value, details: { [key]: value } }
+          : {}),
+      },
+      422,
+    );
   }
   if (error instanceof DomainError && /^[A-Z][A-Z_]{1,79}$/.test(error.code)) {
     const status = CONFLICTS.has(error.code)

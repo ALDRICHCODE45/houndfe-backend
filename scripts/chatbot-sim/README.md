@@ -146,7 +146,11 @@ Sí hay endpoints de personal (JWT) para todo lo que preguntó el chatbot; el CL
 
 ```bash
 CHATBOT_SIM_API_URL=http://127.0.0.1:3010 pnpm chatbot-sim:staff <comando> …
+# backend del simulador del chatbot en :3013
+export CHATBOT_SIM_API_URL=http://localhost:3013
 ```
+
+Sin `CHATBOT_SIM_API_URL` el CLI usa `http://127.0.0.1:${PORT:-3000}`: si tu backend del simulador corre en `:3013`, exportá la variable como arriba.
 
 | Comando | Endpoint | Para |
 | --- | --- | --- |
@@ -160,6 +164,37 @@ CHATBOT_SIM_API_URL=http://127.0.0.1:3010 pnpm chatbot-sim:staff <comando> …
 | `message <requestId> <texto…>` | `POST /chatbot-requests/:id/messages` | Mensaje del personal en la conversación; requiere que el bot haya confirmado la sesión (`session-ack STARTED`). |
 | `reply <requestId> <texto…>` | `POST /chatbot-requests/:id/reply` | Responder una duda (`UNKNOWN_QUESTION`). |
 | `finish <requestId> <nota…>` | `POST /chatbot-requests/:id/finish` | Cerrar una conversación o queja (`conversation.ended`). |
+| `set-cancel-mode <modo> [umbralCentavos\|null] [--reminder-hours N]` | `GET` + `PUT /tenants/:id/pos-settings` | Modo de cancelación del bot en Centro: `INSTANT` (alias `IMMEDIATE`), `ALWAYS_APPROVAL` o `APPROVAL_ABOVE_THRESHOLD` (pide umbral; lo pagado ≥ umbral pide aprobación). `null` quita el umbral; `--reminder-hours` 1–168. Imprime los valores previos y **el comando listo para restaurarlos**. Solo las ventas **con pagos** piden aprobación. |
+| `approve-cancellation <requestId\|S-folio\|folioVenta> [--reason <nota>]` | `POST /chatbot-requests/:id/resolve` (`APPROVE_CANCELLATION`) | Aprueba una solicitud `CANCELLATION`: la venta se cancela (`canceledVia: BOT`) y el bot recibe `sale.cancel_approved`. |
+| `reject-cancellation <requestId\|S-folio\|folioVenta> "<motivo cliente>" [--reason <nota>]` | `POST /chatbot-requests/:id/resolve` (`REJECT_CANCELLATION`) | La rechaza: la venta sigue y el bot recibe `sale.cancel_rejected` con `customerReason` (1–300). `--reason` es la nota interna (por defecto «Rechazado desde el simulador del chatbot»). |
+| `remind-cancellation <requestId\|S-folio>` | `GET /chatbot-requests/…` + **BD local** (no hay ruta) | Fuerza el recordatorio sin esperar las horas: pone `sale_cancellation_requests."nextReminderAt"` en el pasado. El barrido de la API (cada 30 s, con el de apartados) lo manda en su siguiente ciclo: aviso al equipo y, **solo con el primer recordatorio**, `sale.cancel_still_pending` al bot. |
+| `settle-refund <refundId\|folioVenta> [--amount <centavos>] [--method <método>] [--reference <texto>]` | `GET /sales/refunds?q=…` + `POST /sales/refunds/:id/settlements` | Liquida un reembolso. Con folio de venta busca su reembolso abierto (`q`); por defecto paga **todo lo pendiente** (`remainingCents`) con `bank_transfer` (también `cash`, `card_credit`, `card_debit`, `transfer`, `voucher`, `other`, `credit`; `store_credit` no). Manda `Idempotency-Key` y `settledAt` = ahora, e imprime el estado antes/después. En una venta del bot, cuando el pendiente llega a 0 el bot recibe `refund.settled` (una vez por reembolso; los pagos parciales no lo mandan). |
+| `cancel-sale <saleId\|folio> [--reason <motivo>] [--note <nota>]` | `POST /sales/:id/cancel` | Cancelación del personal desde el POS (`canceledVia: POS`). Motivo por defecto `CUSTOMER_REQUEST` (también `ORDER_ERROR`, `OUT_OF_STOCK`, `DUPLICATE_SALE`, `OTHER`). En una venta del bot (o con una solicitud `CANCELLATION` abierta) el bot recibe `sale.canceled_by_staff`. |
+
+**Cancelaciones (doc 74, contrato `sale-cancel-bot-contract.md`).**
+
+- **Folios.** `S-000123` es el folio de la solicitud (búsqueda `q` de la bandeja). Cualquier otro texto se toma como folio de la venta (`A-202612-000044`): se busca la solicitud `CANCELLATION` **abierta** de esa venta (`decision.saleFolio`). En `cancel-sale` el folio se resuelve con `GET /sales?folio=…`.
+- **Resolver** lee `expectedVersion` de `GET /chatbot-requests/:id`, manda `Idempotency-Key` y reclama implícitamente una solicitud `NEW` (doc 12); no hace falta `claim`.
+- **Permiso `approve:SaleCancellation`.** Una base sembrada antes de T2 no se lo da al Manager y el resolve responde `403 INSUFFICIENT_PERMISSIONS`. Opciones: correr con `CHATBOT_SIM_MANAGER_EMAIL=admin@houndfe.com`, o darle el permiso con `node scripts/ops/grant-sale-cancel-permissions.cjs` (sin `--apply` solo muestra el plan) y volver a iniciar sesión (borrá `.tmp/chatbot-sim/staff-token.json` si el token guardado no lo trae).
+- **`remind-cancellation`** busca la solicitud por la API (id / `S-folio`) y escribe en la base local con el mismo candado del seed (`assertSafeTarget`: rechaza `NODE_ENV=production` y hosts que no sean locales). La base es la `DATABASE_URL` del `.env` del repo (la que lee la API; local `:5434`): una `DATABASE_URL` heredada del shell **se ignora** con un aviso (p. ej. la del Postgres propio del chatbot, `:55432`, que provocaba `relation "chatbot_requests" does not exist`). Para otra base usá `CHATBOT_SIM_DATABASE_URL=…`. Antes de escribir comprueba que la fila de la base coincide con la de la API (id y folio); si no, se detiene con `la base host:puerto/bd no es la de la API …` (nunca imprime credenciales). Solo sirve con la solicitud `NEW` / `IN_PROGRESS`; requiere la API levantada.
+- **No dejes la sucursal en otro modo:** al terminar, corré el comando de restauración que imprime `set-cancel-mode` (por defecto `set-cancel-mode INSTANT null --reminder-hours 24`).
+
+Flujo de prueba completo (venta pagada `paid-pending-delivery`):
+
+```bash
+export CHATBOT_SIM_API_URL=http://localhost:3013
+pnpm chatbot-sim:staff set-cancel-mode ALWAYS_APPROVAL --reminder-hours 1
+# el bot pide cancelar → 202 con requestId / requestFolio (S-000059)
+pnpm chatbot-sim:staff remind-cancellation S-000059          # ≤ 30 s: sale.cancel_still_pending
+pnpm chatbot-sim:staff reject-cancellation S-000059 "Tu pedido ya sale hoy."   # sale.cancel_rejected
+# el bot vuelve a pedirla → S-000060
+pnpm chatbot-sim:staff approve-cancellation A-202612-000044  # sale.cancel_approved
+pnpm chatbot-sim:staff settle-refund A-202612-000044 --reference SPEI-123   # refund.settled
+pnpm chatbot-sim:staff cancel-sale A-202612-000041           # sale.canceled_by_staff
+pnpm chatbot-sim:staff set-cancel-mode INSTANT null --reminder-hours 24
+```
+
+Las cancelaciones consumen escenarios del seed: `pnpm seed:chatbot-sim` los repone.
 
 Otros pasos del personal sin comando: recepción de compras `POST /procurement/goods-receipts`, cancelar un pedido por reposición `POST /backorders/:id/cancel`, mover/vencer un apartado `PATCH /sales/:id/hold` y `POST /sales/:id/hold/expire`, cobrar `POST /sales/:id/payments`.
 
@@ -169,4 +204,4 @@ Otros pasos del personal sin comando: recepción de compras `POST /procurement/g
 node --test 'scripts/chatbot-sim/*.test.cjs'
 ```
 
-Sin base ni red: scopes (contra `src/`), claves de idempotencia, planes de credencial / ajustes / origen / stock, cuerpos de producto, cuándo un escenario sigue vigente y el parser del CLI.
+Sin base ni red: scopes (contra `src/`), claves de idempotencia, planes de credencial / ajustes / origen / stock, cuerpos de producto, cuándo un escenario sigue vigente y el parser del CLI (incluidos los comandos de cancelación: modos y alias, folios, cuerpo del `PUT` de `pos-settings`, comando de restauración y cuerpo del resolve; `settle-refund`: opciones, elección del reembolso por folio, cuerpo de la liquidación; y qué base usa `remind-cancellation`).

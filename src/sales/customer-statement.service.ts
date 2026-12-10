@@ -58,6 +58,8 @@ const METHOD_LABELS: Record<string, string> = {
   VOUCHER: 'Vales',
   OTHER: 'Otro',
   CREDIT: 'Crédito',
+  // bot-sale-cancel / T4 (S11) — the fixed store credit tender.
+  STORE_CREDIT: 'Saldo a favor',
 };
 
 /** Due day: the UTC calendar date of the stored `dueDate`. */

@@ -203,7 +203,10 @@ describe('SalesQueryController', () => {
     const result = await controller.cancelSale(id, dto as any, user);
 
     expect(result).toEqual(expected);
-    expect(service.cancelSale).toHaveBeenCalledWith(id, 'user-1', dto);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- the mock is untyped, like the rest of this spec
+    expect(service.cancelSale).toHaveBeenCalledWith(id, 'user-1', dto, {
+      canEditDeductions: false,
+    });
   });
 
   it('POST /sales/:id/cancel — forwards service errors without masking', async () => {
@@ -593,10 +596,13 @@ describe('SalesQueryController HTTP integration', () => {
       .send(cancelBody)
       .expect(200)
       .expect(({ body }: { body: unknown }) => {
+        // bot-sale-cancel / T2 — plus whether the caller may change the
+        // expected deductions (update:RefundDeduction; not this one).
         expect(service.cancelSale).toHaveBeenCalledWith(
           cancelSaleId,
           'user-a',
           cancelBody,
+          { canEditDeductions: false },
         );
         expect(body).toEqual(cancelResult);
       });
@@ -727,6 +733,9 @@ describe('SalesQueryController HTTP integration', () => {
       page: 1,
       limit: 20,
     });
+    // bot-sale-cancel / T4 follow-up (doc 74 T3-5) — every refund response
+    // is no-store.
+    expect(res.headers['cache-control']).toBe('no-store');
   });
 
   it('GET /sales/refunds/pending returns an empty page with 200, never 404', async () => {
@@ -807,6 +816,8 @@ describe('SalesQueryController HTTP integration', () => {
       .set('idempotency-key', '  key-1  ')
       .send(settleBody)
       .expect(200)
+      // bot-sale-cancel / T4 follow-up (doc 74 T3-5) — no-store.
+      .expect('Cache-Control', 'no-store')
       .expect(({ body }: { body: unknown }) => {
         // The trimmed key reaches the service; the ISO string crosses the
         // wire unchanged (settledAt is already a canonical string).

@@ -5,6 +5,7 @@ import type { ICustomerRepository } from '../domain/customer.repository';
 import { Prisma, type Customer as PrismaCustomer } from '@prisma/client';
 import { CustomerHasActiveBackordersError } from '../domain/customer-has-active-backorders.error';
 import { CustomerHasOpenDebtError } from '../domain/customer-has-open-debt.error';
+import { CustomerHasStoreCreditError } from '../domain/customer-has-store-credit.error';
 import { mapDeadlockToConflict } from '../domain/concurrent-lock-conflict.error';
 
 /** Backorders that still hold a place in the queue or a reservation. */
@@ -126,6 +127,10 @@ export class PrismaCustomerRepository implements ICustomerRepository {
    * `openDebtCents` of its CONFIRMED sales, the listing metrics definition);
    * the sale rows are already locked, so a payment cannot race the check.
    *
+   * bot-sale-cancel / S11 (owner 2026-12-10) — then refused while the
+   * customer has store credit (409 CUSTOMER_HAS_STORE_CREDIT {balanceCents}),
+   * read from the customer row locked first (the ledger's lock order).
+   *
    * customer-credit / T3 (verify N1): the POS charge now takes the same
    * order (customer, then its draft sale row), so the two no longer
    * deadlock; any remaining lock race (deadlock victim) answers the
@@ -136,8 +141,13 @@ export class PrismaCustomerRepository implements ICustomerRepository {
     await mapDeadlockToConflict(() =>
       this.tenantPrisma.runInTransaction(async () => {
         const tx = this.tenantPrisma.getClient();
-        await tx.$queryRaw`
-        SELECT id FROM customers WHERE id = ${id} AND "tenantId" = ${tenantId} FOR UPDATE
+        // bot-sale-cancel / S11 — the balance is read from this locked row:
+        // the store credit ledger locks the same row first, so no credit can
+        // land after the check.
+        const locked = await tx.$queryRaw<
+          Array<{ id: string; storeCreditBalanceCents: number }>
+        >`
+        SELECT id, "storeCreditBalanceCents" FROM customers WHERE id = ${id} AND "tenantId" = ${tenantId} FOR UPDATE
       `;
         // customer-pets / T3 — the cascades below SET NULL the customer's sales
         // and delete its pets (which SET NULL their sale lines). POS draft writes
@@ -156,6 +166,12 @@ export class PrismaCustomerRepository implements ICustomerRepository {
         });
         if ((debt._sum.openDebtCents ?? 0) > 0) {
           throw new CustomerHasOpenDebtError();
+        }
+        const storeCreditCents = Number(
+          locked?.[0]?.storeCreditBalanceCents ?? 0,
+        );
+        if (storeCreditCents > 0) {
+          throw new CustomerHasStoreCreditError(storeCreditCents);
         }
         const active = await tx.backorder.findFirst({
           where: {

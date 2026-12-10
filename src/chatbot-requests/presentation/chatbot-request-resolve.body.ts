@@ -28,6 +28,15 @@ import {
   REJECT_SHIPPING_CHARGE,
 } from '../../human-decisions/domain/shipping-charge-resolve.request';
 import type { ResolveAction } from '../application/chatbot-request-commands.service';
+import {
+  DEDUCTION_NOTE_MAX,
+  DEDUCTION_REASON_MAX,
+  MAX_REFUND_DEDUCTIONS,
+  REFUND_DEDUCTION_KINDS,
+  type RefundDeductionKind,
+  type RemovedDeduction,
+  type RequestedDeduction,
+} from '../../sales/domain/refund-deductions';
 
 export interface ParsedResolveBody {
   expectedVersion: number;
@@ -67,6 +76,72 @@ const positiveInt = (value: unknown): number =>
 
 function exactKeys(body: Record<string, unknown>, allowed: string[]): void {
   if (Object.keys(body).some((key) => !allowed.includes(key))) invalid();
+}
+
+const isKind = (value: unknown): value is RefundDeductionKind =>
+  typeof value === 'string' &&
+  (REFUND_DEDUCTION_KINDS as readonly string[]).includes(value);
+
+const optionalText = (value: unknown, max: number): string | undefined => {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length > max) return invalid();
+  return value;
+};
+
+/**
+ * bot-sale-cancel / T2 — `deductions[]` / `removedDeductions[]` of an
+ * APPROVE_CANCELLATION (doc 74 §3.2 shape; the domain checks the rest).
+ */
+function deductionList(value: unknown): RequestedDeduction[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_REFUND_DEDUCTIONS) {
+    return invalid();
+  }
+  return value.map((raw): RequestedDeduction => {
+    const item = ownData(raw);
+    exactKeys(item, ['kind', 'amountCents', 'percent', 'reason', 'note']);
+    if (!isKind(item.kind)) return invalid();
+    if (
+      item.amountCents !== undefined &&
+      !(
+        typeof item.amountCents === 'number' &&
+        Number.isSafeInteger(item.amountCents)
+      )
+    ) {
+      return invalid();
+    }
+    if (
+      item.percent !== undefined &&
+      !(typeof item.percent === 'number' && Number.isFinite(item.percent))
+    ) {
+      return invalid();
+    }
+    const reason = optionalText(item.reason, DEDUCTION_REASON_MAX);
+    const note = optionalText(item.note, DEDUCTION_NOTE_MAX);
+    return {
+      kind: item.kind,
+      ...(item.amountCents !== undefined
+        ? { amountCents: item.amountCents }
+        : {}),
+      ...(item.percent !== undefined ? { percent: item.percent } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
+  });
+}
+
+function removedList(value: unknown): RemovedDeduction[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_REFUND_DEDUCTIONS) {
+    return invalid();
+  }
+  return value.map((raw): RemovedDeduction => {
+    const item = ownData(raw);
+    exactKeys(item, ['kind', 'reason']);
+    if (!isKind(item.kind)) return invalid();
+    const reason = optionalText(item.reason, DEDUCTION_REASON_MAX);
+    return { kind: item.kind, ...(reason !== undefined ? { reason } : {}) };
+  });
 }
 
 export function parseResolveBody(
@@ -165,6 +240,60 @@ export function parseResolveBody(
       return {
         expectedVersion: positiveInt(body.expectedVersion),
         action: { type: 'REJECT_RECEIPT', reason, customerReason },
+      };
+    }
+    // bot-sale-cancel / T2 (doc 74 §4.2).
+    case 'APPROVE_CANCELLATION': {
+      exactKeys(body, [
+        'expectedVersion',
+        'action',
+        'reason',
+        'deductions',
+        'removedDeductions',
+      ]);
+      const reason =
+        body.reason === undefined
+          ? undefined
+          : typeof body.reason === 'string' &&
+              body.reason.trim().length > 0 &&
+              body.reason.trim().length <= REASON_MAX
+            ? body.reason.trim()
+            : invalid();
+      const deductions = deductionList(body.deductions);
+      const removedDeductions = removedList(body.removedDeductions);
+      return {
+        expectedVersion: positiveInt(body.expectedVersion),
+        action: {
+          type: 'APPROVE_CANCELLATION',
+          ...(reason !== undefined ? { reason } : {}),
+          ...(deductions !== undefined ? { deductions } : {}),
+          ...(removedDeductions !== undefined ? { removedDeductions } : {}),
+        },
+      };
+    }
+    case 'REJECT_CANCELLATION': {
+      exactKeys(body, [
+        'expectedVersion',
+        'action',
+        'reason',
+        'customerReason',
+      ]);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      const customerReason =
+        typeof body.customerReason === 'string'
+          ? body.customerReason.trim()
+          : '';
+      if (
+        reason.length === 0 ||
+        reason.length > REASON_MAX ||
+        customerReason.length === 0 ||
+        customerReason.length > CUSTOMER_REASON_MAX
+      ) {
+        invalid();
+      }
+      return {
+        expectedVersion: positiveInt(body.expectedVersion),
+        action: { type: 'REJECT_CANCELLATION', reason, customerReason },
       };
     }
     default:

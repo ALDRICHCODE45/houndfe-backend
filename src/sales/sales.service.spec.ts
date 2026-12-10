@@ -72,6 +72,12 @@ function makeMockSaleRepo(overrides: Partial<ISaleRepository> = {}) {
     markPaymentIdempotencySucceeded: jest.fn(),
     acquireCancellationIdempotency: jest.fn(),
     markCancellationIdempotencySucceeded: jest.fn(),
+    // bot-sale-cancel / T1 — the bot key slot and the read-back of the
+    // cancellation (channel + refund rows).
+    acquireBotCancellationIdempotency: jest.fn(),
+    findCancellationFacts: jest
+      .fn()
+      .mockResolvedValue({ canceledVia: null, refunds: [] }),
     // rfs-3 — settlement idempotency slot plus the atomic append it guards.
     acquireSettlementIdempotency: jest.fn(),
     releaseSettlementIdempotency: jest.fn(),
@@ -289,6 +295,22 @@ describe('SalesService', () => {
             // bulk-selling / T3 — the bot path reads each product's bulk
             // columns (null: an ordinary product as far as the mock goes).
             product: { findUnique: jest.fn().mockResolvedValue(null) },
+            // bot-sale-cancel / T1 (S5) — the cancel looks for PENDING
+            // receipts of the sale (none as far as the mock goes).
+            receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
+            // bot-sale-cancel / T2 — no open CANCELLATION request (raw lock),
+            // no POS settings row (default policy NONE), the staff actor and
+            // the sale's shipping charge.
+            $queryRaw: jest.fn().mockResolvedValue([]),
+            tenantPosSettings: {
+              findUnique: jest.fn().mockResolvedValue(null),
+            },
+            user: { findUnique: jest.fn().mockResolvedValue(null) },
+            sale: {
+              findFirst: jest
+                .fn()
+                .mockResolvedValue({ shippingChargeCents: 0, paidCents: 0 }),
+            },
           }) as never,
       ),
     };
@@ -5576,7 +5598,7 @@ describe('SalesService', () => {
       expect(saleRepo.persistCancellation).toHaveBeenCalledWith(
         expect.objectContaining({ id: sale.id, cancelReason: 'OTHER' }),
         [],
-        { cancelNote: 'Cliente se arrepintió' },
+        { cancelNote: 'Cliente se arrepintió', canceledVia: 'POS' },
       );
     });
 
@@ -5653,20 +5675,22 @@ describe('SalesService', () => {
           status: 'CANCELED',
           cancelReason: 'ORDER_ERROR',
         }),
+        // bot-sale-cancel / T1 (S8) — ONE refund per sale (not per payment),
+        // with the first payment's method. T2 (S12): the gross and the
+        // applied deductions (none: no policy row).
         [
           {
-            salePaymentId: 'payment-1',
+            salePaymentId: null,
             method: 'cash',
-            amountCents: 4000,
+            amountCents: 4500,
             reason: 'ORDER_ERROR',
-          },
-          {
-            salePaymentId: 'payment-2',
-            method: 'transfer',
-            amountCents: 500,
-            reason: 'ORDER_ERROR',
+            grossCents: 4500,
+            deductions: [],
+            // bot-sale-cancel / T3 (S10) — no destination sent.
+            destination: null,
           },
         ],
+        { canceledVia: 'POS' },
       );
       expect(outboxWriter.publish).toHaveBeenCalledWith(
         expect.anything(),
@@ -5867,6 +5891,11 @@ describe('SalesService', () => {
         'CANCELED',
       );
       saleRepo.findByIdForUpdate.mockResolvedValue(sale);
+      // bot-sale-cancel / T1 — the replay reads the stored refund back.
+      saleRepo.findCancellationFacts.mockResolvedValue({
+        canceledVia: 'POS',
+        refunds: [{ id: 'refund-1', amountCents: 4500, settledCents: 1000 }],
+      });
 
       const result = await service.cancelSale(sale.id, 'user-1', {
         reason: 'ORDER_ERROR',
@@ -5880,6 +5909,15 @@ describe('SalesService', () => {
           { productId: 'prod-1', variantId: 'var-1', quantity: 2 },
         ],
         canceledAt: '2026-06-23T12:00:00.000Z',
+        canceledVia: 'POS',
+        refund: {
+          refundId: 'refund-1',
+          grossCents: 4500,
+          deductions: [],
+          netCents: 4500,
+          remainingCents: 3500,
+          destination: null,
+        },
       });
       expect(saleRepo.persistCancellation).not.toHaveBeenCalled();
       expect(promotionUsageRepo.restoreForSale.mock.calls).toEqual([]);
@@ -5945,13 +5983,32 @@ describe('SalesService', () => {
         const reverse = journaled('REVERSED');
         const sale = buildConfirmedSaleForCancel('sale-j-4', 'CREDIT');
         saleRepo.findByIdForUpdate.mockResolvedValue(sale);
-
-        await service.cancelSale(
-          'sale-j-4',
-          'user-1',
-          { reason: 'ORDER_ERROR' },
-          { origin: 'bot' },
+        // bot-sale-cancel / T1 — the bot path: ownership read, no key.
+        (tenantPrisma.getClient as jest.Mock).mockImplementation(
+          () =>
+            ({
+              sale: {
+                findFirst: jest.fn().mockResolvedValue({
+                  userId: 'user-1',
+                  customerId: 'customer-1',
+                }),
+              },
+              receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
+              // bot-sale-cancel / T2 — see the default mock client.
+              $queryRaw: jest.fn().mockResolvedValue([]),
+              tenantPosSettings: {
+                findUnique: jest.fn().mockResolvedValue(null),
+              },
+              tenantMembership: { findFirst: jest.fn() },
+            }) as never,
         );
+
+        await service.cancelSaleForBot({
+          saleId: 'sale-j-4',
+          phoneCountryCode: '52',
+          phone: '5512345678',
+          reason: 'ORDER_ERROR',
+        });
 
         expect(reverse).toHaveBeenCalledWith(
           expect.objectContaining({ actor: { kind: 'bot', userId: 'user-1' } }),
@@ -5996,6 +6053,7 @@ describe('SalesService', () => {
           debtCents: 0,
         }),
         [],
+        { canceledVia: 'POS' },
       );
       expect(promotionUsageRepo.restoreForSale.mock.calls).toContainEqual([
         sale.id,
@@ -6059,13 +6117,15 @@ describe('SalesService', () => {
           cancelReason: 'CUSTOMER_REQUEST',
           canceledByUserId: 'manager-1',
         }),
+        // bot-sale-cancel / T1 (S8) — one refund per sale, no payment link.
         [
           expect.objectContaining({
-            salePaymentId: 'pay-1',
+            salePaymentId: null,
             amountCents: 4500,
             reason: 'CUSTOMER_REQUEST',
           }),
         ],
+        { canceledVia: 'POS' },
       );
       expect(outboxWriter.publish).toHaveBeenCalledWith(
         expect.anything(),
@@ -15495,18 +15555,27 @@ describe('SalesService — settleRefund', () => {
 
   const expectedResponse = (
     overrides: Partial<RefundSettlementResponseDto> = {},
-  ): RefundSettlementResponseDto => ({
-    settlementId: SETTLEMENT_ID,
-    refundId: REFUND_ID,
-    saleId: SALE_ID,
-    amountCents: 2500,
-    method: 'cash',
-    reference: REFERENCE,
-    settledAt: SETTLED_AT,
-    settledCents: 2500,
-    outstandingCents: 500,
-    ...overrides,
-  });
+  ): RefundSettlementResponseDto => {
+    const response: RefundSettlementResponseDto = {
+      settlementId: SETTLEMENT_ID,
+      refundId: REFUND_ID,
+      saleId: SALE_ID,
+      amountCents: 2500,
+      method: 'cash',
+      reference: REFERENCE,
+      settledAt: SETTLED_AT,
+      settledCents: 2500,
+      outstandingCents: 500,
+      ...overrides,
+    };
+    // bot-sale-cancel / T3 (doc 74 §5.6) — the refund status after it.
+    return {
+      ...response,
+      status:
+        overrides.status ??
+        (response.outstandingCents === 0 ? 'SETTLED' : 'PARTIALLY_SETTLED'),
+    };
+  };
 
   /** Records a write and whether it ran inside the tx callback. */
   const noteWrite = (name: string): void => {

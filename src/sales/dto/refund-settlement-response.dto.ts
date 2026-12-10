@@ -1,7 +1,7 @@
 import { isUUID } from 'class-validator';
 import { isCuid } from '../../shared/pipes/parse-cuid.pipe';
-import type { SaleRefundMethod } from '../domain/sale.repository';
-import { MAX_CENTS, SALE_REFUND_METHODS } from './settle-refund.dto';
+import type { RefundSettlementMethod } from '../domain/sale.repository';
+import { MAX_CENTS, REFUND_SETTLEMENT_METHODS } from './settle-refund.dto';
 
 /**
  * rfs-3a — replayable response contract for one persisted refund settlement.
@@ -12,13 +12,20 @@ import { MAX_CENTS, SALE_REFUND_METHODS } from './settle-refund.dto';
 export interface RefundSettlementResponseDto {
   settlementId: string;
   refundId: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout (doc 74 §8.3). */
+  saleId: string | null;
   amountCents: number;
-  method: SaleRefundMethod;
+  method: RefundSettlementMethod;
   reference: string | null;
   settledAt: string;
   settledCents: number;
   outstandingCents: number;
+  /**
+   * bot-sale-cancel / T3 (doc 74 §5.6) — the refund's status and version
+   * after this settlement (absent on settlements stored before T3).
+   */
+  status?: 'PARTIALLY_SETTLED' | 'SETTLED';
+  version?: number;
 }
 
 /**
@@ -40,8 +47,8 @@ const isInstallmentAmount = (value: unknown): value is number =>
 const isBalanceCents = (value: unknown): value is number =>
   isInteger(value) && value >= 0 && value <= MAX_CENTS;
 
-const isSaleRefundMethod = (value: unknown): value is SaleRefundMethod =>
-  SALE_REFUND_METHODS.some((method) => method === value);
+const isSaleRefundMethod = (value: unknown): value is RefundSettlementMethod =>
+  REFUND_SETTLEMENT_METHODS.some((method) => method === value);
 
 /** Accepts only the canonical `Date.prototype.toISOString()` rendering. */
 const isCanonicalIsoTimestamp = (value: unknown): value is string => {
@@ -73,7 +80,7 @@ export function isRefundSettlementResponseDto(
   return (
     isUuid(record.settlementId) &&
     isCuid(record.refundId) &&
-    isUuid(record.saleId) &&
+    (record.saleId === null || isUuid(record.saleId)) &&
     isInstallmentAmount(amountCents) &&
     isSaleRefundMethod(record.method) &&
     (record.reference === null || typeof record.reference === 'string') &&

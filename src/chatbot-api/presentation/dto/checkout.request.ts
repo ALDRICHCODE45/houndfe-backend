@@ -117,6 +117,19 @@ export class CheckoutSaleDto {
   @ValidateNested()
   @Type(botSaleShippingType)
   shipping?: BotSaleShipping;
+
+  /**
+   * bot-sale-cancel / T4 (S11; bot contract §8.2) — store credit to apply
+   * (≥ 1): ≤ the customer's balance (422 STORE_CREDIT_INSUFFICIENT
+   * {availableCents}) and ≤ the sale total (422 STORE_CREDIT_EXCEEDS_TOTAL
+   * {totalCents}). A STORE_CREDIT payment of the sale, debited in the
+   * checkout transaction. Part of the request hash only when present.
+   */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2_147_483_647)
+  storeCreditCents?: number;
 }
 export class CheckoutRequestDto {
   @IsString()

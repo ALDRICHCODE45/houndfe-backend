@@ -79,6 +79,16 @@ const MESSAGES: Record<string, string> = {
   TEMPLATE_NOT_CONFIGURED: 'No WhatsApp template is configured',
   REQUEST_ERROR: 'Request failed',
   INTERNAL_ERROR: 'Internal server error',
+  // bot-sale-cancel / T2 — APPROVE_CANCELLATION (doc 74 §4.2).
+  REFUND_DEDUCTION_FORBIDDEN:
+    'Changing the expected deductions needs update:RefundDeduction',
+  REFUND_DEDUCTION_REASON_REQUIRED:
+    'Every changed, added or removed deduction needs a reason',
+  DEDUCTIONS_EXCEED_GROSS: 'The deductions exceed what was paid',
+  SALE_NOT_CANCELLABLE: 'The sale is not cancellable',
+  SALE_DELIVERED_CANNOT_CANCEL:
+    'The order was shipped or delivered: it cannot be cancelled',
+  SHIPMENT_ACTIVE: 'The order has an active carrier label',
   // SHIPPING_CHARGE (shipping-support-policy / T5b): the shipping quote codes.
   SHIPPING_CHARGE_REVIEW_NOT_REQUIRED:
     'The cart no longer needs a shipping charge review; quote it normally',

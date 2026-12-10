@@ -7,16 +7,47 @@
  * the sales approval gate and cross-tenant admin reads; `TenantPosSettings`
  * is still listed in TENANT_SCOPED_MODELS as the fail-open allowlist requires.
  */
-import { Injectable } from '@nestjs/common';
-import type { TenantPosSettings } from '@prisma/client';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { Prisma, type TenantPosSettings } from '@prisma/client';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import {
   DEFAULT_POS_SETTINGS,
   assertValidPosSettings,
   normalizeCreditReminderOffsets,
+  validateBotCancelSettings,
+  type BotCancelSettings,
   type PosSettingsInput,
   type PosSettingsResponse,
 } from '../domain/pos-settings';
+
+/** bot-sale-cancel / T2 — the four new keys of a stored row (or defaults). */
+export function botCancelSettingsOf(
+  row: TenantPosSettings | null,
+): BotCancelSettings {
+  if (!row) {
+    return {
+      botCancelMode: DEFAULT_POS_SETTINGS.botCancelMode,
+      botCancelApprovalThresholdCents:
+        DEFAULT_POS_SETTINGS.botCancelApprovalThresholdCents,
+      botCancelApprovalReminderHours:
+        DEFAULT_POS_SETTINGS.botCancelApprovalReminderHours,
+      refundDeductionPolicy: { ...DEFAULT_POS_SETTINGS.refundDeductionPolicy },
+    };
+  }
+  return {
+    botCancelMode: row.botCancelMode,
+    botCancelApprovalThresholdCents: row.botCancelApprovalThresholdCents,
+    botCancelApprovalReminderHours: row.botCancelApprovalReminderHours,
+    refundDeductionPolicy: {
+      type: row.refundDeductionType,
+      percent:
+        row.refundDeductionType === 'PERCENT' &&
+        row.refundDeductionPercent !== null
+          ? Number(row.refundDeductionPercent)
+          : null,
+    },
+  };
+}
 
 const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
   row
@@ -31,6 +62,7 @@ const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
         creditOverduePolicy: row.creditOverduePolicy,
         creditRemindersEnabled: row.creditRemindersEnabled,
         creditReminderOffsetsDays: row.creditReminderOffsetsDays,
+        ...botCancelSettingsOf(row),
         updatedAt: row.updatedAt.toISOString(),
       }
     : {
@@ -38,6 +70,7 @@ const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
         creditReminderOffsetsDays: [
           ...DEFAULT_POS_SETTINGS.creditReminderOffsetsDays,
         ],
+        ...botCancelSettingsOf(null),
       };
 
 @Injectable()
@@ -54,6 +87,60 @@ export class PosSettingsService {
     input: PosSettingsInput,
   ): Promise<PosSettingsResponse> {
     assertValidPosSettings(input);
+    // bot-sale-cancel / T2 — the four new keys are validated against what
+    // stays stored (THRESHOLD_REQUIRED looks at the result of the PUT). T2
+    // verifier follow-up: that row is read under its lock (`FOR UPDATE`,
+    // created first when missing) and written in the same transaction, so
+    // two concurrent PUTs (mode / threshold) cannot both pass on a stale read
+    // and lose one another's change.
+    const touchesBotCancel =
+      input.botCancelMode !== undefined ||
+      input.botCancelApprovalThresholdCents !== undefined ||
+      input.botCancelApprovalReminderHours !== undefined ||
+      input.refundDeductionPolicy !== undefined;
+    if (!touchesBotCancel) {
+      return toResponse(
+        await this.write(this.prisma, tenantId, actorUserId, input, null),
+      );
+    }
+    const row = await this.prisma.$transaction(async (tx) => {
+      // INSERT … ON CONFLICT DO NOTHING: concurrent first PUTs serialize on
+      // the key; a refused PUT rolls the default row back.
+      await tx.tenantPosSettings.createMany({
+        data: [{ tenantId, updatedById: actorUserId }],
+        skipDuplicates: true,
+      });
+      await tx.$queryRaw(Prisma.sql`
+        SELECT "tenantId" FROM "tenant_pos_settings"
+        WHERE "tenantId" = ${tenantId}
+        FOR UPDATE`);
+      const checked = validateBotCancelSettings(
+        input,
+        botCancelSettingsOf(
+          await tx.tenantPosSettings.findUnique({ where: { tenantId } }),
+        ),
+      );
+      if (!checked.ok) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'VALIDATION',
+          message: 'VALIDATION',
+          fields: checked.fields,
+        });
+      }
+      return this.write(tx, tenantId, actorUserId, input, checked.value);
+    });
+    return toResponse(row);
+  }
+
+  /** The upsert of a PUT (`botCancel`: the validated four keys, or null). */
+  private write(
+    db: Pick<Prisma.TransactionClient, 'tenantPosSettings'>,
+    tenantId: string,
+    actorUserId: string,
+    input: PosSettingsInput,
+    botCancel: BotCancelSettings | null,
+  ): Promise<TenantPosSettings> {
     const data = {
       manualPriceManagerApprovalPercent:
         input.manualPriceManagerApprovalPercent,
@@ -87,14 +174,27 @@ export class PosSettingsService {
             ),
           }
         : {}),
+      ...(botCancel
+        ? {
+            botCancelMode: botCancel.botCancelMode,
+            botCancelApprovalThresholdCents:
+              botCancel.botCancelApprovalThresholdCents,
+            botCancelApprovalReminderHours:
+              botCancel.botCancelApprovalReminderHours,
+            refundDeductionType: botCancel.refundDeductionPolicy.type,
+            refundDeductionPercent:
+              botCancel.refundDeductionPolicy.percent === null
+                ? null
+                : new Prisma.Decimal(botCancel.refundDeductionPolicy.percent),
+          }
+        : {}),
       updatedById: actorUserId,
     };
-    const row = await this.prisma.tenantPosSettings.upsert({
+    return db.tenantPosSettings.upsert({
       where: { tenantId },
       create: { tenantId, ...data },
       update: data,
     });
-    return toResponse(row);
   }
 
   /** The approval threshold of the sucursal; null = never (default). */

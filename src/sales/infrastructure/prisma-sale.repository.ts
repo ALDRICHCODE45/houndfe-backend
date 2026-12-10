@@ -61,6 +61,10 @@ import type {
 } from '../dto/sales-list-filter.types';
 import { ListSalesShipmentStatus } from '../dto/list-sales-query.dto';
 import { toStaffSaleHoldView } from '../domain/sale-hold';
+import {
+  destinationColumns,
+  historyDestination,
+} from '../domain/refund-destination';
 import { paymentDueAtFor } from '../domain/payment-reminder';
 import { readPaymentDeadlineHours } from '../../chatbot-requests/infrastructure/chatbot-sla-policy';
 import {
@@ -79,7 +83,13 @@ type SaleDeliveryMethodColumn = 'CARRIER' | 'OWN_ROUTE' | 'STORE_PICKUP';
  * `GET /sales/drafts` list) — one constant so both shapes cannot drift.
  */
 const DRAFT_CUSTOMER_SUMMARY_INCLUDE = {
-  select: { id: true, firstName: true, lastName: true },
+  // bot-sale-cancel / T4 (S11, doc 74 §7) — + the store credit balance.
+  select: {
+    id: true,
+    firstName: true,
+    lastName: true,
+    storeCreditBalanceCents: true,
+  },
 } as const;
 
 /**
@@ -88,7 +98,12 @@ const DRAFT_CUSTOMER_SUMMARY_INCLUDE = {
  * shipping snapshot columns. `null` when there is no customer / no snapshot.
  */
 function toDraftSummaries(row: {
-  customer: { id: string; firstName: string; lastName: string | null } | null;
+  customer: {
+    id: string;
+    firstName: string;
+    lastName: string | null;
+    storeCreditBalanceCents?: number;
+  } | null;
   shippingAddressId: string | null;
   shippingStreet: string | null;
   shippingExteriorNumber: string | null;
@@ -105,6 +120,7 @@ function toDraftSummaries(row: {
           id: row.customer.id,
           firstName: row.customer.firstName,
           lastName: row.customer.lastName,
+          storeCreditBalanceCents: row.customer.storeCreditBalanceCents ?? 0,
         }
       : null,
     shippingAddress:
@@ -415,6 +431,8 @@ function toDomainRefundMethod(method: string): SaleRefundMethod {
       return 'other';
     case 'CREDIT':
       return 'credit';
+    case 'STORE_CREDIT':
+      return 'store_credit';
     default:
       throw new BusinessRuleViolationError(
         'UNSUPPORTED_SALE_REFUND_METHOD',
@@ -432,6 +450,8 @@ type IdempotencyOperation =
   | 'sale_charge'
   | 'sale_payment'
   | 'sale_cancel'
+  // bot-sale-cancel / T1 (S2) — the bot's optional cancel key (in-tx slot).
+  | 'bot_sale_cancel'
   | 'sale_hold_expire'
   | 'bot_sale_register'
   | 'sale_refund_settlement'
@@ -549,8 +569,11 @@ export class PrismaSaleRepository implements ISaleRepository {
     return tenantId;
   }
 
-  private failSettlement(code: string): never {
-    throw new BusinessRuleViolationError(code, code);
+  private failSettlement(
+    code: string,
+    details?: Record<string, unknown>,
+  ): never {
+    throw new BusinessRuleViolationError(code, code, details);
   }
 
   /**
@@ -1659,7 +1682,10 @@ export class PrismaSaleRepository implements ISaleRepository {
   async persistCancellation(
     sale: Sale,
     refunds: PersistedSaleRefundRecord[],
-    options: { cancelNote?: string | null } = {},
+    options: {
+      cancelNote?: string | null;
+      canceledVia?: 'BOT' | 'POS' | 'SYSTEM';
+    } = {},
   ): Promise<void> {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.requireTenantId();
@@ -1676,30 +1702,106 @@ export class PrismaSaleRepository implements ISaleRepository {
         ...(options.cancelNote !== undefined
           ? { cancelNote: options.cancelNote }
           : {}),
+        // bot-sale-cancel / T1 (S6).
+        ...(options.canceledVia !== undefined
+          ? { canceledVia: options.canceledVia }
+          : {}),
       },
     });
 
-    if (refunds.length === 0) {
-      return;
+    // bot-sale-cancel / T2 (S12, doc 74 §5.3) — one row per refund with its
+    // gross and applied deductions, and its CREATED history row.
+    for (const refund of refunds) {
+      const created = await prisma.saleRefund.create({
+        data: {
+          tenantId,
+          saleId: sale.id,
+          salePaymentId: refund.salePaymentId,
+          method: refund.method.toUpperCase() as
+            | 'CASH'
+            | 'CARD_CREDIT'
+            | 'CARD_DEBIT'
+            | 'TRANSFER'
+            | 'VOUCHER'
+            | 'OTHER'
+            | 'CREDIT'
+            | 'STORE_CREDIT',
+          amountCents: refund.amountCents,
+          reason: refund.reason,
+          grossCents: refund.grossCents ?? refund.amountCents,
+          deductions: (refund.deductions ??
+            []) as unknown as Prisma.InputJsonArray,
+          // bot-sale-cancel / T3 (S10) — the destination (none = NULLs).
+          ...(refund.destination
+            ? (() => {
+                const columns = destinationColumns(refund.destination);
+                return {
+                  destinationType: columns.type,
+                  destinationClabe: columns.clabe,
+                  destinationHolderName: columns.holderName,
+                };
+              })()
+            : {}),
+        },
+        select: { id: true },
+      });
+      await prisma.saleRefundEvent.create({
+        data: {
+          tenantId,
+          saleRefundId: created.id,
+          action: 'CREATED',
+          after: {
+            grossCents: refund.grossCents ?? refund.amountCents,
+            netCents: refund.amountCents,
+            deductions: (refund.deductions ?? []).map((item) => {
+              const d = item as {
+                kind: string;
+                amountCents: number;
+                percent: number | null;
+              };
+              return {
+                kind: d.kind,
+                amountCents: d.amountCents,
+                percent: d.percent ?? null,
+              };
+            }),
+            // T3 — type + last four digits only (never the full CLABE).
+            destination: historyDestination(
+              destinationColumns(refund.destination ?? null),
+            ),
+          },
+        },
+      });
     }
+  }
 
-    await prisma.saleRefund.createMany({
-      data: refunds.map((refund) => ({
-        tenantId,
-        saleId: sale.id,
-        salePaymentId: refund.salePaymentId,
-        method: refund.method.toUpperCase() as
-          | 'CASH'
-          | 'CARD_CREDIT'
-          | 'CARD_DEBIT'
-          | 'TRANSFER'
-          | 'VOUCHER'
-          | 'OTHER'
-          | 'CREDIT',
-        amountCents: refund.amountCents,
-        reason: refund.reason,
-      })),
-    });
+  /** bot-sale-cancel / T1 — see the port doc. Tenant-scoped, any client. */
+  async findCancellationFacts(saleId: string) {
+    const prisma = this.tenantPrisma.getClient();
+    const tenantId = this.requireTenantId();
+    const [sale, refunds] = await Promise.all([
+      prisma.sale.findFirst({
+        where: { id: saleId, tenantId },
+        select: { canceledVia: true },
+      }),
+      prisma.saleRefund.findMany({
+        where: { saleId, tenantId },
+        select: {
+          id: true,
+          amountCents: true,
+          settledCents: true,
+          grossCents: true,
+          deductions: true,
+          destinationType: true,
+          destinationClabe: true,
+          destinationHolderName: true,
+          // bot-sale-cancel / T4 (S11).
+          storeCreditedCents: true,
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+    ]);
+    return { canceledVia: sale?.canceledVia ?? null, refunds };
   }
 
   async runInTransaction<T>(work: () => Promise<T>): Promise<T> {
@@ -2028,7 +2130,8 @@ export class PrismaSaleRepository implements ISaleRepository {
               | 'CARD_DEBIT'
               | 'TRANSFER'
               | 'VOUCHER'
-              | 'OTHER',
+              | 'OTHER'
+              | 'STORE_CREDIT',
             amountCents: payment.amountCents,
             reference: payment.reference ?? null,
             // Custom Payment Methods (custom-payment-methods / WU2 — D7):
@@ -2061,7 +2164,8 @@ export class PrismaSaleRepository implements ISaleRepository {
         | 'card_debit'
         | 'transfer'
         | 'voucher'
-        | 'other',
+        | 'other'
+        | 'store_credit',
       amountCents: payment.amountCents,
       reference: payment.reference,
     }));
@@ -2120,7 +2224,8 @@ export class PrismaSaleRepository implements ISaleRepository {
         | 'card_debit'
         | 'transfer'
         | 'voucher'
-        | 'other';
+        | 'other'
+        | 'store_credit';
       amountCents: number;
       reference?: string | null;
       metadataJson?: unknown;
@@ -2186,7 +2291,8 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'CARD_DEBIT'
           | 'TRANSFER'
           | 'VOUCHER'
-          | 'OTHER',
+          | 'OTHER'
+          | 'STORE_CREDIT',
         amountCents: payment.amountCents,
         reference: payment.reference ?? null,
         metadataJson:
@@ -2589,6 +2695,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       // pay-in-store-pickup / T5 (S7) — real channel + cancel reason per row.
       channel: row.channel,
       cancelReason: row.cancelReason ?? null,
+      // bot-sale-cancel / T1 (S6) — BOT | POS | SYSTEM; null otherwise.
+      canceledVia: row.canceledVia ?? null,
       // reserved-stock / T2 (S7) — some line misses stock.
       hasStockShortage: rowHasStockShortage(row),
       paymentStatus: row.paymentStatus,
@@ -2954,8 +3062,14 @@ export class PrismaSaleRepository implements ISaleRepository {
     const outstandingCents = obligation.amountCents - settledCents;
 
     if (outstandingCents <= 0) this.failSettlement('REFUND_ALREADY_SETTLED');
+    // bot-sale-cancel / T3 (doc 74 §5.6) — the remaining amount travels with
+    // the error, under `details` (mirrored at the root, like every detail of
+    // the filter's flat envelope).
     if (input.amountCents > outstandingCents)
-      this.failSettlement('SETTLEMENT_EXCEEDS_REFUND');
+      this.failSettlement('SETTLEMENT_EXCEEDS_REFUND', {
+        remainingCents: outstandingCents,
+        details: { remainingCents: outstandingCents },
+      });
 
     const settlementId = randomUUID();
     await prisma.saleRefundSettlement.create({
@@ -2972,16 +3086,41 @@ export class PrismaSaleRepository implements ISaleRepository {
           | 'TRANSFER'
           | 'VOUCHER'
           | 'OTHER'
-          | 'CREDIT',
+          | 'CREDIT'
+          | 'BANK_TRANSFER',
         reference: input.reference,
         settledAt: input.settledAt,
       },
     });
 
+    // bot-sale-cancel / T3 (doc 74 §5.3) — the SETTLEMENT history row.
+    const actor = input.settledByUserId
+      ? await prisma.user.findUnique({
+          where: { id: input.settledByUserId },
+          select: { name: true },
+        })
+      : null;
+    await prisma.saleRefundEvent.create({
+      data: {
+        tenantId,
+        saleRefundId: input.refundId,
+        action: 'SETTLEMENT',
+        actorUserId: input.settledByUserId,
+        actorName: actor?.name ?? null,
+        after: {
+          amountCents: input.amountCents,
+          method: input.method,
+          reference: input.reference,
+        },
+      },
+    });
+
     const cumulativeSettledCents = settledCents + input.amountCents;
-    await prisma.saleRefund.update({
+    // bot-sale-cancel / T2 — every change moves the refund's version.
+    const updated = await prisma.saleRefund.update({
       where: { id: input.refundId, tenantId },
-      data: { settledCents: cumulativeSettledCents },
+      data: { settledCents: cumulativeSettledCents, version: { increment: 1 } },
+      select: { version: true },
     });
 
     return {
@@ -2989,6 +3128,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       saleId: obligation.saleId,
       settledCents: cumulativeSettledCents,
       outstandingCents: obligation.amountCents - cumulativeSettledCents,
+      version: updated.version,
     };
   }
 
@@ -3004,7 +3144,15 @@ export class PrismaSaleRepository implements ISaleRepository {
         sourceQuotation: { select: { id: true, folio: true } },
         // audit-fixes CLIENTES-07 — the sale's own price list.
         globalPriceList: { select: { id: true, name: true } },
-        customer: { select: { id: true, firstName: true, lastName: true } },
+        // bot-sale-cancel / T4 — + the store credit balance (doc 74 §7).
+        customer: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            storeCreditBalanceCents: true,
+          },
+        },
         user: { select: { id: true, name: true } },
         seller: { select: { id: true, name: true } },
         // Live source address, same query, only for `sourceStatus`.
@@ -3157,6 +3305,7 @@ export class PrismaSaleRepository implements ISaleRepository {
             name: sale.customer.lastName
               ? `${sale.customer.firstName} ${sale.customer.lastName}`
               : sale.customer.firstName,
+            storeCreditBalanceCents: sale.customer.storeCreditBalanceCents,
           }
         : null,
       cashier: sale.user,
@@ -3332,6 +3481,8 @@ export class PrismaSaleRepository implements ISaleRepository {
       cancelReason: sale.cancelReason,
       // audit-fixes D8.
       cancelNote: sale.cancelNote ?? null,
+      // bot-sale-cancel / T1 (S6).
+      canceledVia: sale.canceledVia ?? null,
       canceledBy,
       refunds: (sale.refunds ?? []).map((refund) => ({
         id: refund.id,
@@ -3487,6 +3638,20 @@ export class PrismaSaleRepository implements ISaleRepository {
     requestHash: string,
   ) {
     return this.acquireIdempotency('sale_cancel', saleId, key, requestHash);
+  }
+
+  /**
+   * bot-sale-cancel / T1 (S2) — see the port doc. Only valid inside the
+   * cancel transaction: the conflict-safe insert is what makes a refusal
+   * release the key (it rolls back with everything else).
+   */
+  async acquireBotCancellationIdempotency(key: string, requestHash: string) {
+    if (!this.tenantPrisma.isInTransaction()) {
+      throw new Error(
+        'acquireBotCancellationIdempotency requires runInTransaction()',
+      );
+    }
+    return this.acquireIdempotency('bot_sale_cancel', null, key, requestHash);
   }
 
   async markCancellationIdempotencySucceeded(

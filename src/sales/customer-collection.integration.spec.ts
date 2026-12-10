@@ -807,7 +807,9 @@ describeIfDb('«Cobrar todo» customer collection (PostgreSQL)', () => {
   // ───────────────────────── cancellation afterwards ─────────────────────────
 
   describe('cancelling a collected sale afterwards (§8)', () => {
-    it("refunds only that sale's payment rows method by method; the collection, its change and the other sales stay", async () => {
+    // bot-sale-cancel / T1 (S8) — one refund per sale (it was one per
+    // payment): the first payment's method, the sum of that sale's rows.
+    it("refunds only that sale's payments as one refund; the collection, its change and the other sales stay", async () => {
       const e = await example('Cancelar');
       const collected = await api.collect(e.member, e.customerId, {
         cashSessionId: e.sessionId,
@@ -824,12 +826,7 @@ describeIfDb('«Cobrar todo» customer collection (PostgreSQL)', () => {
       const after = await moneyRows(e.tenantId);
       expect(
         after.refunds.map((r) => [r.saleId, r.method, r.amountCents]).sort(),
-      ).toEqual(
-        [
-          [e.C, 'CARD_CREDIT', 200],
-          [e.C, 'CASH', 200],
-        ].sort(),
-      );
+      ).toEqual([[e.C, 'CARD_CREDIT', 400]]);
       expect(after.collections).toEqual(before.collections);
       expect(after.movements).toEqual(before.movements);
       expect(after.payments).toEqual(before.payments);

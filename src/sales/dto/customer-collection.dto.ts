@@ -27,7 +27,7 @@ import {
   type ValidatorConstraintInterface,
 } from 'class-validator';
 import type { CollectionTenderMethod } from '../domain/collection-allocation';
-import { TENDER_METHODS } from '../domain/tender-method';
+import { COLLECTION_METHODS } from '../domain/tender-method';
 
 export const COLLECTION_MAX_TENDERS = 5;
 export const COLLECTION_MAX_SALES = 50;
@@ -63,7 +63,7 @@ class CollectionTenderedTotalConstraint implements ValidatorConstraintInterface 
 }
 
 export class CustomerCollectionTenderDto {
-  @IsIn(TENDER_METHODS)
+  @IsIn(COLLECTION_METHODS)
   method: CollectionTenderMethod;
 
   @IsInt()

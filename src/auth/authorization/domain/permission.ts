@@ -156,6 +156,17 @@ export type AppSubjects =
   // the limit or with overdue debt (ALLOW_WITH_PIN).
   | 'CustomerCredit'
   | 'CreditLimitOverride'
+  // bot-sale-cancel / T2 (S9, S12; doc 74 §10) — changing the expected
+  // refund deductions, and resolving a bot CANCELLATION request.
+  | 'RefundDeduction'
+  | 'SaleCancellation'
+  // bot-sale-cancel / T3 (S10, owner L6; doc 74 §5.3, §10) — seeing the full
+  // CLABE of a refund destination (POST …/bank-details/reveal).
+  | 'RefundBankDetails'
+  // bot-sale-cancel / T4 (S11, owner L5; doc 74 §8, §10) — the customer's
+  // store credit movements (read) and the manual adjustments / conversion to
+  // a bank transfer (update). The balance itself is visible with read:Customer.
+  | 'CustomerStoreCredit'
   | 'all';
 
 /**
@@ -498,8 +509,10 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
   // Refund rows are created by the sale-cancellation flow, so this subject
   // intentionally never exposes `create`, `delete`, `batch_delete`, or
   // `manage`: cancellation keeps ownership of refund creation. `update` is
-  // the least-privilege action that authorizes recording a settlement, and
-  // no tenant role receives either grant automatically.
+  // the least-privilege action that authorizes recording a settlement (and,
+  // bot-sale-cancel / T3, changing the destination). bot-sale-cancel / T3
+  // (doc 74 §10): the factory Manager receives both by default
+  // (BOT_SALE_CANCEL_GRANTS); no other role does.
   {
     subject: 'SaleRefund',
     action: 'read',
@@ -1321,5 +1334,62 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'approve',
     description:
       'Autorizar con PIN personal una venta a crédito sobre el límite o con deuda vencida',
+  },
+
+  // Bot sale cancellations and refund deductions (bot-sale-cancel / T2, S9 +
+  // S12, owner L6, doc 74 §10). Granular rows, no manage row. Default role:
+  // factory Manager only (default-roles.ts BOT_SALE_CANCEL_GRANTS); existing
+  // databases: scripts/ops/grant-sale-cancel-permissions.cjs.
+  //   update:RefundDeduction   — change the expected deductions of a
+  //                              refund (POS cancel, APPROVE_CANCELLATION,
+  //                              PATCH /sales/refunds/:id/deductions).
+  //   approve:SaleCancellation — resolve a CANCELLATION chatbot request
+  //                              (with read/update:ChatbotRequest) and get
+  //                              its approval notices.
+  {
+    subject: 'RefundDeduction',
+    action: 'update',
+    description:
+      'Cambiar las deducciones de un reembolso (envío, porcentaje o manual) con motivo',
+  },
+  {
+    subject: 'SaleCancellation',
+    action: 'approve',
+    description:
+      'Aprobar o rechazar las solicitudes de cancelación de pedidos del chatbot',
+  },
+
+  // bot-sale-cancel / T3 (S10, owner L6 «Gerente por defecto», doc 74 §5.3,
+  // §10). Granular row, no manage row. Default role: factory Manager only
+  // (default-roles.ts BOT_SALE_CANCEL_GRANTS); existing databases:
+  // scripts/ops/grant-sale-cancel-permissions.cjs.
+  //   read:RefundBankDetails — see the full CLABE of a refund destination
+  //                            (POST /sales/refunds/:id/bank-details/reveal,
+  //                            audited in the refund history).
+  {
+    subject: 'RefundBankDetails',
+    action: 'read',
+    description:
+      'Ver la CLABE completa de la cuenta del cliente para pagar un reembolso',
+  },
+
+  // bot-sale-cancel / T4 (S11, owner L5 «permiso propio y motivo
+  // obligatorio», doc 74 §8, §10). Granular rows, no manage row. Default
+  // role: factory Manager only (default-roles.ts BOT_SALE_CANCEL_GRANTS);
+  // existing databases: scripts/ops/grant-sale-cancel-permissions.cjs.
+  //   read:CustomerStoreCredit   — the store credit movements of a customer
+  //                                (GET /customers/:id/store-credit/movements)
+  //   update:CustomerStoreCredit — manual adjustments (add / subtract, with a
+  //                                reason) and the conversion to a transfer
+  {
+    subject: 'CustomerStoreCredit',
+    action: 'read',
+    description: 'Ver los movimientos del saldo a favor de los clientes',
+  },
+  {
+    subject: 'CustomerStoreCredit',
+    action: 'update',
+    description:
+      'Ajustar el saldo a favor de los clientes o convertirlo en transferencia',
   },
 ];

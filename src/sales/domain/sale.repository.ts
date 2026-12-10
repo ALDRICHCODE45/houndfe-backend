@@ -18,6 +18,7 @@ import type {
   OrderListFacts,
 } from '../orders/pos-order-read';
 import type { Prisma } from '@prisma/client';
+import type { StoredRefundDestination } from './refund-destination';
 
 /** sales-history-redesign S1 — one line of a `GET /sales` row preview. */
 export type SaleListItemPreview = {
@@ -33,7 +34,9 @@ export type PersistedChargePayment = {
     | 'card_debit'
     | 'transfer'
     | 'voucher'
-    | 'other';
+    | 'other'
+    // bot-sale-cancel / T4 (S11) — «Saldo a favor» (charge / bot checkout).
+    | 'store_credit';
   amountCents: number;
   reference?: string;
   // Custom Payment Methods (custom-payment-methods / WU2 — D7): the
@@ -53,7 +56,8 @@ export type PersistedSalePaymentRecord = {
     | 'card_debit'
     | 'transfer'
     | 'voucher'
-    | 'other';
+    | 'other'
+    | 'store_credit';
   amountCents: number;
   reference: string | null;
 };
@@ -67,9 +71,17 @@ export type PersistedSaleRefundRecord = {
     | 'transfer'
     | 'voucher'
     | 'other'
-    | 'credit';
+    | 'credit'
+    | 'store_credit';
+  /** The NET owed (bot-sale-cancel / T2: gross − deductions). */
   amountCents: number;
   reason: NonNullable<ReturnType<Sale['toResponse']>['cancelReason']>;
+  /** bot-sale-cancel / T2 (S12) — what was paid; omitted = amountCents. */
+  grossCents?: number;
+  /** bot-sale-cancel / T2 (S12) — the applied deductions snapshot. */
+  deductions?: ReadonlyArray<Record<string, unknown> | object>;
+  /** bot-sale-cancel / T3 (S10) — where the money goes; omitted = none. */
+  destination?: StoredRefundDestination | null;
 };
 
 /**
@@ -85,7 +97,8 @@ export type SaleRefundMethod =
   | 'transfer'
   | 'voucher'
   | 'other'
-  | 'credit';
+  | 'credit'
+  | 'store_credit';
 
 /**
  * pending-refund-obligations / prf-2 — minimal read projection for a
@@ -98,7 +111,8 @@ export type SaleRefundMethod =
  */
 export type PendingSaleRefundRecord = {
   id: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout. */
+  saleId: string | null;
   method: SaleRefundMethod;
   amountCents: number;
   settledCents: number;
@@ -120,11 +134,19 @@ export type PendingRefundPageInput = {
 
 /** rfs-2 — write input for one real money return; `settledAt` is the required
  * client cash-event date and method/reference belong to this installment. */
+/**
+ * bot-sale-cancel / T3 (doc 74 §5.6) — how a refund installment is paid: the
+ * refund tenders plus `bank_transfer` (SPEI to the customer's CLABE).
+ * `store_credit` is reserved for the automatic T4 settlements and never
+ * accepted on the settlement route.
+ */
+export type RefundSettlementMethod = SaleRefundMethod | 'bank_transfer';
+
 export type SettleRefundInput = {
   refundId: string;
   settledByUserId: string | null;
   amountCents: number;
-  method: SaleRefundMethod;
+  method: RefundSettlementMethod;
   reference: string | null;
   settledAt: Date;
 };
@@ -133,15 +155,20 @@ export type SettleRefundInput = {
  * outstanding balance derived from the immutable obligation amount. */
 export type RefundSettlementResult = {
   settlementId: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout. */
+  saleId: string | null;
   settledCents: number;
   outstandingCents: number;
+  /** bot-sale-cancel / T3 — the refund's version after the settlement. */
+  version?: number;
 };
 
 export type DraftCustomerSummary = {
   id: string;
   firstName: string;
   lastName: string | null;
+  /** bot-sale-cancel / T4 (S11, doc 74 §7) — store credit, ≥ 0. */
+  storeCreditBalanceCents?: number;
 };
 
 export type DraftShippingAddressSummary = {
@@ -344,6 +371,25 @@ export interface ISaleRepository {
     payload: unknown,
   ): Promise<void>;
 
+  /**
+   * bot-sale-cancel / T1 (S2) — the bot's optional `X-Idempotency-Key` slot
+   * of `POST /chatbot-api/sales/:saleId/cancel`. Acquired INSIDE the cancel
+   * transaction (conflict-safe branch), so any refusal rolls the slot back
+   * and a retry with the same key runs again. `key` is already scoped to the
+   * credential; `requestHash` binds the sale only (another reason replays,
+   * another sale conflicts). Stamped with
+   * `markCancellationIdempotencySucceeded`.
+   */
+  acquireBotCancellationIdempotency(
+    key: string,
+    requestHash: string,
+  ): Promise<
+    | { kind: 'acquired'; token: string }
+    | { kind: 'replay'; payload: unknown }
+    | { kind: 'conflict' }
+    | { kind: 'in_flight' }
+  >;
+
   /** pay-in-store-pickup / T6 — POST /sales/:id/hold/expire idempotency slot. */
   acquireHoldExpireIdempotency(
     key: string,
@@ -420,7 +466,7 @@ export interface ISaleRepository {
   /** rfs-2 — stamp the settlement slot SUCCEEDED with the PARENT sale id. */
   markSettlementIdempotencySucceeded(
     token: string,
-    saleId: string,
+    saleId: string | null,
     payload: unknown,
   ): Promise<void>;
 
@@ -530,9 +576,34 @@ export interface ISaleRepository {
   persistCancellation(
     sale: Sale,
     refunds: PersistedSaleRefundRecord[],
-    /** audit-fixes D8 — optional free text stored beside `cancelReason`. */
-    options?: { cancelNote?: string | null },
+    /**
+     * audit-fixes D8 — optional free text stored beside `cancelReason`.
+     * bot-sale-cancel / T1 (S6) — `canceledVia`: the channel of the
+     * cancellation (omitted = column untouched).
+     */
+    options?: {
+      cancelNote?: string | null;
+      canceledVia?: 'BOT' | 'POS' | 'SYSTEM';
+    },
   ): Promise<void>;
+
+  /**
+   * bot-sale-cancel / T1 — what a cancel response reads back about a
+   * cancelled sale: its channel and its refund obligation rows (oldest
+   * first; one per sale from T1, one per payment before).
+   */
+  findCancellationFacts(saleId: string): Promise<{
+    canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
+    refunds: Array<{
+      id: string;
+      amountCents: number;
+      settledCents: number;
+      /** bot-sale-cancel / T3 — the destination columns. */
+      destinationType?: 'BANK_TRANSFER' | 'STORE_CREDIT' | null;
+      destinationClabe?: string | null;
+      destinationHolderName?: string | null;
+    }>;
+  }>;
 
   persistCollectedPayment(input: {
     saleId: string;
@@ -567,7 +638,10 @@ export interface ISaleRepository {
         | 'card_debit'
         | 'transfer'
         | 'voucher'
-        | 'other';
+        | 'other'
+        // bot-sale-cancel / S11 follow-up — «Saldo a favor» on an abono (the
+        // caller debits the customer's balance in the same transaction).
+        | 'store_credit';
       amountCents: number;
       reference?: string | null;
       metadataJson?: unknown;
@@ -612,6 +686,8 @@ export interface ISaleRepository {
       channel?: 'POS' | 'ONLINE';
       /** pay-in-store-pickup / T5 (S7) — null unless canceled. Absent on older repository mocks. */
       cancelReason?: SaleCancelReason | null;
+      /** bot-sale-cancel / T1 (S6). Absent on older repository mocks. */
+      canceledVia?: 'BOT' | 'POS' | 'SYSTEM' | null;
       /** reserved-stock / T2 (S7). Absent on older repository mocks. */
       hasStockShortage?: boolean;
       paymentStatus: string | null;
@@ -767,7 +843,12 @@ export interface ISaleRepository {
     stockMode?: 'AT_SALE' | 'AT_DELIVERY';
     /** reserved-stock / T2 (S7). Absent on older repository mocks. */
     hasStockShortage?: boolean;
-    customer: { id: string; name: string } | null;
+    /** bot-sale-cancel / T4 — `storeCreditBalanceCents` (doc 74 §7). */
+    customer: {
+      id: string;
+      name: string;
+      storeCreditBalanceCents?: number;
+    } | null;
     cashier: { id: string; name: string };
     seller: { id: string; name: string } | null;
     /**
@@ -859,6 +940,8 @@ export interface ISaleRepository {
     cancelReason?: SaleCancelReason | null;
     /** audit-fixes D8 — free text typed beside `cancelReason`. */
     cancelNote?: string | null;
+    /** bot-sale-cancel / T1 (S6) — channel of the cancellation. */
+    canceledVia?: 'BOT' | 'POS' | 'SYSTEM' | null;
     canceledBy?: { id: string; name: string } | null;
     /** Refund obligations recorded at cancellation, oldest first. */
     refunds?: Array<{

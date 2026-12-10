@@ -20,6 +20,11 @@ export interface SaleListRowDto {
    */
   cancelReason?: SaleCancelReason | null;
   /**
+   * bot-sale-cancel / T1 (S6) — who canceled: BOT | POS | SYSTEM; null
+   * unless canceled or when canceled before T1.
+   */
+  canceledVia?: 'BOT' | 'POS' | 'SYSTEM' | null;
+  /**
    * reserved-stock / T2 (S7) — a deferred sale missing stock («falta stock»).
    * Always present on the wire (optional only for typing).
    */

@@ -14,6 +14,8 @@
  * D22: same accounting lines as the summary — the per-day cohort is every sale
  * confirmed that day incl. later-canceled ones (returns); net = gross −
  * discounts − returns; shipping apart; collected/debt/count CONFIRMED-only.
+ * bot-sale-cancel / T4 follow-up D3: collected excludes the STORE_CREDIT
+ * payments of each sale (not new money), like the summary.
  */
 import { Injectable } from '@nestjs/common';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
@@ -48,7 +50,13 @@ export class PrismaBranchSalesTimeseriesRepository implements IBranchSalesTimese
           FILTER (WHERE "status" = 'CANCELED'), 0)::bigint AS "returnsCents",
         COALESCE(SUM("shippingChargeCents")
           FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "shippingCents",
-        COALESCE(SUM("paidCents")
+        COALESCE(SUM(GREATEST("paidCents" - COALESCE((
+          SELECT SUM(sp."amountCents")
+          FROM "sale_payments" sp
+          WHERE sp."tenantId" = ${tenantId}
+            AND sp."saleId" = "sales"."id"
+            AND sp."method" = 'STORE_CREDIT'
+        ), 0), 0))
           FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "collectedCents",
         COALESCE(SUM("debtCents")
           FILTER (WHERE "status" = 'CONFIRMED'), 0)::bigint AS "outstandingDebtCents",
