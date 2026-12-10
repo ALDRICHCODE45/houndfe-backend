@@ -19,6 +19,7 @@ import { ClsService, CLS_REQ } from 'nestjs-cls';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { createHash, randomUUID } from 'crypto';
+import { isUUID } from 'class-validator';
 import {
   Sale,
   type PromotionExclusionScope,
@@ -53,6 +54,34 @@ import {
 import { enqueueSaleCanceledByStaff } from '../chatbot-requests/infrastructure/sale-feed-writes';
 import type { SaleCancelRefundBlock } from '../chatbot-requests/domain/chatbot-feed';
 import { enqueueRefundBotCancelPendingNotice } from '../notifications/infrastructure/refund-notice.writer';
+import {
+  closeCancellationRequestsOfCanceledSale,
+  createCancellationRequest,
+  lockOpenCancellationRequests,
+  stopReminders,
+} from '../chatbot-requests/infrastructure/sale-cancellation-requests';
+import { enqueueSaleCancelRequestItem } from '../chatbot-requests/infrastructure/sale-feed-writes';
+import { formatFolio } from '../chatbot-requests/application/chatbot-request-commands.service';
+import { botCancelNeedsApproval } from '../pos-settings/domain/pos-settings';
+import {
+  RefundDeductionError,
+  publicDeductions,
+  readAppliedDeductions,
+  resolveDeductions,
+  sumDeductions,
+  type AppliedDeduction,
+  type ExpectedDeduction,
+  type RemovedDeduction,
+  type RequestedDeduction,
+} from './domain/refund-deductions';
+import {
+  computeRefundPreview,
+  deductionHttpError,
+  readBotCancelSettings,
+  readShippingChargeCents,
+  type RefundPreview,
+} from './refunds/cancel-refund-policy';
+import { INACTIVE_SHIPMENT_STATUSES } from './domain/sale-cancel-eligibility';
 import { CustomerPetError } from '../customer-pets/domain/customer-pet-error';
 import { businessToday } from '../inventory/domain/fefo-allocator';
 import { shippingHttpError } from '../shipping/shipping-http-error';
@@ -404,6 +433,40 @@ type CancelSaleDto = {
   reason: SaleCancelReason;
   /** audit-fixes D8 — optional free text beside `reason` (already trimmed). */
   cancelNote?: string;
+  /** bot-sale-cancel / T2 (S12, doc 74 §3.2) — omitted = the expected ones. */
+  deductions?: RequestedDeduction[];
+  removedDeductions?: RemovedDeduction[];
+};
+
+/**
+ * bot-sale-cancel / T2 (S12) — how a cancellation decides its deductions:
+ * the branch policy's expected list, unless the caller sends another one
+ * (needs `canEdit` = `update:RefundDeduction`, and reasons).
+ */
+type CancelDeductionsInput = {
+  requested?: RequestedDeduction[];
+  removed?: RemovedDeduction[];
+  canEdit: boolean;
+  actor: { id: string; name: string } | null;
+};
+
+/**
+ * bot-sale-cancel / T2 (doc 74 §3.2) — `GET /sales/:id/cancel-preview`: what
+ * the POS cancel dialog shows pre-filled.
+ */
+export type CancelPreviewResult = {
+  cancellable: boolean;
+  cancelBlockReason:
+    | 'CANCELED'
+    | 'NOT_CONFIRMED'
+    | 'SHIPPED'
+    | 'DELIVERED'
+    | 'SHIPMENT_ACTIVE'
+    | null;
+  paidCents: number;
+  expectedDeductions: ExpectedDeduction[];
+  expectedNetCents: number;
+  policy: RefundPreview['policy'];
 };
 
 type SaleCancelChannel = 'BOT' | 'POS' | 'SYSTEM';
@@ -427,7 +490,8 @@ type CancelSaleResult = {
   refund: {
     refundId: string;
     grossCents: number;
-    deductions: [];
+    /** bot-sale-cancel / T2 — the applied deductions (doc 74 §5.1 items). */
+    deductions: AppliedDeduction[];
     netCents: number;
     remainingCents: number;
     destination: null;
@@ -435,10 +499,10 @@ type CancelSaleResult = {
 };
 
 /**
- * bot-sale-cancel / T1 (S4; bot contract §4.6) — the bot cancel response.
- * `outcome: 'PENDING_APPROVAL'` (202) is T2.
+ * bot-sale-cancel / T1 (S4; bot contract §4.6) — the bot cancel response
+ * (200). T2: `BotCancelPendingResult` (202) when the branch requires approval.
  */
-export type BotCancelSaleResult = {
+export type BotCancelCanceledResult = {
   outcome: 'CANCELED';
   saleId: string;
   folio: string | null;
@@ -450,6 +514,55 @@ export type BotCancelSaleResult = {
   restockedItems: CancelSaleResult['restockedItems'];
   refund: SaleCancelRefundBlock | null;
 };
+
+/**
+ * bot-sale-cancel / T2 (S9; bot contract §4.7) — `202 PENDING_APPROVAL`: the
+ * branch requires approval, a CANCELLATION request holds it; the sale stays
+ * CONFIRMED. `refundPreview` is the policy's suggestion (`expected*`).
+ */
+export type BotCancelPendingResult = {
+  outcome: 'PENDING_APPROVAL';
+  saleId: string;
+  folio: string | null;
+  status: 'CONFIRMED';
+  requestId: string;
+  requestFolio: string;
+  requestedAt: string;
+  refundPreview: {
+    paidCents: number;
+    expectedDeductions: ExpectedDeduction[];
+    expectedNetCents: number;
+    destination: null;
+  };
+};
+
+export type BotCancelSaleResult =
+  | BotCancelCanceledResult
+  | BotCancelPendingResult;
+
+/**
+ * bot-sale-cancel / T2 (S9; doc 74 §4.2) — the inbox resolve of a
+ * CANCELLATION request (called by the wrapped resolver inside the command's
+ * transaction, after the request row was locked and closed).
+ */
+export type ResolveBotCancellationInput =
+  | {
+      action: 'APPROVE';
+      requestId: string;
+      requestFolio: number;
+      saleCancellationRequestId: string;
+      actorUserId: string;
+      canEditDeductions: boolean;
+      deductions?: RequestedDeduction[];
+      removedDeductions?: RemovedDeduction[];
+    }
+  | {
+      action: 'REJECT';
+      requestId: string;
+      requestFolio: number;
+      saleCancellationRequestId: string;
+      customerReason: string;
+    };
 
 /** bot-sale-cancel / T1 — input of `cancelSaleForBot` (bot contract §4.2). */
 export type BotCancelSaleInput = {
@@ -479,24 +592,39 @@ type CanceledSaleFacts = {
   restockedItems: CancelSaleResult['restockedItems'];
   refund: {
     refundId: string;
+    /** What is owed: the NET (gross − deductions, T2). */
     amountCents: number;
+    /** What was paid (T2; legacy rows: = amountCents). */
+    grossCents: number;
     settledCents: number;
+    deductions: AppliedDeduction[];
   } | null;
 };
 
-/** The sale's refund obligation row(s) read as one (oldest id, summed). */
+/**
+ * The sale's refund obligation row(s) read as one (oldest id, summed). A
+ * legacy sale with one refund per payment has no deductions.
+ */
 function summarizeRefunds(
   rows: ReadonlyArray<{
     id: string;
     amountCents: number;
     settledCents: number;
+    grossCents?: number | null;
+    deductions?: unknown;
   }>,
 ): CanceledSaleFacts['refund'] {
   if (rows.length === 0) return null;
   return {
     refundId: rows[0].id,
     amountCents: rows.reduce((sum, row) => sum + row.amountCents, 0),
+    grossCents: rows.reduce(
+      (sum, row) => sum + (row.grossCents ?? row.amountCents),
+      0,
+    ),
     settledCents: rows.reduce((sum, row) => sum + row.settledCents, 0),
+    deductions:
+      rows.length === 1 ? readAppliedDeductions(rows[0].deductions) : [],
   };
 }
 
@@ -511,8 +639,8 @@ function toPosCancelResult(facts: CanceledSaleFacts): CancelSaleResult {
     refund: facts.refund
       ? {
           refundId: facts.refund.refundId,
-          grossCents: facts.refund.amountCents,
-          deductions: [],
+          grossCents: facts.refund.grossCents,
+          deductions: facts.refund.deductions,
           netCents: facts.refund.amountCents,
           remainingCents: Math.max(
             0,
@@ -525,8 +653,9 @@ function toPosCancelResult(facts: CanceledSaleFacts): CancelSaleResult {
 }
 
 /**
- * The bot contract's `refund` block (§4.6) in T1: no deductions (T2), no
- * store credit (T4), no destination (T3); everything paid is pending.
+ * The bot contract's `refund` block (§4.6): T2 adds the applied deductions
+ * (`netCents` = gross − deductions); no store credit (T4), no destination
+ * (T3); the whole net is pending.
  */
 function toBotRefundBlock(
   refund: CanceledSaleFacts['refund'],
@@ -534,8 +663,8 @@ function toBotRefundBlock(
   if (!refund) return null;
   return {
     refundId: refund.refundId,
-    paidCents: refund.amountCents,
-    deductions: [],
+    paidCents: refund.grossCents,
+    deductions: publicDeductions(refund.deductions),
     netCents: refund.amountCents,
     storeCreditedCents: 0,
     refundPendingCents: refund.amountCents,
@@ -543,7 +672,7 @@ function toBotRefundBlock(
   };
 }
 
-function toBotCancelResult(facts: CanceledSaleFacts): BotCancelSaleResult {
+function toBotCancelResult(facts: CanceledSaleFacts): BotCancelCanceledResult {
   return {
     outcome: 'CANCELED',
     saleId: facts.saleId,
@@ -611,6 +740,7 @@ function buildCancellationRefunds(
   payments: CancelSaleRefundSource[],
   refundedCents: number,
   reason: SaleCancelReason,
+  deductions: AppliedDeduction[] = [],
 ): PersistedSaleRefundRecord[] {
   const paid = payments.filter((payment) => payment.amountCents > 0);
   const coveredCents = paid.reduce(
@@ -624,12 +754,16 @@ function buildCancellationRefunds(
     );
   }
 
+  // bot-sale-cancel / T2 (S12) — `amountCents` is the net owed; the gross
+  // and the applied deductions are stored beside it.
   return [
     {
       salePaymentId: null,
       method: normalizeRefundMethod(paid[0].method),
-      amountCents: refundedCents,
+      amountCents: refundedCents - sumDeductions(deductions),
       reason,
+      grossCents: refundedCents,
+      deductions,
     },
   ];
 }
@@ -6544,6 +6678,7 @@ export class SalesService {
     saleId: string,
     actorId: string,
     dto: CancelSaleDto,
+    options: { canEditDeductions?: boolean } = {},
   ): Promise<CancelSaleResult> {
     const idempotencyKey = `sale:cancel:${saleId}`;
     const requestHash = createHash('sha256')
@@ -6576,12 +6711,21 @@ export class SalesService {
     }
 
     try {
-      return await this.cancelLocked(saleId, actorId, dto, idempotency.token);
+      return await this.cancelLocked(
+        saleId,
+        actorId,
+        dto,
+        options.canEditDeductions === true,
+        idempotency.token,
+      );
     } catch (error) {
       // T6 — a label bought between the pre-check and the lock: the
       // transaction rolled back; release the slot (the sale's cancel key is
       // fixed) so it can be cancelled once the label is cancelled.
-      if (isShipmentActiveError(error)) {
+      // bot-sale-cancel / T2 — a refused deduction list (403 / 400 / 422)
+      // rolls back the same way: the corrected retry must run.
+      const deductionRefused = error instanceof RefundDeductionError;
+      if (isShipmentActiveError(error) || deductionRefused) {
         await this.tenantPrisma.getClient().saleIdempotency.deleteMany({
           where: {
             id: idempotency.token,
@@ -6591,6 +6735,7 @@ export class SalesService {
           },
         });
       }
+      if (deductionRefused) throw deductionHttpError(error);
       throw error;
     }
   }
@@ -6600,19 +6745,23 @@ export class SalesService {
     saleId: string,
     actorId: string,
     dto: CancelSaleDto,
+    canEditDeductions: boolean,
     token: string,
   ): Promise<CancelSaleResult> {
     const idempotency = { token };
     return this.saleRepo.runInTransaction(async () => {
       const tenantId = this.tenantPrisma.getTenantId();
-      // bot-sale-cancel / T1 (S5) — lock order: the requests of the sale's
-      // pending receipts before the sale row (a confirmation takes request →
-      // receipt → sale).
-      await lockReceiptRequestsOfSale(
-        this.tenantPrisma.getClient(),
+      const client = this.tenantPrisma.getClient();
+      // bot-sale-cancel / T2 — lock order: the sale's open CANCELLATION
+      // requests, then (T1, S5) the requests of its pending receipts and the
+      // receipts, then the sale row (an inbox resolve takes request → sale,
+      // a receipt confirmation request → receipt → sale).
+      const pendingApprovals = await lockOpenCancellationRequests(
+        client,
         tenantId,
         saleId,
       );
+      await lockReceiptRequestsOfSale(client, tenantId, saleId);
       const sale = await this.saleRepo.findByIdForUpdate(saleId);
 
       // Tenant isolation: findByIdForUpdate queries within the tenant-scoped
@@ -6653,13 +6802,36 @@ export class SalesService {
         cancelNote: dto.cancelNote,
         stockActor: { kind: 'user', userId: actorId },
         canceledVia: 'POS',
+        deductions: {
+          ...(dto.deductions !== undefined
+            ? { requested: dto.deductions }
+            : {}),
+          ...(dto.removedDeductions !== undefined
+            ? { removed: dto.removedDeductions }
+            : {}),
+          canEdit: canEditDeductions,
+          actor: await this.actorRef(actorId),
+        },
       });
 
+      // bot-sale-cancel / T2 (doc 74 §3, bot contract §6.3) — a CANCELLATION
+      // request still open closes CANCELLED (SALE_CANCELED) by the system;
+      // the bot learns it from `sale.canceled_by_staff`.
+      await closeCancellationRequestsOfCanceledSale(
+        client,
+        tenantId,
+        saleId,
+        pendingApprovals,
+        actorId,
+      );
+
       // bot-sale-cancel / T1 (S7, owner L6) — staff cancelled a sale the bot
-      // created (ONLINE): the bot tells the customer. Once per sale.
-      if (sale.channel === 'ONLINE') {
+      // created (ONLINE): the bot tells the customer. Once per sale. T2: also
+      // when the customer had asked the bot to cancel it (a CANCELLATION
+      // request was open), whatever the sale's channel.
+      if (sale.channel === 'ONLINE' || pendingApprovals.length > 0) {
         await enqueueSaleCanceledByStaff(
-          this.tenantPrisma.getClient(),
+          client,
           tenantId,
           {
             id: saleId,
@@ -6683,6 +6855,70 @@ export class SalesService {
     });
   }
 
+  /** `{id, name}` of a staff actor for the deduction metadata (`byUser`). */
+  private async actorRef(
+    userId: string,
+  ): Promise<{ id: string; name: string } | null> {
+    const user = await this.tenantPrisma.getClient().user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true },
+    });
+    return user ? { id: user.id, name: user.name } : null;
+  }
+
+  /**
+   * bot-sale-cancel / T2 (S12, doc 74 §3.2) — `GET /sales/:id/cancel-preview`:
+   * whether `POST /sales/:id/cancel` would pass now (the POS rules: a
+   * delivered counter sale stays cancellable) and the branch policy's
+   * expected deductions on what was paid. Read-only.
+   */
+  async getCancelPreview(saleId: string): Promise<CancelPreviewResult> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const sale = await this.saleRepo.findById(saleId);
+    if (!sale || sale.status === 'DRAFT') {
+      throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
+    }
+    let cancelBlockReason: CancelPreviewResult['cancelBlockReason'] = null;
+    if (sale.status === 'CANCELED') cancelBlockReason = 'CANCELED';
+    else if (sale.status !== 'CONFIRMED') cancelBlockReason = 'NOT_CONFIRMED';
+    else if (sale.deliveryStatus === 'SHIPPED') cancelBlockReason = 'SHIPPED';
+    else if (sale.deliveryStatus === 'DELIVERED' && !sale.isCounterSale())
+      cancelBlockReason = 'DELIVERED';
+    else if (
+      await client.shipment.findFirst({
+        where: {
+          tenantId,
+          saleId,
+          status: { notIn: [...INACTIVE_SHIPMENT_STATUSES] },
+        },
+        select: { id: true },
+      })
+    )
+      cancelBlockReason = 'SHIPMENT_ACTIVE';
+    // `findById` maps the draft-oriented entity; the paid amount is read
+    // from the row itself.
+    const row = await client.sale.findFirst({
+      where: { tenantId, id: saleId },
+      select: { paidCents: true },
+    });
+    const paidCents = sale.status === 'CANCELED' ? 0 : (row?.paidCents ?? 0);
+    const preview = await computeRefundPreview(
+      client,
+      tenantId,
+      saleId,
+      paidCents,
+    );
+    return {
+      cancellable: cancelBlockReason === null,
+      cancelBlockReason,
+      paidCents,
+      expectedDeductions: preview.expectedDeductions,
+      expectedNetCents: preview.expectedNetCents,
+      policy: preview.policy,
+    };
+  }
+
   /**
    * bot-sale-cancel / T1 (S1-S6; bot contract §4) — `POST
    * /chatbot-api/sales/:saleId/cancel`. Rules, in order:
@@ -6691,9 +6927,10 @@ export class SalesService {
    *      customer has exactly this `phoneCountryCode` + `phone` (the exact,
    *      non-canonicalized comparison of the checkout). Otherwise `404
    *      SALE_NOT_FOUND`, identical to an unknown id.
-   *   2. Actor: `cashierUserId` when sent (must be a member of the sucursal,
-   *      else `422 CASHIER_NOT_FOUND`); otherwise the sale's cashier
-   *      (`Sale.userId`, the bot's checkout cashier).
+   *   2. Actor: `cashierUserId` when sent (must be an ACTIVE member of the
+   *      sucursal — T2 verifier follow-up: the user is active — else `422
+   *      CASHIER_NOT_FOUND`); otherwise the sale's cashier (`Sale.userId`,
+   *      the bot's checkout cashier).
    *   3. Optional `X-Idempotency-Key` (S2): a slot per credential + key,
    *      bound to the sale only, acquired INSIDE the transaction — a success
    *      replays even with another reason, another sale conflicts, and any
@@ -6704,10 +6941,16 @@ export class SalesService {
    *      CONFIRMED → 409 SALE_NOT_CANCELLABLE; SHIPPED / DELIVERED (counter
    *      sales included) → 409 SALE_DELIVERED_CANNOT_CANCEL; a live label →
    *      409 SHIPMENT_ACTIVE.
+   *   6. T2 (S9): an open CANCELLATION request for the sale → `202` with it.
+   *   7. T2 (S9): the branch mode requires approval for what was paid
+   *      (ALWAYS_APPROVAL, or APPROVAL_ABOVE_THRESHOLD with paid ≥ the
+   *      threshold; never for an unpaid sale) → a CANCELLATION request and
+   *      `202 PENDING_APPROVAL` (the sale stays CONFIRMED).
    *
-   * Then the shared cancellation (`canceledVia: BOT`, one refund, pending
-   * receipts closed) and, when money is owed, the staff notice (S6). A bot
-   * cancel writes no feed item (the bot has the response).
+   * Otherwise the shared cancellation (`canceledVia: BOT`, one refund with
+   * the policy's expected deductions, pending receipts closed) and, when
+   * money is owed, the staff notice (S6). A bot cancel writes no feed item
+   * (the bot has the response).
    */
   async cancelSaleForBot(
     input: BotCancelSaleInput,
@@ -6716,6 +6959,8 @@ export class SalesService {
     const tenantId = this.tenantPrisma.getTenantId();
     const notFound = () =>
       new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
+    const { credentialId: idemCredential = null, key: idemValue = null } =
+      input.idempotency ?? {};
 
     const owned = await prisma.sale.findFirst({
       where: {
@@ -6732,8 +6977,14 @@ export class SalesService {
 
     let actorId = owned.userId;
     if (input.cashierUserId !== undefined) {
+      // T2 (verifier follow-up) — an ACTIVE membership: memberships carry no
+      // flag of their own, so the member's user must be active.
       const membership = await prisma.tenantMembership.findFirst({
-        where: { tenantId, userId: input.cashierUserId },
+        where: {
+          tenantId,
+          userId: input.cashierUserId,
+          user: { isActive: true },
+        },
         select: { id: true },
       });
       if (!membership) {
@@ -6747,9 +6998,9 @@ export class SalesService {
 
     return this.saleRepo.runInTransaction(async () => {
       let token: string | null = null;
-      if (input.idempotency) {
+      if (idemCredential !== null && idemValue !== null) {
         const slot = await this.saleRepo.acquireBotCancellationIdempotency(
-          `${input.idempotency.credentialId}:${input.idempotency.key}`,
+          `${idemCredential}:${idemValue}`,
           createHash('sha256')
             .update(JSON.stringify({ saleId: input.saleId }))
             .digest('hex'),
@@ -6771,7 +7022,7 @@ export class SalesService {
         }
         token = slot.token;
       }
-      const succeeded = async (payload: BotCancelSaleResult) => {
+      const succeeded = async <T extends BotCancelSaleResult>(payload: T) => {
         if (token !== null) {
           await this.saleRepo.markCancellationIdempotencySucceeded(
             token,
@@ -6782,12 +7033,14 @@ export class SalesService {
         return payload;
       };
 
-      // S5 — same lock order as the POS cancel.
-      await lockReceiptRequestsOfSale(
-        this.tenantPrisma.getClient(),
+      const client = this.tenantPrisma.getClient();
+      // Same lock order as the POS cancel (T2: CANCELLATION requests first).
+      const pendingApprovals = await lockOpenCancellationRequests(
+        client,
         tenantId,
         input.saleId,
       );
+      await lockReceiptRequestsOfSale(client, tenantId, input.saleId);
       const sale = await this.saleRepo.findByIdForUpdate(input.saleId);
       // The customer may have changed before the lock: ownership again.
       if (!sale || sale.customerId !== owned.customerId) throw notFound();
@@ -6808,49 +7061,241 @@ export class SalesService {
       // SHIPMENT_ACTIVE — the guard's own 409 {shipmentId}, under the lock.
       await this.saleCancelShipmentGuard?.assertNoActiveShipment(input.saleId);
 
+      const settings = await readBotCancelSettings(client, tenantId);
+      // T2 rule 6 — the open request answers again (202).
+      if (pendingApprovals.length > 0) {
+        const open = await client.chatbotRequest.findFirstOrThrow({
+          where: { tenantId, id: pendingApprovals[0].id },
+          select: { id: true, folio: true, createdAt: true },
+        });
+        return succeeded(
+          await this.pendingApprovalResult(sale, open, settings),
+        );
+      }
+      // T2 rule 7 — the branch mode.
+      if (botCancelNeedsApproval(settings, sale.paidCents)) {
+        const preview = await computeRefundPreview(
+          client,
+          tenantId,
+          sale.id,
+          sale.paidCents,
+          settings,
+        );
+        const record = await client.sale.findFirstOrThrow({
+          where: { tenantId, id: sale.id },
+          select: { fulfillmentMode: true },
+        });
+        const created = await createCancellationRequest(client, tenantId, {
+          sale: {
+            id: sale.id,
+            folio: sale.folio ?? null,
+            // SAFETY: ownership above proves the sale has this customer.
+            customerId: sale.customerId as string,
+            paidCents: sale.paidCents,
+            totalCents: sale.totalCents,
+            deliveryStatus: sale.deliveryStatus ?? null,
+            fulfillmentMode: record.fulfillmentMode ?? null,
+          },
+          reason: input.reason,
+          requestedByUserId: actorId,
+          // Contract §6.2: the bot's key when it is a UUID, else generated.
+          sourceRequestId:
+            idemValue !== null && isUUID(idemValue) ? idemValue : randomUUID(),
+          credentialId: idemCredential,
+          refundPreview: {
+            paidCents: preview.paidCents,
+            expectedDeductions: preview.expectedDeductions,
+            expectedNetCents: preview.expectedNetCents,
+          },
+          reminderHours: settings.botCancelApprovalReminderHours,
+          now: new Date(),
+        });
+        return succeeded(
+          await this.pendingApprovalResult(sale, created, settings, preview),
+        );
+      }
+
       const facts = await this.applyCancellation(sale, {
         actorId,
         reason: input.reason,
         stockActor: { kind: 'bot', userId: actorId },
         canceledVia: 'BOT',
+        deductions: { canEdit: false, actor: null },
       });
+      await this.notifyBotRefundPending(sale, facts);
+      return succeeded(toBotCancelResult(facts));
+    });
+  }
 
-      const refund = toBotRefundBlock(facts.refund);
-      if (refund && refund.refundPendingCents > 0) {
-        const customer = sale.customerId
-          ? await this.tenantPrisma.getClient().customer.findFirst({
-              where: { tenantId, id: sale.customerId },
-              select: { firstName: true, lastName: true },
-            })
-          : null;
-        await enqueueRefundBotCancelPendingNotice(
-          this.tenantPrisma.getClient(),
-          tenantId,
-          {
-            refundId: refund.refundId,
-            saleId: sale.id,
-            saleFolio: facts.folio,
-            amountCents: refund.refundPendingCents,
-            canceledVia: 'BOT',
-            customerId: sale.customerId,
-            customerName: customer
-              ? [customer.firstName, customer.lastName]
-                  .filter(Boolean)
-                  .join(' ')
-              : null,
-          },
-        );
+  /** The 202 of a sale with an open (or just created) CANCELLATION request. */
+  private async pendingApprovalResult(
+    sale: Sale,
+    request: { id: string; folio: number; createdAt: Date },
+    settings: Awaited<ReturnType<typeof readBotCancelSettings>>,
+    preview?: RefundPreview,
+  ): Promise<BotCancelPendingResult> {
+    const refund =
+      preview ??
+      (await computeRefundPreview(
+        this.tenantPrisma.getClient(),
+        this.tenantPrisma.getTenantId(),
+        sale.id,
+        sale.paidCents,
+        settings,
+      ));
+    return {
+      outcome: 'PENDING_APPROVAL',
+      saleId: sale.id,
+      folio: sale.folio ?? null,
+      status: 'CONFIRMED',
+      requestId: request.id,
+      requestFolio: formatFolio(request.folio),
+      requestedAt: request.createdAt.toISOString(),
+      refundPreview: {
+        paidCents: refund.paidCents,
+        expectedDeductions: refund.expectedDeductions,
+        expectedNetCents: refund.expectedNetCents,
+        destination: null,
+      },
+    };
+  }
+
+  /**
+   * bot-sale-cancel / T1 (S6) — a bot cancellation (at once, or T2 when an
+   * approval runs it) that leaves money owed: the in-app notice for the
+   * `read:SaleRefund` holders.
+   */
+  private async notifyBotRefundPending(
+    sale: Sale,
+    facts: CanceledSaleFacts,
+  ): Promise<void> {
+    const refund = toBotRefundBlock(facts.refund);
+    if (!refund || refund.refundPendingCents <= 0) return;
+    const tenantId = this.tenantPrisma.getTenantId();
+    const customer = sale.customerId
+      ? await this.tenantPrisma.getClient().customer.findFirst({
+          where: { tenantId, id: sale.customerId },
+          select: { firstName: true, lastName: true },
+        })
+      : null;
+    await enqueueRefundBotCancelPendingNotice(
+      this.tenantPrisma.getClient(),
+      tenantId,
+      {
+        refundId: refund.refundId,
+        saleId: sale.id,
+        saleFolio: facts.folio,
+        amountCents: refund.refundPendingCents,
+        canceledVia: 'BOT',
+        customerId: sale.customerId,
+        customerName: customer
+          ? [customer.firstName, customer.lastName].filter(Boolean).join(' ')
+          : null,
+      },
+    );
+  }
+
+  /**
+   * bot-sale-cancel / T2 (S9; doc 74 §4.2, bot contract §6.3) — the inbox
+   * resolve of a CANCELLATION request, inside the command's transaction (the
+   * request row is already locked and closed RESOLVED by the caller, so the
+   * lock order is request → receipts → sale).
+   *
+   *   APPROVE  the cancellation runs now: the sale's bot rules again (a sale
+   *            shipped / delivered meanwhile → 409, nothing written), channel
+   *            BOT, the customer's reason, actor = the approver, the policy's
+   *            expected deductions at this moment unless the approver sends
+   *            another list (`update:RefundDeduction` + reasons). Then the
+   *            staff refund notice (S6) and `sale.cancel_approved`.
+   *   REJECT   the order stays active; `sale.cancel_rejected` with the
+   *            customer text.
+   *
+   * Either way the reminders stop.
+   */
+  async resolveBotCancellation(
+    input: ResolveBotCancellationInput,
+  ): Promise<void> {
+    await this.saleRepo.runInTransaction(async () => {
+      const tenantId = this.tenantPrisma.getTenantId();
+      const client = this.tenantPrisma.getClient();
+      const wrapped = await client.saleCancellationRequest.findFirst({
+        where: { tenantId, id: input.saleCancellationRequestId },
+        select: { saleId: true, reason: true },
+      });
+      if (!wrapped) throw new Error('CANCELLATION request without its row');
+      await stopReminders(client, tenantId, input.saleCancellationRequestId);
+      const requestRef = {
+        requestId: input.requestId,
+        requestFolio: formatFolio(input.requestFolio),
+      };
+
+      if (input.action === 'REJECT') {
+        const sale = await client.sale.findFirstOrThrow({
+          where: { tenantId, id: wrapped.saleId },
+          select: { id: true, folio: true, customerId: true },
+        });
+        await enqueueSaleCancelRequestItem(client, tenantId, sale, requestRef, {
+          type: 'rejected',
+          rejectedAt: new Date(),
+          customerReason: input.customerReason,
+        });
+        return;
       }
 
-      return succeeded(toBotCancelResult(facts));
+      await lockReceiptRequestsOfSale(client, tenantId, wrapped.saleId);
+      const sale = await this.saleRepo.findByIdForUpdate(wrapped.saleId);
+      if (!sale) throw new SaleNotCancellableError();
+      const blocked = botCancelBlockReason({
+        status: sale.status,
+        deliveryStatus: sale.deliveryStatus,
+        hasActiveShipment: false,
+      });
+      if (blocked === 'CANCELED' || blocked === 'NOT_CONFIRMED') {
+        throw new SaleNotCancellableError();
+      }
+      if (blocked === 'DELIVERED' || blocked === 'SHIPPED') {
+        throw new SaleDeliveredCannotCancelError();
+      }
+      await this.saleCancelShipmentGuard?.assertNoActiveShipment(sale.id);
+
+      const facts = await this.applyCancellation(sale, {
+        actorId: input.actorUserId,
+        reason: wrapped.reason,
+        stockActor: { kind: 'user', userId: input.actorUserId },
+        canceledVia: 'BOT',
+        deductions: {
+          ...(input.deductions !== undefined
+            ? { requested: input.deductions }
+            : {}),
+          ...(input.removedDeductions !== undefined
+            ? { removed: input.removedDeductions }
+            : {}),
+          canEdit: input.canEditDeductions,
+          actor: await this.actorRef(input.actorUserId),
+        },
+      });
+      await this.notifyBotRefundPending(sale, facts);
+      await enqueueSaleCancelRequestItem(
+        client,
+        tenantId,
+        { id: sale.id, folio: facts.folio, customerId: sale.customerId },
+        requestRef,
+        {
+          type: 'approved',
+          canceledAt: facts.canceledAt,
+          cancelReason: wrapped.reason,
+          refund: toBotRefundBlock(facts.refund),
+        },
+      );
     });
   }
 
   /**
    * The cancellation facts of an already cancelled sale (replays): its
    * channel, folio, date and reason plus its refund obligation(s), read on
-   * the caller's client. `refundedCents` is what was recorded as owed (a
-   * legacy CREDIT sale cancelled before T1 with abonos reads 0, as it was).
+   * the caller's client. `refundedCents` is what was recorded as paid (the
+   * gross; a legacy CREDIT sale cancelled before T1 with abonos reads 0, as
+   * it was).
    */
   private async readCanceledFacts(sale: Sale): Promise<CanceledSaleFacts> {
     const stored = await this.saleRepo.findCancellationFacts(sale.id);
@@ -6861,7 +7306,7 @@ export class SalesService {
       canceledAt: sale.canceledAt ?? new Date(),
       canceledVia: stored?.canceledVia ?? null,
       cancelReason: sale.cancelReason ?? null,
-      refundedCents: refund?.amountCents ?? 0,
+      refundedCents: refund?.grossCents ?? 0,
       restockedItems: restockedItemsOf(sale),
       refund,
     };
@@ -6938,6 +7383,12 @@ export class SalesService {
       stockActor: SaleStockActor;
       /** bot-sale-cancel / T1 (S6). */
       canceledVia: SaleCancelChannel;
+      /**
+       * bot-sale-cancel / T2 (S12, owner L6) — omitted = the branch policy's
+       * expected deductions, applied without asking (the hold sweep, staff
+       * expiry). A different list needs `canEdit` and reasons.
+       */
+      deductions?: CancelDeductionsInput;
     },
   ): Promise<CanceledSaleFacts> {
     const tenantId = this.tenantPrisma.getTenantId();
@@ -6948,6 +7399,36 @@ export class SalesService {
     const { sale: canceledSale, refundedCents } = sale.cancel(reason, {
       actorId,
     });
+
+    // bot-sale-cancel / T2 (S12) — the expected deductions of EVERY
+    // cancellation (bot and POS), decided before anything is written (a
+    // refused list throws a RefundDeductionError and rolls back).
+    let deductions: AppliedDeduction[] = [];
+    if (refundedCents > 0) {
+      const client = this.tenantPrisma.getClient();
+      const preview = await computeRefundPreview(
+        client,
+        tenantId,
+        saleId,
+        refundedCents,
+      );
+      deductions = resolveDeductions({
+        baseline: preview.expectedDeductions,
+        requested: input.deductions?.requested,
+        removed: input.deductions?.removed,
+        facts: {
+          paidCents: refundedCents,
+          shippingChargeCents: await readShippingChargeCents(
+            client,
+            tenantId,
+            saleId,
+          ),
+        },
+        canEdit: input.deductions?.canEdit ?? false,
+        actor: input.deductions?.actor ?? null,
+        now: canceledSale.canceledAt ?? new Date(),
+      }).deductions;
+    }
 
     // O1 — restore exactly what the journal consumed. A sale confirmed
     // before the journal went live is restored from its lines through the
@@ -6974,6 +7455,7 @@ export class SalesService {
             })),
             refundedCents,
             reason,
+            deductions,
           );
 
     await this.saleRepo.persistCancellation(canceledSale, refunds, {

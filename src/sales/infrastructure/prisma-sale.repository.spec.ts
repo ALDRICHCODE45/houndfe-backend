@@ -50,11 +50,14 @@ function makeMockPrisma() {
     },
     saleRefund: {
       createMany: jest.fn(),
+      // bot-sale-cancel / T2 — one create per refund (+ its history row).
+      create: jest.fn(),
       update: jest.fn(),
       findMany: jest.fn(),
       count: jest.fn(),
       fields: { settledCents: 'settledCents' },
     },
+    saleRefundEvent: { create: jest.fn() },
     saleRefundSettlement: {
       create: jest.fn(),
       aggregate: jest.fn(),
@@ -1454,7 +1457,8 @@ describe('PrismaSaleRepository', () => {
       });
       expect(mocks.saleRefund.update).toHaveBeenCalledWith({
         where: { id: 'refund-1', tenantId: 'tenant-1' },
-        data: { settledCents: 700 },
+        // bot-sale-cancel / T2 — every settlement moves the refund version.
+        data: { settledCents: 700, version: { increment: 1 } },
       });
     });
 
@@ -1474,7 +1478,7 @@ describe('PrismaSaleRepository', () => {
       expect(healed).toMatchObject({ settledCents: 1000, outstandingCents: 0 });
       expect(mocks.saleRefund.update).toHaveBeenLastCalledWith({
         where: { id: 'refund-1', tenantId: 'tenant-1' },
-        data: { settledCents: 1000 },
+        data: { settledCents: 1000, version: { increment: 1 } },
       });
     });
 
@@ -5190,7 +5194,12 @@ describe('PrismaSaleRepository', () => {
         updatedAt: new Date('2026-06-23T12:00:00.000Z'),
       });
       prisma.sale.updateMany.mockResolvedValue({ count: 1 });
-      prisma.saleRefund.createMany.mockResolvedValue({ count: 2 });
+      const create = (
+        prisma as unknown as { saleRefund: { create: jest.Mock } }
+      ).saleRefund.create;
+      create
+        .mockResolvedValueOnce({ id: 'refund-1' })
+        .mockResolvedValueOnce({ id: 'refund-2' });
 
       await repo.persistCancellation(canceledSale, [
         {
@@ -5217,25 +5226,48 @@ describe('PrismaSaleRepository', () => {
           debtCents: 500,
         }),
       });
-      expect(prisma.saleRefund.createMany).toHaveBeenCalledWith({
-        data: [
-          {
+      // bot-sale-cancel / T2 (S12) — one create per refund with its gross
+      // (= amount without deductions) and the applied deductions ([]), and a
+      // CREATED history row each.
+      expect(create.mock.calls.map(([arg]) => arg as unknown)).toEqual([
+        {
+          data: {
             tenantId: 'tenant-1',
             saleId: 'sale-cancel-paid',
             salePaymentId: 'payment-1',
             method: 'CASH',
             amountCents: 4000,
             reason: 'ORDER_ERROR',
+            grossCents: 4000,
+            deductions: [],
           },
-          {
+          select: { id: true },
+        },
+        {
+          data: {
             tenantId: 'tenant-1',
             saleId: 'sale-cancel-paid',
             salePaymentId: 'payment-2',
             method: 'TRANSFER',
             amountCents: 500,
             reason: 'ORDER_ERROR',
+            grossCents: 500,
+            deductions: [],
           },
-        ],
+          select: { id: true },
+        },
+      ]);
+      const events = (
+        prisma as unknown as { saleRefundEvent: { create: jest.Mock } }
+      ).saleRefundEvent.create;
+      expect(events).toHaveBeenCalledTimes(2);
+      expect((events.mock.calls as unknown[][])[0][0]).toMatchObject({
+        data: {
+          tenantId: 'tenant-1',
+          saleRefundId: 'refund-1',
+          action: 'CREATED',
+          after: { grossCents: 4000, netCents: 4000, deductions: [] },
+        },
       });
     });
 

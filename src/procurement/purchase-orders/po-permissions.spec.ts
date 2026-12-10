@@ -68,7 +68,10 @@ describe('purchase-order permission registry', () => {
         String(p.subject) !== 'BranchTransferSettings' &&
         // customer-credit / T1 (S9): additive credit permissions.
         String(p.subject) !== 'CustomerCredit' &&
-        String(p.subject) !== 'CreditLimitOverride',
+        String(p.subject) !== 'CreditLimitOverride' &&
+        // bot-sale-cancel / T2 (S9, S12): additive permissions.
+        String(p.subject) !== 'RefundDeduction' &&
+        String(p.subject) !== 'SaleCancellation',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

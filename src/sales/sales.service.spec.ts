@@ -298,6 +298,19 @@ describe('SalesService', () => {
             // bot-sale-cancel / T1 (S5) — the cancel looks for PENDING
             // receipts of the sale (none as far as the mock goes).
             receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
+            // bot-sale-cancel / T2 — no open CANCELLATION request (raw lock),
+            // no POS settings row (default policy NONE), the staff actor and
+            // the sale's shipping charge.
+            $queryRaw: jest.fn().mockResolvedValue([]),
+            tenantPosSettings: {
+              findUnique: jest.fn().mockResolvedValue(null),
+            },
+            user: { findUnique: jest.fn().mockResolvedValue(null) },
+            sale: {
+              findFirst: jest
+                .fn()
+                .mockResolvedValue({ shippingChargeCents: 0, paidCents: 0 }),
+            },
           }) as never,
       ),
     };
@@ -5663,13 +5676,16 @@ describe('SalesService', () => {
           cancelReason: 'ORDER_ERROR',
         }),
         // bot-sale-cancel / T1 (S8) — ONE refund per sale (not per payment),
-        // with the first payment's method.
+        // with the first payment's method. T2 (S12): the gross and the
+        // applied deductions (none: no policy row).
         [
           {
             salePaymentId: null,
             method: 'cash',
             amountCents: 4500,
             reason: 'ORDER_ERROR',
+            grossCents: 4500,
+            deductions: [],
           },
         ],
         { canceledVia: 'POS' },
@@ -5976,6 +5992,12 @@ describe('SalesService', () => {
                 }),
               },
               receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
+              // bot-sale-cancel / T2 — see the default mock client.
+              $queryRaw: jest.fn().mockResolvedValue([]),
+              tenantPosSettings: {
+                findUnique: jest.fn().mockResolvedValue(null),
+              },
+              tenantMembership: { findFirst: jest.fn() },
             }) as never,
         );
 

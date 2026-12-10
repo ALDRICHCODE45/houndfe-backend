@@ -32,6 +32,7 @@ import {
   policyFromSettings,
   type SlaColumns,
   type SlaPolicy,
+  type SlaSubtype,
 } from '../domain/chatbot-sla';
 
 /** The raw SQL surface of any Prisma client or transaction client. */
@@ -212,7 +213,7 @@ export async function slaColumnsForNew(
   db: RawDb,
   tenantId: string,
   request: {
-    subtype: SettingsSubtype;
+    subtype: SlaSubtype;
     createdAt?: Date;
     scheduledFor?: Date | null;
   },
@@ -246,7 +247,7 @@ export async function slaColumnsForTransition(
 ): Promise<SlaColumns | null> {
   const [row] = await db.$queryRaw<
     {
-      subtype: SettingsSubtype;
+      subtype: SlaSubtype;
       createdAt: Date;
       scheduledFor: Date | null;
       overdueAt: Date | null;

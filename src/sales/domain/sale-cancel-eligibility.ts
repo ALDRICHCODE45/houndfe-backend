@@ -11,20 +11,24 @@
  * may cancel a delivered counter sale).
  *
  * The first reason that applies wins, in this order: CANCELED, NOT_CONFIRMED,
- * DELIVERED, SHIPPED, SHIPMENT_ACTIVE. `CANCEL_PENDING_APPROVAL` is T2.
+ * DELIVERED, SHIPPED, SHIPMENT_ACTIVE, and (T2) CANCEL_PENDING_APPROVAL — the
+ * order history only: the cancel itself answers 202 with the open request.
  */
 export type SaleCancelBlockReason =
   | 'CANCELED'
   | 'NOT_CONFIRMED'
   | 'DELIVERED'
   | 'SHIPPED'
-  | 'SHIPMENT_ACTIVE';
+  | 'SHIPMENT_ACTIVE'
+  | 'CANCEL_PENDING_APPROVAL';
 
 export interface SaleCancelFacts {
   status: string;
   deliveryStatus: string;
   /** Any shipment of the sale whose status is not CANCELLED / FAILED. */
   hasActiveShipment: boolean;
+  /** bot-sale-cancel / T2 — an open CANCELLATION request for the sale. */
+  hasPendingCancellation?: boolean;
 }
 
 export function botCancelBlockReason(
@@ -35,6 +39,7 @@ export function botCancelBlockReason(
   if (facts.deliveryStatus === 'DELIVERED') return 'DELIVERED';
   if (facts.deliveryStatus === 'SHIPPED') return 'SHIPPED';
   if (facts.hasActiveShipment) return 'SHIPMENT_ACTIVE';
+  if (facts.hasPendingCancellation === true) return 'CANCEL_PENDING_APPROVAL';
   return null;
 }
 

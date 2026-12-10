@@ -179,6 +179,8 @@ describe('ChatbotRequestCommandsController', () => {
       actorCanReassign: false,
       actorIsSuperAdmin: false,
       actorCanResolveSubtype: expect.any(Function) as unknown,
+      // bot-sale-cancel / T2 — update:RefundDeduction of the caller.
+      actorCanEditRefundDeductions: false,
       idempotencyKey: KEY,
       expectedVersion: 1,
       command: { kind: 'claim' },

@@ -16,11 +16,12 @@ import {
   UseInterceptors,
   HttpStatus,
   Req,
+  Res,
   UploadedFile,
   UseFilters,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { ChatbotApiService } from '../application/chatbot-api.service';
 import { CustomerPetError } from '../../customer-pets/domain/customer-pet-error';
 import { CUSTOMER_PET_SCOPES } from '../../customer-pets/domain/customer-pet-scopes';
@@ -344,15 +345,16 @@ export class ChatbotApiController {
   @Post('sales/:saleId/cancel')
   @HttpCode(HttpStatus.OK)
   @RequiredScopes('sales:write')
-  cancelBotSale(
+  async cancelBotSale(
     @Param('saleId', ParseUUIDPipe) saleId: string,
     @Body() body: CancelBotSaleRequestDto,
     @Headers('x-idempotency-key') rawKey: unknown,
     @Req() request: Request & { serviceCredential?: ServiceCredential },
+    @Res({ passthrough: true }) response: Response,
   ) {
     const key = parseOptionalCancelKey(rawKey);
     const credentialId = request.serviceCredential?.id;
-    return this.chatbotApiService.cancelBotSale({
+    const result = await this.chatbotApiService.cancelBotSale({
       saleId,
       phoneCountryCode: body.phoneCountryCode,
       phone: body.phone,
@@ -367,6 +369,12 @@ export class ChatbotApiController {
         ? { idempotency: { credentialId, key } }
         : {}),
     });
+    // bot-sale-cancel / T2 (S9; contract §4.7) — 202 PENDING_APPROVAL when
+    // the branch requires approval (a CANCELLATION request holds it).
+    if (result.outcome === 'PENDING_APPROVAL') {
+      response.status(HttpStatus.ACCEPTED);
+    }
+    return result;
   }
 
   /**

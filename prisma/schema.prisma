@@ -558,6 +558,9 @@ model Tenant {
   salePayments              SalePayment[]
   saleRefunds               SaleRefund[]
   saleRefundSettlements     SaleRefundSettlement[]
+  // bot-sale-cancel / T2
+  saleRefundEvents          SaleRefundEvent[]
+  saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
   saleCollections           SaleCollection[]
@@ -2356,6 +2359,8 @@ model Sale {
   items              SaleItem[]
   payments           SalePayment[]
   refunds            SaleRefund[]
+  // bot-sale-cancel / T2 (S9) — the bot's cancellation requests (CANCELLATION).
+  cancellationRequests SaleCancellationRequest[]
   comments           SaleComment[]
   idempotencyRecords SaleIdempotency[]
   receiptEvidences   ReceiptEvidence[]
@@ -2583,12 +2588,23 @@ model SaleRefund {
   reason        SaleCancelReason
   status        SaleRefundStatus  @default(PENDING)
   settledCents  Int               @default(0)
+  // bot-sale-cancel / T2 (S12, doc 74 §5.1) — `amountCents` is the NET owed
+  // (gross − deductions; what settlements pay down). `grossCents` = what was
+  // paid (NULL on refunds created before T2: gross = amountCents). The
+  // applied `deductions` snapshot: [{kind SHIPPING|PERCENT|MANUAL,
+  // amountCents, percent, reason, byUser {id,name}|null, at}] (byUser null =
+  // the branch policy at cancel time). `version` moves on every change
+  // (deductions edit, settlement) for `expectedVersion`.
+  grossCents    Int?
+  deductions    Json              @default("[]")
+  version       Int               @default(1)
   createdAt     DateTime          @default(now())
 
   tenant      Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   sale        Sale                   @relation(fields: [saleId], references: [id], onDelete: Cascade)
   salePayment SalePayment?           @relation(fields: [salePaymentId], references: [id], onDelete: SetNull)
   settlements SaleRefundSettlement[]
+  events      SaleRefundEvent[]
 
   @@unique([tenantId, id])
   @@index([tenantId, saleId])
@@ -2623,6 +2639,58 @@ model SaleRefundSettlement {
   @@index([tenantId, saleRefundId])
   @@index([tenantId, settledAt])
   @@map("sale_refund_settlements")
+}
+
+// bot-sale-cancel / T2 (S12, doc 74 §5.3) — append-only history of a refund:
+// CREATED, DEDUCTIONS_CHANGED (T3 adds DESTINATION_CHANGED, SETTLEMENT, …).
+// `before` / `after` are small snapshots (never bank details).
+model SaleRefundEvent {
+  id           String   @id @default(uuid())
+  tenantId     String
+  saleRefundId String
+  action       String
+  actorUserId  String?
+  actorName    String?
+  reason       String?
+  before       Json?
+  after        Json?
+  createdAt    DateTime @default(now())
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  saleRefund SaleRefund @relation(fields: [tenantId, saleRefundId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, saleRefundId, createdAt])
+  @@map("sale_refund_events")
+}
+
+// bot-sale-cancel / T2 (S9; bot contract §6, doc 74 §4) — the wrapped row of a
+// CANCELLATION chatbot request: the bot asked to cancel a paid sale and the
+// branch requires approval. The inbox status lives on `chatbot_requests`
+// (tenant-consistent 1:1 link `saleCancellationRequestId`). Reminders (L5,
+// L6): `nextReminderAt` drives the sweep (NULL once the request closed),
+// `reminderCount` / `lastReminderAt` are shown on the request. Migration-only
+// partial index `sale_cancellation_requests_reminder_due_idx`
+// ("nextReminderAt") WHERE "nextReminderAt" IS NOT NULL.
+model SaleCancellationRequest {
+  id                String           @id @default(uuid())
+  tenantId          String
+  saleId            String
+  reason            SaleCancelReason
+  // The bot actor of the request (`cashierUserId`, else the sale cashier).
+  requestedByUserId String?
+  reminderCount     Int              @default(0)
+  lastReminderAt    DateTime?
+  nextReminderAt    DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale           Sale            @relation(fields: [tenantId, saleId], references: [tenantId, id], onDelete: Cascade)
+  chatbotRequest ChatbotRequest?
+
+  @@unique([tenantId, id])
+  @@index([tenantId, saleId])
+  @@map("sale_cancellation_requests")
 }
 
 model SaleComment {
@@ -5313,6 +5381,8 @@ enum ChatbotRequestSubtype {
   DISCOUNT
   // shipping-support-policy / T5b — wraps a `shipping_charge_requests` row.
   SHIPPING_CHARGE
+  // bot-sale-cancel / T2 (S9) — wraps a `sale_cancellation_requests` row.
+  CANCELLATION
 }
 
 enum ChatbotRequestStatus {
@@ -5434,6 +5504,9 @@ model ChatbotRequest {
   // shipping-support-policy / T5b: tenant-consistent FK (tenantId, id); 1:1
   // through @@unique([tenantId, shippingChargeRequestId]).
   shippingChargeRequestId String?
+  // bot-sale-cancel / T2: tenant-consistent FK (tenantId, id) to
+  // `sale_cancellation_requests`; 1:1 like SHIPPING_CHARGE.
+  saleCancellationRequestId String?
 
   // A staff clarification reply stores `{action: 'REPLY', replyId, text}` here
   // (unit 10); migration-only unique index `chatbot_requests_reply_id_uq` on
@@ -5466,6 +5539,7 @@ model ChatbotRequest {
   deliveryZoneRequest   DeliveryZoneRequest?   @relation(fields: [deliveryZoneRequestId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   receiptEvidence       ReceiptEvidence?       @relation(fields: [receiptEvidenceId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   shippingChargeRequest ShippingChargeRequest? @relation(fields: [tenantId, shippingChargeRequestId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  saleCancellationRequest SaleCancellationRequest? @relation(fields: [tenantId, saleCancellationRequestId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
   events                ChatbotRequestEvent[]
   feedItems             ChatbotFeedItem[]
   liveSessions          ChatbotLiveSession[]
@@ -5477,6 +5551,7 @@ model ChatbotRequest {
   @@unique([tenantId, folio])
   @@unique([tenantId, source, sourceRequestId])
   @@unique([tenantId, shippingChargeRequestId])
+  @@unique([tenantId, saleCancellationRequestId])
   @@index([tenantId, customerKey, status])
   @@index([customerId])
   // §3.8 history filters; the main history order index is partial (migration).
@@ -6315,6 +6390,20 @@ model ShipmentTrackingEvent {
 // S1 — per-sucursal POS settings. No row = defaults
 // (`manualPriceManagerApprovalPercent` null = never require approval). The
 // 1–99 range is also a CHECK constraint in the migration.
+// bot-sale-cancel / T2 (S9) — when a paid bot cancellation needs approval.
+enum BotCancelMode {
+  INSTANT
+  APPROVAL_ABOVE_THRESHOLD
+  ALWAYS_APPROVAL
+}
+
+// bot-sale-cancel / T2 (S12) — the branch refund deduction policy.
+enum RefundDeductionType {
+  NONE
+  SHIPPING
+  PERCENT
+}
+
 model TenantPosSettings {
   tenantId                          String   @id
   manualPriceManagerApprovalPercent Int?
@@ -6332,6 +6421,16 @@ model TenantPosSettings {
   // template. Offsets in days relative to the due day (-30..90, unique, ≤ 5).
   creditRemindersEnabled            Boolean               @default(false)
   creditReminderOffsetsDays         Int[]                 @default([-3, 0, 7])
+  // bot-sale-cancel / T2 (S9, S12; doc 74 §2) — paid bot cancellations
+  // (INSTANT default = as before; approval when paid ≥ threshold or always),
+  // the approval reminder period (1..168 h, CHECK in the migration) and the
+  // refund deduction policy (percent 0.01..100, 2 decimals, only with
+  // PERCENT; CHECKs in the migration).
+  botCancelMode                     BotCancelMode         @default(INSTANT)
+  botCancelApprovalThresholdCents   Int?
+  botCancelApprovalReminderHours    Int                   @default(24)
+  refundDeductionType               RefundDeductionType   @default(NONE)
+  refundDeductionPercent            Decimal?              @db.Decimal(5, 2)
   updatedById                       String?
   createdAt                         DateTime @default(now())
   updatedAt                         DateTime @updatedAt

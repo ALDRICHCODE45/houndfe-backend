@@ -203,7 +203,10 @@ describe('SalesQueryController', () => {
     const result = await controller.cancelSale(id, dto as any, user);
 
     expect(result).toEqual(expected);
-    expect(service.cancelSale).toHaveBeenCalledWith(id, 'user-1', dto);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- the mock is untyped, like the rest of this spec
+    expect(service.cancelSale).toHaveBeenCalledWith(id, 'user-1', dto, {
+      canEditDeductions: false,
+    });
   });
 
   it('POST /sales/:id/cancel — forwards service errors without masking', async () => {
@@ -593,10 +596,13 @@ describe('SalesQueryController HTTP integration', () => {
       .send(cancelBody)
       .expect(200)
       .expect(({ body }: { body: unknown }) => {
+        // bot-sale-cancel / T2 — plus whether the caller may change the
+        // expected deductions (update:RefundDeduction; not this one).
         expect(service.cancelSale).toHaveBeenCalledWith(
           cancelSaleId,
           'user-a',
           cancelBody,
+          { canEditDeductions: false },
         );
         expect(body).toEqual(cancelResult);
       });

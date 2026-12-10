@@ -44,6 +44,8 @@ const SUBTYPES: readonly ChatbotRequestSubtype[] = [
   'UNKNOWN_QUESTION',
   'DISCOUNT',
   'SHIPPING_CHARGE',
+  // bot-sale-cancel / T2 (doc 74 §4.3): the subtype filter covers it.
+  'CANCELLATION',
 ];
 /** `me`, `unassigned` (`none` is an alias) or a user id. */
 const ASSIGNEE = /^(me|unassigned|none|[0-9a-fA-F-]{36})$/;

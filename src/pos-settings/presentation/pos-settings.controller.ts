@@ -88,6 +88,24 @@ export class PosSettingsController {
       ...(dto.creditReminderOffsetsDays !== undefined
         ? { creditReminderOffsetsDays: dto.creditReminderOffsetsDays }
         : {}),
+      // bot-sale-cancel / T2 — omitted = unchanged (validated by the service).
+      ...(dto.botCancelMode !== undefined
+        ? { botCancelMode: dto.botCancelMode }
+        : {}),
+      ...(dto.botCancelApprovalThresholdCents !== undefined
+        ? {
+            botCancelApprovalThresholdCents:
+              dto.botCancelApprovalThresholdCents,
+          }
+        : {}),
+      ...(dto.botCancelApprovalReminderHours !== undefined
+        ? {
+            botCancelApprovalReminderHours: dto.botCancelApprovalReminderHours,
+          }
+        : {}),
+      ...(dto.refundDeductionPolicy !== undefined
+        ? { refundDeductionPolicy: dto.refundDeductionPolicy }
+        : {}),
     });
   }
 

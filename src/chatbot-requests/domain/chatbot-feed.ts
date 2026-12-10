@@ -41,6 +41,14 @@ export const FEED_TYPE = {
    */
   saleCanceledByStaff: 'sale.canceled_by_staff',
   /**
+   * bot-sale-cancel / T2 (S9; bot contract §7.1–§7.3): the outcome of a
+   * CANCELLATION request (approved → the sale was cancelled; rejected → it
+   * stays active) and the first approval reminder. Once per (request, type).
+   */
+  saleCancelApproved: 'sale.cancel_approved',
+  saleCancelRejected: 'sale.cancel_rejected',
+  saleCancelStillPending: 'sale.cancel_still_pending',
+  /**
    * customer-credit / T2 (S8): the only CUSTOMER-level item (`customerId`
    * set; no request, sale or backorder): one reminder listing every open
    * debt of the customer.
@@ -65,6 +73,9 @@ const SALE_FEED_TYPES: readonly string[] = [
   FEED_TYPE.pickupExpiredReview,
   FEED_TYPE.paymentReminder,
   FEED_TYPE.saleCanceledByStaff,
+  FEED_TYPE.saleCancelApproved,
+  FEED_TYPE.saleCancelRejected,
+  FEED_TYPE.saleCancelStillPending,
 ];
 
 /** A sale-level item: it has a `saleId` and no request (no request audit). */
@@ -1232,5 +1243,68 @@ export function buildSaleCanceledByStaffPayload(
     canceledAt: input.canceledAt.toISOString(),
     cancelReason: input.cancelReason,
     refund: input.refund,
+  };
+}
+
+/** bot-sale-cancel / T2 — the CANCELLATION request named by a sale item. */
+export interface SaleCancelRequestRef {
+  requestId: string;
+  requestFolio: string;
+}
+
+/** `sale.cancel_approved` (bot contract §7.1): staff approved; the sale is cancelled. */
+export function buildSaleCancelApprovedPayload(
+  input: SaleCancelItemBase &
+    SaleCancelRequestRef & {
+      canceledAt: Date;
+      cancelReason: string;
+      refund: SaleCancelRefundBlock | null;
+    },
+): Record<string, unknown> {
+  return {
+    ...saleCancelBase(input),
+    requestId: input.requestId,
+    requestFolio: input.requestFolio,
+    canceledAt: input.canceledAt.toISOString(),
+    cancelReason: input.cancelReason,
+    refund: input.refund,
+  };
+}
+
+/** `sale.cancel_rejected` (bot contract §7.2): the order stays active. */
+export function buildSaleCancelRejectedPayload(
+  input: SaleCancelItemBase &
+    SaleCancelRequestRef & { rejectedAt: Date; customerReason: string },
+): Record<string, unknown> {
+  return {
+    ...saleCancelBase(input),
+    requestId: input.requestId,
+    requestFolio: input.requestFolio,
+    rejectedAt: input.rejectedAt.toISOString(),
+    customerReason: input.customerReason,
+  };
+}
+
+/** `sale.cancel_still_pending` (bot contract §7.3): the first reminder only. */
+export function buildSaleCancelStillPendingPayload(
+  input: SaleCancelItemBase & SaleCancelRequestRef & { requestedAt: Date },
+): Record<string, unknown> {
+  return {
+    ...saleCancelBase(input),
+    requestId: input.requestId,
+    requestFolio: input.requestFolio,
+    requestedAt: input.requestedAt.toISOString(),
+  };
+}
+
+function saleCancelBase(input: SaleCancelItemBase): Record<string, unknown> {
+  return {
+    saleId: input.saleId,
+    folio: input.folio,
+    branchName: input.branchName,
+    customerFirstName: input.customerFirstName,
+    phoneCountryCode: input.phoneCountryCode,
+    phone: input.phone,
+    conversationRef: input.conversationRef,
   };
 }

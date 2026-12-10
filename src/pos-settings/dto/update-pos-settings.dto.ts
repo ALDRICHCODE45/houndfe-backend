@@ -6,6 +6,7 @@
  * unchanged).
  */
 import {
+  Allow,
   ArrayMaxSize,
   ArrayUnique,
   IsArray,
@@ -99,4 +100,20 @@ export class UpdatePosSettingsDto {
   @Min(CREDIT_REMINDER_OFFSET_MIN, { each: true })
   @Max(CREDIT_REMINDER_OFFSET_MAX, { each: true })
   creditReminderOffsetsDays?: number[];
+
+  // bot-sale-cancel / T2 (S9, S12; doc 74 §2) — optional, omitted = unchanged.
+  // `@Allow` only admits the keys past the whitelist: the service validates
+  // them against the stored row and answers 400 {error: 'VALIDATION',
+  // fields: {<field>: <CODE>}} (`validateBotCancelSettings`).
+  @Allow()
+  botCancelMode?: unknown;
+
+  @Allow()
+  botCancelApprovalThresholdCents?: unknown;
+
+  @Allow()
+  botCancelApprovalReminderHours?: unknown;
+
+  @Allow()
+  refundDeductionPolicy?: unknown;
 }

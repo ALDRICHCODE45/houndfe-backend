@@ -97,6 +97,7 @@ import {
 } from '../../products/domain/bulk-line';
 import { salePaymentState } from '../../sales/domain/sale-payment-state';
 import { isValidClabe } from '../../sales/domain/clabe';
+import { formatFolio } from '../../chatbot-requests/application/chatbot-request-commands.service';
 import {
   INACTIVE_SHIPMENT_STATUSES,
   botCancelBlockReason,
@@ -190,6 +191,15 @@ const ORDER_HISTORY_INCLUDE = {
   shipments: {
     where: { status: { notIn: [...INACTIVE_SHIPMENT_STATUSES] } },
     select: { id: true },
+    take: 1,
+  },
+  // bot-sale-cancel / T2 (S9): the open CANCELLATION request, if any.
+  cancellationRequests: {
+    where: { chatbotRequest: { status: { in: ['NEW', 'IN_PROGRESS'] } } },
+    select: {
+      chatbotRequest: { select: { id: true, folio: true, createdAt: true } },
+    },
+    orderBy: { createdAt: 'asc' },
     take: 1,
   },
 } satisfies Prisma.SaleInclude;
@@ -1559,15 +1569,24 @@ function cancelFlags(
   OrderHistoryResponse,
   'cancellable' | 'cancelBlockReason' | 'pendingCancellation'
 > {
+  const open = (sale.cancellationRequests ?? [])[0]?.chatbotRequest ?? null;
   const cancelBlockReason = botCancelBlockReason({
     status: sale.status,
     deliveryStatus: sale.deliveryStatus,
     hasActiveShipment: (sale.shipments ?? []).length > 0,
+    // T2 (S9) — an open CANCELLATION request (after every other reason).
+    hasPendingCancellation: open !== null,
   });
   return {
     cancellable: cancelBlockReason === null,
     cancelBlockReason,
-    pendingCancellation: null,
+    pendingCancellation: open
+      ? {
+          requestId: open.id,
+          folio: formatFolio(open.folio),
+          requestedAt: open.createdAt.toISOString(),
+        }
+      : null,
   };
 }
 

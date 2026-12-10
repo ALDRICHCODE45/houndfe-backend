@@ -383,7 +383,8 @@ export class ChatbotRequestRelationsService {
       row.humanDecisionId !== null ||
       row.deliveryZoneRequestId !== null ||
       row.receiptEvidenceId !== null ||
-      (row.shippingChargeRequestId ?? null) !== null
+      (row.shippingChargeRequestId ?? null) !== null ||
+      (row.saleCancellationRequestId ?? null) !== null
     );
   }
 }

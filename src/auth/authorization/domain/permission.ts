@@ -156,6 +156,10 @@ export type AppSubjects =
   // the limit or with overdue debt (ALLOW_WITH_PIN).
   | 'CustomerCredit'
   | 'CreditLimitOverride'
+  // bot-sale-cancel / T2 (S9, S12; doc 74 §10) — changing the expected
+  // refund deductions, and resolving a bot CANCELLATION request.
+  | 'RefundDeduction'
+  | 'SaleCancellation'
   | 'all';
 
 /**
@@ -1321,5 +1325,28 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'approve',
     description:
       'Autorizar con PIN personal una venta a crédito sobre el límite o con deuda vencida',
+  },
+
+  // Bot sale cancellations and refund deductions (bot-sale-cancel / T2, S9 +
+  // S12, owner L6, doc 74 §10). Granular rows, no manage row. Default role:
+  // factory Manager only (default-roles.ts BOT_SALE_CANCEL_GRANTS); existing
+  // databases: scripts/ops/grant-sale-cancel-permissions.cjs.
+  //   update:RefundDeduction   — change the expected deductions of a
+  //                              refund (POS cancel, APPROVE_CANCELLATION,
+  //                              PATCH /sales/refunds/:id/deductions).
+  //   approve:SaleCancellation — resolve a CANCELLATION chatbot request
+  //                              (with read/update:ChatbotRequest) and get
+  //                              its approval notices.
+  {
+    subject: 'RefundDeduction',
+    action: 'update',
+    description:
+      'Cambiar las deducciones de un reembolso (envío, porcentaje o manual) con motivo',
+  },
+  {
+    subject: 'SaleCancellation',
+    action: 'approve',
+    description:
+      'Aprobar o rechazar las solicitudes de cancelación de pedidos del chatbot',
   },
 ];

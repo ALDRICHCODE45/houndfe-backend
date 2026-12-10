@@ -12,6 +12,7 @@ import {
   BARCODE_ASSIGNMENT_GRANTS,
   BRANCH_TRANSFER_GRANTS,
   CASHIER_DEFAULT_GRANTS,
+  BOT_SALE_CANCEL_GRANTS,
   CUSTOMER_CREDIT_GRANTS,
   DEFAULT_TENANT_ROLES,
   DRIVER_DEFAULT_GRANTS,
@@ -201,6 +202,7 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
           ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
+          ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -344,6 +346,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode de
         ...keys(PROCUREMENT_RECEIVING_GRANTS[name] ?? []),
         ...keys(BRANCH_TRANSFER_GRANTS[name] ?? []),
         ...keys(CUSTOMER_CREDIT_GRANTS[name] ?? []),
+        ...keys(BOT_SALE_CANCEL_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -443,10 +446,14 @@ describe('audit-decisions-r2 — Repartidor grants', () => {
 
   it('S9 — driver cash: Repartidor hands over (and reads its balance), Cashier receives, Manager holds all (rank)', () => {
     expect(keys(DRIVER_DEFAULT_GRANTS)).toContain('DriverCashHandover:create');
-    expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DriverCashHandover:update');
+    expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain(
+      'DriverCashHandover:update',
+    );
     expect(keys(DRIVER_DEFAULT_GRANTS)).not.toContain('DriverCashCustody:read');
     expect(keys(CASHIER_DEFAULT_GRANTS)).toContain('DriverCashHandover:update');
-    expect(keys(CASHIER_DEFAULT_GRANTS)).not.toContain('DriverCashCustody:read');
+    expect(keys(CASHIER_DEFAULT_GRANTS)).not.toContain(
+      'DriverCashCustody:read',
+    );
     expect(keys(MANAGER_DEFAULT_GRANTS)).toEqual(
       expect.arrayContaining([
         'DriverCashHandover:create',
@@ -454,9 +461,9 @@ describe('audit-decisions-r2 — Repartidor grants', () => {
         'DriverCashCustody:read',
       ]),
     );
-    expect(keys(SELLER_DEFAULT_GRANTS).some((k) => k.startsWith('DriverCash'))).toBe(
-      false,
-    );
+    expect(
+      keys(SELLER_DEFAULT_GRANTS).some((k) => k.startsWith('DriverCash')),
+    ).toBe(false);
   });
 
   it('the r2 ops script mirrors AUDIT_R2_GRANTS', () => {
@@ -607,6 +614,7 @@ describe('po-receiving — procurement receiving grants', () => {
           ...keys(PROCUREMENT_RECEIVING_GRANTS[r.name] ?? []),
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
+          ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -699,6 +707,7 @@ describe('branch-transfers — transfer grants', () => {
         const delta = new Set([
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
+          ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -782,7 +791,89 @@ describe('customer-credit — credit grants', () => {
       })),
     ).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
-        const delta = new Set(keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []));
+        const delta = new Set([
+          ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
+          ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
+        ]);
+        return {
+          name: r.name,
+          grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
+        };
+      }),
+    );
+  });
+});
+
+/**
+ * bot-sale-cancel / T2 (S9, S12, owner L6) — update:RefundDeduction and
+ * approve:SaleCancellation go to the factory Manager only (it stays the top
+ * role: no rank propagation). Existing databases:
+ * scripts/ops/grant-sale-cancel-permissions.cjs, run after the credit script.
+ */
+describe('bot-sale-cancel — refund deduction and cancellation approval grants', () => {
+  const saleCancelScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-sale-cancel-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+      FACTORY_PRE_SALE_CANCEL_ROLES: Array<{
+        name: string;
+        grants: Array<{ subject: string; action: string }>;
+      }>;
+    };
+  const NEW_KEYS = ['RefundDeduction:update', 'SaleCancellation:approve'];
+
+  it('the delta is exactly the two permissions, Manager only', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(BOT_SALE_CANCEL_GRANTS).map(([k, v]) => [k, keys(v)]),
+      ),
+    ).toEqual({ Manager: NEW_KEYS });
+  });
+
+  it('they are every registered RefundDeduction / SaleCancellation permission', () => {
+    expect(
+      PERMISSION_REGISTRY.filter((p) =>
+        ['RefundDeduction', 'SaleCancellation'].includes(String(p.subject)),
+      )
+        .map(grantKey)
+        .sort(),
+    ).toEqual([...NEW_KEYS].sort());
+  });
+
+  it('only the factory Manager holds them', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of NEW_KEYS)
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+    }
+  });
+
+  it('prisma/seed.ts gives the Manager both', () => {
+    const manager = seedArray('managerPermissionKeys');
+    for (const key of NEW_KEYS) expect(manager).toContain(key);
+  });
+
+  it('the ops script mirrors BOT_SALE_CANCEL_GRANTS', () => {
+    expect(saleCancelScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(BOT_SALE_CANCEL_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+
+  it('the script pre-sale-cancel baseline = DEFAULT_TENANT_ROLES minus this delta', () => {
+    const toSorted = (list: string[]) => [...new Set(list)].sort();
+    expect(
+      saleCancelScript.FACTORY_PRE_SALE_CANCEL_ROLES.map((r) => ({
+        name: r.name,
+        grants: toSorted(r.grants.map((gr) => `${gr.subject}:${gr.action}`)),
+      })),
+    ).toEqual(
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const delta = new Set(keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []));
         return {
           name: r.name,
           grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),

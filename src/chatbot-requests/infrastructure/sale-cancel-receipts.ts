@@ -22,7 +22,15 @@
  * calls `lockReceiptRequestsOfSale` BEFORE it locks the sale row so the two
  * flows lock in the same order; `closePendingReceiptsOfCanceledSale` (after
  * the sale lock) re-locks the same rows re-entrantly.
+ *
+ * bot-sale-cancel / T2 (verifier follow-up) — `lockReceiptRequestsOfSale`
+ * also locks the PENDING receipt rows themselves (id order) after their
+ * requests and before the sale: a receipt without an open request (legacy,
+ * or its request already closed) is confirmed receipt → sale, and the cancel
+ * used to update it only after the sale lock (sale → receipt), a 40P01
+ * window. Now every flow takes request → receipt → sale.
  */
+import { Prisma } from '@prisma/client';
 import { enqueueClosedNotice } from '../../notifications/infrastructure/chatbot-request-notice.writer';
 import { FEED_TYPE, buildCancelPayload } from '../domain/chatbot-feed';
 import { insertFeedItems } from './chatbot-feed-writes';
@@ -48,18 +56,25 @@ async function pendingReceiptIds(
   return rows.map((row) => row.id);
 }
 
-/** Before the sale row lock: the open requests wrapping its PENDING receipts. */
+/**
+ * Before the sale row lock: the open requests wrapping its PENDING receipts,
+ * then those receipt rows (both in id order).
+ */
 export async function lockReceiptRequestsOfSale(
   tx: TenantClient,
   tenantId: string,
   saleId: string,
 ): Promise<void> {
-  for (const receiptEvidenceId of await pendingReceiptIds(
-    tx,
-    tenantId,
-    saleId,
-  )) {
+  const receiptIds = await pendingReceiptIds(tx, tenantId, saleId);
+  for (const receiptEvidenceId of receiptIds) {
     await lockOpenWrapping(tx, tenantId, { receiptEvidenceId });
+  }
+  if (receiptIds.length > 0) {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT "id" FROM "receipt_evidences"
+      WHERE "tenantId" = ${tenantId} AND "id" IN (${Prisma.join(receiptIds)})
+      ORDER BY "id"
+      FOR UPDATE`);
   }
 }
 

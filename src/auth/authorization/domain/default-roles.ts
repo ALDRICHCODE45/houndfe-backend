@@ -142,6 +142,11 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // Admin → Roles.
   ...g('CustomerCredit', 'read', 'update'),
   ...g('CreditLimitOverride', 'approve'),
+  // bot-sale-cancel (S9, S12, owner L6) — change refund deductions and
+  // resolve the bot's cancellation requests. Manager only; removable from
+  // Admin → Roles.
+  ...g('RefundDeduction', 'update'),
+  ...g('SaleCancellation', 'approve'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -360,6 +365,23 @@ export const CUSTOMER_CREDIT_GRANTS: Readonly<
   Manager: [
     ...g('CustomerCredit', 'read', 'update'),
     ...g('CreditLimitOverride', 'approve'),
+  ],
+};
+
+/**
+ * bot-sale-cancel / T2 delta for EXISTING databases (S9, S12, owner L6: the
+ * factory Manager gets them) = new defaults − credit defaults (pinned by
+ * default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-sale-cancel-permissions.cjs AFTER the credit script; same
+ * role matching. The Manager is the top factory role, so nothing propagates
+ * (custom roles above it are reported).
+ */
+export const BOT_SALE_CANCEL_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g('RefundDeduction', 'update'),
+    ...g('SaleCancellation', 'approve'),
   ],
 };
 

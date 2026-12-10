@@ -52,6 +52,9 @@ import { SaleHoldExpireService } from './sale-hold-expire.service';
 import { SaleHoldSweepScheduler } from './sale-hold-sweep.scheduler';
 import { PaymentReminderSweepStore } from './payment-reminder-sweep.store';
 import { CustomerCreditSweepStore } from './credit/customer-credit-sweep.store';
+import { CancelApprovalReminderSweepStore } from './cancel-approval-reminder-sweep.store';
+import { RefundDeductionsService } from './refunds/refund-deductions.service';
+import { RefundDeductionsController } from './refunds/refund-deductions.controller';
 import { SaleHoldSweepStore } from './sale-hold-sweep.store';
 import { TenantModule } from '../shared/tenant/tenant.module';
 import { OutboxModule } from '../shared/outbox/outbox.module';
@@ -104,6 +107,8 @@ import {
   ],
   controllers: [
     SalesController,
+    // bot-sale-cancel / T2 (S12) — PATCH /sales/refunds/:id/deductions.
+    RefundDeductionsController,
     SalesCatalogController,
     SalesQueryController,
     SalesPaymentsController,
@@ -162,6 +167,11 @@ import {
     // payment-reminders / T1 — payment reminder sweep (on the hold clock).
     PaymentReminderSweepStore,
     CustomerCreditSweepStore,
+    // bot-sale-cancel / T2 (L5, L6) — CANCELLATION approval reminders, on
+    // the hold sweep's clock.
+    CancelApprovalReminderSweepStore,
+    // bot-sale-cancel / T2 (S12) — PATCH /sales/refunds/:id/deductions.
+    RefundDeductionsService,
     SaleHoldExpireService,
     SaleStockService,
     // customer-credit / T1 (S4-S6) — charge credit check + effective term.

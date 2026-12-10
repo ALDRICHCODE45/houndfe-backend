@@ -68,8 +68,13 @@ export type PersistedSaleRefundRecord = {
     | 'voucher'
     | 'other'
     | 'credit';
+  /** The NET owed (bot-sale-cancel / T2: gross − deductions). */
   amountCents: number;
   reason: NonNullable<ReturnType<Sale['toResponse']>['cancelReason']>;
+  /** bot-sale-cancel / T2 (S12) — what was paid; omitted = amountCents. */
+  grossCents?: number;
+  /** bot-sale-cancel / T2 (S12) — the applied deductions snapshot. */
+  deductions?: ReadonlyArray<Record<string, unknown> | object>;
 };
 
 /**

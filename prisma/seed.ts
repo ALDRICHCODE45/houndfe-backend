@@ -1472,6 +1472,10 @@ async function main() {
       permissionKey('CustomerCredit', 'read'),
       permissionKey('CustomerCredit', 'update'),
       permissionKey('CreditLimitOverride', 'approve'),
+      // bot-sale-cancel / T2 (S9, S12) — change refund deductions and resolve
+      // the bot's cancellation requests, Manager only.
+      permissionKey('RefundDeduction', 'update'),
+      permissionKey('SaleCancellation', 'approve'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

@@ -42,6 +42,11 @@ import {
   type SaleHoldReviewPayload,
 } from './sale-hold-notice';
 import {
+  isSaleCancelApprovalNoticeType,
+  saleCancelApprovalText,
+  type SaleCancelApprovalPayload,
+} from './sale-cancel-approval-notice';
+import {
   isRefundNoticeType,
   refundNoticeText,
   type RefundBotCancelPendingPayload,
@@ -131,6 +136,8 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
     return toTransferNoticeView(row, row.type);
   if (isCreditNoticeType(row.type)) return toCreditNoticeView(row, row.type);
   if (isRefundNoticeType(row.type)) return toRefundNoticeView(row);
+  if (isSaleCancelApprovalNoticeType(row.type))
+    return toSaleCancelApprovalView(row);
   const payload = payloadOf(row.payload);
   const reason = (NOTICE_REASONS as readonly unknown[]).includes(
     payload?.reason,
@@ -317,6 +324,39 @@ function toRefundNoticeView(row: NotificationViewRow): NotificationView {
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
     subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/**
+ * bot-sale-cancel / T2 (S9, doc 74 §9): `sale.cancel_approval_pending` /
+ * `_reminder`. `requestId` is the CANCELLATION request (from the payload),
+ * `folio` the SALE folio, `amountCents` what was paid.
+ */
+function toSaleCancelApprovalView(row: NotificationViewRow): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<SaleCancelApprovalPayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...saleCancelApprovalText(row.type, payload, row.createdAt),
+    requestId: typeof payload.requestId === 'string' ? payload.requestId : null,
+    saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
+    backorderId: null,
+    transferId: null,
+    customerId:
+      typeof payload.customerId === 'string' ? payload.customerId : null,
+    refundId: null,
+    amountCents:
+      typeof payload.amountCents === 'number' ? payload.amountCents : null,
+    canceledVia: null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
+    subtype: 'CANCELLATION',
     cause: null,
     reason: null,
     requestOpen: null,

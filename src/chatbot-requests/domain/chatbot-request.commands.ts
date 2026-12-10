@@ -23,7 +23,22 @@ export type ChatbotRequestSubtype =
   | 'UNKNOWN_QUESTION'
   | 'DISCOUNT'
   // shipping-support-policy / T5b: wraps a `shipping_charge_requests` row.
-  | 'SHIPPING_CHARGE';
+  | 'SHIPPING_CHARGE'
+  // bot-sale-cancel / T2: wraps a `sale_cancellation_requests` row.
+  | 'CANCELLATION';
+/** Every subtype, in the enum's order (the inbox `counts.bySubtype` keys). */
+export const ALL_REQUEST_SUBTYPES: readonly ChatbotRequestSubtype[] = [
+  'RESTOCK',
+  'EXPIRATION',
+  'DELIVERY_ZONE',
+  'TRANSFER_RECEIPT',
+  'TALK_TO_HUMAN',
+  'COMPLAINT',
+  'UNKNOWN_QUESTION',
+  'DISCOUNT',
+  'SHIPPING_CHARGE',
+  'CANCELLATION',
+];
 export type ChatbotRequestStatus =
   | 'NEW'
   | 'IN_PROGRESS'

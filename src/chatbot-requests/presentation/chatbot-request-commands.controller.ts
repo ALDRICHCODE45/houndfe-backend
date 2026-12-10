@@ -219,6 +219,8 @@ export class ChatbotRequestCommandsController {
       actorCanReassign: ability.can('update', 'ChatbotRequestAssignment'),
       actorIsSuperAdmin: req.user.isSuperAdmin === true,
       actorCanResolveSubtype: (subtype) => canResolveSubtype(ability, subtype),
+      // bot-sale-cancel / T2 — edited deductions on APPROVE_CANCELLATION.
+      actorCanEditRefundDeductions: ability.can('update', 'RefundDeduction'),
       idempotencyKey,
       expectedVersion,
       command,

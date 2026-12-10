@@ -60,6 +60,12 @@ import {
   type CreditNotice,
 } from '../domain/credit-notice';
 import {
+  SALE_CANCEL_APPROVAL_GRANTS,
+  asSaleCancelApprovalNotice,
+  saleCancelApprovalPayload,
+  type SaleCancelApprovalNotice,
+} from '../domain/sale-cancel-approval-notice';
+import {
   REFUND_NOTICE_GRANTS,
   asRefundNotice,
   refundNoticePayload,
@@ -178,6 +184,11 @@ export class ChatbotRequestNotifyConsumer {
     const refundNotice = asRefundNotice(row.payload);
     if (refundNotice) {
       await this.applyRefundNotice(tx, row, refundNotice);
+      return;
+    }
+    const approvalNotice = asSaleCancelApprovalNotice(row.payload);
+    if (approvalNotice) {
+      await this.applySaleCancelApprovalNotice(tx, row, approvalNotice);
       return;
     }
     const notice = parseNotice(row.payload);
@@ -364,6 +375,29 @@ export class ChatbotRequestNotifyConsumer {
       grants: REFUND_NOTICE_GRANTS,
       // SAFETY: the payload holds only strings, numbers and null.
       payload: refundNoticePayload(notice) as unknown as Prisma.InputJsonObject,
+      dedupKey: notice.dedupKey,
+    });
+  }
+
+  /**
+   * bot-sale-cancel / T2 (S9, L6): `sale.cancel_approval_pending` /
+   * `_reminder`. Same delivery as the refund notice: recipients from
+   * `approve:SaleCancellation`, no email; the request id travels in the
+   * payload (the notification row keeps `requestId` null like every
+   * non-request notice).
+   */
+  private async applySaleCancelApprovalNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: SaleCancelApprovalNotice,
+  ): Promise<void> {
+    await this.deliverStaffNotice(tx, row, {
+      type: notice.type,
+      grants: SALE_CANCEL_APPROVAL_GRANTS,
+      // SAFETY: the payload holds only strings, numbers and null.
+      payload: saleCancelApprovalPayload(
+        notice,
+      ) as unknown as Prisma.InputJsonObject,
       dedupKey: notice.dedupKey,
     });
   }

@@ -140,6 +140,18 @@ node scripts/ops/grant-customer-credit-permissions.cjs [--tenant <slug>] --apply
 - Never revokes, never creates roles, never touches Super Admin. Fails closed (`PERMISSION_MISSING`) if any Permission row is missing. Idempotent; `--apply` writes in one transaction.
 - Offline planning test: `node --test scripts/ops/grant-customer-credit-permissions.test.cjs`.
 
+## grant-sale-cancel-permissions.cjs
+
+Bot sale cancellations and refund deductions (bot-sale-cancel / T2, doc 74 §10, S9, S12, owner L6) for databases whose factory roles predate it. Same definitions as `prisma/seed.ts` and new sucursales (`BOT_SALE_CANCEL_GRANTS` in `src/auth/authorization/domain/default-roles.ts`, pinned by `default-roles.spec.ts`). Run it after the API booted once with this release and after `grant-customer-credit-permissions.cjs` (and the scripts that one requires first).
+
+```sh
+node scripts/ops/grant-sale-cancel-permissions.cjs [--tenant <slug>]          # dry run
+node scripts/ops/grant-sale-cancel-permissions.cjs [--tenant <slug>] --apply
+```
+
+- It only adds grants, to the Manager only: `update:RefundDeduction` and `approve:SaleCancellation`. Same role matching, rank report, fail-closed and idempotency rules as the credit script.
+- Offline planning test: `node --test scripts/ops/grant-sale-cancel-permissions.test.cjs`.
+
 ## check-barcode-duplicates.cjs
 
 Barcode assignment (odd/tasks/barcode-assignment.md T1, S2). **Run it in production BEFORE deploying this release**: migration `20261219000000_product_barcode_assignment` makes a barcode unique per tenant and its pre-flight aborts the deploy (`BARCODE_DUPLICATES`) when a barcode is repeated inside `products` or inside `variants`. READ ONLY: it never writes and has no `--apply`. Contract: `docs/frontend-handoff/65-codigos-de-barras.md`.

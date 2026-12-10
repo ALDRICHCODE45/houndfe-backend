@@ -10,6 +10,8 @@
  *                         `/shipping-charge-decisions` routes; the module has
  *                         no per-subtype permission of its own)
  *   TRANSFER_RECEIPT      update:ReceiptEvidence
+ *   CANCELLATION          approve:SaleCancellation (bot-sale-cancel / T2,
+ *                         doc 74 §4.2; a new subtype with its own grant)
  *
  * One helper for the resolve command and for unit 4's `allowedActions`
  * (`RESOLVE` is offered only when `canResolveSubtype` is true).
@@ -30,6 +32,7 @@ const LEGACY_RESOLVE: Partial<
   DELIVERY_ZONE: ['validate', 'DeliveryZone'],
   SHIPPING_CHARGE: ['validate', 'DeliveryZone'],
   TRANSFER_RECEIPT: ['update', 'ReceiptEvidence'],
+  CANCELLATION: ['approve', 'SaleCancellation'],
 };
 
 /** `null` for a subtype with no wrapped resolve (it never resolves here). */

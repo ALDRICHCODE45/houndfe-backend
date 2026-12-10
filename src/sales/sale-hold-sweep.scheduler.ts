@@ -21,6 +21,10 @@
  * alert, customer debt reminders) ride the same clock, in their own try, and
  * throttle themselves (`CustomerCreditSweepStore.tickIfDue`: a day-level unit
  * needs no 30 s cadence).
+ *
+ * bot-sale-cancel / T2 (L5, L6): the CANCELLATION approval reminders
+ * (`CancelApprovalReminderSweepStore.tick`) ride the same clock too, in their
+ * own try (hour-level due instants; a due-row index read per tick).
  */
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
@@ -32,6 +36,7 @@ import {
 } from './sale-hold-sweep.store';
 import { PaymentReminderSweepStore } from './payment-reminder-sweep.store';
 import { CustomerCreditSweepStore } from './credit/customer-credit-sweep.store';
+import { CancelApprovalReminderSweepStore } from './cancel-approval-reminder-sweep.store';
 
 const HOLD_SWEEP_INTERVAL_MS = 30_000;
 const MAX_BATCHES_PER_TICK = 5;
@@ -47,6 +52,10 @@ export class SaleHoldSweepScheduler {
     // customer-credit / T2 — always provided by SalesModule; optional for
     // direct unit constructors.
     @Optional() private readonly creditSweeps?: CustomerCreditSweepStore,
+    // bot-sale-cancel / T2 — always provided by SalesModule; optional for
+    // direct unit constructors.
+    @Optional()
+    private readonly cancelApprovalReminders?: CancelApprovalReminderSweepStore,
   ) {}
 
   @Interval(HOLD_SWEEP_INTERVAL_MS)
@@ -86,8 +95,27 @@ export class SaleHoldSweepScheduler {
       this.logger.error('customer credit sweep failed', {
         error: error instanceof Error ? error.message : String(error),
       });
+    }
+    try {
+      await this.tickCancelApprovalReminders();
+    } catch (error) {
+      this.logger.error('cancel approval reminder sweep failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     } finally {
       this.running = false;
+    }
+  }
+
+  /** bot-sale-cancel / T2: one bounded run of the approval reminders. */
+  private async tickCancelApprovalReminders(): Promise<void> {
+    if (!this.cancelApprovalReminders) return;
+    const total = await this.cancelApprovalReminders.tick();
+    // Counts only, and only when something happened.
+    if (total.reminded + total.closed + total.failed > 0) {
+      this.logger.log(
+        `cancel approval reminders: ${total.reminded} reminded (${total.botNotified} to the bot), ${total.closed} closed, ${total.failed} failed`,
+      );
     }
   }
 

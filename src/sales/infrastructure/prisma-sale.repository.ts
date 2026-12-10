@@ -1688,27 +1688,54 @@ export class PrismaSaleRepository implements ISaleRepository {
       },
     });
 
-    if (refunds.length === 0) {
-      return;
+    // bot-sale-cancel / T2 (S12, doc 74 §5.3) — one row per refund with its
+    // gross and applied deductions, and its CREATED history row.
+    for (const refund of refunds) {
+      const created = await prisma.saleRefund.create({
+        data: {
+          tenantId,
+          saleId: sale.id,
+          salePaymentId: refund.salePaymentId,
+          method: refund.method.toUpperCase() as
+            | 'CASH'
+            | 'CARD_CREDIT'
+            | 'CARD_DEBIT'
+            | 'TRANSFER'
+            | 'VOUCHER'
+            | 'OTHER'
+            | 'CREDIT',
+          amountCents: refund.amountCents,
+          reason: refund.reason,
+          grossCents: refund.grossCents ?? refund.amountCents,
+          deductions: (refund.deductions ??
+            []) as unknown as Prisma.InputJsonArray,
+        },
+        select: { id: true },
+      });
+      await prisma.saleRefundEvent.create({
+        data: {
+          tenantId,
+          saleRefundId: created.id,
+          action: 'CREATED',
+          after: {
+            grossCents: refund.grossCents ?? refund.amountCents,
+            netCents: refund.amountCents,
+            deductions: (refund.deductions ?? []).map((item) => {
+              const d = item as {
+                kind: string;
+                amountCents: number;
+                percent: number | null;
+              };
+              return {
+                kind: d.kind,
+                amountCents: d.amountCents,
+                percent: d.percent ?? null,
+              };
+            }),
+          },
+        },
+      });
     }
-
-    await prisma.saleRefund.createMany({
-      data: refunds.map((refund) => ({
-        tenantId,
-        saleId: sale.id,
-        salePaymentId: refund.salePaymentId,
-        method: refund.method.toUpperCase() as
-          | 'CASH'
-          | 'CARD_CREDIT'
-          | 'CARD_DEBIT'
-          | 'TRANSFER'
-          | 'VOUCHER'
-          | 'OTHER'
-          | 'CREDIT',
-        amountCents: refund.amountCents,
-        reason: refund.reason,
-      })),
-    });
   }
 
   /** bot-sale-cancel / T1 — see the port doc. Tenant-scoped, any client. */
@@ -1722,7 +1749,13 @@ export class PrismaSaleRepository implements ISaleRepository {
       }),
       prisma.saleRefund.findMany({
         where: { saleId, tenantId },
-        select: { id: true, amountCents: true, settledCents: true },
+        select: {
+          id: true,
+          amountCents: true,
+          settledCents: true,
+          grossCents: true,
+          deductions: true,
+        },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       }),
     ]);
@@ -3008,9 +3041,10 @@ export class PrismaSaleRepository implements ISaleRepository {
     });
 
     const cumulativeSettledCents = settledCents + input.amountCents;
+    // bot-sale-cancel / T2 — every change moves the refund's version.
     await prisma.saleRefund.update({
       where: { id: input.refundId, tenantId },
-      data: { settledCents: cumulativeSettledCents },
+      data: { settledCents: cumulativeSettledCents, version: { increment: 1 } },
     });
 
     return {

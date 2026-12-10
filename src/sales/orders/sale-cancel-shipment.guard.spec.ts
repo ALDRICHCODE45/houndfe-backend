@@ -21,6 +21,11 @@ function prismaWith(active: { id: string } | null) {
       saleIdempotency: { deleteMany },
       // bot-sale-cancel / T1 (S5) — no PENDING receipt on the sale.
       receiptEvidence: { findMany: jest.fn().mockResolvedValue([]) },
+      // bot-sale-cancel / T2 — no open CANCELLATION request, default policy.
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      tenantPosSettings: { findUnique: jest.fn().mockResolvedValue(null) },
+      user: { findUnique: jest.fn().mockResolvedValue(null) },
+      sale: { findFirst: jest.fn().mockResolvedValue(null) },
     }),
   } as unknown as TenantPrismaService;
   return { tenantPrisma, findFirst, deleteMany };

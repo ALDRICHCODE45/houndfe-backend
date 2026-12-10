@@ -21,7 +21,11 @@
  */
 import { canonicalPhone } from '../domain/canonical-phone';
 import {
+  buildSaleCancelApprovedPayload,
+  buildSaleCancelRejectedPayload,
+  buildSaleCancelStillPendingPayload,
   buildSaleCanceledByStaffPayload,
+  type SaleCancelRequestRef,
   buildPaymentReminderPayload,
   buildPickupExpiredPayload,
   buildPickupExpiredReviewPayload,
@@ -323,5 +327,89 @@ export async function enqueueSaleCanceledByStaff(
         cancelReason: sale.cancelReason,
         refund,
       }),
+  );
+}
+
+/** What a CANCELLATION outcome item needs of the sale. */
+export interface CancelRequestFeedSale {
+  id: string;
+  folio: string | null;
+  customerId: string | null;
+}
+
+type CancelRequestItem =
+  | {
+      type: 'approved';
+      canceledAt: Date;
+      cancelReason: string;
+      refund: SaleCancelRefundBlock | null;
+    }
+  | { type: 'rejected'; rejectedAt: Date; customerReason: string }
+  | { type: 'still_pending'; requestedAt: Date };
+
+/**
+ * bot-sale-cancel / T2 (S9; bot contract §7.1–§7.3) — `sale.cancel_approved`,
+ * `sale.cancel_rejected` and `sale.cancel_still_pending`: sale items (no
+ * request on the envelope; `requestId` / `requestFolio` in the payload). On
+ * the caller's transaction (the resolve, or the reminder sweep). Exactly once
+ * per (request, type): the partial unique index
+ * `chatbot_feed_items_sale_cancel_request_uq` (migration 20270105000100) with
+ * `ON CONFLICT DO NOTHING` (`false` when it already existed).
+ */
+export async function enqueueSaleCancelRequestItem(
+  tx: TenantClient,
+  tenantId: string,
+  sale: CancelRequestFeedSale,
+  request: SaleCancelRequestRef,
+  item: CancelRequestItem,
+): Promise<boolean> {
+  const customer = sale.customerId
+    ? await tx.customer.findFirst({
+        where: { tenantId, id: sale.customerId },
+        select: { firstName: true, phoneCountryCode: true, phone: true },
+      })
+    : null;
+  const type =
+    item.type === 'approved'
+      ? FEED_TYPE.saleCancelApproved
+      : item.type === 'rejected'
+        ? FEED_TYPE.saleCancelRejected
+        : FEED_TYPE.saleCancelStillPending;
+  return enqueueSaleItem(
+    tx,
+    tenantId,
+    { ...sale, holdExpiresAt: null },
+    type,
+    (context) => {
+      const base = {
+        saleId: sale.id,
+        folio: sale.folio,
+        branchName: context.branchName,
+        customerFirstName: customer?.firstName ?? null,
+        phoneCountryCode: customer?.phoneCountryCode ?? null,
+        phone: customer?.phone ?? null,
+        conversationRef: context.conversationRef,
+        ...request,
+      };
+      if (item.type === 'approved') {
+        return buildSaleCancelApprovedPayload({
+          ...base,
+          canceledAt: item.canceledAt,
+          cancelReason: item.cancelReason,
+          refund: item.refund,
+        });
+      }
+      if (item.type === 'rejected') {
+        return buildSaleCancelRejectedPayload({
+          ...base,
+          rejectedAt: item.rejectedAt,
+          customerReason: item.customerReason,
+        });
+      }
+      return buildSaleCancelStillPendingPayload({
+        ...base,
+        requestedAt: item.requestedAt,
+      });
+    },
   );
 }
