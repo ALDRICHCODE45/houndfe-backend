@@ -3,7 +3,9 @@
  * of the POS «Reembolsos pendientes» screen:
  *
  *   list     `GET /sales/refunds`: filters (status, destination, canceledVia,
- *            q = folio / customer name / phone digits), oldest first, and
+ *            q = folio / customer name / phone digits; T4: store credit
+ *            payouts included, no sale, `canceledVia` never matches them),
+ *            oldest first, and
  *            `counts` of the whole sucursal (no filters, no page).
  *   detail   `GET /sales/refunds/:id`: the refund object + `history`
  *            (newest first; never the full CLABE).
@@ -100,10 +102,12 @@ export class RefundsService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const where = this.listWhere(tenantId, query);
+    // T4 (doc 74 §8.3) — a store credit payout has no sale (LEFT JOIN) and
+    // carries its customer itself, so `q` matches it by name / phone too.
     const from = Prisma.sql`
       FROM "sale_refunds" r
-      JOIN "sales" s ON s."tenantId" = r."tenantId" AND s."id" = r."saleId"
-      LEFT JOIN "customers" c ON c."id" = s."customerId" AND c."tenantId" = r."tenantId"`;
+      LEFT JOIN "sales" s ON s."tenantId" = r."tenantId" AND s."id" = r."saleId"
+      LEFT JOIN "customers" c ON c."id" = COALESCE(s."customerId", r."customerId") AND c."tenantId" = r."tenantId"`;
     const [idRows, [{ total }], [counts]] = await Promise.all([
       tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
         SELECT r."id" ${from} WHERE ${where}
@@ -292,12 +296,21 @@ export class RefundsService {
       if (next.type === 'STORE_CREDIT') {
         const owner = await tx.saleRefund.findFirst({
           where: { tenantId, id: input.refundId },
-          select: { sale: { select: { customerId: true } } },
+          select: { origin: true, sale: { select: { customerId: true } } },
         });
         if (!owner) {
           throw refundHttpError(HttpStatus.NOT_FOUND, 'REFUND_NOT_FOUND');
         }
-        customerId = owner.sale.customerId;
+        // T4 (doc 74 §8.3) — a payout IS store credit turned into a
+        // transfer: it stays BANK_TRANSFER (staff adjust the store credit
+        // instead).
+        if (owner.origin === 'STORE_CREDIT_PAYOUT') {
+          throw refundHttpError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'REFUND_DESTINATION_NOT_ALLOWED',
+          );
+        }
+        customerId = owner.sale?.customerId ?? null;
         if (
           customerId === null ||
           (await lockStoreCreditBalance(tx, tenantId, customerId)) === null
@@ -331,7 +344,7 @@ export class RefundsService {
       });
       if (
         next.type === 'STORE_CREDIT' &&
-        refund.sale.customerId !== customerId
+        (refund.sale?.customerId ?? null) !== customerId
       ) {
         // The sale's customer changed between the unlocked read and the
         // locks: retryable, nothing written.

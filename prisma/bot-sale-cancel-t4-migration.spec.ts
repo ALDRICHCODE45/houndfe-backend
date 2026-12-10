@@ -10,6 +10,7 @@ import * as path from 'node:path';
 
 const ENUMS = '20270107000000_bot_sale_cancel_t4_enums';
 const MAIN = '20270107000100_bot_sale_cancel_t4';
+const PAYOUTS = '20270107000200_bot_sale_cancel_t4_payouts';
 const read = (name: string) =>
   fs.readFileSync(
     path.join(process.cwd(), 'prisma', 'migrations', name, 'migration.sql'),
@@ -22,6 +23,8 @@ const flatten = (sql: string) =>
     .trim();
 const enumsSql = read(ENUMS);
 const mainSql = read(MAIN);
+const payoutsSql = read(PAYOUTS);
+const payouts = flatten(payoutsSql);
 const enums = flatten(enumsSql);
 const main = flatten(mainSql);
 const schemaText = fs.readFileSync(
@@ -43,6 +46,7 @@ describe('bot sale cancel T4 schema + migration drift guard', () => {
     for (const [name, sql, flat] of [
       [ENUMS, enumsSql, enums],
       [MAIN, mainSql, main],
+      [PAYOUTS, payoutsSql, payouts],
     ] as const) {
       expect(flat.split(';')[0].trim()).toBe("SET LOCAL lock_timeout = '5s'");
       expect(sql).toContain(`prisma migrate resolve --rolled-back ${name}`);
@@ -108,5 +112,31 @@ describe('bot sale cancel T4 schema + migration drift guard', () => {
     expect(block('model', 'SaleRefund')).toMatch(
       /storeCreditedCents\s+Int\s+@default\(0\)/,
     );
+  });
+
+  it('payouts: refunds without sale, origin backfilled SALE_CANCEL, CHECK per origin, customer RESTRICT', () => {
+    expect(payouts).toContain(
+      `CREATE TYPE "SaleRefundOrigin" AS ENUM ('SALE_CANCEL', 'STORE_CREDIT_PAYOUT')`,
+    );
+    expect(payouts).toContain(
+      `ADD COLUMN "origin" "SaleRefundOrigin" NOT NULL DEFAULT 'SALE_CANCEL'`,
+    );
+    expect(payouts).toContain(`ALTER COLUMN "saleId" DROP NOT NULL`);
+    expect(payouts).toContain(
+      `ADD CONSTRAINT "sale_refunds_origin_chk" CHECK ( ("origin" = 'SALE_CANCEL' AND "saleId" IS NOT NULL) OR ("origin" = 'STORE_CREDIT_PAYOUT' AND "saleId" IS NULL AND "customerId" IS NOT NULL AND "destinationType" = 'BANK_TRANSFER') )`,
+    );
+    expect(payouts).toContain(
+      `FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE RESTRICT`,
+    );
+    const refund = block('model', 'SaleRefund');
+    expect(refund).toMatch(/saleId\s+String\?/);
+    expect(refund).toMatch(
+      /origin\s+SaleRefundOrigin\s+@default\(SALE_CANCEL\)/,
+    );
+    expect(refund).toMatch(/customerId\s+String\?/);
+    expect(values('SaleRefundOrigin')).toEqual([
+      'SALE_CANCEL',
+      'STORE_CREDIT_PAYOUT',
+    ]);
   });
 });

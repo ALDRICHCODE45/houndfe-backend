@@ -59,7 +59,10 @@ export async function enqueueRefundSettledIfBotSale(
   });
   if (!refund || refund.salePaymentId !== null) return false;
   if (refund.settlements.length === 0) return false;
+  // bot-sale-cancel / T4 — a store credit payout has no sale: not a bot sale
+  // refund, no `refund.settled` (doc 74 §8.3).
   const { sale } = refund;
+  if (!sale) return false;
   const botSale =
     sale.channel === 'ONLINE' ||
     sale.canceledVia === 'BOT' ||

@@ -392,6 +392,44 @@ describeIfDb(
       expect(result.netSalesCents).toBeLessThanOrEqual(result.grossSalesCents);
     });
 
+    // bot-sale-cancel / T4 (doc 74 §8.3) — a store credit payout is a
+    // refund row without sale: neither a settled sale refund nor an
+    // obligation of the sales summary (the store credit was already counted
+    // when it was credited).
+    it('ignores store credit payouts (pending and settled)', async () => {
+      const repo = createRepository(BASELINE_TENANT_ID);
+      const customerId = randomUUID();
+      await prisma.customer.create({
+        data: { id: customerId, tenantId: BASELINE_TENANT_ID, firstName: 'P' },
+      });
+      const pendingId = randomUUID();
+      const settledId = randomUUID();
+      for (const id of [pendingId, settledId]) {
+        await prisma.saleRefund.create({
+          data: {
+            id,
+            tenantId: BASELINE_TENANT_ID,
+            origin: 'STORE_CREDIT_PAYOUT',
+            saleId: null,
+            customerId,
+            method: 'TRANSFER',
+            amountCents: 1000,
+            reason: 'OTHER',
+            destinationType: 'BANK_TRANSFER',
+            destinationClabe: '012180001234567899',
+            destinationHolderName: 'Titular',
+            createdAt: new Date('2026-07-01T12:00:00.000Z'),
+          },
+        });
+      }
+      await seedSettlement(settledId, 1000, '2026-07-01T23:00:00.000Z');
+
+      await expect(repo.aggregate(STANDARD_2026)).resolves.toMatchObject({
+        settledRefundsCents: 0,
+        pendingRefundObligationsCents: 0,
+      });
+    });
+
     it('returns all metrics as zero for an empty range', async () => {
       const repo = createRepository(BASELINE_TENANT_ID);
 

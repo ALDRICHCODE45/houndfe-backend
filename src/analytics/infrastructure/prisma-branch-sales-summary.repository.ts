@@ -90,6 +90,14 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
         WHERE "tenantId" = ${tenantId}
           AND "settledAt" >= (SELECT range_start FROM bounds)
           AND "settledAt" < (SELECT range_end FROM bounds)
+          -- bot-sale-cancel / T4 — a store credit payout is not a sale
+          -- refund (the store credit it pays out was already counted when
+          -- it was credited): excluded, like below.
+          AND "saleRefundId" NOT IN (
+            SELECT "id" FROM "sale_refunds"
+            WHERE "tenantId" = ${tenantId}
+              AND "origin" = 'STORE_CREDIT_PAYOUT'
+          )
       ),
       ledger_all_time AS (
         SELECT "saleRefundId" AS refund_id,
@@ -110,6 +118,7 @@ export class PrismaBranchSalesSummaryRepository implements IBranchSalesSummaryRe
         LEFT JOIN ledger_all_time
           ON ledger_all_time.refund_id = "sale_refunds"."id"
         WHERE "sale_refunds"."tenantId" = ${tenantId}
+          AND "sale_refunds"."origin" = 'SALE_CANCEL'
           AND "sale_refunds"."createdAt" >= (SELECT range_start FROM bounds)
           AND "sale_refunds"."createdAt" < (SELECT range_end FROM bounds)
       )

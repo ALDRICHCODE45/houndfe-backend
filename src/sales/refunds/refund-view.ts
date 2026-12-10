@@ -4,7 +4,10 @@
  * adds `history`) and the responses of the PATCH routes (deductions,
  * destination):
  *
- *   id, version, origin (SALE_CANCEL; T4 adds STORE_CREDIT_PAYOUT), status
+ *   id, version, origin (SALE_CANCEL; T4: STORE_CREDIT_PAYOUT, a store
+ *   credit converted to a bank transfer — no sale: `sale`, `saleId`,
+ *   `canceledVia`, `cancelReason` null, `originalMethods` [], the customer
+ *   from the refund itself), status
  *   (computed: PENDING nothing paid, PARTIALLY_SETTLED, SETTLED remaining 0),
  *   grossCents, deductions[], netCents, settledCents, remainingCents,
  *   canceledVia / cancelReason (of the sale), sale {id, folio,
@@ -48,7 +51,7 @@ export interface RefundSettlementView {
 export interface RefundView {
   id: string;
   version: number;
-  origin: 'SALE_CANCEL';
+  origin: 'SALE_CANCEL' | 'STORE_CREDIT_PAYOUT';
   status: RefundStatus;
   grossCents: number;
   deductions: AppliedDeduction[];
@@ -57,14 +60,18 @@ export interface RefundView {
   remainingCents: number;
   canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
   cancelReason: string | null;
-  sale: { id: string; folio: string | null; deliveryMethod: string | null };
+  sale: {
+    id: string;
+    folio: string | null;
+    deliveryMethod: string | null;
+  } | null;
   customer: { id: string; name: string; phone: string | null } | null;
   destination: MaskedRefundDestination | null;
   originalMethods: string[];
   createdAt: string;
   settledAt: string | null;
   settlements: RefundSettlementView[];
-  saleId: string;
+  saleId: string | null;
   method: string;
   amountCents: number;
   outstandingCents: number;
@@ -83,6 +90,17 @@ export const REFUND_VIEW_SELECT = {
   deductions: true,
   reason: true,
   createdAt: true,
+  origin: true,
+  // bot-sale-cancel / T4 — the customer of a payout (no sale).
+  customer: {
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      phoneCountryCode: true,
+      phone: true,
+    },
+  },
   destinationType: true,
   destinationClabe: true,
   destinationHolderName: true,
@@ -140,7 +158,7 @@ export function toRefundView(
 ): RefundView {
   const remainingCents = Math.max(0, row.amountCents - row.settledCents);
   const status = refundStatusOf(row.amountCents, row.settledCents);
-  const customer = row.sale.customer;
+  const customer = row.sale ? row.sale.customer : row.customer;
   const settlements = row.settlements.map((settlement) => ({
     id: settlement.id,
     amountCents: settlement.amountCents,
@@ -161,20 +179,22 @@ export function toRefundView(
   return {
     id: row.id,
     version: row.version,
-    origin: 'SALE_CANCEL',
+    origin: row.origin,
     status,
     grossCents: row.grossCents ?? row.amountCents,
     deductions: readAppliedDeductions(row.deductions),
     netCents: row.amountCents,
     settledCents: row.settledCents,
     remainingCents,
-    canceledVia: row.sale.canceledVia,
-    cancelReason: row.sale.cancelReason,
-    sale: {
-      id: row.sale.id,
-      folio: row.sale.folio,
-      deliveryMethod: row.sale.deliveryMethod,
-    },
+    canceledVia: row.sale?.canceledVia ?? null,
+    cancelReason: row.sale?.cancelReason ?? null,
+    sale: row.sale
+      ? {
+          id: row.sale.id,
+          folio: row.sale.folio,
+          deliveryMethod: row.sale.deliveryMethod,
+        }
+      : null,
     customer: customer
       ? {
           id: customer.id,
@@ -193,7 +213,7 @@ export function toRefundView(
       holderName: row.destinationHolderName,
     }),
     originalMethods: [
-      ...new Set(row.sale.payments.map((p) => p.method.toLowerCase())),
+      ...new Set((row.sale?.payments ?? []).map((p) => p.method.toLowerCase())),
     ],
     createdAt: row.createdAt.toISOString(),
     settledAt:

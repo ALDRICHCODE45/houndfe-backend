@@ -4,14 +4,18 @@
  */
 import { Transform, Type } from 'class-transformer';
 import {
+  IsIn,
   IsInt,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
+  Length,
   Max,
   MaxLength,
   Min,
   NotEquals,
+  ValidateNested,
 } from 'class-validator';
 
 const trim = ({ value }: { value: unknown }) =>
@@ -45,4 +49,40 @@ export class StoreCreditMovementsQueryDto {
   @Min(1)
   @Max(50)
   limit?: number;
+}
+
+/** The bank account of a payout: BANK_TRANSFER only (CLABE checked → 422). */
+export class StoreCreditPayoutDestinationDto {
+  @IsIn(['BANK_TRANSFER'])
+  type!: 'BANK_TRANSFER';
+
+  @IsString()
+  clabe!: string;
+
+  @Transform(trim)
+  @IsString()
+  @Length(2, 120)
+  holderName!: string;
+}
+
+/**
+ * `POST /customers/:id/store-credit/payouts` (doc 74 §8.3) — amount ≥ 1,
+ * reason 1–500, the customer's bank account.
+ */
+export class StoreCreditPayoutDto {
+  @IsInt()
+  @Min(1)
+  @Max(2_147_483_647)
+  amountCents!: number;
+
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  reason!: string;
+
+  @IsObject()
+  @ValidateNested()
+  @Type(() => StoreCreditPayoutDestinationDto)
+  destination!: StoreCreditPayoutDestinationDto;
 }

@@ -8,6 +8,7 @@
  *               collection («Cobrar todo») whose change spans several sales
  *               → the sale only when such a sale exists, else `null`
  *   - REFUND  → a `SaleRefundSettlement` id → its refund → its `saleId`
+ *               (`null` for a store credit payout, bot-sale-cancel / T4)
  *   - MANUAL  → never a sale            → `null`
  *
  * Resolution is read-only, tenant-scoped on every table and batched (one
@@ -81,7 +82,9 @@ export async function resolveMovementSales(
   const saleOfSettlement = new Map<string, string>();
   for (const settlement of settlements) {
     const saleId = saleOfRefund.get(settlement.saleRefundId);
-    if (saleId !== undefined) {
+    // bot-sale-cancel / T4 — a store credit payout refund has no sale: its
+    // settlement movement resolves to NO_SALE (like a manual movement).
+    if (saleId !== undefined && saleId !== null) {
       saleOfSettlement.set(settlement.id, saleId);
     }
   }

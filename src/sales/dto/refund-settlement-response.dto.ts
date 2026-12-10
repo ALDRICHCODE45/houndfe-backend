@@ -12,7 +12,8 @@ import { MAX_CENTS, REFUND_SETTLEMENT_METHODS } from './settle-refund.dto';
 export interface RefundSettlementResponseDto {
   settlementId: string;
   refundId: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout (doc 74 §8.3). */
+  saleId: string | null;
   amountCents: number;
   method: RefundSettlementMethod;
   reference: string | null;
@@ -79,7 +80,7 @@ export function isRefundSettlementResponseDto(
   return (
     isUuid(record.settlementId) &&
     isCuid(record.refundId) &&
-    isUuid(record.saleId) &&
+    (record.saleId === null || isUuid(record.saleId)) &&
     isInstallmentAmount(amountCents) &&
     isSaleRefundMethod(record.method) &&
     (record.reference === null || typeof record.reference === 'string') &&

@@ -111,7 +111,8 @@ export type SaleRefundMethod =
  */
 export type PendingSaleRefundRecord = {
   id: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout. */
+  saleId: string | null;
   method: SaleRefundMethod;
   amountCents: number;
   settledCents: number;
@@ -154,7 +155,8 @@ export type SettleRefundInput = {
  * outstanding balance derived from the immutable obligation amount. */
 export type RefundSettlementResult = {
   settlementId: string;
-  saleId: string;
+  /** bot-sale-cancel / T4 — null for a store credit payout. */
+  saleId: string | null;
   settledCents: number;
   outstandingCents: number;
   /** bot-sale-cancel / T3 — the refund's version after the settlement. */
@@ -464,7 +466,7 @@ export interface ISaleRepository {
   /** rfs-2 — stamp the settlement slot SUCCEEDED with the PARENT sale id. */
   markSettlementIdempotencySucceeded(
     token: string,
-    saleId: string,
+    saleId: string | null,
     payload: unknown,
   ): Promise<void>;
 

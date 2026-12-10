@@ -104,6 +104,15 @@ export class RefundDeductionsService {
       ) {
         throw refundHttpError(HttpStatus.CONFLICT, 'REFUND_ALREADY_SETTLED');
       }
+      // T4 (doc 74 §8.3) — a store credit payout has no sale and no
+      // cancellation policy: nothing to deduct.
+      if (refund.saleId === null || refund.origin === 'STORE_CREDIT_PAYOUT') {
+        throw refundHttpError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'REFUND_DEDUCTIONS_NOT_APPLICABLE',
+        );
+      }
+      const saleId = refund.saleId;
       const grossCents = refund.grossCents ?? refund.amountCents;
       const current = readAppliedDeductions(refund.deductions);
       const actor = await tx.user.findUnique({
@@ -123,7 +132,7 @@ export class RefundDeductionsService {
             shippingChargeCents: await readShippingChargeCents(
               tx,
               tenantId,
-              refund.saleId,
+              saleId,
             ),
           },
           canEdit: true,

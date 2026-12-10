@@ -118,6 +118,9 @@ async function saleStates(
   });
   const pending = new Map<string, number>();
   for (const refund of refunds) {
+    // bot-sale-cancel / T4 — a store credit payout has no sale (never matched
+    // by the `saleId IN (…)` filter; the guard only narrows the type).
+    if (refund.saleId === null) continue;
     const owed = Math.max(0, refund.amountCents - refund.settledCents);
     pending.set(refund.saleId, (pending.get(refund.saleId) ?? 0) + owed);
   }

@@ -33,6 +33,8 @@ import { ClsModule, type ClsService } from 'nestjs-cls';
 import request from 'supertest';
 import type { AppAbility } from '../../auth/authorization/domain/permission';
 import { PrismaCashRegisterApplication } from '../../cash-register/infrastructure/prisma-cash-register';
+import { buildClosingExtras } from '../../cash-register/infrastructure/cash-adapter-closing-extras';
+import { resolveMovementSales } from '../../cash-register/infrastructure/cash-adapter-sale-refs';
 import { ChatbotRequestsModule } from '../../chatbot-requests/chatbot-requests.module';
 import { CustomersModule } from '../../customers/customers.module';
 import {
@@ -88,6 +90,7 @@ const MANAGER_GRANTS = [
   'RefundDeduction:update',
   'SaleRefund:read',
   'SaleRefund:update',
+  'RefundBankDetails:read',
   'CustomerStoreCredit:read',
   'CustomerStoreCredit:update',
 ];
@@ -1252,6 +1255,259 @@ d('bot sale cancel T4 — store credit (PostgreSQL)', () => {
         refundPendingCents: 0,
       });
       expect(await balanceOf(s.customerId)).toBe(ITEM_PRICE);
+    });
+  });
+
+  // ─────────────────────────────────────── payouts (doc 74 §8.3) ──
+
+  describe('store credit payout to a bank transfer (doc 74 §8.3)', () => {
+    const payout = (
+      token: string,
+      customerId: string,
+      body: Record<string, unknown>,
+      key: string | null = randomUUID(),
+    ) => {
+      const req = http()
+        .post(`/customers/${customerId}/store-credit/payouts`)
+        .set('Authorization', bearer(token));
+      if (key !== null) req.set('Idempotency-Key', key);
+      return req.send(body);
+    };
+    const BODY = {
+      amountCents: 50000,
+      reason: 'El cliente pidió su dinero',
+      destination: BANK_DEST,
+    };
+
+    it('debits the balance (PAYOUT) and creates a PENDING bank-transfer refund without sale; replay is idempotent; insufficient → 422', async () => {
+      const s = await sucursal();
+      await credit(s, 87400);
+      const key = randomUUID();
+      const res = await payout(s.manager.token, s.customerId, BODY, key).expect(
+        200,
+      );
+      expect(res.body.balanceCents).toBe(37400);
+      expect(res.body.movement).toMatchObject({
+        kind: 'PAYOUT',
+        amountCents: -50000,
+        balanceAfterCents: 37400,
+        reason: 'El cliente pidió su dinero',
+        sale: null,
+        byUser: { id: s.manager.userId },
+      });
+      const refundId = res.body.refund.id as string;
+      expect(res.body.movement.refundId).toBe(refundId);
+      expect(res.body.refund).toMatchObject({
+        id: refundId,
+        version: 1,
+        origin: 'STORE_CREDIT_PAYOUT',
+        status: 'PENDING',
+        grossCents: 50000,
+        deductions: [],
+        netCents: 50000,
+        settledCents: 0,
+        remainingCents: 50000,
+        canceledVia: null,
+        cancelReason: null,
+        sale: null,
+        saleId: null,
+        customer: { id: s.customerId, name: 'Rosa Pérez' },
+        destination: {
+          type: 'BANK_TRANSFER',
+          holderName: HOLDER,
+          bankName: 'BBVA MEXICO',
+          clabeLast4: '7899',
+        },
+        originalMethods: [],
+        settlements: [],
+      });
+      expect(JSON.stringify(res.body)).not.toContain(CLABE_BBVA);
+      expect(await balanceOf(s.customerId)).toBe(37400);
+
+      const again = await payout(
+        s.manager.token,
+        s.customerId,
+        BODY,
+        key,
+      ).expect(200);
+      expect(again.body).toEqual(res.body);
+      expect(
+        await prisma.saleRefund.count({
+          where: { tenantId: s.tenantId, origin: 'STORE_CREDIT_PAYOUT' },
+        }),
+      ).toBe(1);
+      expect(await balanceOf(s.customerId)).toBe(37400);
+      await payout(
+        s.manager.token,
+        s.customerId,
+        { ...BODY, amountCents: 1000 },
+        key,
+      ).expect(409);
+
+      const short = await payout(s.manager.token, s.customerId, {
+        ...BODY,
+        amountCents: 37401,
+      }).expect(422);
+      expect(short.body).toMatchObject({
+        error: 'STORE_CREDIT_INSUFFICIENT',
+        availableCents: 37400,
+      });
+      const badClabe = await payout(s.manager.token, s.customerId, {
+        ...BODY,
+        destination: { ...BANK_DEST, clabe: '012180001234567890' },
+      }).expect(422);
+      expect(badClabe.body.error).toBe('CLABE_INVALID');
+      await payout(s.manager.token, s.customerId, {
+        ...BODY,
+        destination: { type: 'STORE_CREDIT' },
+      }).expect(400);
+      await payout(s.manager.token, s.customerId, {
+        ...BODY,
+        reason: ' ',
+      }).expect(400);
+      await payout(s.manager.token, s.customerId, BODY, null).expect(400);
+      await payout(s.clerk.token, s.customerId, BODY).expect(403);
+      expect(await balanceOf(s.customerId)).toBe(37400);
+    });
+
+    it('appears in the refunds list (filters, q by customer), detail with history, reveal; PATCH destination keeps BANK_TRANSFER; settled with saleId null; no refund.settled', async () => {
+      const s = await sucursal();
+      await credit(s, 60000);
+      const created = await payout(s.manager.token, s.customerId, BODY).expect(
+        200,
+      );
+      const refundId = created.body.refund.id as string;
+      // A sale refund next to it: both list, filters still work.
+      const saleId = await paidSale(s);
+      await botCancel(s, saleId, { refundDestination: BANK_DEST }).expect(200);
+
+      const list = (query: Record<string, unknown> = {}) =>
+        http()
+          .get('/sales/refunds')
+          .query(query)
+          .set('Authorization', bearer(s.manager.token))
+          .expect(200);
+      const ids = async (query: Record<string, unknown> = {}) =>
+        (await list(query)).body.data.map((r: any) => r.id);
+      expect(await ids()).toContain(refundId);
+      expect((await list()).body.data).toHaveLength(2);
+      expect(await ids({ destination: 'BANK_TRANSFER' })).toContain(refundId);
+      expect(await ids({ destination: 'NONE' })).toEqual([]);
+      expect(await ids({ canceledVia: 'BOT' })).not.toContain(refundId);
+      expect(await ids({ q: 'rosa' })).toContain(refundId);
+      expect(await ids({ q: s.phone.slice(-6) })).toContain(refundId);
+      expect((await list()).body.counts).toMatchObject({ pending: 2 });
+
+      const detail = await http()
+        .get(`/sales/refunds/${refundId}`)
+        .set('Authorization', bearer(s.manager.token))
+        .expect(200);
+      expect(detail.body).toMatchObject({
+        origin: 'STORE_CREDIT_PAYOUT',
+        sale: null,
+      });
+      expect(detail.body.history).toEqual([
+        expect.objectContaining({
+          action: 'CREATED',
+          reason: 'El cliente pidió su dinero',
+          byUser: { id: s.manager.userId, name: 'Gerente' },
+        }),
+      ]);
+      const reveal = await http()
+        .post(`/sales/refunds/${refundId}/bank-details/reveal`)
+        .set('Authorization', bearer(s.manager.token))
+        .expect(200);
+      expect(reveal.body.clabe).toBe(CLABE_BBVA);
+
+      const patch = (body: Record<string, unknown>) =>
+        http()
+          .patch(`/sales/refunds/${refundId}/destination`)
+          .set('Authorization', bearer(s.manager.token))
+          .send(body);
+      const toCredit = await patch({
+        expectedVersion: 1,
+        reason: 'Mejor saldo',
+        destination: { type: 'STORE_CREDIT' },
+      }).expect(422);
+      expect(toCredit.body.error).toBe('REFUND_DESTINATION_NOT_ALLOWED');
+      await patch({
+        expectedVersion: 1,
+        reason: 'Otra cuenta',
+        destination: { ...BANK_DEST, clabe: '002180700123456788' },
+      }).expect(200);
+      const deductions = await http()
+        .patch(`/sales/refunds/${refundId}/deductions`)
+        .set('Authorization', bearer(s.manager.token))
+        .send({
+          expectedVersion: 2,
+          reason: 'x',
+          deductions: [{ kind: 'MANUAL', amountCents: 100 }],
+        })
+        .expect(422);
+      expect(deductions.body.error).toBe('REFUND_DEDUCTIONS_NOT_APPLICABLE');
+
+      const settled = await settle(s.manager.token, refundId, {
+        amountCents: 50000,
+        reference: 'SPEI 55',
+      }).expect(200);
+      expect(settled.body).toMatchObject({
+        refundId,
+        saleId: null,
+        status: 'SETTLED',
+        outstandingCents: 0,
+      });
+      expect(
+        await prisma.chatbotFeedItem.count({
+          where: { tenantId: s.tenantId, type: 'refund.settled' },
+        }),
+      ).toBe(0);
+      expect(await ids({ status: 'SETTLED' })).toEqual([refundId]);
+    });
+
+    it('a payout settled in cash is a cash movement of the session but no sale line of the closing; the legacy pending list carries saleId null', async () => {
+      const s = await sucursal();
+      await credit(s, 20000);
+      const created = await payout(s.manager.token, s.customerId, {
+        ...BODY,
+        amountCents: 20000,
+      }).expect(200);
+      const refundId = created.body.refund.id as string;
+      const pending = await http()
+        .get('/sales/refunds/pending')
+        .set('Authorization', bearer(s.manager.token))
+        .expect(200);
+      expect(
+        pending.body.data.find((r: any) => r.id === refundId),
+      ).toMatchObject({ saleId: null, outstandingCents: 20000 });
+
+      const sessionId = await openSession(s.tenantId, s.manager.userId);
+      const res = await settle(s.manager.token, refundId, {
+        amountCents: 20000,
+        method: 'cash',
+        cashSessionId: sessionId,
+      }).expect(200);
+      const moves = await prisma.cashMovement.findMany({
+        where: { sessionId },
+      });
+      expect(moves).toHaveLength(1);
+      expect(moves[0]).toMatchObject({
+        kind: 'REFUND_SETTLEMENT',
+        method: 'CASH',
+        deltaCents: -20000,
+        sourceId: res.body.settlementId,
+      });
+      const refs = await resolveMovementSales(
+        prisma as never,
+        s.tenantId,
+        moves,
+      );
+      expect(refs.get(moves[0].id)).toEqual({ saleId: null, saleFolio: null });
+      const extras = await buildClosingExtras(
+        prisma as never,
+        s.tenantId,
+        sessionId,
+      );
+      expect(JSON.stringify(extras)).not.toContain(refundId);
     });
   });
 

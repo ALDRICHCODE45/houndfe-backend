@@ -115,8 +115,9 @@ describe('PrismaBranchSalesSummaryRepository.aggregate', () => {
   it('binds the tenant into every tenant-sensitive SQL source', async () => {
     const { calls } = await run();
     expect(calls).toHaveLength(1);
-    expect(calls[0].values.filter((v) => v === TENANT)).toHaveLength(4);
-    expect(calls[0].sql.match(/"tenantId" = \$\d+/g)).toHaveLength(4);
+    // bot-sale-cancel / T4 — + the payout exclusion subquery (5 sources).
+    expect(calls[0].values.filter((v) => v === TENANT)).toHaveLength(5);
+    expect(calls[0].sql.match(/"tenantId" = \$\d+/g)).toHaveLength(5);
   });
 
   it('derives both boundaries from Mexico City in SQL', async () => {
