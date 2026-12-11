@@ -30,9 +30,15 @@ export type CopyResult =
       tenantId: string;
       status: 'SKIPPED';
       reason: CopySkipReason;
-      /** ALREADY_LINKED: the group's product in that branch. */
-      productId?: string;
-      /** SKU_TAKEN / BARCODE_TAKEN: who holds the code there (when found). */
+      /**
+       * ALREADY_LINKED: the group's product in that branch; null without
+       * read:Product there.
+       */
+      productId?: string | null;
+      /**
+       * SKU_TAKEN / BARCODE_TAKEN: who holds the code there (when found);
+       * null without read:Product there.
+       */
       conflictProductId?: string | null;
       /** VALIDATION: what POST /products would answer in that branch. */
       code?: string;
@@ -41,7 +47,10 @@ export type CopyResult =
   | { tenantId: string; status: 'FAILED'; reason: 'UNEXPECTED' };
 
 export interface CopyOutcome {
-  /** The source's group after the copies; null when it has none. */
+  /**
+   * The source's group after the copies; null when it has none or only the
+   * source is in it (not a real group).
+   */
   groupId: string | null;
   results: CopyResult[];
 }

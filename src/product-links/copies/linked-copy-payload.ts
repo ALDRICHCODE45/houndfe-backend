@@ -96,6 +96,10 @@ export function assertCopyTargets(
   sourceTenantId: string,
   targets: readonly CopyTarget[],
 ): void {
+  // `as unknown`: narrowing a readonly array with isArray yields any[].
+  if (!Array.isArray(targets as unknown)) {
+    throw new InvalidArgumentError('targets: must be a list');
+  }
   const seen = new Set<string>();
   targets.forEach((target, i) => {
     const label = `targets[${i}]`;

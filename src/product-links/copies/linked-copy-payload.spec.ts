@@ -162,6 +162,15 @@ describe('assertCopyTargets (doc 75 §10, request-level 400s)', () => {
     ).toBe('NO_ERROR');
   });
 
+  it.each([[null], [undefined], [{}], ['norte']])(
+    'refuses targets that are not a list (%j) with INVALID_ARGUMENT',
+    (targets) => {
+      expect(code(() => assertCopyTargets('centro', targets as never))).toBe(
+        'INVALID_ARGUMENT',
+      );
+    },
+  );
+
   it('refuses the session branch as a target', () => {
     expect(
       code(() =>

@@ -162,3 +162,23 @@ describe('CreateProductDto — type enum (R1, R8)', () => {
     expect(errors[0].property).toBe('type');
   });
 });
+
+describe('CreateProductDto — alsoCreateIn (linked-products, doc 75 §4.1)', () => {
+  it('rejects alsoCreateIn: null as a validation error on alsoCreateIn (400, never a 500)', async () => {
+    const { errors } = await validateDto({ name: 'X', alsoCreateIn: null });
+    expect(errors.map((e) => e.property)).toEqual(['alsoCreateIn']);
+  });
+
+  it('accepts an absent alsoCreateIn', async () => {
+    const { errors } = await validateDto({ name: 'X' });
+    expect(errors).toHaveLength(0);
+  });
+
+  it('accepts a list of targets', async () => {
+    const { errors } = await validateDto({
+      name: 'X',
+      alsoCreateIn: [{ tenantId: 'norte', mode: 'SAME' }],
+    });
+    expect(errors).toHaveLength(0);
+  });
+});

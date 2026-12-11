@@ -1,6 +1,6 @@
 # 75 — Productos vinculados entre sucursales
 
-Estado: **contrato propuesto (diseño)**, sin implementar. Origen: `frontend-houndfe/odd/backlog/multi-branch-experience.md` (citas del dueño 2026-12-07 y 2026-12-11).
+Estado: **fase 1 implementada** en la rama `feat/linked-products` (§11, punto 1); fases 2-4 pendientes. Origen: `frontend-houndfe/odd/backlog/multi-branch-experience.md` (citas del dueño 2026-12-07 y 2026-12-11).
 
 Regla del dueño: cada sucursal opera aislada (como hoy). Esto agrega acciones entre sucursales de baja fricción **encima** de ese aislamiento. La sucursal no es un campo ni un filtro. Y «personalización antes que bipolaridad»: cuando el cliente puede elegir libremente, esa es la opción.
 
@@ -135,6 +135,7 @@ El cuerpo es el de siempre, más:
 - `CREATED` puede traer `warnings: ["IMAGES_NOT_COPIED"]` (§4.1.2). Es el único aviso.
 - El origen se crea aunque falle alguna sucursal destino. Para reintentar las fallidas se usa 4.2.
 - Si no hay `alsoCreateIn` o ninguna copia se crea, no se forma grupo (`groupId: null`).
+- `alsoCreateIn: null` responde `400` (validación del cuerpo, como cualquier campo inválido) y no crea nada; para no copiar, se omite el campo.
 
 #### 4.1.1 Productos a granel
 
@@ -159,11 +160,11 @@ Si falla la copia de las imágenes, el producto se crea igual **sin imágenes**,
 ```
 
 - El origen es un producto de la sucursal actual. Pide `read:Product` en la sucursal actual; cada destino se autoriza aparte (§9).
-- La respuesta es `200` con `{ "items": [ { "sourceProductId", "groupId", "results": [...] } ] }`, aunque ninguna sucursal se cree. `groupId` es el grupo del origen después de las copias: el que ya tenía aunque todas salgan `SKIPPED`, o `null` si no tiene.
+- La respuesta es `200` con `{ "items": [ { "sourceProductId", "groupId", "results": [...] } ] }`, aunque ninguna sucursal se cree. `groupId` es el grupo del origen después de las copias: el que ya tenía aunque todas salgan `SKIPPED`, o `null` si no tiene o si en el grupo solo queda el origen (un grupo de un solo producto no es un vínculo, igual que en §3.2 y §3.3).
 - Un `sourceProductId` que no es de la sucursal actual sale en su item con `"error": "NOT_FOUND"`, `groupId: null` y `results: []`; los demás items se copian igual.
 - Las variantes se indican con `ref.sourceVariantId`. `ref.index` solo vale en `alsoCreateIn`; aquí esa sucursal sale `SKIPPED` / `VALIDATION`.
 - Antes de copiar nada se validan todos los destinos de todos los items: un error de §10 o un `overrides` mal formado responde `400` y no crea nada.
-- Es idempotente por sucursal: si el grupo ya tiene un producto en esa sucursal, la respuesta es `SKIPPED` / `ALREADY_LINKED` con ese `productId`. Reintentar nunca duplica.
+- Es idempotente por sucursal: si el grupo ya tiene un producto en esa sucursal, la respuesta es `SKIPPED` / `ALREADY_LINKED` con ese `productId` (o `null` sin `read:Product` allí, §4.3). Reintentar nunca duplica.
 
 ### 4.3 Razones de `SKIPPED` en una copia
 
@@ -174,6 +175,8 @@ Si falla la copia de las imágenes, el producto se crea igual **sin imágenes**,
 | `TENANT_INACTIVE` | sucursal inactiva |
 | `ALREADY_LINKED` | el grupo ya tiene producto en esa sucursal (`productId`) |
 | `SKU_TAKEN` / `BARCODE_TAKEN` | ya existe allí (en un producto, variante o presentación); trae `conflictProductId`, y la UI puede ofrecer «vincular con ese» (sección 6) o personalizar el SKU |
+
+`productId` (`ALREADY_LINKED`) y `conflictProductId` (`SKU_TAKEN` / `BARCODE_TAKEN`) son ids de la sucursal destino: llegan solo si el usuario tiene `read:Product` en **esa** sucursal; si no, vienen en `null` (crear allí no da permiso de ver sus productos, §9). Sin el id, la UI no ofrece «abrir» ni «vincular con ese»; puede mostrar «Ya existe en Norte» y ofrecer personalizar el SKU.
 | `VALIDATION` | `code` y `message` del error que daría `POST /products` (o la conversión / presentación a granel) en esa sucursal; también los de §4.1 y §4.1.1 que no corresponden al producto |
 
 Códigos de `VALIDATION` propios de la copia (todos con `code: "INVALID_ARGUMENT"` salvo el indicado):

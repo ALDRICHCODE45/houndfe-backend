@@ -114,7 +114,7 @@ function setup() {
   const authority = {
     accessIn: jest.fn().mockResolvedValue({
       kind: 'OK',
-      ability: ability(['create', 'Product']),
+      ability: ability(['create', 'Product'], ['read', 'Product']),
     }),
   };
   const runner = {
@@ -233,9 +233,13 @@ describe('ProductLinkCopies.copy', () => {
 
   it('creates the copy through ProductsService.create in the TARGET tenant, as the real user, inside one transaction', async () => {
     const ctx = setup();
-    ctx.store.findGroup
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ groupId: 'g-1', members: [] });
+    ctx.store.findGroup.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      groupId: 'g-1',
+      members: [
+        { tenantId: 'centro', productId: 'src-1' },
+        { tenantId: 'norte', productId: 'new-product' },
+      ],
+    });
     const outcome = await copyOne(ctx, {
       tenantId: 'norte',
       mode: 'SAME',
@@ -899,6 +903,226 @@ describe('ProductLinkCopies.copy', () => {
       'SKIPPED',
       'CREATED',
     ]);
+  });
+
+  describe('groupId: only a real group (more than one member), like /linked and linkedBranchCount', () => {
+    const singleton = {
+      groupId: 'g-solo',
+      members: [{ tenantId: 'centro', productId: 'src-1' }],
+    };
+
+    it('returns groupId null when every target is SKIPPED and the source group has only the source', async () => {
+      const ctx = setup();
+      ctx.store.findGroup.mockResolvedValue(singleton);
+      ctx.authority.accessIn.mockResolvedValue({ kind: 'NOT_A_MEMBER' });
+      const outcome = await copyOne(ctx);
+      expect(outcome).toEqual({
+        groupId: null,
+        results: [
+          { tenantId: 'norte', status: 'SKIPPED', reason: 'NOT_A_MEMBER' },
+        ],
+      });
+    });
+
+    it('returns groupId null for a singleton group after a SKU_TAKEN / FAILED target too', async () => {
+      const ctx = setup();
+      ctx.store.findGroup.mockResolvedValue(singleton);
+      ctx.products.create
+        .mockRejectedValueOnce(new EntityAlreadyExistsError('SKU', 'CRO'))
+        .mockRejectedValueOnce(new Error('connection reset'));
+      const outcome = await ctx.service.copy({
+        actorId: 'user-ana',
+        sourceTenantId: 'centro',
+        sourceProductId: 'src-1',
+        targets: [
+          { tenantId: 'norte', mode: 'SAME' },
+          { tenantId: 'sur', mode: 'SAME' },
+        ],
+      });
+      expect(outcome!.groupId).toBeNull();
+      expect(outcome!.results.map((r) => r.status)).toEqual([
+        'SKIPPED',
+        'FAILED',
+      ]);
+    });
+
+    it('returns groupId null per item of POST /product-links/copies for a singleton group', async () => {
+      const ctx = setup();
+      ctx.store.findGroup.mockResolvedValue(singleton);
+      ctx.authority.accessIn.mockResolvedValue({ kind: 'TENANT_INACTIVE' });
+      const out = await ctx.service.copyItems('user-ana', 'centro', [
+        {
+          sourceProductId: 'src-1',
+          targets: [{ tenantId: 'norte', mode: 'SAME' }],
+        },
+      ]);
+      expect(out.items[0]).toMatchObject({
+        sourceProductId: 'src-1',
+        groupId: null,
+      });
+    });
+
+    it('keeps the groupId of a group with more than one member even when every target is SKIPPED', async () => {
+      const ctx = setup();
+      ctx.store.findGroup.mockResolvedValue({
+        groupId: 'g-1',
+        members: [
+          { tenantId: 'centro', productId: 'src-1' },
+          { tenantId: 'sur', productId: 'p-sur' },
+        ],
+      });
+      ctx.authority.accessIn.mockResolvedValue({ kind: 'NOT_A_MEMBER' });
+      const outcome = await copyOne(ctx);
+      expect(outcome!.groupId).toBe('g-1');
+    });
+  });
+
+  describe('product ids of the target only with read:Product there (S9)', () => {
+    const createOnly = {
+      kind: 'OK',
+      ability: ability(['create', 'Product']),
+    };
+    const linkedInNorte = {
+      groupId: 'g-1',
+      members: [
+        { tenantId: 'centro', productId: 'src-1' },
+        { tenantId: 'norte', productId: 'p-norte' },
+      ],
+    };
+
+    it('ALREADY_LINKED: productId null without read:Product in that branch', async () => {
+      const ctx = setup();
+      ctx.authority.accessIn.mockResolvedValue(createOnly);
+      ctx.store.findGroup.mockResolvedValue(linkedInNorte);
+      const { results } = (await copyOne(ctx))!;
+      expect(results).toEqual([
+        {
+          tenantId: 'norte',
+          status: 'SKIPPED',
+          reason: 'ALREADY_LINKED',
+          productId: null,
+        },
+      ]);
+    });
+
+    it('ALREADY_LINKED: productId of that branch with read:Product there', async () => {
+      const ctx = setup();
+      ctx.store.findGroup.mockResolvedValue(linkedInNorte);
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({
+        reason: 'ALREADY_LINKED',
+        productId: 'p-norte',
+      });
+    });
+
+    it('ALREADY_LINKED after a lost race: productId null without read:Product', async () => {
+      const ctx = setup();
+      ctx.authority.accessIn.mockResolvedValue(createOnly);
+      ctx.store.finishCopyInTx.mockRejectedValue(
+        new AlreadyLinkedError('p-race'),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({
+        reason: 'ALREADY_LINKED',
+        productId: null,
+      });
+    });
+
+    it('ALREADY_LINKED after a link unique violation: productId null without read:Product', async () => {
+      const ctx = setup();
+      ctx.authority.accessIn.mockResolvedValue(createOnly);
+      ctx.store.finishCopyInTx.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('dup', {
+          code: 'P2002',
+          clientVersion: 'x',
+          meta: { modelName: 'ProductLinkMember' },
+        }),
+      );
+      ctx.store.findGroup
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue(linkedInNorte);
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({
+        reason: 'ALREADY_LINKED',
+        productId: null,
+      });
+    });
+
+    it('SKU_TAKEN: conflictProductId null without read:Product, and the owner is not looked up', async () => {
+      const ctx = setup();
+      ctx.authority.accessIn.mockResolvedValue(createOnly);
+      ctx.products.create.mockRejectedValue(
+        new EntityAlreadyExistsError('SKU', 'CRO'),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results).toEqual([
+        {
+          tenantId: 'norte',
+          status: 'SKIPPED',
+          reason: 'SKU_TAKEN',
+          conflictProductId: null,
+        },
+      ]);
+      expect(ctx.store.findSkuOwner).not.toHaveBeenCalled();
+    });
+
+    it('BARCODE_TAKEN: conflictProductId null without read:Product, and the owner is not looked up', async () => {
+      const ctx = setup();
+      ctx.authority.accessIn.mockResolvedValue(createOnly);
+      ctx.products.create.mockRejectedValue(
+        new EntityAlreadyExistsError('Barcode', '7501'),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({
+        reason: 'BARCODE_TAKEN',
+        conflictProductId: null,
+      });
+      expect(ctx.store.findBarcodeOwner).not.toHaveBeenCalled();
+    });
+
+    it('BARCODE_TAKEN with the owner in the error: conflictProductId null without read:Product', async () => {
+      const ctx = setup();
+      ctx.authority.accessIn.mockResolvedValue(createOnly);
+      ctx.products.create.mockRejectedValue(
+        new ConflictException({
+          statusCode: 409,
+          code: 'BARCODE_IN_USE',
+          message: 'This barcode is already assigned',
+          owner: { productId: 'p-holder', variantId: null, name: 'X' },
+        }),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({
+        reason: 'BARCODE_TAKEN',
+        conflictProductId: null,
+      });
+    });
+
+    it('SKU_TAKEN / BARCODE_TAKEN: conflictProductId of that branch with read:Product there', async () => {
+      const ctx = setup();
+      ctx.products.create
+        .mockRejectedValueOnce(new EntityAlreadyExistsError('SKU', 'CRO'))
+        .mockRejectedValueOnce(new EntityAlreadyExistsError('Barcode', '7501'));
+      const outcome = await ctx.service.copy({
+        actorId: 'user-ana',
+        sourceTenantId: 'centro',
+        sourceProductId: 'src-1',
+        targets: [
+          { tenantId: 'norte', mode: 'SAME' },
+          { tenantId: 'sur', mode: 'SAME' },
+        ],
+      });
+      expect(outcome!.results).toEqual([
+        expect.objectContaining({
+          reason: 'SKU_TAKEN',
+          conflictProductId: 'owner-sku',
+        }),
+        expect.objectContaining({
+          reason: 'BARCODE_TAKEN',
+          conflictProductId: 'owner-barcode',
+        }),
+      ]);
+    });
   });
 
   it('returns null when the source is not a product of the session branch', async () => {

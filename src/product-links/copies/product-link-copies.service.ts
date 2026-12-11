@@ -40,6 +40,13 @@
  *      `warnings: ["IMAGES_NOT_COPIED"]`.
  *   6. Errors → SKU_TAKEN / BARCODE_TAKEN (with the product holding the code
  *      there), VALIDATION (code, message), or FAILED UNEXPECTED (logged).
+ *
+ * Ids of the target are shown only to whoever may read them there: the
+ * ALREADY_LINKED `productId` and the SKU_TAKEN / BARCODE_TAKEN
+ * `conflictProductId` are null without `read:Product` in that branch
+ * (creating there does not grant reading it). And a `groupId` is reported
+ * only for a real group (more than one member), the same rule as /linked
+ * and linkedBranchCount; a group left with the source alone is null.
  */
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -71,6 +78,7 @@ import type {
   CopyResult,
   CopyTarget,
   CopyWarning,
+  SourceGroup,
   SourceSnapshot,
 } from './linked-copy.types';
 
@@ -100,6 +108,10 @@ type SkipFn = (
   groupId?: string | null,
   fields?: string[],
 ) => Promise<CopyResult>;
+
+/** A group with the source alone is not a link (doc 75 §1). */
+const linkedGroupId = (group: SourceGroup | null): string | null =>
+  group && group.members.length > 1 ? group.groupId : null;
 
 const isLinkUniqueViolation = (error: unknown): boolean =>
   error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -148,7 +160,7 @@ export class ProductLinkCopies {
       results.push(await this.copyOne(input.actorId, source, target, bodyIds));
     }
     const group = await this.store.findGroup(source.tenantId, source.id);
-    return { groupId: group?.groupId ?? null, results };
+    return { groupId: linkedGroupId(group), results };
   }
 
   /** POST /product-links/copies — every target validated before any copy. */
@@ -209,14 +221,16 @@ export class ProductLinkCopies {
     if (access.kind !== 'OK') return skip(access.kind);
     // POST /products requires exactly create:Product (products.controller.ts).
     if (!access.ability.can('create', 'Product')) return skip('NO_PERMISSION');
+    // Ids of that branch only for whoever may read products there (S9).
+    const canRead = access.ability.can('read', 'Product');
 
     const group = await this.store.findGroup(source.tenantId, source.id);
     const there = group?.members.find((m) => m.tenantId === tenantId);
     if (there) {
       return skip(
         'ALREADY_LINKED',
-        { productId: there.productId },
-        group!.groupId,
+        { productId: canRead ? there.productId : null },
+        linkedGroupId(group),
       );
     }
 
@@ -229,7 +243,7 @@ export class ProductLinkCopies {
         return skip(
           'VALIDATION',
           { code: kind.code, message: kind.message },
-          group?.groupId ?? null,
+          linkedGroupId(group),
         );
       }
       throw error;
@@ -246,7 +260,15 @@ export class ProductLinkCopies {
         return created.id;
       });
     } catch (error) {
-      return this.onCopyError(error, actorId, source, tenantId, payload, skip);
+      return this.onCopyError(
+        error,
+        actorId,
+        source,
+        tenantId,
+        payload,
+        skip,
+        canRead,
+      );
     }
 
     // 4b. Bulk conversion, variant prices and fields, packaging, link rows,
@@ -278,7 +300,15 @@ export class ProductLinkCopies {
       );
     } catch (error) {
       await this.discardCopy(source, tenantId, actorId, productId);
-      return this.onLinkError(error, actorId, source, tenantId, payload, skip);
+      return this.onLinkError(
+        error,
+        actorId,
+        source,
+        tenantId,
+        payload,
+        skip,
+        canRead,
+      );
     }
 
     // 5. Images: never fail the copy (doc 75 §4.1).
@@ -461,25 +491,34 @@ export class ProductLinkCopies {
     tenantId: string,
     payload: CopyPayload,
     skip: SkipFn,
+    canRead: boolean,
   ): Promise<CopyResult> {
     const group = await this.store.findGroup(source.tenantId, source.id);
     if (error instanceof AlreadyLinkedError) {
       return skip(
         'ALREADY_LINKED',
-        { productId: error.productId },
-        group?.groupId ?? null,
+        { productId: canRead ? error.productId : null },
+        linkedGroupId(group),
       );
     }
     const there = group?.members.find((m) => m.tenantId === tenantId);
     if (isLinkUniqueViolation(error) && there) {
       return skip(
         'ALREADY_LINKED',
-        { productId: there.productId },
-        group!.groupId,
+        { productId: canRead ? there.productId : null },
+        linkedGroupId(group),
       );
     }
     // The bulk conversion / presentations answer like their own routes.
-    return this.onCopyError(error, actorId, source, tenantId, payload, skip);
+    return this.onCopyError(
+      error,
+      actorId,
+      source,
+      tenantId,
+      payload,
+      skip,
+      canRead,
+    );
   }
 
   /** What ProductsService.create threw in the target (doc 75 §4.3). */
@@ -490,18 +529,21 @@ export class ProductLinkCopies {
     tenantId: string,
     payload: CopyPayload,
     skip: SkipFn,
+    canRead: boolean,
   ): Promise<CopyResult> {
     const kind = classifyCopyError(error);
-    const groupId =
-      (await this.store.findGroup(source.tenantId, source.id))?.groupId ?? null;
+    const groupId = linkedGroupId(
+      await this.store.findGroup(source.tenantId, source.id),
+    );
     if (kind.kind === 'SKU_TAKEN') {
       const sku = kind.sku ?? (payload.dto.sku || null);
       return skip(
         'SKU_TAKEN',
         {
-          conflictProductId: sku
-            ? await this.store.findSkuOwner(tenantId, sku)
-            : null,
+          conflictProductId:
+            canRead && sku
+              ? await this.store.findSkuOwner(tenantId, sku)
+              : null,
         },
         groupId,
         payload.fields,
@@ -512,8 +554,9 @@ export class ProductLinkCopies {
       return skip(
         'BARCODE_TAKEN',
         {
-          conflictProductId:
-            kind.ownerProductId !== undefined
+          conflictProductId: !canRead
+            ? null
+            : kind.ownerProductId !== undefined
               ? kind.ownerProductId
               : barcode
                 ? await this.store.findBarcodeOwner(tenantId, barcode)

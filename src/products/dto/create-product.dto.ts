@@ -424,8 +424,11 @@ export class CreateProductDto {
    * branches. Create-only: `ProductsController` strips it, creates the source
    * as usual and then copies it per branch (`linkedCopies` in the response).
    * Omitted from UpdateProductDto.
+   *
+   * Undefined-only on purpose (`ValidateIf`, not `@IsOptional`): `null` must
+   * reach `@IsArray` and answer 400, never slip through to the copy.
    */
-  @IsOptional()
+  @ValidateIf((o: CreateProductDto) => o.alsoCreateIn !== undefined)
   @IsArray()
   @ArrayMaxSize(50)
   @ValidateNested({ each: true })
