@@ -73,6 +73,10 @@ describe('POST /product-links/copies', () => {
       {} as never,
       {} as never,
       {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
     );
     copies.copyItems.mockImplementation(
       (_actor: string, tenant: string, items: never[]) => {

@@ -4,7 +4,7 @@
  * branch), variant pairing and the error → reason mapping.
  */
 import { Prisma } from '@prisma/client';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import {
   EntityAlreadyExistsError,
   InvalidArgumentError,
@@ -75,7 +75,9 @@ function source(overrides: Partial<SourceSnapshot> = {}): SourceSnapshot {
     ],
     catalogPriceListIds: [MAYOREO],
     serviceDetail: null,
-    imageCount: 0,
+    packaging: null,
+    images: [],
+    presentations: [],
     ...overrides,
   };
 }
@@ -96,6 +98,10 @@ function variant(
     barcode: null,
     minQuantity: 0,
     purchaseNetCostCents: null,
+    catalogPublishMode: 'INHERIT',
+    onlineStockPresentation: null,
+    onlineStockPresentationCustomQty: null,
+    packaging: null,
     optionValues: values.map((value, i) => ({ axisId: `ax-${i}`, value })),
     prices: [{ globalPriceListId: PUBLICO, priceCents: 0, tiers: [] }],
     ...extra,
@@ -287,6 +293,23 @@ describe('buildCopyPayload (S2 SAME / CUSTOM, S3 stock per branch)', () => {
       quantity: 0,
     });
     expect(fields).toEqual(['priceCents', 'location', 'sku']);
+  });
+
+  it('copies the source images unless CUSTOM overrides.images gives the branch its own', () => {
+    const same = buildCopyPayload(source(), {
+      tenantId: 'norte',
+      mode: 'SAME',
+      overrides: { images: [{ url: 'https://x.test/a.png' }] },
+    });
+    expect(same.copySourceImages).toBe(true);
+    expect(same.dto).not.toHaveProperty('images');
+    const own = buildCopyPayload(source(), {
+      tenantId: 'norte',
+      mode: 'CUSTOM',
+      overrides: { images: [{ url: 'https://x.test/a.png' }] },
+    });
+    expect(own.copySourceImages).toBe(false);
+    expect(own.dto.images).toEqual([{ url: 'https://x.test/a.png' }]);
   });
 
   it('keeps a PUBLICO tier list and gives it the (overridden) PUBLICO price', () => {
@@ -487,6 +510,161 @@ describe('buildCopyPayload (S2 SAME / CUSTOM, S3 stock per branch)', () => {
   );
 });
 
+describe('buildCopyPayload — bulk («granel») sources (T3b, doc 73)', () => {
+  // A bulk source stores every quantity in base units (grams): min 2 kg,
+  // custom online quantity 5 kg, MAYOREO «desde 10 kg».
+  const bulkSource = (extra: Partial<SourceSnapshot> = {}) =>
+    source({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      minQuantity: 2000,
+      onlineStockPresentation: 'CUSTOM_QUANTITY',
+      onlineStockPresentationCustomQty: 5000,
+      priceLists: [
+        {
+          globalPriceListId: PUBLICO,
+          isDefault: true,
+          priceCents: 10000,
+          tiers: [{ minQuantity: 5000, priceCents: 9500 }],
+        },
+        {
+          globalPriceListId: MAYOREO,
+          isDefault: false,
+          priceCents: 9000,
+          tiers: [{ minQuantity: 10000, priceCents: 8500 }],
+        },
+      ],
+      ...extra,
+    });
+
+  it('creates it at scale 1 with no quantities and defers the exact base-unit values (min, custom qty, tiers, initial stock) to after the conversion', () => {
+    const { dto, bulk } = buildCopyPayload(bulkSource(), {
+      tenantId: 'norte',
+      mode: 'SAME',
+      initialStock: 12400,
+    });
+    expect(dto).toMatchObject({
+      unit: 'KILOGRAMO',
+      quantity: 0,
+      minQuantity: 0,
+      onlineStockPresentation: 'CUSTOM_QUANTITY',
+      onlineStockPresentationCustomQty: 0,
+      priceCents: 10000,
+    });
+    expect(dto.priceLists).toEqual([
+      { priceListId: PUBLICO, priceCents: 10000, tierPrices: [] },
+      { priceListId: MAYOREO, priceCents: 9000, tierPrices: [] },
+    ]);
+    expect(bulk).toEqual({
+      minQuantity: 2000,
+      onlineStockPresentationCustomQty: 5000,
+      priceListTiers: [
+        {
+          globalPriceListId: PUBLICO,
+          tiers: [{ minQuantity: 5000, priceCents: 9500 }],
+        },
+        {
+          globalPriceListId: MAYOREO,
+          tiers: [{ minQuantity: 10000, priceCents: 8500 }],
+        },
+      ],
+      initialStock: 12400,
+      lots: [],
+    });
+  });
+
+  it('CUSTOM overrides of bulk quantities are base units too and are deferred as given', () => {
+    const { dto, bulk } = buildCopyPayload(bulkSource(), {
+      tenantId: 'sur',
+      mode: 'CUSTOM',
+      overrides: { minQuantity: 500, onlineStockPresentationCustomQty: 250 },
+    });
+    expect(dto).toMatchObject({
+      minQuantity: 0,
+      onlineStockPresentationCustomQty: 0,
+    });
+    expect(bulk).toMatchObject({
+      minQuantity: 500,
+      onlineStockPresentationCustomQty: 250,
+      initialStock: 0,
+    });
+  });
+
+  it('defers per-variant min and initial stock of a bulk variant product', () => {
+    const src = bulkSource({
+      hasVariants: true,
+      sku: null,
+      barcode: null,
+      onlineStockPresentation: null,
+      onlineStockPresentationCustomQty: null,
+      axes: [{ id: 'ax-0', name: 'Sabor' }],
+      variants: [variant('v-res', ['Res'], { minQuantity: 1500 })],
+    });
+    const { dto, variants, bulk } = buildCopyPayload(src, {
+      tenantId: 'norte',
+      mode: 'SAME',
+      variants: [{ ref: { sourceVariantId: 'v-res' }, initialStock: 2500 }],
+    });
+    expect(dto.variants?.[0]).toMatchObject({ minQuantity: 0, quantity: 0 });
+    expect(variants[0]).toMatchObject({
+      minQuantity: 1500,
+      initialStock: 2500,
+    });
+    expect(bulk).toMatchObject({ initialStock: 0 });
+  });
+
+  it('creates the lots of a lot-tracked bulk product empty and defers their base-unit stock', () => {
+    const { dto, bulk } = buildCopyPayload(
+      bulkSource({ useLotsAndExpirations: true }),
+      {
+        tenantId: 'norte',
+        mode: 'SAME',
+        lots: [
+          { lotNumber: 'L-1', quantity: 7000, expirationDate: '2027-01-01' },
+        ],
+      },
+    );
+    expect(dto.lots).toEqual([
+      { lotNumber: 'L-1', quantity: 0, expirationDate: '2027-01-01' },
+    ]);
+    expect(bulk?.lots).toEqual([{ lotNumber: 'L-1', quantity: 7000 }]);
+  });
+
+  it.each([
+    ['initialStock', { initialStock: 1.5 }, bulkSource()],
+    [
+      'a lot quantity',
+      {
+        lots: [
+          { lotNumber: 'L-1', quantity: 0.5, expirationDate: '2027-01-01' },
+        ],
+      },
+      bulkSource({ useLotsAndExpirations: true }),
+    ],
+  ])(
+    'rejects a non-integer %s for a bulk product (base units) as VALIDATION',
+    (_label, extra, src) => {
+      expect(() =>
+        buildCopyPayload(src, {
+          tenantId: 'norte',
+          mode: 'SAME',
+          ...extra,
+        } as never),
+      ).toThrow(/base units/);
+    },
+  );
+
+  it('has no bulk plan for a product sold by units; variant plans still carry min and stock', () => {
+    const { bulk, variants } = buildCopyPayload(variantSource(), {
+      tenantId: 'norte',
+      mode: 'SAME',
+      variants: [{ ref: { sourceVariantId: 'v-chico' }, initialStock: 3 }],
+    });
+    expect(bulk).toBeNull();
+    expect(variants[0]).toMatchObject({ minQuantity: 0, initialStock: 3 });
+  });
+});
+
 describe('resolveBodyVariantIds (alsoCreateIn ref.index)', () => {
   it('maps body positions to the created source variants by combination, whatever the read order', () => {
     const src = variantSource();
@@ -649,6 +827,33 @@ describe('classifyCopyError (doc 75 §4.3)', () => {
     expect(classifyCopyError(error)).toMatchObject({
       kind: 'VALIDATION',
       code,
+    });
+  });
+
+  it('maps the 409s of a bulk presentation (SKU_IN_USE / BARCODE_IN_USE) to SKU_TAKEN / BARCODE_TAKEN, with the presentation SKU or the barcode owner', () => {
+    expect(
+      classifyCopyError(
+        new ConflictException({
+          statusCode: 409,
+          code: 'SKU_IN_USE',
+          message: 'SKU "BOL-400" already exists',
+          sku: 'BOL-400',
+        }),
+      ),
+    ).toEqual({ kind: 'SKU_TAKEN', sku: 'BOL-400' });
+    expect(
+      classifyCopyError(
+        new ConflictException({
+          statusCode: 409,
+          code: 'BARCODE_IN_USE',
+          message: 'taken',
+          owner: { productId: 'p-holder', variantId: null, name: 'X' },
+        }),
+      ),
+    ).toEqual({
+      kind: 'BARCODE_TAKEN',
+      barcode: null,
+      ownerProductId: 'p-holder',
     });
   });
 

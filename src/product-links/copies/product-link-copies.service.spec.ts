@@ -4,7 +4,7 @@
  * needs there), idempotency (ALREADY_LINKED), the normal create in the
  * target tenant as the real person, and one audit row per target.
  */
-import { Logger } from '@nestjs/common';
+import { ConflictException, Logger } from '@nestjs/common';
 import { AbilityBuilder, createMongoAbility } from '@casl/ability';
 import { Prisma } from '@prisma/client';
 import type { AppAbility } from '../../auth/authorization/domain/permission';
@@ -59,8 +59,31 @@ function snapshot(overrides: Partial<SourceSnapshot> = {}): SourceSnapshot {
     priceLists: [],
     catalogPriceListIds: [],
     serviceDetail: null,
-    imageCount: 0,
+    packaging: null,
+    images: [],
+    presentations: [],
     ...overrides,
+  };
+}
+
+function sourceVariant(): SourceSnapshot['variants'][number] {
+  return {
+    id: 'v-src',
+    tenantId: 'centro',
+    name: 'Res',
+    option: null,
+    value: null,
+    combinationKey: null,
+    sku: null,
+    barcode: null,
+    minQuantity: 500,
+    purchaseNetCostCents: null,
+    catalogPublishMode: 'INHERIT',
+    onlineStockPresentation: null,
+    onlineStockPresentationCustomQty: null,
+    packaging: null,
+    optionValues: [],
+    prices: [],
   };
 }
 
@@ -81,7 +104,11 @@ function setup() {
     findBarcodeOwner: jest.fn().mockResolvedValue('owner-barcode'),
     finishCopyInTx: jest.fn((): Promise<unknown> => {
       scopes.push({ step: 'link', ...current!, inTx });
-      return Promise.resolve({ groupId: 'g-1' });
+      return Promise.resolve({ groupId: 'g-1', variants: [], lots: [] });
+    }),
+    createImages: jest.fn((): Promise<unknown> => {
+      scopes.push({ step: 'images', ...current!, inTx });
+      return Promise.resolve();
     }),
   };
   const authority = {
@@ -123,14 +150,65 @@ function setup() {
       return Promise.resolve();
     }),
   };
+  const bulk = {
+    convert: jest.fn((): Promise<unknown> => {
+      scopes.push({ step: 'convert', ...current!, inTx });
+      return Promise.resolve({});
+    }),
+  };
+  const presentations = {
+    create: jest.fn((): Promise<unknown> => {
+      scopes.push({ step: 'presentation', ...current!, inTx });
+      return Promise.resolve({});
+    }),
+  };
+  const journal = {
+    recordInitial: jest.fn((): Promise<unknown> => {
+      scopes.push({ step: 'initial-stock', ...current!, inTx });
+      return Promise.resolve();
+    }),
+  };
+  let fileSeq = 0;
+  const files = {
+    copyAndRegister: jest.fn(
+      (input: { ownerType: string; ownerId: string }): Promise<unknown> => {
+        scopes.push({ step: 'copy-file', ...current!, inTx });
+        fileSeq += 1;
+        return Promise.resolve({
+          id: `file-new-${fileSeq}`,
+          url: `https://cdn/${input.ownerType}/${input.ownerId}/new-${fileSeq}.jpg`,
+        });
+      },
+    ),
+    delete: jest.fn<Promise<unknown>, [string]>((): Promise<unknown> => {
+      scopes.push({ step: 'delete-file', ...current!, inTx });
+      return Promise.resolve();
+    }),
+  };
   const service = new ProductLinkCopies(
     store as never,
     authority as never,
     runner as never,
     tenantPrisma as never,
     products as never,
+    bulk as never,
+    presentations as never,
+    journal as never,
+    files as never,
   );
-  return { service, store, authority, runner, tenantPrisma, products, scopes };
+  return {
+    service,
+    store,
+    authority,
+    runner,
+    tenantPrisma,
+    products,
+    bulk,
+    presentations,
+    journal,
+    files,
+    scopes,
+  };
 }
 
 const copyOne = (
@@ -194,15 +272,386 @@ describe('ProductLinkCopies.copy', () => {
     expect(ctx.store.recordEvent).not.toHaveBeenCalled();
   });
 
-  it('warns that images are not copied when the source has images', async () => {
-    const ctx = setup();
-    ctx.store.loadSource.mockResolvedValue(snapshot({ imageCount: 2 }));
-    const { results } = (await copyOne(ctx))!;
-    expect(results[0]).toEqual({
-      tenantId: 'norte',
-      status: 'CREATED',
-      productId: 'new-product',
-      warnings: ['IMAGES_NOT_COPIED'],
+  describe("images (T3b): new files of the target, never the source's", () => {
+    const withImages = () =>
+      snapshot({
+        hasVariants: true,
+        variants: [sourceVariant()],
+        images: [
+          {
+            variantId: null,
+            url: 'https://cdn/Product/src-1/a.jpg',
+            isMain: true,
+            sortOrder: 0,
+            file: {
+              storageKey: 'Product/src-1/a.jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: 10,
+            },
+          },
+          {
+            variantId: null,
+            url: 'https://elsewhere.example/b.png',
+            isMain: false,
+            sortOrder: 1,
+            file: null,
+          },
+          {
+            variantId: 'v-src',
+            url: 'https://cdn/ProductVariant/v-src/c.jpg',
+            isMain: true,
+            sortOrder: 0,
+            file: {
+              storageKey: 'ProductVariant/v-src/c.jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: 20,
+            },
+          },
+        ],
+      });
+
+    it('copies every stored image as a new file owned by the copy (or its variant), in the target as the user, after the link committed, keeping order and main flags', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(withImages());
+      ctx.store.finishCopyInTx.mockResolvedValue({
+        groupId: 'g-1',
+        variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
+        lots: [],
+      });
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toEqual({
+        tenantId: 'norte',
+        status: 'CREATED',
+        productId: 'new-product',
+      });
+      expect(ctx.files.copyAndRegister.mock.calls.map((c) => c[0])).toEqual([
+        {
+          sourceStorageKey: 'Product/src-1/a.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 10,
+          ownerType: 'Product',
+          ownerId: 'new-product',
+          uploadedBy: 'user-ana',
+        },
+        {
+          sourceStorageKey: 'ProductVariant/v-src/c.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 20,
+          ownerType: 'ProductVariant',
+          ownerId: 'v-new',
+          uploadedBy: 'user-ana',
+        },
+      ]);
+      expect(ctx.store.createImages).toHaveBeenCalledWith(
+        'norte',
+        'new-product',
+        [
+          {
+            variantId: null,
+            fileId: 'file-new-1',
+            url: 'https://cdn/Product/new-product/new-1.jpg',
+            isMain: true,
+            sortOrder: 0,
+          },
+          {
+            variantId: null,
+            fileId: null,
+            url: 'https://elsewhere.example/b.png',
+            isMain: false,
+            sortOrder: 1,
+          },
+          {
+            variantId: 'v-new',
+            fileId: 'file-new-2',
+            url: 'https://cdn/ProductVariant/v-new/new-2.jpg',
+            isMain: true,
+            sortOrder: 0,
+          },
+        ],
+      );
+      // After the link transaction committed, outside it, in the target.
+      expect(ctx.store.finishCopyInTx.mock.invocationCallOrder[0]).toBeLessThan(
+        ctx.files.copyAndRegister.mock.invocationCallOrder[0],
+      );
+      expect(
+        ctx.scopes
+          .filter((s) => ['copy-file', 'images'].includes(s.step))
+          .map((s) => [s.step, s.tenantId, s.userId, s.inTx]),
+      ).toEqual([
+        ['copy-file', 'norte', 'user-ana', false],
+        ['copy-file', 'norte', 'user-ana', false],
+        ['images', 'norte', 'user-ana', false],
+      ]);
+    });
+
+    it('keeps the copy without images and warns IMAGES_NOT_COPIED when a file copy fails, deleting the files already copied', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(withImages());
+      ctx.store.finishCopyInTx.mockResolvedValue({
+        groupId: 'g-1',
+        variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
+        lots: [],
+      });
+      ctx.files.copyAndRegister
+        .mockResolvedValueOnce({ id: 'file-new-1', url: 'u1' })
+        .mockRejectedValueOnce(new Error('storage down'));
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toEqual({
+        tenantId: 'norte',
+        status: 'CREATED',
+        productId: 'new-product',
+        warnings: ['IMAGES_NOT_COPIED'],
+      });
+      expect(ctx.store.createImages).not.toHaveBeenCalled();
+      expect(ctx.files.delete).toHaveBeenCalledWith('file-new-1');
+      expect(ctx.products.remove).not.toHaveBeenCalled();
+    });
+
+    it('warns IMAGES_NOT_COPIED when the image rows cannot be written, deleting every copied file', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(withImages());
+      ctx.store.finishCopyInTx.mockResolvedValue({
+        groupId: 'g-1',
+        variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
+        lots: [],
+      });
+      ctx.store.createImages.mockRejectedValue(new Error('db down'));
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({ warnings: ['IMAGES_NOT_COPIED'] });
+      expect(ctx.files.delete.mock.calls.map((c) => c[0])).toEqual([
+        'file-new-1',
+        'file-new-2',
+      ]);
+    });
+
+    it('copies nothing and warns nothing for a source without images', async () => {
+      const ctx = setup();
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).not.toHaveProperty('warnings');
+      expect(ctx.files.copyAndRegister).not.toHaveBeenCalled();
+      expect(ctx.store.createImages).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('bulk selling (T3b): the copy stays «a granel»', () => {
+    const bulkSource = () =>
+      snapshot({
+        unit: 'KILOGRAMO',
+        soldInBulk: true,
+        minQuantity: 2000,
+        hasVariants: true,
+        sku: null,
+        barcode: null,
+        variants: [sourceVariant()],
+        presentations: [
+          {
+            variantId: 'v-src',
+            name: 'Bolsa 400 g',
+            baseQuantity: 400,
+            fixedPriceCents: 3200,
+            sku: 'BOL-400',
+            barcode: '7501031311309',
+            position: 0,
+          },
+        ],
+      });
+
+    it('converts the copy with ProductBulkService, journals its initial stock in base units and creates its presentations with BulkPresentationsService — in the target, as the user, in the link transaction', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(bulkSource());
+      ctx.store.finishCopyInTx.mockImplementation((): Promise<unknown> => {
+        ctx.scopes.push({
+          step: 'link',
+          tenantId: 'norte',
+          userId: 'user-ana',
+          inTx: true,
+        });
+        return Promise.resolve({
+          groupId: 'g-1',
+          variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
+          lots: [],
+        });
+      });
+      const { results } = (await copyOne(ctx, {
+        tenantId: 'norte',
+        mode: 'SAME',
+        variants: [{ ref: { sourceVariantId: 'v-src' }, initialStock: 2500 }],
+      }))!;
+      expect(results[0]).toEqual({
+        tenantId: 'norte',
+        status: 'CREATED',
+        productId: 'new-product',
+      });
+      expect(ctx.bulk.convert).toHaveBeenCalledWith('new-product', {
+        soldInBulk: true,
+      });
+      expect(ctx.journal.recordInitial).toHaveBeenCalledWith('new-product', [
+        {
+          bucket: {
+            kind: 'VARIANT',
+            productId: 'new-product',
+            variantId: 'v-new',
+          },
+          delta: 2500,
+        },
+      ]);
+      expect(ctx.presentations.create).toHaveBeenCalledWith('new-product', {
+        name: 'Bolsa 400 g',
+        baseQuantity: 400,
+        fixedPriceCents: 3200,
+        sku: 'BOL-400',
+        barcode: '7501031311309',
+        position: 0,
+        variantId: 'v-new',
+      });
+      // create gets no stock; everything else happens in ONE transaction.
+      expect(ctx.products.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          variants: [expect.objectContaining({ quantity: 0, minQuantity: 0 })],
+        }),
+      );
+      expect(
+        ctx.scopes.map((s) => [s.step, s.tenantId, s.userId, s.inTx]),
+      ).toEqual([
+        ['create', 'norte', 'user-ana', false],
+        ['convert', 'norte', 'user-ana', true],
+        ['link', 'norte', 'user-ana', true],
+        ['initial-stock', 'norte', 'user-ana', true],
+        ['presentation', 'norte', 'user-ana', true],
+      ]);
+      expect(ctx.store.finishCopyInTx).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bulk: expect.objectContaining({ minQuantity: 2000 }) as unknown,
+        }),
+      );
+    });
+
+    it('journals the untracked and the lot initial stock of a bulk product in base units', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(
+        snapshot({ unit: 'KILOGRAMO', soldInBulk: true }),
+      );
+      await copyOne(ctx, {
+        tenantId: 'norte',
+        mode: 'SAME',
+        initialStock: 12400,
+      });
+      expect(ctx.journal.recordInitial).toHaveBeenCalledWith('new-product', [
+        {
+          bucket: { kind: 'PRODUCT_UNTRACKED', productId: 'new-product' },
+          delta: 12400,
+        },
+      ]);
+
+      const lots = setup();
+      lots.store.loadSource.mockResolvedValue(
+        snapshot({
+          unit: 'KILOGRAMO',
+          soldInBulk: true,
+          useLotsAndExpirations: true,
+        }),
+      );
+      lots.store.finishCopyInTx.mockResolvedValue({
+        groupId: 'g-1',
+        variants: [],
+        lots: [{ id: 'lot-new', lotNumber: 'L-1' }],
+      });
+      await copyOne(lots, {
+        tenantId: 'norte',
+        mode: 'SAME',
+        lots: [
+          { lotNumber: 'L-1', quantity: 7000, expirationDate: '2027-01-01' },
+        ],
+      });
+      expect(lots.journal.recordInitial).toHaveBeenCalledWith('new-product', [
+        {
+          bucket: { kind: 'LOT', productId: 'new-product', lotId: 'lot-new' },
+          delta: 7000,
+        },
+      ]);
+    });
+
+    it('never converts nor creates presentations for a product sold by units', async () => {
+      const ctx = setup();
+      await copyOne(ctx, { tenantId: 'norte', mode: 'SAME', initialStock: 3 });
+      expect(ctx.bulk.convert).not.toHaveBeenCalled();
+      expect(ctx.presentations.create).not.toHaveBeenCalled();
+      expect(ctx.journal.recordInitial).not.toHaveBeenCalled();
+    });
+
+    it('maps a presentation SKU taken in the target to SKU_TAKEN and removes the copy', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(bulkSource());
+      ctx.store.finishCopyInTx.mockResolvedValue({
+        groupId: 'g-1',
+        variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
+        lots: [],
+      });
+      ctx.presentations.create.mockRejectedValue(
+        new ConflictException({
+          statusCode: 409,
+          code: 'SKU_IN_USE',
+          message: 'SKU "BOL-400" already exists',
+          sku: 'BOL-400',
+        }),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results).toEqual([
+        {
+          tenantId: 'norte',
+          status: 'SKIPPED',
+          reason: 'SKU_TAKEN',
+          conflictProductId: 'owner-sku',
+        },
+      ]);
+      expect(ctx.store.findSkuOwner).toHaveBeenCalledWith('norte', 'BOL-400');
+      expect(ctx.products.remove).toHaveBeenCalledWith('new-product');
+    });
+
+    it('maps a presentation barcode taken in the target to BARCODE_TAKEN with its owner product', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(bulkSource());
+      ctx.store.finishCopyInTx.mockResolvedValue({
+        groupId: 'g-1',
+        variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
+        lots: [],
+      });
+      ctx.presentations.create.mockRejectedValue(
+        new ConflictException({
+          statusCode: 409,
+          code: 'BARCODE_IN_USE',
+          message: 'This barcode is already assigned',
+          owner: { productId: 'p-holder', variantId: null, name: 'X' },
+        }),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toEqual({
+        tenantId: 'norte',
+        status: 'SKIPPED',
+        reason: 'BARCODE_TAKEN',
+        conflictProductId: 'p-holder',
+      });
+      expect(ctx.products.remove).toHaveBeenCalledWith('new-product');
+    });
+
+    it('maps a refused conversion (e.g. a CUSTOM unit that cannot be bulk) to VALIDATION and removes the copy', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(bulkSource());
+      ctx.bulk.convert.mockRejectedValue(
+        new ConflictException({
+          statusCode: 422,
+          code: 'BULK_UNIT_NOT_ALLOWED',
+          message:
+            'Only products measured in KILOGRAMO or LITRO can be sold in bulk',
+        }),
+      );
+      const { results } = (await copyOne(ctx))!;
+      expect(results[0]).toMatchObject({
+        status: 'SKIPPED',
+        reason: 'VALIDATION',
+        code: 'BULK_UNIT_NOT_ALLOWED',
+      });
+      expect(ctx.products.remove).toHaveBeenCalledWith('new-product');
     });
   });
 

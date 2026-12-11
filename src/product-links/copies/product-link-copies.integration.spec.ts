@@ -5,12 +5,23 @@
  * and tenant-scoped Prisma; BranchAuthority reads real memberships and roles;
  * TenantRunnerService opens the target scope on an AsyncLocalStorage CLS that
  * honours nestjs-cls `ifNested`.
+ *
+ * T3b — bulk conversion, presentations, files and packaging run on their real
+ * services / repositories too. Object storage is the ONLY fake: the
+ * integration environment has no S3 / MinIO, so IStoragePort is an in-memory
+ * bucket (upload / server-side copy / delete by key).
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { ConfigService } from '@nestjs/config';
 import type { ClsService } from 'nestjs-cls';
 import { CaslAbilityFactory } from '../../auth/authorization/casl-ability.factory';
+import type { EventEmitter2 } from '@nestjs/event-emitter';
+import { FilesService } from '../../files/files.service';
+import type { IStoragePort } from '../../files/domain/storage.port';
+import { PrismaFileRepository } from '../../files/infrastructure/prisma-file.repository';
+import { BulkPresentationsService } from '../../products/bulk/bulk-presentations.service';
+import { ProductBulkService } from '../../products/bulk/product-bulk.service';
 import { StockJournalWriter } from '../../inventory/infrastructure/stock-journal.writer';
 import { PrismaProductRepository } from '../../products/infrastructure/prisma-product.repository';
 import { ProductStockJournal } from '../../products/infrastructure/product-stock-journal';
@@ -71,34 +82,67 @@ describeIfDb('Copy a product to another branch (PostgreSQL)', () => {
         },
       },
     );
-  const products = new ProductsService(
-    new PrismaProductRepository(
-      tenantPrisma,
-      unused('IStockAlertStateRepository') as never,
-    ),
+  // In-memory bucket: the only fake (no object storage in this env).
+  const bucket = new Map<string, string>();
+  const storage: IStoragePort = {
+    upload: ({ key, buffer }) => {
+      bucket.set(key, buffer.toString('base64'));
+      return Promise.resolve({ key, url: `https://bucket.test/${key}` });
+    },
+    copy: ({ sourceKey, key }) => {
+      const bytes = bucket.get(sourceKey);
+      if (bytes === undefined) return Promise.reject(new Error('NoSuchKey'));
+      bucket.set(key, bytes);
+      return Promise.resolve({ key, url: `https://bucket.test/${key}` });
+    },
+    delete: (key) => {
+      bucket.delete(key);
+      return Promise.resolve();
+    },
+    getPublicUrl: (key) => `https://bucket.test/${key}`,
+  };
+  const files = new FilesService(
+    storage,
+    new PrismaFileRepository(tenantPrisma),
+    { emit: () => true } as unknown as EventEmitter2,
+    config,
+  );
+  const productRepo = new PrismaProductRepository(
+    tenantPrisma,
+    unused('IStockAlertStateRepository') as never,
+  );
+  const journal = new ProductStockJournal(
+    new StockJournalWriter(tenantPrisma, config),
+    tenantPrisma,
     prismaService,
-    unused('FilesService') as never,
+    cls,
+    new LowStockCrossing(
+      tenantPrisma,
+      new OutboxWriterService(),
+      new PrismaStockAlertStateRepository(),
+    ),
+    config,
+  );
+  const products = new ProductsService(
+    productRepo,
+    prismaService,
+    files,
     tenantPrisma,
     unused('SatCatalogService') as never,
-    new ProductStockJournal(
-      new StockJournalWriter(tenantPrisma, config),
-      tenantPrisma,
-      prismaService,
-      cls,
-      new LowStockCrossing(
-        tenantPrisma,
-        new OutboxWriterService(),
-        new PrismaStockAlertStateRepository(),
-      ),
-      config,
-    ),
+    journal,
   );
+  const bulk = new ProductBulkService(tenantPrisma, journal, products);
+  const presentations = new BulkPresentationsService(tenantPrisma, productRepo);
   const copies = new ProductLinkCopies(
     new ProductLinkCopyStore(prismaService, tenantPrisma),
     new BranchAuthority(prismaService, new CaslAbilityFactory(prismaService)),
     new TenantRunnerService(cls),
     tenantPrisma,
     products,
+    bulk,
+    presentations,
+    journal,
+    files,
   );
 
   const tenants: string[] = [];
@@ -458,5 +502,236 @@ describeIfDb('Copy a product to another branch (PostgreSQL)', () => {
         [lectura, 'SKIPPED', 'NO_PERMISSION', null],
       ].sort(),
     );
+  });
+  it('T3b: copies a bulk product as bulk — exact base-unit values, its presentation, its packaging and a NEW image file in the target — with the initial stock in grams', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    await member(actor, centro, CREATE);
+    await member(actor, norte, CREATE);
+    const tag = randomUUID().slice(0, 8).toUpperCase();
+
+    // Source: 5 kg, min 2 kg, PUBLICO «desde 10 kg» → converted to bulk.
+    const source = (await as(centro, actor, () =>
+      products.create({
+        name: `Croqueta granel ${tag}`,
+        unit: 'KILOGRAMO',
+        priceCents: 10000,
+        quantity: 5,
+        minQuantity: 2,
+        priceLists: [
+          {
+            priceListId: publicListId,
+            priceCents: 10000,
+            tierPrices: [{ minQuantity: 10, priceCents: 9000 }],
+          },
+        ],
+      } as never),
+    )) as { id: string };
+    await as(centro, actor, () =>
+      bulk.convert(source.id, { soldInBulk: true }),
+    );
+    await as(centro, actor, () =>
+      presentations.create(source.id, {
+        name: 'Bolsa 400 g',
+        baseQuantity: 400,
+        fixedPriceCents: 3200,
+        sku: `BOL-${tag}`,
+      }),
+    );
+    const sourceImage = await as(centro, actor, () =>
+      products.uploadProductImage(
+        source.id,
+        {
+          buffer: Buffer.from('png-bytes'),
+          mimetype: 'image/png',
+          originalname: 'croqueta.png',
+        } as Express.Multer.File,
+        actor,
+      ),
+    );
+    await db().productImage.update({
+      where: { id: sourceImage.id },
+      data: { isMain: true },
+    });
+    await db().productPackaging.create({
+      data: {
+        productId: source.id,
+        tenantId: centro,
+        weightG: 2100,
+        lengthCm: '30.5',
+        widthCm: '20',
+        heightCm: '8.2',
+      },
+    });
+
+    const outcome = await copies.copy({
+      actorId: actor,
+      sourceTenantId: centro,
+      sourceProductId: source.id,
+      targets: [{ tenantId: norte, mode: 'SAME', initialStock: 12400 }],
+    });
+    expect(outcome!.results).toEqual([
+      {
+        tenantId: norte,
+        status: 'CREATED',
+        productId: expect.any(String) as string,
+      },
+    ]);
+    const copyId = (outcome!.results[0] as { productId: string }).productId;
+
+    const copy = await db().product.findFirstOrThrow({
+      where: { id: copyId, tenantId: norte },
+      include: {
+        priceLists: { include: { tierPrices: true } },
+        bulkPresentations: true,
+        images: { include: { file: true } },
+        packaging: true,
+      },
+    });
+    expect(copy).toMatchObject({
+      unit: 'KILOGRAMO',
+      soldInBulk: true,
+      quantityScale: 1000,
+      quantity: 12400,
+      minQuantity: 2000,
+    });
+    const publico = copy.priceLists.find(
+      (l) => l.globalPriceListId === publicListId,
+    )!;
+    expect(publico.priceCents).toBe(10000);
+    expect(
+      publico.tierPrices.map((t) => [t.minQuantity, t.priceCents, t.tenantId]),
+    ).toEqual([[10000, 9000, norte]]);
+    expect(
+      copy.bulkPresentations.map((p) => [
+        p.name,
+        p.baseQuantity,
+        p.fixedPriceCents,
+        p.sku,
+        p.variantId,
+        p.archivedAt,
+      ]),
+    ).toEqual([['Bolsa 400 g', 400, 3200, `BOL-${tag}`, null, null]]);
+    expect(copy.packaging).toMatchObject({
+      tenantId: norte,
+      weightG: 2100,
+    });
+    expect(
+      [
+        copy.packaging!.lengthCm,
+        copy.packaging!.widthCm,
+        copy.packaging!.heightCm,
+      ].map(String),
+    ).toEqual(['30.5', '20', '8.2']);
+
+    // A NEW file of the target: own row, own key, own bytes; never the source's.
+    expect(copy.images).toHaveLength(1);
+    const [image] = copy.images;
+    expect(image).toMatchObject({
+      isMain: true,
+      sortOrder: 0,
+      variantId: null,
+    });
+    expect(image.fileId).not.toBeNull();
+    expect(image.fileId).not.toBe(sourceImage.fileId);
+    expect(image.file).toMatchObject({
+      tenantId: norte,
+      ownerType: 'Product',
+      ownerId: copyId,
+      uploadedBy: actor,
+      mimeType: 'image/png',
+    });
+    expect(image.file!.storageKey).toMatch(
+      new RegExp(`^Product/${copyId}/[0-9a-f-]{36}\\.png$`),
+    );
+    expect(image.url).toBe(`https://bucket.test/${image.file!.storageKey}`);
+    expect(bucket.get(image.file!.storageKey)).toBe(
+      Buffer.from('png-bytes').toString('base64'),
+    );
+
+    // Stock: one INITIAL row in grams by the person, no conversion of stock.
+    const movements = await db().stockMovement.findMany({
+      where: { tenantId: norte, productId: copyId },
+    });
+    expect(
+      movements.map((m) => [m.type, m.delta, m.quantityScale, m.actorId]),
+    ).toEqual([['INITIAL', 12400, 1000, actor]]);
+    // The source is untouched.
+    await expect(
+      db().product.findFirstOrThrow({
+        where: { id: source.id },
+        select: { quantity: true, minQuantity: true, soldInBulk: true },
+      }),
+    ).resolves.toEqual({ quantity: 5000, minQuantity: 2000, soldInBulk: true });
+  });
+
+  it('T3b: copies per-variant catalog fields and variant packaging', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    await member(actor, centro, CREATE);
+    await member(actor, norte, CREATE);
+    const source = (await as(centro, actor, () =>
+      products.create({
+        name: `Collar ${randomUUID().slice(0, 8)}`,
+        hasVariants: true,
+        priceCents: 5000,
+        axes: [{ name: 'Talla' }],
+        variants: [
+          { options: [{ axis: 'Talla', value: 'S' }] },
+          { options: [{ axis: 'Talla', value: 'M' }] },
+        ],
+      } as never),
+    )) as { id: string };
+    const [s, m] = await db().variant.findMany({
+      where: { tenantId: centro, productId: source.id },
+      orderBy: { name: 'desc' },
+    });
+    await db().variant.update({
+      where: { id: s.id },
+      data: {
+        catalogPublishMode: 'OFF',
+        onlineStockPresentation: 'CUSTOM_QUANTITY',
+        onlineStockPresentationCustomQty: 3,
+      },
+    });
+    await db().variantPackaging.create({
+      data: {
+        variantId: m.id,
+        tenantId: centro,
+        weightG: 150,
+        lengthCm: '10',
+        widthCm: '5',
+        heightCm: '2',
+      },
+    });
+
+    const outcome = await copies.copy({
+      actorId: actor,
+      sourceTenantId: centro,
+      sourceProductId: source.id,
+      targets: [{ tenantId: norte, mode: 'SAME' }],
+    });
+    const copyId = (outcome!.results[0] as { productId: string }).productId;
+    const copied = await db().variant.findMany({
+      where: { tenantId: norte, productId: copyId },
+      include: { packaging: true },
+    });
+    const byName = new Map(copied.map((v) => [v.name, v]));
+    expect(byName.get('S')).toMatchObject({
+      catalogPublishMode: 'OFF',
+      onlineStockPresentation: 'CUSTOM_QUANTITY',
+      onlineStockPresentationCustomQty: 3,
+      packaging: null,
+    });
+    expect(byName.get('M')).toMatchObject({
+      catalogPublishMode: 'INHERIT',
+      onlineStockPresentation: null,
+      packaging: expect.objectContaining({
+        tenantId: norte,
+        weightG: 150,
+      }) as unknown,
+    });
   });
 });

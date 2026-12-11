@@ -17,9 +17,14 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { barcodeTwins } from '../../products/barcode/barcode-format';
-import { pairVariants, type VariantPlan } from './linked-copy-payload';
+import {
+  pairVariants,
+  type BulkCopyPlan,
+  type VariantPlan,
+} from './linked-copy-payload';
 import type {
   CopyResult,
+  PackagingSnapshot,
   SourceGroup,
   SourceSnapshot,
 } from './linked-copy.types';
@@ -49,7 +54,45 @@ export interface FinishCopyInput {
   targetProductId: string;
   variants: VariantPlan[];
   fields: string[];
+  /** Bulk source: exact base-unit values, written after the conversion. */
+  bulk?: BulkCopyPlan | null;
 }
+
+export interface FinishCopyResult {
+  groupId: string;
+  /** Source variant → created target variant (paired ones only). */
+  variants: Array<{ sourceVariantId: string; targetVariantId: string }>;
+  /** The copy's lots (read only when a bulk plan carries lot stock). */
+  lots: Array<{ id: string; lotNumber: string }>;
+}
+
+/** A ProductImage row of the copy (new file, or the same external URL). */
+export interface CopyImageRow {
+  variantId: string | null;
+  fileId: string | null;
+  url: string;
+  isMain: boolean;
+  sortOrder: number;
+}
+
+const packagingSelect = {
+  select: { weightG: true, lengthCm: true, widthCm: true, heightCm: true },
+} as const;
+
+const toPackaging = (
+  row: {
+    weightG: number;
+    lengthCm: Prisma.Decimal;
+    widthCm: Prisma.Decimal;
+    heightCm: Prisma.Decimal;
+  } | null,
+): PackagingSnapshot | null =>
+  row && {
+    weightG: row.weightG,
+    lengthCm: row.lengthCm.toString(),
+    widthCm: row.widthCm.toString(),
+    heightCm: row.heightCm.toString(),
+  };
 
 const tiers = {
   orderBy: { minQuantity: 'asc' },
@@ -119,6 +162,10 @@ export class ProductLinkCopyStore {
             barcode: true,
             minQuantity: true,
             purchaseNetCostCents: true,
+            catalogPublishMode: true,
+            onlineStockPresentation: true,
+            onlineStockPresentationCustomQty: true,
+            packaging: packagingSelect,
             optionValues: {
               where: { tenantId },
               select: { axisId: true, value: true },
@@ -148,7 +195,33 @@ export class ProductLinkCopyStore {
           select: { globalPriceListId: true },
         },
         serviceDetail: { select: { capacity: true, notes: true } },
-        _count: { select: { images: true } },
+        packaging: packagingSelect,
+        images: {
+          where: { tenantId },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+          select: {
+            variantId: true,
+            url: true,
+            isMain: true,
+            sortOrder: true,
+            file: {
+              select: { storageKey: true, mimeType: true, sizeBytes: true },
+            },
+          },
+        },
+        bulkPresentations: {
+          where: { tenantId, archivedAt: null },
+          orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+          select: {
+            variantId: true,
+            name: true,
+            baseQuantity: true,
+            fixedPriceCents: true,
+            sku: true,
+            barcode: true,
+            position: true,
+          },
+        },
       },
     });
     if (!p) return null;
@@ -160,8 +233,9 @@ export class ProductLinkCopyStore {
       iepsRate: p.iepsRate,
       purchaseCostMode: p.purchaseCostMode,
       onlineStockPresentation: p.onlineStockPresentation,
-      variants: p.variants.map(({ variantPrices, ...v }) => ({
+      variants: p.variants.map(({ variantPrices, packaging, ...v }) => ({
         ...v,
+        packaging: toPackaging(packaging),
         prices: variantPrices.map((vp) => ({
           globalPriceListId: vp.priceList.globalPriceListId,
           priceCents: vp.priceCents,
@@ -176,7 +250,9 @@ export class ProductLinkCopyStore {
       })),
       catalogPriceListIds: p.catalogPriceLists.map((c) => c.globalPriceListId),
       serviceDetail: p.serviceDetail,
-      imageCount: p._count.images,
+      packaging: toPackaging(p.packaging),
+      images: p.images,
+      presentations: p.bulkPresentations,
     };
   }
 
@@ -266,7 +342,12 @@ export class ProductLinkCopyStore {
    * committed the copy:
    *
    *   1. the source's variant prices (and CUSTOM PUBLICO overrides) on the
-   *      created variants (create writes them at 0);
+   *      created variants (create writes them at 0); the per-variant catalog
+   *      fields (publish mode, online stock display) and the packaging of
+   *      the product and of each variant (create has no field for them);
+   *      for a bulk source (already converted by the caller in this same
+   *      transaction) the exact base-unit minimums, custom online quantity
+   *      and product tier thresholds (BulkCopyPlan);
    *   2. the link: the source's group, or a new one with the source as its
    *      first member (origin COPY); the target member; one variant link per
    *      paired variant (the source variant's key when it already has one in
@@ -279,7 +360,7 @@ export class ProductLinkCopyStore {
    * throws AlreadyLinkedError (the caller removes the copy); a concurrent
    * link from another member surfaces as P2002 on (groupId, tenantId).
    */
-  async finishCopyInTx(input: FinishCopyInput): Promise<{ groupId: string }> {
+  async finishCopyInTx(input: FinishCopyInput): Promise<FinishCopyResult> {
     if (!this.tenantPrisma.isInTransaction()) {
       throw new Error('finishCopyInTx must run inside the target transaction');
     }
@@ -363,6 +444,8 @@ export class ProductLinkCopyStore {
         await tx.variantTierPrice.createMany({ data: tierRows });
       }
     }
+
+    await this.writeFidelityInTx(input, pairs);
 
     const lockKey = `product-link-source:${source.tenantId}:${source.id}`;
     await tx.$queryRaw(
@@ -455,6 +538,125 @@ export class ProductLinkCopyStore {
         reason: null,
       },
     });
-    return { groupId };
+    const lots = input.bulk?.lots.length
+      ? await tx.lot.findMany({
+          where: { tenantId: targetTenantId, productId: targetProductId },
+          select: { id: true, lotNumber: true },
+        })
+      : [];
+    return {
+      groupId,
+      variants: pairs.map(({ plan, target }) => ({
+        sourceVariantId: plan.source.id,
+        targetVariantId: target.id,
+      })),
+      lots,
+    };
+  }
+
+  /**
+   * T3b — what ProductsService.create cannot carry: per-variant catalog
+   * fields, packaging, and (bulk source) the exact base-unit quantities.
+   * Every row is the target's, named by `tenantId`.
+   */
+  private async writeFidelityInTx(
+    input: FinishCopyInput,
+    pairs: Array<{
+      plan: VariantPlan;
+      target: { id: string; tenantId: string };
+    }>,
+  ): Promise<void> {
+    const tx = this.tenantPrisma.getClient();
+    const { source, targetTenantId: tenantId, targetProductId } = input;
+    const bulk = input.bulk ?? null;
+
+    if (bulk) {
+      await tx.product.updateMany({
+        where: { tenantId, id: targetProductId },
+        data: {
+          minQuantity: bulk.minQuantity,
+          ...(bulk.onlineStockPresentationCustomQty !== null
+            ? {
+                onlineStockPresentationCustomQty:
+                  bulk.onlineStockPresentationCustomQty,
+              }
+            : {}),
+        },
+      });
+      if (bulk.priceListTiers.length) {
+        const lists = await tx.priceList.findMany({
+          where: { tenantId, productId: targetProductId },
+          select: { id: true, globalPriceListId: true },
+        });
+        const listOf = new Map(lists.map((l) => [l.globalPriceListId, l.id]));
+        const rows: Prisma.TierPriceCreateManyInput[] =
+          bulk.priceListTiers.flatMap(({ globalPriceListId, tiers }) => {
+            const priceListId = listOf.get(globalPriceListId);
+            return priceListId
+              ? tiers.map((t) => ({
+                  tenantId,
+                  priceListId,
+                  minQuantity: t.minQuantity,
+                  priceCents: t.priceCents,
+                }))
+              : [];
+          });
+        if (rows.length) await tx.tierPrice.createMany({ data: rows });
+      }
+    }
+
+    for (const { plan, target } of pairs) {
+      const v = plan.source;
+      const data: Prisma.VariantUpdateManyMutationInput = {};
+      if (v.catalogPublishMode !== 'INHERIT') {
+        data.catalogPublishMode = v.catalogPublishMode;
+      }
+      if (v.onlineStockPresentation !== null) {
+        data.onlineStockPresentation =
+          v.onlineStockPresentation as Prisma.VariantUpdateManyMutationInput['onlineStockPresentation'];
+      }
+      if (v.onlineStockPresentationCustomQty !== null) {
+        data.onlineStockPresentationCustomQty =
+          v.onlineStockPresentationCustomQty;
+      }
+      if (bulk) data.minQuantity = plan.minQuantity;
+      if (Object.keys(data).length) {
+        await tx.variant.updateMany({
+          where: { tenantId: target.tenantId, id: target.id },
+          data,
+        });
+      }
+      if (v.packaging) {
+        await tx.variantPackaging.create({
+          data: {
+            variantId: target.id,
+            tenantId: target.tenantId,
+            ...v.packaging,
+          },
+        });
+      }
+    }
+
+    if (source.packaging) {
+      await tx.productPackaging.create({
+        data: { productId: targetProductId, tenantId, ...source.packaging },
+      });
+    }
+  }
+
+  /**
+   * T3b — the image rows of a copy, in the target (current CLS tenant, named
+   * explicitly): files already copied by FilesService.copyAndRegister, or the
+   * same external URL for an image that has no stored file.
+   */
+  async createImages(
+    tenantId: string,
+    productId: string,
+    rows: CopyImageRow[],
+  ): Promise<void> {
+    if (!rows.length) return;
+    await this.tenantPrisma.getClient().productImage.createMany({
+      data: rows.map((row) => ({ ...row, productId, tenantId })),
+    });
   }
 }

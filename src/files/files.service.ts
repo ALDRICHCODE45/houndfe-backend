@@ -29,6 +29,17 @@ export interface UploadAndRegisterInput {
   allowedMimeTypes?: string[];
 }
 
+/** linked-products / T3b — a stored file copied for another owner. */
+export interface CopyAndRegisterInput {
+  /** Storage key of the file being copied (read from its own row). */
+  sourceStorageKey: string;
+  mimeType: string;
+  sizeBytes: number;
+  ownerType: string;
+  ownerId: string;
+  uploadedBy?: string;
+}
+
 // Allowed MIME types for file uploads
 const ALLOWED_IMAGE_MIME_TYPES = [
   'image/jpeg',
@@ -99,7 +110,11 @@ export class FilesService {
       createdAt: new Date(),
     });
 
-    // Save to database with compensation
+    return this.register(fileObject);
+  }
+
+  /** Saves the row of an object already in storage, with compensation. */
+  private async register(fileObject: FileObject): Promise<FileObject> {
     try {
       const savedFile = await this.fileRepository.save(fileObject);
 
@@ -122,12 +137,46 @@ export class FilesService {
     } catch (error) {
       // Compensation: delete from storage if DB save fails
       this.logger.error(
-        `Failed to save FileObject to DB, attempting compensating delete from storage: ${uploadResult.key}`,
-        error.stack,
+        `Failed to save FileObject to DB, attempting compensating delete from storage: ${fileObject.storageKey}`,
+        error instanceof Error ? error.stack : String(error),
       );
-      await this.storagePort.delete(uploadResult.key);
+      await this.storagePort.delete(fileObject.storageKey);
       throw error;
     }
+  }
+
+  /**
+   * linked-products / T3b — copies a stored file inside the storage provider
+   * (no download / re-upload) to a NEW key of the new owner and registers it
+   * exactly like an upload: a new File row in the CURRENT tenant (the
+   * repository uses the CLS tenant), the `file.uploaded` event, and the
+   * compensating delete of the copied object if the row cannot be saved.
+   * The new file never references the source's: deleting either one later
+   * leaves the other intact.
+   */
+  async copyAndRegister(input: CopyAndRegisterInput): Promise<FileObject> {
+    const ext = this.extractExtension(
+      input.sourceStorageKey.substring(
+        input.sourceStorageKey.lastIndexOf('/') + 1,
+      ),
+    );
+    const key = `${input.ownerType}/${input.ownerId}/${randomUUID()}${ext}`;
+    const copied = await this.storagePort.copy({
+      sourceKey: input.sourceStorageKey,
+      key,
+    });
+    const fileObject = FileObject.create({
+      id: randomUUID(),
+      storageKey: copied.key,
+      url: copied.url,
+      mimeType: input.mimeType,
+      sizeBytes: input.sizeBytes,
+      ownerType: input.ownerType,
+      ownerId: input.ownerId,
+      uploadedBy: input.uploadedBy,
+      createdAt: new Date(),
+    });
+    return this.register(fileObject);
   }
 
   async findById(id: string): Promise<FileObject> {

@@ -4,11 +4,15 @@
  * Tests the DigitalOcean Spaces storage adapter using mocked S3Client.
  */
 import { SpacesStorageAdapter } from './spaces-storage.adapter';
-import { StorageUploadFailedError } from '../domain/errors';
+import {
+  StorageCopyFailedError,
+  StorageUploadFailedError,
+} from '../domain/errors';
 import {
   S3Client,
   PutObjectCommand,
   DeleteObjectCommand,
+  CopyObjectCommand,
 } from '@aws-sdk/client-s3';
 
 // Mock S3Client
@@ -102,6 +106,46 @@ describe('SpacesStorageAdapter', () => {
 
       // Act & Assert
       await expect(adapter.delete('non-existent.jpg')).resolves.toBeUndefined();
+    });
+  });
+
+  describe('copy (linked-products T3b — server-side copy, no download)', () => {
+    it('copies the object to a new key in the same bucket, public-read, and returns its key and URL', async () => {
+      const send = jest
+        .fn<Promise<unknown>, [CopyObjectCommand]>()
+        .mockResolvedValueOnce({});
+      mockS3Client.send = send as never;
+
+      const result = await adapter.copy({
+        sourceKey: 'Product/prod 1/ñandú.jpg',
+        key: 'Product/prod-2/uuid-new.jpg',
+      });
+
+      expect(result).toEqual({
+        key: 'Product/prod-2/uuid-new.jpg',
+        url: 'https://test-bucket.nyc3.cdn.digitaloceanspaces.com/Product/prod-2/uuid-new.jpg',
+      });
+      expect(send).toHaveBeenCalledTimes(1);
+      const command = send.mock.calls[0][0];
+      expect(command).toBeInstanceOf(CopyObjectCommand);
+      expect(command.input).toEqual({
+        Bucket: 'test-bucket',
+        Key: 'Product/prod-2/uuid-new.jpg',
+        // bucket/key, each key segment URL-encoded (S3 and MinIO).
+        CopySource: 'test-bucket/Product/prod%201/%C3%B1and%C3%BA.jpg',
+        MetadataDirective: 'COPY',
+        ACL: 'public-read',
+      });
+    });
+
+    it('throws StorageCopyFailedError when the copy fails', async () => {
+      mockS3Client.send = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('NoSuchKey'));
+
+      await expect(
+        adapter.copy({ sourceKey: 'gone.jpg', key: 'new.jpg' }),
+      ).rejects.toThrow(StorageCopyFailedError);
     });
   });
 

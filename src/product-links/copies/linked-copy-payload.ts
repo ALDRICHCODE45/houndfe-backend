@@ -249,6 +249,32 @@ export interface VariantPlan {
   signature: string;
   /** Its prices in the target (source prices, CUSTOM PUBLICO override). */
   prices: PriceSnapshot[];
+  /** Its final minimum (CUSTOM override or the source's). */
+  minQuantity: number;
+  /** Its initial stock in the target (empty = 0). */
+  initialStock: number;
+}
+
+/**
+ * T3b — a bulk («granel») source: every quantity is an integer in base units
+ * (grams / millilitres, doc 73 §1). The copy is created at scale 1 with no
+ * quantities (`quantity`, `minQuantity`, custom online quantity and tier
+ * thresholds at 0 / empty), converted with ProductBulkService.convert (which
+ * then has nothing to rescale) and only THEN given these exact values, so no
+ * value is multiplied twice nor rounded.
+ */
+export interface BulkCopyPlan {
+  minQuantity: number;
+  onlineStockPresentationCustomQty: number | null;
+  /** Tier thresholds per global price list, in base units. */
+  priceListTiers: Array<{
+    globalPriceListId: string;
+    tiers: Array<{ minQuantity: number; priceCents: number }>;
+  }>;
+  /** Untracked initial stock (product without variants nor lots). */
+  initialStock: number;
+  /** Initial stock of each target lot, by lot number. */
+  lots: Array<{ lotNumber: string; quantity: number }>;
 }
 
 export interface CopyPayload {
@@ -256,6 +282,22 @@ export interface CopyPayload {
   variants: VariantPlan[];
   /** Override keys applied (CUSTOM), for the audit row. */
   fields: string[];
+  /** Set only for a bulk source (see BulkCopyPlan). */
+  bulk: BulkCopyPlan | null;
+  /**
+   * Copy the source images as new files: false when CUSTOM `overrides.images`
+   * gives the branch its own (create writes those, like an alta).
+   */
+  copySourceImages: boolean;
+}
+
+const BASE_UNITS_MESSAGE =
+  'a product sold in bulk takes its quantities in base units (grams / millilitres): an integer';
+
+function assertBaseUnits(value: number | null | undefined, label: string) {
+  if (value !== null && value !== undefined && !Number.isInteger(value)) {
+    throw new InvalidArgumentError(`${label}: ${BASE_UNITS_MESSAGE}`);
+  }
 }
 
 const definedOnly = <T extends Record<string, unknown>>(value: T): T =>
@@ -278,8 +320,10 @@ const tiersOf = (p: PriceSnapshot) =>
  * `initialStock` (null / empty = 0) for a plain product, per variant through
  * `variants[]`, `lots` for a lot-tracked product. Variant prices are not part
  * of CreateProductDto: they travel in `variants[].prices` and are written
- * after the create, in the same transaction. Throws InvalidArgumentError for
- * a target that does not fit the source (reported as VALIDATION).
+ * after the create, in the same transaction. A bulk source creates the copy
+ * without quantities and returns them in `bulk` (BulkCopyPlan); its stock is
+ * in base units, integers only. Throws InvalidArgumentError for a target
+ * that does not fit the source (reported as VALIDATION).
  */
 export function buildCopyPayload(
   source: SourceSnapshot,
@@ -289,6 +333,7 @@ export function buildCopyPayload(
   const custom = target.mode === 'CUSTOM';
   const lotTracked = source.useLotsAndExpirations && !source.hasVariants;
   const entries = target.variants ?? [];
+  const bulkSource = source.soldInBulk;
 
   if (entries.length && !source.hasVariants) {
     throw new InvalidArgumentError(
@@ -303,6 +348,15 @@ export function buildCopyPayload(
   if ((target.initialStock ?? 0) > 0 && lotTracked) {
     throw new InvalidArgumentError(
       'initialStock: a product with lots takes its initial stock in lots',
+    );
+  }
+  if (bulkSource) {
+    assertBaseUnits(target.initialStock, 'initialStock');
+    entries.forEach((entry, i) =>
+      assertBaseUnits(entry?.initialStock, `variants[${i}].initialStock`),
+    );
+    (target.lots ?? []).forEach((lot, i) =>
+      assertBaseUnits(lot?.quantity, `lots[${i}].quantity`),
     );
   }
 
@@ -406,6 +460,46 @@ export function buildCopyPayload(
   }
   if (target.lots?.length) dto.lots = target.lots.map((lot) => ({ ...lot }));
 
+  // Bulk (T3b): the exact base-unit values wait for the conversion.
+  let bulk: BulkCopyPlan | null = null;
+  if (bulkSource) {
+    const lists = (dto.priceLists ?? []) as Array<{
+      priceListId: string;
+      priceCents: number;
+      tierPrices?: Array<{ minQuantity: number; priceCents: number }>;
+    }>;
+    bulk = {
+      minQuantity: (dto.minQuantity as number | undefined) ?? 0,
+      onlineStockPresentationCustomQty:
+        (dto.onlineStockPresentationCustomQty as number | null | undefined) ??
+        null,
+      priceListTiers: lists
+        .filter((l) => l.tierPrices?.length)
+        .map((l) => ({
+          globalPriceListId: l.priceListId,
+          tiers: l.tierPrices!.map((t) => ({
+            minQuantity: t.minQuantity,
+            priceCents: t.priceCents,
+          })),
+        })),
+      initialStock: (dto.quantity as number | undefined) ?? 0,
+      lots: (target.lots ?? [])
+        .filter((lot) => (lot.quantity ?? 0) > 0)
+        .map((lot) => ({
+          lotNumber: lot.lotNumber.trim(),
+          quantity: lot.quantity!,
+        })),
+    };
+    if (dto.minQuantity !== undefined) dto.minQuantity = 0;
+    if (bulk.onlineStockPresentationCustomQty !== null)
+      dto.onlineStockPresentationCustomQty = 0;
+    if (lists.length)
+      dto.priceLists = lists.map((l) => ({ ...l, tierPrices: [] }));
+    if (dto.quantity !== undefined) dto.quantity = 0;
+    if (target.lots?.length)
+      dto.lots = target.lots.map((lot) => ({ ...lot, quantity: 0 }));
+  }
+
   const plans: VariantPlan[] = [];
   if (source.hasVariants) {
     const axisName = new Map(source.axes.map((a) => [a.id, a.name]));
@@ -425,6 +519,8 @@ export function buildCopyPayload(
           ? { name: v.name, option: v.option, value: v.value }
           : { name: v.name };
       const vo: CopyVariantOverrides = custom ? (entry?.overrides ?? {}) : {};
+      const minQuantity = vo.minQuantity ?? v.minQuantity;
+      const initialStock = entry?.initialStock ?? 0;
       const planned: Record<string, unknown> = {
         ...identity,
         ...definedOnly({
@@ -439,8 +535,13 @@ export function buildCopyPayload(
           minQuantity: vo.minQuantity,
           purchaseNetCostCents: vo.purchaseNetCostCents,
         }),
-        quantity: entry?.initialStock ?? 0,
+        quantity: initialStock,
       };
+      if (bulkSource) {
+        // Base units: written after the conversion (BulkCopyPlan).
+        if (planned.minQuantity !== undefined) planned.minQuantity = 0;
+        planned.quantity = 0;
+      }
       let prices = v.prices.map((p) => ({ ...p, tiers: tiersOf(p) }));
       if (vo.priceCents !== undefined && defaultList) {
         const others = prices.filter(
@@ -467,7 +568,7 @@ export function buildCopyPayload(
             planned.sku as string | undefined,
             planned.barcode as string | undefined,
           );
-      plans.push({ source: v, signature, prices });
+      plans.push({ source: v, signature, prices, minQuantity, initialStock });
       return planned;
     });
     dto.variants = variants;
@@ -479,6 +580,8 @@ export function buildCopyPayload(
     fields: Object.keys(overrides).filter(
       (key) => overrides[key] !== undefined,
     ),
+    bulk,
+    copySourceImages: overrides.images === undefined,
   };
 }
 
@@ -519,7 +622,12 @@ export function pairVariants(
 
 export type CopyErrorKind =
   | { kind: 'SKU_TAKEN'; sku: string | null }
-  | { kind: 'BARCODE_TAKEN'; barcode: string | null }
+  | {
+      kind: 'BARCODE_TAKEN';
+      barcode: string | null;
+      /** Known holder (a bulk presentation's 409 names it). */
+      ownerProductId?: string | null;
+    }
   | { kind: 'VALIDATION'; code: string; message: string }
   | { kind: 'UNEXPECTED' };
 
@@ -528,11 +636,13 @@ const BARCODE_TAKEN =
   /^(?:variants\[\d+\]\.barcode: )?Barcode "(.*)" already exists$/s;
 
 /**
- * Doc 75 §4.3 — what ProductsService.create threw in the target branch: its
- * SKU / barcode conflicts (409 product, 400 `variants[i]…` inline variant,
- * or the unique-index race) → SKU_TAKEN / BARCODE_TAKEN; any other domain
- * error or 4xx → VALIDATION with the code and message POST /products would
- * answer there; anything else → UNEXPECTED.
+ * Doc 75 §4.3 — what the copy threw in the target branch (ProductsService
+ * .create, and after it the bulk conversion / presentations): SKU / barcode
+ * conflicts (409 product, 400 `variants[i]…` inline variant, the 409
+ * SKU_IN_USE / BARCODE_IN_USE of a bulk presentation, or the unique-index
+ * race) → SKU_TAKEN / BARCODE_TAKEN; any other domain error or 4xx →
+ * VALIDATION with the code and message the route would answer there;
+ * anything else → UNEXPECTED.
  */
 export function classifyCopyError(error: unknown): CopyErrorKind {
   if (
@@ -566,6 +676,21 @@ export function classifyCopyError(error: unknown): CopyErrorKind {
         body && typeof body === 'object'
           ? (body as Record<string, unknown>)
           : {};
+      if (record.code === 'SKU_IN_USE') {
+        return {
+          kind: 'SKU_TAKEN',
+          sku: typeof record.sku === 'string' ? record.sku : null,
+        };
+      }
+      if (record.code === 'BARCODE_IN_USE') {
+        const owner = record.owner as { productId?: unknown } | null;
+        return {
+          kind: 'BARCODE_TAKEN',
+          barcode: null,
+          ownerProductId:
+            typeof owner?.productId === 'string' ? owner.productId : null,
+        };
+      }
       const code =
         (typeof record.error === 'string' && record.error) ||
         (typeof record.code === 'string' && record.code) ||

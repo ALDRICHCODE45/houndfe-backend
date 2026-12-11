@@ -18,12 +18,25 @@ export interface UploadResult {
   url: string;
 }
 
+/** A server-side copy of a stored object to a new key (same bucket). */
+export interface CopyInput {
+  sourceKey: string;
+  key: string;
+}
+
 export interface IStoragePort {
   /**
    * Upload a file to remote storage.
    * @throws StorageUploadFailedError if upload fails
    */
   upload(input: UploadInput): Promise<UploadResult>;
+
+  /**
+   * Copy a stored object to a new key inside the storage provider (no
+   * download); the copy is public like an upload and keeps the content type.
+   * @throws StorageCopyFailedError if the copy fails
+   */
+  copy(input: CopyInput): Promise<UploadResult>;
 
   /**
    * Delete a file from remote storage.

@@ -13,8 +13,11 @@ export type CopySkipReason =
   | 'BARCODE_TAKEN'
   | 'VALIDATION';
 
-/** Non-blocking notes on a created copy. */
-export type CopyWarning = 'IMAGES_NOT_COPIED' | 'BULK_SELLING_NOT_COPIED';
+/**
+ * Non-blocking notes on a created copy. `IMAGES_NOT_COPIED`: copying the
+ * image files in storage failed; the copy was kept without images.
+ */
+export type CopyWarning = 'IMAGES_NOT_COPIED';
 
 export type CopyResult =
   | {
@@ -101,9 +104,46 @@ export interface SourceVariantSnapshot {
   barcode: string | null;
   minQuantity: number;
   purchaseNetCostCents: number | null;
+  /** Per-variant catalog fields (create starts them at INHERIT / null). */
+  catalogPublishMode: 'INHERIT' | 'ON' | 'OFF';
+  onlineStockPresentation: string | null;
+  onlineStockPresentationCustomQty: number | null;
+  /** Whole-record packaging override of the variant, or null. */
+  packaging: PackagingSnapshot | null;
   /** Values in axis position order. */
   optionValues: Array<{ axisId: string; value: string }>;
   prices: PriceSnapshot[];
+}
+
+/** Packed-item weight / dimensions (shipping-zones T2); cm as decimal text. */
+export interface PackagingSnapshot {
+  weightG: number;
+  lengthCm: string;
+  widthCm: string;
+  heightCm: string;
+}
+
+/** A product or variant image of the source. */
+export interface SourceImageSnapshot {
+  /** The source variant it belongs to; null = product image. */
+  variantId: string | null;
+  url: string;
+  isMain: boolean;
+  sortOrder: number;
+  /** The stored file behind it; null = an image by external URL only. */
+  file: { storageKey: string; mimeType: string; sizeBytes: number } | null;
+}
+
+/** An active bulk presentation of the source (doc 73 §4). */
+export interface SourcePresentationSnapshot {
+  variantId: string | null;
+  name: string;
+  /** Base units (grams / millilitres). */
+  baseQuantity: number;
+  fixedPriceCents: number | null;
+  sku: string | null;
+  barcode: string | null;
+  position: number;
 }
 
 /** The source product as stored, read with explicit tenant filters. */
@@ -144,8 +184,12 @@ export interface SourceSnapshot {
   priceLists: Array<PriceSnapshot & { isDefault: boolean }>;
   catalogPriceListIds: string[];
   serviceDetail: { capacity: number | null; notes: string | null } | null;
-  /** Product and variant images (not copied, see ProductLinkCopies). */
-  imageCount: number;
+  /** Packed-item packaging of the product, or null. */
+  packaging: PackagingSnapshot | null;
+  /** Product and variant images, in sortOrder. */
+  images: SourceImageSnapshot[];
+  /** Active bulk presentations, in position order (bulk products only). */
+  presentations: SourcePresentationSnapshot[];
 }
 
 /** A source group as seen before a copy. */

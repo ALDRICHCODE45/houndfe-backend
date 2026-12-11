@@ -36,3 +36,9 @@ export class StorageUploadFailedError extends DomainError {
     super('Failed to upload file to storage provider', 'STORAGE_UPLOAD_FAILED');
   }
 }
+
+export class StorageCopyFailedError extends DomainError {
+  constructor() {
+    super('Failed to copy file in storage provider', 'STORAGE_COPY_FAILED');
+  }
+}

@@ -101,13 +101,25 @@ El cuerpo es el de siempre, más:
 ]
 ```
 
-- `mode: SAME` copia todo lo del origen salvo el stock. `CUSTOM` aplica `overrides` encima de la copia.
-- `overrides` acepta cualquier campo de `CreateProductDto` excepto `quantity`, `lots`, `axes`, `variants` y `hasVariants`, porque la estructura de variantes es la del origen.
+- `mode: SAME` copia todo lo del origen salvo el stock: «crear exactamente el mismo producto en la otra sucursal» (S2). `CUSTOM` aplica `overrides` encima de la copia.
+- Qué se copia con `SAME`:
+  - todos los campos del producto (nombre, ubicación, descripción, tipo, SKU, código de barras, unidad, clave SAT, categoría, marca, banderas de POS y catálogo en línea, impuestos, costo, `useStock`, lotes sí / no, mínimo, `onlineStockPresentation*`);
+  - las listas de precios con sus escalonados y las listas del catálogo (`supportedCatalogPriceListIds`);
+  - ejes, variantes con sus opciones, SKU, código de barras, mínimo, costo, precios por lista con escalonados, y sus campos de catálogo (`catalogPublishMode`, `onlineStockPresentation*`);
+  - el detalle de servicio;
+  - el empaque del producto y el de cada variante (doc de envíos);
+  - la venta a granel (§4.1.1);
+  - las imágenes del producto y de cada variante (§4.1.2).
+- Qué **no** se copia: el stock (§1); el estado editorial de publicación del catálogo, que arranca como en un alta normal de esa sucursal (§12, punto 1); el archivado (la copia nace activa); el historial (ventas, cotizaciones, apartados, kardex), y las presentaciones archivadas.
+- `overrides` acepta cualquier campo de `CreateProductDto` excepto `quantity`, `lots`, `axes`, `variants` y `hasVariants`, porque la estructura de variantes es la del origen. Si trae `images`, esa sucursal usa esas imágenes en lugar de copiar las del origen.
+- Un `overrides` mal formado (campo desconocido, tipo inválido) responde `400 INVALID_ARGUMENT` para toda la petición, antes de crear nada (también el origen en `POST /products`). `quantity` o `lots` dentro de `overrides` responden `400 LINKED_STOCK_NOT_PROPAGATED` (§10).
 - Stock:
   - `initialStock` vacío o `null` = 0.
   - Productos con variantes: stock y `overrides` por variante en `variants[]`. `ref.index` es la posición en `variants` del cuerpo; al copiar un producto existente se usa `ref.sourceVariantId`.
   - Productos con lotes: el stock inicial va en `lots` de esa sucursal (misma forma que en el alta).
-- Las marcas, categorías y listas de precios globales son compartidas, así que se copian los mismos ids. Las imágenes se copian como archivos nuevos de la sucursal destino.
+  - Si no corresponde al producto, esa sucursal sale `SKIPPED` / `VALIDATION` (§4.3): `initialStock` en un producto con variantes o con lotes, `variants[]` en un producto sin variantes, un `ref` que no es variante del origen o se repite.
+- Las marcas, categorías y listas de precios globales son compartidas, así que se copian los mismos ids.
+- Listas del catálogo: si alguna de `supportedCatalogPriceListIds` no está habilitada en el catálogo de esa sucursal, la copia sale `SKIPPED` / `VALIDATION` (`INVALID_ARGUMENT`, «Catalog price list selection is invalid»), igual que el alta allí. No se quitan solas: habilitarlas es un ajuste de esa sucursal (`update:TenantCatalogSettings`), y quitarlas cambiaría el significado (una lista vacía = todas las listas públicas). La UI puede ofrecer `CUSTOM` con otro `supportedCatalogPriceListIds`.
 - La respuesta `201` es el producto origen de siempre, más:
 
 ```json
@@ -120,8 +132,25 @@ El cuerpo es el de siempre, más:
 }
 ```
 
+- `CREATED` puede traer `warnings: ["IMAGES_NOT_COPIED"]` (§4.1.2). Es el único aviso.
 - El origen se crea aunque falle alguna sucursal destino. Para reintentar las fallidas se usa 4.2.
 - Si no hay `alsoCreateIn` o ninguna copia se crea, no se forma grupo (`groupId: null`).
+
+#### 4.1.1 Productos a granel
+
+Un producto a granel (doc 73) se copia **a granel**: la copia se crea, se convierte con la misma operación que `POST /products/:id/bulk` y recibe las mismas presentaciones **activas** que `POST /products/:id/presentations` (nombre, cantidad base, precio fijo, SKU, código de barras, orden, variante).
+
+- Las cantidades de la copia (mínimos, escalonados, cantidad personalizada del catálogo) quedan **iguales** a las del origen, en unidad base. Nada se multiplica dos veces.
+- El stock inicial va **en unidad base**, como todo entero de un producto a granel (doc 73 §1): `initialStock`, `variants[].initialStock` y `lots[].quantity` en gramos / mililitros (12.4 kg = `12400`). Un decimal sale `SKIPPED` / `VALIDATION`. En el kardex de la copia queda un `INITIAL` en gramos.
+- Si la presentación choca en esa sucursal (SKU o código de barras), la sucursal sale `SKIPPED` / `SKU_TAKEN` o `BARCODE_TAKEN` con el producto que lo tiene, y no se crea nada allí.
+- Con `CUSTOM`, una `unit` que no puede ser granel (p. ej. `PIEZA`) sale `SKIPPED` / `VALIDATION` (`BULK_UNIT_NOT_ALLOWED`).
+- En el alta (`POST /products` con `alsoCreateIn`) el origen todavía no es granel, así que esto aplica a «Copiar a» (§4.2).
+
+#### 4.1.2 Imágenes
+
+Cada imagen se copia en el almacenamiento como un **archivo nuevo** de la sucursal destino, con el mismo orden y la misma principal, también las de cada variante. La copia nunca apunta al archivo del origen: borrar una imagen en una sucursal no afecta a la otra. Una imagen que solo es una URL externa (sin archivo) se copia con la misma URL.
+
+Si falla la copia de las imágenes, el producto se crea igual **sin imágenes**, con `warnings: ["IMAGES_NOT_COPIED"]`. La UI puede avisar «Se creó en Norte sin imágenes» y subirlas allí.
 
 ### 4.2 `POST /product-links/copies` («Copiar a», también masivo)
 
@@ -129,7 +158,11 @@ El cuerpo es el de siempre, más:
 { "items": [ { "sourceProductId": "…", "targets": [ /* misma forma que alsoCreateIn */ ] } ] }
 ```
 
-- El origen es un producto de la sucursal actual. La respuesta es `{ "items": [ { "sourceProductId", "groupId", "results": [...] } ] }`.
+- El origen es un producto de la sucursal actual. Pide `read:Product` en la sucursal actual; cada destino se autoriza aparte (§9).
+- La respuesta es `200` con `{ "items": [ { "sourceProductId", "groupId", "results": [...] } ] }`, aunque ninguna sucursal se cree. `groupId` es el grupo del origen después de las copias: el que ya tenía aunque todas salgan `SKIPPED`, o `null` si no tiene.
+- Un `sourceProductId` que no es de la sucursal actual sale en su item con `"error": "NOT_FOUND"`, `groupId: null` y `results: []`; los demás items se copian igual.
+- Las variantes se indican con `ref.sourceVariantId`. `ref.index` solo vale en `alsoCreateIn`; aquí esa sucursal sale `SKIPPED` / `VALIDATION`.
+- Antes de copiar nada se validan todos los destinos de todos los items: un error de §10 o un `overrides` mal formado responde `400` y no crea nada.
 - Es idempotente por sucursal: si el grupo ya tiene un producto en esa sucursal, la respuesta es `SKIPPED` / `ALREADY_LINKED` con ese `productId`. Reintentar nunca duplica.
 
 ### 4.3 Razones de `SKIPPED` en una copia
@@ -137,13 +170,29 @@ El cuerpo es el de siempre, más:
 | Razón | Cuándo |
 |---|---|
 | `NOT_A_MEMBER` | el usuario no pertenece a esa sucursal |
-| `NO_PERMISSION` | le falta `create:Product` (o un permiso que exija un campo, p. ej. código de barras) en esa sucursal |
+| `NO_PERMISSION` | le falta `create:Product` en esa sucursal (§9) |
 | `TENANT_INACTIVE` | sucursal inactiva |
 | `ALREADY_LINKED` | el grupo ya tiene producto en esa sucursal (`productId`) |
-| `SKU_TAKEN` / `BARCODE_TAKEN` | ya existe allí; trae `conflictProductId`, y la UI puede ofrecer «vincular con ese» (sección 6) o personalizar el SKU |
-| `VALIDATION` | `code` y `message` del error que daría `POST /products` en esa sucursal |
+| `SKU_TAKEN` / `BARCODE_TAKEN` | ya existe allí (en un producto, variante o presentación); trae `conflictProductId`, y la UI puede ofrecer «vincular con ese» (sección 6) o personalizar el SKU |
+| `VALIDATION` | `code` y `message` del error que daría `POST /products` (o la conversión / presentación a granel) en esa sucursal; también los de §4.1 y §4.1.1 que no corresponden al producto |
+
+Códigos de `VALIDATION` propios de la copia (todos con `code: "INVALID_ARGUMENT"` salvo el indicado):
+
+| `message` empieza con | Cuándo |
+|---|---|
+| `initialStock: a product with variants…` | `initialStock` en un producto con variantes (va en `variants[].initialStock`) |
+| `initialStock: a product with lots…` | `initialStock` en un producto con lotes (va en `lots`) |
+| `variants: the product has no variants` | `variants[]` en un producto sin variantes |
+| `variants[i].ref.sourceVariantId: … is not a variant of the product` | variante que no es del origen |
+| `variants[i].ref.index: …` | posición fuera de rango, o `ref.index` en `POST /product-links/copies` |
+| `variants[i].ref: the variant is listed twice` | la misma variante dos veces |
+| `…: a product sold in bulk takes its quantities in base units…` | stock decimal en un producto a granel (§4.1.1) |
+| `Catalog price list selection is invalid` | lista del catálogo no habilitada en esa sucursal (§4.1) |
+| — (`code: "BULK_UNIT_NOT_ALLOWED"`) | `CUSTOM` con una unidad que no puede ser granel |
 
 `FAILED` (`reason: "UNEXPECTED"`) indica un error no previsto. Se puede reintentar.
+
+Si algo falla después de crear la copia (vínculo, conversión a granel o presentaciones), la copia se borra en esa sucursal, así que reintentar empieza limpio.
 
 ## 5. Aplicar una edición a los vinculados
 
@@ -303,7 +352,7 @@ Cada copia, aplicación, vínculo y desvínculo escribe un `ProductLinkEvent` po
 | Acción | Permiso en cada sucursal involucrada |
 |---|---|
 | Ver chips, badge y vinculados | `read:Product` |
-| Crear o copiar en otra sucursal | `create:Product` (+ `update:ProductBarcode` si lleva código de barras, como en el alta) |
+| Crear o copiar en otra sucursal | `create:Product`, lo mismo que el alta allí. El alta no pide `update:ProductBarcode` aunque lleve código de barras, así que la copia tampoco. Granel, presentaciones, empaque e imágenes de la copia van incluidos en el alta: no piden `update:Product` |
 | Aplicar edición | `update:Product` (+ el permiso de costo o barcode si la clave lo toca) |
 | Ver costo en preview | `read:ProductCost` |
 | Vincular, emparejar variantes, desvincular | `update:Product` |

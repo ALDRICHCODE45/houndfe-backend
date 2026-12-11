@@ -18,25 +18,38 @@
  *      a normal create there (every validation, the SKU / barcode checks
  *      under their locks, the INITIAL stock journal with the person as
  *      actor; the response is built after the commit). Then a second
- *      transaction of that branch writes the variant prices, the link rows
- *      and the CREATED audit row (ProductLinkCopyStore.finishCopyInTx); if
- *      it fails (a concurrent copy won the branch, or anything else) the
- *      copy is removed through ProductsService.remove, so no unlinked
- *      duplicate stays and a retry starts clean.
- *   5. Errors → SKU_TAKEN / BARCODE_TAKEN (with the product holding the code
+ *      transaction of that branch, same person, completes the copy (T3b):
+ *        a. bulk source: ProductBulkService.convert (POST /products/:id/bulk;
+ *           the copy has no quantities yet, so nothing is rescaled);
+ *        b. ProductLinkCopyStore.finishCopyInTx: variant prices, per-variant
+ *           catalog fields, packaging, bulk base-unit values, the link rows
+ *           and the CREATED audit row;
+ *        c. bulk source: the initial stock in base units
+ *           (ProductStockJournal.recordInitial, INITIAL like a create) and
+ *           every active presentation (BulkPresentationsService.create, its
+ *           SKU / barcode checks included).
+ *      If it fails (a concurrent copy won the branch, a presentation code is
+ *      taken there, or anything else) the copy is removed through
+ *      ProductsService.remove, so no unlinked duplicate stays and a retry
+ *      starts clean.
+ *   5. Images (after the link committed): each stored image is copied in
+ *      storage as a NEW file of the copy (FilesService.copyAndRegister) and
+ *      its row written with the same order and main flags; an image by
+ *      external URL keeps its URL. If any of it fails the copy is kept
+ *      without images (files already copied are deleted) and reports
+ *      `warnings: ["IMAGES_NOT_COPIED"]`.
+ *   6. Errors → SKU_TAKEN / BARCODE_TAKEN (with the product holding the code
  *      there), VALIDATION (code, message), or FAILED UNEXPECTED (logged).
- *
- * Images are NOT copied: the storage port can upload and delete but not read
- * or copy an object, so a copy cannot get its own files (sharing the source's
- * URL would break when the source deletes its image). A copy of a product
- * with images reports `warnings: ["IMAGES_NOT_COPIED"]`. Bulk selling
- * (soldInBulk / presentations) is not part of CreateProductDto either:
- * `BULK_SELLING_NOT_COPIED`.
  */
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ProductsService } from '../../products/products.service';
 import type { CreateProductDto } from '../../products/dto/create-product.dto';
+import { ProductBulkService } from '../../products/bulk/product-bulk.service';
+import { BulkPresentationsService } from '../../products/bulk/bulk-presentations.service';
+import { ProductStockJournal } from '../../products/infrastructure/product-stock-journal';
+import type { StockChange } from '../../inventory/domain/stock-journal.types';
+import { FilesService } from '../../files/files.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { TenantRunnerService } from '../../shared/tenant/tenant-runner.service';
 import { BranchAuthority } from '../branch-authority';
@@ -50,6 +63,8 @@ import {
 import {
   AlreadyLinkedError,
   ProductLinkCopyStore,
+  type CopyImageRow,
+  type FinishCopyResult,
 } from './product-link-copy.store';
 import type {
   CopyOutcome,
@@ -103,6 +118,10 @@ export class ProductLinkCopies {
     private readonly runner: TenantRunnerService,
     private readonly tenantPrisma: TenantPrismaService,
     private readonly products: ProductsService,
+    private readonly bulk: ProductBulkService,
+    private readonly presentations: BulkPresentationsService,
+    private readonly journal: ProductStockJournal,
+    private readonly files: FilesService,
   ) {}
 
   /** Request-level 400s (doc 75 §10); call before writing anything. */
@@ -230,37 +249,190 @@ export class ProductLinkCopies {
       return this.onCopyError(error, actorId, source, tenantId, payload, skip);
     }
 
-    // 4b. Variant prices, link rows and the CREATED audit row: one more
+    // 4b. Bulk conversion, variant prices and fields, packaging, link rows,
+    //     the CREATED audit row, bulk stock and presentations: one more
     //     transaction of the target. If it fails, the copy just created is
     //     removed (normal delete path) so nothing is left unlinked and a
     //     retry starts clean.
+    let finished: FinishCopyResult;
     try {
-      await this.runner.runAsUser(tenantId, actorId, () =>
-        this.tenantPrisma.runInTransaction(() =>
-          this.store.finishCopyInTx({
+      finished = await this.runner.runAsUser(tenantId, actorId, () =>
+        this.tenantPrisma.runInTransaction(async () => {
+          if (source.soldInBulk) {
+            await this.bulk.convert(productId, { soldInBulk: true });
+          }
+          const done = await this.store.finishCopyInTx({
             actorId,
             source,
             targetTenantId: tenantId,
             targetProductId: productId,
             variants: payload.variants,
             fields: payload.fields,
-          }),
-        ),
+            bulk: payload.bulk,
+          });
+          if (payload.bulk) {
+            await this.completeBulk(source, productId, payload, done);
+          }
+          return done;
+        }),
       );
     } catch (error) {
       await this.discardCopy(source, tenantId, actorId, productId);
       return this.onLinkError(error, actorId, source, tenantId, payload, skip);
     }
 
+    // 5. Images: never fail the copy (doc 75 §4.1).
     const warnings: CopyWarning[] = [];
-    if (source.imageCount > 0) warnings.push('IMAGES_NOT_COPIED');
-    if (source.soldInBulk) warnings.push('BULK_SELLING_NOT_COPIED');
+    if (
+      payload.copySourceImages &&
+      source.images.length &&
+      !(await this.copyImages(source, tenantId, actorId, productId, finished))
+    ) {
+      warnings.push('IMAGES_NOT_COPIED');
+    }
     return {
       tenantId,
       status: 'CREATED',
       productId,
       ...(warnings.length ? { warnings } : {}),
     };
+  }
+
+  /**
+   * Bulk source, inside the target transaction after the conversion: the
+   * initial stock in base units (INITIAL, actor = the person, like a create)
+   * and every active presentation, through the same service as
+   * POST /products/:id/presentations (variant mapped to the copy's).
+   */
+  private async completeBulk(
+    source: SourceSnapshot,
+    productId: string,
+    payload: CopyPayload,
+    done: FinishCopyResult,
+  ): Promise<void> {
+    const bulk = payload.bulk!;
+    const variantOf = new Map(
+      done.variants.map((v) => [v.sourceVariantId, v.targetVariantId]),
+    );
+    const changes: StockChange[] = [];
+    if (bulk.initialStock > 0) {
+      changes.push({
+        bucket: { kind: 'PRODUCT_UNTRACKED', productId },
+        delta: bulk.initialStock,
+      });
+    }
+    for (const plan of payload.variants) {
+      const variantId = variantOf.get(plan.source.id);
+      if (variantId && plan.initialStock > 0) {
+        changes.push({
+          bucket: { kind: 'VARIANT', productId, variantId },
+          delta: plan.initialStock,
+        });
+      }
+    }
+    const lotOf = new Map(done.lots.map((l) => [l.lotNumber, l.id]));
+    for (const lot of bulk.lots) {
+      const lotId = lotOf.get(lot.lotNumber);
+      if (lotId) {
+        changes.push({
+          bucket: { kind: 'LOT', productId, lotId },
+          delta: lot.quantity,
+        });
+      }
+    }
+    if (changes.length) await this.journal.recordInitial(productId, changes);
+
+    for (const p of source.presentations) {
+      await this.presentations.create(productId, {
+        name: p.name,
+        baseQuantity: p.baseQuantity,
+        fixedPriceCents: p.fixedPriceCents,
+        sku: p.sku,
+        barcode: p.barcode,
+        position: p.position,
+        ...(p.variantId ? { variantId: variantOf.get(p.variantId) } : {}),
+      });
+    }
+  }
+
+  /**
+   * Copies the source images to the copy, in the target as the person. All
+   * or nothing: on any failure the files already copied are deleted, nothing
+   * is written and false is returned (the caller warns IMAGES_NOT_COPIED).
+   */
+  private async copyImages(
+    source: SourceSnapshot,
+    tenantId: string,
+    actorId: string,
+    productId: string,
+    done: FinishCopyResult,
+  ): Promise<boolean> {
+    const variantOf = new Map(
+      done.variants.map((v) => [v.sourceVariantId, v.targetVariantId]),
+    );
+    const copied: string[] = [];
+    try {
+      await this.runner.runAsUser(tenantId, actorId, async () => {
+        const rows: CopyImageRow[] = [];
+        for (const image of source.images) {
+          let variantId: string | null = null;
+          if (image.variantId) {
+            variantId = variantOf.get(image.variantId) ?? null;
+            if (!variantId) {
+              throw new Error(
+                `Variant ${image.variantId} of an image has no copy`,
+              );
+            }
+          }
+          let fileId: string | null = null;
+          let url = image.url;
+          if (image.file) {
+            const file = await this.files.copyAndRegister({
+              sourceStorageKey: image.file.storageKey,
+              mimeType: image.file.mimeType,
+              sizeBytes: image.file.sizeBytes,
+              ownerType: variantId ? 'ProductVariant' : 'Product',
+              ownerId: variantId ?? productId,
+              uploadedBy: actorId,
+            });
+            copied.push(file.id);
+            fileId = file.id;
+            url = file.url;
+          }
+          rows.push({
+            variantId,
+            fileId,
+            url,
+            isMain: image.isMain,
+            sortOrder: image.sortOrder,
+          });
+        }
+        await this.store.createImages(tenantId, productId, rows);
+      });
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Images of product ${source.id} not copied to ${productId} in ${tenantId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      if (copied.length) {
+        await this.runner
+          .runAsUser(tenantId, actorId, async () => {
+            for (const id of copied) {
+              try {
+                await this.files.delete(id);
+              } catch (cleanup) {
+                this.logger.error(
+                  `Could not delete the copied file ${id} in ${tenantId}`,
+                  cleanup instanceof Error ? cleanup.stack : String(cleanup),
+                );
+              }
+            }
+          })
+          .catch(() => undefined);
+      }
+      return false;
+    }
   }
 
   /** Removes an unlinked copy as the person, in the target; never throws. */
@@ -306,14 +478,8 @@ export class ProductLinkCopies {
         group!.groupId,
       );
     }
-    return this.fail(
-      error,
-      actorId,
-      source,
-      tenantId,
-      group?.groupId ?? null,
-      payload.fields,
-    );
+    // The bulk conversion / presentations answer like their own routes.
+    return this.onCopyError(error, actorId, source, tenantId, payload, skip);
   }
 
   /** What ProductsService.create threw in the target (doc 75 §4.3). */
@@ -346,9 +512,12 @@ export class ProductLinkCopies {
       return skip(
         'BARCODE_TAKEN',
         {
-          conflictProductId: barcode
-            ? await this.store.findBarcodeOwner(tenantId, barcode)
-            : null,
+          conflictProductId:
+            kind.ownerProductId !== undefined
+              ? kind.ownerProductId
+              : barcode
+                ? await this.store.findBarcodeOwner(tenantId, barcode)
+                : null,
         },
         groupId,
         payload.fields,
