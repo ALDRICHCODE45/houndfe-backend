@@ -117,6 +117,7 @@ import { ChatbotRequestNoticeOutboxModule } from './notifications/outbox/chatbot
 import { SearchModule } from './search/search.module';
 import { SearchRecentsModule } from './search-recents/search-recents.module';
 import { ProductLinksModule } from './product-links/product-links.module';
+import { ProductLinkCopiesModule } from './product-links/copies/product-link-copies.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -281,6 +282,8 @@ import { TransfersModule } from './transfers/transfers.module';
     // linked-products (doc 75) — /product-links/*, the cross-branch
     // authority and /me/preferences/linked-products.
     ProductLinksModule,
+    // linked-products / T3 — POST /product-links/copies.
+    ProductLinkCopiesModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +

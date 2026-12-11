@@ -71,4 +71,44 @@ export class TenantRunnerService {
       return fn();
     });
   }
+
+  /**
+   * linked-products / T3 (S9, doc 75 §1, §9) — run `fn` in `tenantId` on
+   * behalf of a REAL person (a cross-branch copy from an HTTP request): the
+   * same keys the request path seeds, with `userId` = that person, so the
+   * audit/journal actor is them and tenant-scoped repositories resolve to the
+   * target branch. The caller must have authorized the person there first
+   * (membership + ability, see BranchAuthority); this only seeds context.
+   *
+   * The scope is FRESH (`ifNested: 'override'`), not the nestjs-cls default
+   * `inherit`: nothing of the caller's scope comes along — in particular no
+   * open transaction client of the source branch, which would otherwise make
+   * `TenantPrismaService` join the caller's transaction. Never super admin.
+   * Throws before opening a scope on a blank tenant / user or the system
+   * sentinel (use `runWithTenant` for system flows).
+   */
+  async runAsUser<T>(
+    tenantId: string,
+    userId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const tenant = tenantId?.trim();
+    if (!tenant) {
+      throw new Error('runAsUser: tenantId is required');
+    }
+    const user = userId?.trim();
+    if (!user) {
+      throw new Error('runAsUser: userId is required');
+    }
+    if (user === SYSTEM_ACTOR_ID) {
+      throw new Error('runAsUser: needs a real user, not the system actor');
+    }
+    return this.cls.run({ ifNested: 'override' }, async () => {
+      this.cls.set('tenantId', tenant);
+      this.cls.set('userId', user);
+      this.cls.set('isSuperAdmin', false);
+      this.cls.set('tenantSlug', null);
+      return fn();
+    });
+  }
 }

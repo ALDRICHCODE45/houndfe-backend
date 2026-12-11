@@ -17,6 +17,8 @@ import {
   ParseUUIDPipe,
   HttpCode,
   HttpStatus,
+  Optional,
+  ForbiddenException,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -29,6 +31,7 @@ import { RequirePermissions } from '../auth/authorization/decorators/require-per
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { ProductsService } from './products.service';
+import { ProductLinkCopies } from '../product-links/copies/product-link-copies.service';
 import { ProductCostVisibilityInterceptor } from './product-cost-visibility';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
@@ -52,15 +55,58 @@ import {
 // audit-fixes D3 — cost and margins only with read:ProductCost.
 @UseInterceptors(ProductCostVisibilityInterceptor)
 export class ProductsController {
-  constructor(private readonly productsService: ProductsService) {}
+  constructor(
+    private readonly productsService: ProductsService,
+    // linked-products / T3 — always provided by ProductsModule; optional only
+    // so controller-level specs that never send `alsoCreateIn` need no stub.
+    @Optional() private readonly linkedCopies?: ProductLinkCopies,
+  ) {}
 
   // ==================== Product CRUD ====================
 
+  /**
+   * linked-products / T3 (doc 75 §4.1) — without `alsoCreateIn` this is the
+   * usual create, untouched. With it: the LINKED_* 400s are checked first
+   * (nothing is created when they fire), the source is created as usual (its
+   * own transaction, committed first), then each target branch gets its copy
+   * (`ref.index` = position in the body `variants`) and the response adds
+   * `linkedCopies` ({ groupId, results }). A target never fails the request.
+   */
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @RequirePermissions(['create', 'Product'])
-  create(@Body() dto: CreateProductDto) {
-    return this.productsService.create(dto);
+  async create(
+    @Body() dto: CreateProductDto,
+    @CurrentUser() user?: AuthenticatedUser,
+  ) {
+    const { alsoCreateIn } = dto;
+    if (alsoCreateIn === undefined) return this.productsService.create(dto);
+
+    // TenantContextGuard already refuses a token without a tenant.
+    if (!user?.tenantId)
+      throw new ForbiddenException('Tenant context required');
+    if (!this.linkedCopies) {
+      throw new Error('alsoCreateIn: ProductLinkCopies is not wired');
+    }
+    this.linkedCopies.assertTargets(user.tenantId, alsoCreateIn);
+    delete dto.alsoCreateIn;
+    const product = (await this.productsService.create(dto)) as {
+      id: string;
+    };
+    if (!alsoCreateIn.length) {
+      return { ...product, linkedCopies: { groupId: null, results: [] } };
+    }
+    const outcome = await this.linkedCopies.copy({
+      actorId: user.userId,
+      sourceTenantId: user.tenantId,
+      sourceProductId: product.id,
+      targets: alsoCreateIn,
+      bodyVariants: dto.variants,
+    });
+    return {
+      ...product,
+      linkedCopies: outcome ?? { groupId: null, results: [] },
+    };
   }
 
   @Get()

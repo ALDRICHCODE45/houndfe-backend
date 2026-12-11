@@ -21,6 +21,10 @@ import request from 'supertest';
 import { ProductsController } from './products.controller';
 import { ProductsService } from './products.service';
 import { UpdateProductDto } from './dto/update-product.dto';
+import { CreateProductDto } from './dto/create-product.dto';
+import { ProductLinkCopies } from '../product-links/copies/product-link-copies.service';
+import { assertCopyTargets } from '../product-links/copies/linked-copy-payload';
+import { DomainExceptionFilter } from '../shared/filters/domain-exception.filter';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
 import { PermissionsGuard } from '../auth/authorization/guards/permissions.guard';
@@ -681,5 +685,197 @@ describe('ProductsController — archive / restore (PRODUCTOS-08)', () => {
 
     expect(service.archive).toHaveBeenCalledWith(UUID, 'user-1');
     expect(service.restore).toHaveBeenCalledWith(UUID);
+  });
+});
+
+// linked-products / T3 (S2, S5, S10, doc 75 §4.1) — `alsoCreateIn` on
+// POST /products: the source is created first with the usual body; then each
+// target branch gets its copy. Request-level LINKED_* 400s fire before the
+// source exists; without `alsoCreateIn` nothing changes.
+describe('ProductsController — POST /products alsoCreateIn (linked-products T3)', () => {
+  let app: INestApplication;
+  let service: {
+    create: jest.Mock<Promise<unknown>, [CreateProductDto]>;
+    update: jest.Mock;
+  };
+  const copies = {
+    assertTargets: jest.fn((sourceTenantId: string, targets: unknown[]) =>
+      assertCopyTargets(sourceTenantId, targets as never),
+    ),
+    copy: jest.fn(),
+  };
+
+  beforeEach(async () => {
+    service = makeMockProductsService() as typeof service;
+    service.create.mockResolvedValue({ id: UUID, name: 'Croquetas' });
+    copies.assertTargets.mockClear();
+    copies.copy.mockReset().mockResolvedValue({
+      groupId: 'g-1',
+      results: [{ tenantId: 'tenant-2', status: 'CREATED', productId: UUID2 }],
+    });
+
+    const moduleRef = await Test.createTestingModule({
+      controllers: [ProductsController],
+      providers: [
+        { provide: ProductsService, useValue: service },
+        { provide: ProductLinkCopies, useValue: copies },
+      ],
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useClass(TestJwtAuthGuard as Type<CanActivate>)
+      .overrideGuard(TenantContextGuard)
+      .useClass(TestTenantContextGuard as Type<CanActivate>)
+      .overrideGuard(PermissionsGuard)
+      .useClass(TestPermissionsGuard as Type<CanActivate>)
+      .compile();
+
+    app = moduleRef.createNestApplication();
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+      }),
+    );
+    app.useGlobalFilters(new DomainExceptionFilter());
+    await app.init();
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  const post = (body: Record<string, unknown>) =>
+    request(app.getHttpServer() as Server)
+      .post('/products')
+      .set('Authorization', 'Bearer product-full-crud')
+      .send(body);
+
+  it('without alsoCreateIn: same create call, same response, no copy, no linkedCopies', async () => {
+    const res = await post({ name: 'Croquetas', sku: 'CRO' }).expect(201);
+    expect(res.body as unknown).toEqual({ id: UUID, name: 'Croquetas' });
+    expect(service.create).toHaveBeenCalledTimes(1);
+    const dto = service.create.mock.calls[0][0];
+    expect(dto).toBeInstanceOf(CreateProductDto);
+    expect({ ...dto }).toEqual({ name: 'Croquetas', sku: 'CRO' });
+    expect(copies.assertTargets).not.toHaveBeenCalled();
+    expect(copies.copy).not.toHaveBeenCalled();
+  });
+
+  it('with alsoCreateIn: creates the source without it, then copies with the body variants, and adds linkedCopies', async () => {
+    const variants = [{ name: 'Chico', sku: 'CH' }];
+    const alsoCreateIn = [
+      { tenantId: 'tenant-2', mode: 'SAME', initialStock: 5 },
+      {
+        tenantId: 'tenant-3',
+        mode: 'CUSTOM',
+        overrides: { priceCents: 12000 },
+        initialStock: null,
+        variants: [
+          {
+            ref: { index: 0 },
+            initialStock: 2,
+            overrides: { priceCents: 9900 },
+          },
+        ],
+        lots: [],
+      },
+    ];
+    const res = await post({
+      name: 'Croquetas',
+      hasVariants: true,
+      variants,
+      alsoCreateIn,
+    }).expect(201);
+
+    expect(res.body as unknown).toEqual({
+      id: UUID,
+      name: 'Croquetas',
+      linkedCopies: {
+        groupId: 'g-1',
+        results: [
+          { tenantId: 'tenant-2', status: 'CREATED', productId: UUID2 },
+        ],
+      },
+    });
+    const dto = service.create.mock.calls[0][0];
+    expect(dto).not.toHaveProperty('alsoCreateIn');
+    expect(copies.assertTargets).toHaveBeenCalledWith('tenant-1', alsoCreateIn);
+    expect(copies.copy).toHaveBeenCalledWith({
+      actorId: 'user-mgr',
+      sourceTenantId: 'tenant-1',
+      sourceProductId: UUID,
+      targets: alsoCreateIn,
+      bodyVariants: variants,
+    });
+    expect(service.create.mock.invocationCallOrder[0]).toBeLessThan(
+      copies.copy.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('with an empty alsoCreateIn: no group, no results', async () => {
+    const res = await post({ name: 'Croquetas', alsoCreateIn: [] }).expect(201);
+    expect((res.body as { linkedCopies: unknown }).linkedCopies).toEqual({
+      groupId: null,
+      results: [],
+    });
+    expect(copies.copy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['LINKED_TARGET_IS_SOURCE', [{ tenantId: 'tenant-1', mode: 'SAME' }]],
+    [
+      'LINKED_TARGET_DUPLICATE',
+      [
+        { tenantId: 'tenant-2', mode: 'SAME' },
+        { tenantId: 'tenant-2', mode: 'SAME' },
+      ],
+    ],
+    [
+      'LINKED_STOCK_NOT_PROPAGATED',
+      [{ tenantId: 'tenant-2', mode: 'CUSTOM', overrides: { quantity: 4 } }],
+    ],
+    [
+      'LINKED_STOCK_NOT_PROPAGATED',
+      [
+        {
+          tenantId: 'tenant-2',
+          mode: 'CUSTOM',
+          variants: [{ ref: { index: 0 }, overrides: { lots: [] } }],
+        },
+      ],
+    ],
+  ])(
+    'answers 400 %s BEFORE creating the source',
+    async (code, alsoCreateIn) => {
+      const res = await post({ name: 'Croquetas', alsoCreateIn }).expect(400);
+      expect((res.body as { error: string }).error).toBe(code);
+      expect(service.create).not.toHaveBeenCalled();
+      expect(copies.copy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [[{ tenantId: 'tenant-2', mode: 'MAYBE' }]],
+    [[{ mode: 'SAME' }]],
+    [[{ tenantId: 'tenant-2', mode: 'SAME', initialStock: -1 }]],
+    [[{ tenantId: 'tenant-2', mode: 'SAME', extra: true }]],
+    [[{ tenantId: 'tenant-2', mode: 'SAME', lots: [{ lotNumber: 'L' }] }]],
+    ['not-an-array'],
+  ])(
+    'rejects a malformed alsoCreateIn %j with 400 and creates nothing',
+    async (alsoCreateIn) => {
+      await post({ name: 'Croquetas', alsoCreateIn }).expect(400);
+      expect(service.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it('PATCH /products/:id does not accept alsoCreateIn', async () => {
+    await request(app.getHttpServer() as Server)
+      .patch(`/products/${UUID}`)
+      .set('Authorization', 'Bearer product-full-crud')
+      .send({ alsoCreateIn: [] })
+      .expect(400);
+    expect(service.update).not.toHaveBeenCalled();
   });
 });
