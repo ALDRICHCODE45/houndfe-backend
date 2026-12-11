@@ -1,0 +1,323 @@
+# 75 — Productos vinculados entre sucursales
+
+Estado: **contrato propuesto (diseño)**, sin implementar. Origen: `frontend-houndfe/odd/backlog/multi-branch-experience.md` (citas del dueño 2026-12-07 y 2026-12-11).
+
+Regla del dueño: cada sucursal opera aislada (como hoy). Esto agrega acciones entre sucursales de baja fricción **encima** de ese aislamiento. La sucursal no es un campo ni un filtro. Y «personalización antes que bipolaridad»: cuando el cliente puede elegir libremente, esa es la opción.
+
+## 1. Conceptos
+
+- **Sucursal** = `Tenant`. No existe un modelo de «empresa»: todas las sucursales activas de una instalación son del mismo cliente.
+- **Grupo de vínculo** (`ProductLinkGroup`): une productos de distintas sucursales que son «el mismo producto». Cada producto sigue siendo un registro propio de su sucursal: precio, costo, stock, SKU, imágenes y **cualquier campo** pueden diferir.
+  - Máximo **un producto por sucursal** en un grupo.
+  - Un producto pertenece a **cero o un** grupo.
+  - Si un grupo queda con un solo miembro, se disuelve.
+- **Vínculo de variante** (`ProductVariantLink`): dentro de un grupo, une las variantes equivalentes por una `variantLinkKey` (uuid). Se crea solo al copiar; al vincular existentes se empareja por código de barras → SKU → combinación de opciones (`combinationKey`, que ya ignora mayúsculas y acentos).
+- **El stock nunca se propaga.** Se mueve solo por ajustes, traspasos (doc 71) y recepciones (doc 69). El stock inicial de una copia es por sucursal (vacío = 0).
+- **No es atómico entre sucursales.** La sucursal origen se guarda primero, en su transacción. Cada sucursal destino es una transacción aparte y su resultado se reporta por separado (`APPLIED` / `SKIPPED` / `FAILED`), igual que «aplicar a todas» de los ajustes del chatbot.
+- **Permisos por sucursal.** Cada acción en una sucursal destino exige los mismos permisos que exigiría hacerla estando en esa sucursal. El usuario tiene que ser miembro de ella. No hay roles nuevos ni permisos «globales».
+
+## 2. Modelo de datos (backend)
+
+```
+ProductLinkGroup     id, createdAt, createdById
+ProductLinkMember    groupId, tenantId, productId, origin (COPY | LINK_EXISTING | IMPORT), linkedAt, linkedById
+                     unique (tenantId, productId); unique (groupId, tenantId)
+ProductVariantLink   groupId, variantLinkKey, tenantId, variantId
+                     unique (tenantId, variantId); unique (groupId, variantLinkKey, tenantId)
+ProductLinkEvent     auditoría: groupId, actorId, sourceTenantId, targetTenantId, op, fields[], status, reason, createdAt
+UserPreference       userId, key, value (no depende de la sucursal)
+```
+
+Al borrar un producto, su fila de miembro se borra en cascada. Al borrar una variante, su fila de vínculo de variante también.
+
+Reutilización futura (clientes vinculados, «mover venta»): se reusa el **módulo**, no una tabla polimórfica. Eso incluye:
+- la autorización en otra sucursal;
+- el ejecutor por sucursal destino;
+- el formato de resultado por sucursal;
+- la preferencia de usuario;
+- la auditoría.
+
+Clientes tendrá sus propias tablas `CustomerLinkGroup` / `CustomerLinkMember`, con llave foránea real, más su marca «es otro cliente».
+
+## 3. Lecturas
+
+### 3.1 `GET /product-links/branches`
+
+Son las sucursales que se pueden ofrecer en los chips «También crear en» y «Aplicar también en». Solo lista sucursales activas donde el usuario es miembro, excepto la actual.
+
+```json
+{ "items": [ { "tenantId": "…", "name": "Norte", "canRead": true, "canCreate": true, "canEdit": false } ] }
+```
+
+`canCreate` = `create:Product` en esa sucursal. `canEdit` = `update:Product`.
+
+### 3.2 Filas de `GET /products` (lista)
+
+Cada fila suma `linkedBranchCount` (número de **otras** sucursales del grupo; `0` si no está vinculado). Sirve para el badge «En 3 sucursales» (el FE suma 1 por la actual).
+
+### 3.3 `GET /products/:id/linked`
+
+```json
+{
+  "groupId": "…" ,
+  "branches": [
+    { "tenantId": "…", "name": "Norte", "access": "EDIT", "productId": "…", "productName": "Croquetas 2kg", "archived": false },
+    { "tenantId": "…", "name": "Sur",   "access": "NONE", "productId": null, "productName": null, "archived": null }
+  ]
+}
+```
+
+- `access`: `EDIT` (miembro + `update:Product`), `READ` (miembro + `read:Product`), `NONE` (no es miembro o no puede leer). Con `NONE` solo se ve el nombre de la sucursal, el mismo criterio que el dueño eligió para clientes.
+- Sin grupo devuelve `groupId: null, branches: []`.
+- El salto «abrir en Norte» es `POST /auth/switch-tenant` + `GET /products/:productId`, como hoy.
+
+## 4. Crear en varias sucursales
+
+### 4.1 `POST /products` con `alsoCreateIn` (opcional)
+
+El cuerpo es el de siempre, más:
+
+```json
+"alsoCreateIn": [
+  { "tenantId": "norte", "mode": "SAME", "initialStock": 5 },
+  { "tenantId": "sur", "mode": "CUSTOM",
+    "overrides": { "priceCents": 12000, "location": "Pasillo 3" },
+    "initialStock": null,
+    "variants": [ { "ref": { "index": 0 }, "initialStock": 2, "overrides": { "priceCents": 9900 } } ],
+    "lots": [] }
+]
+```
+
+- `mode: SAME` copia todo lo del origen salvo el stock. `CUSTOM` aplica `overrides` encima de la copia.
+- `overrides` acepta cualquier campo de `CreateProductDto` excepto `quantity`, `lots`, `axes`, `variants` y `hasVariants`, porque la estructura de variantes es la del origen.
+- Stock:
+  - `initialStock` vacío o `null` = 0.
+  - Productos con variantes: stock y `overrides` por variante en `variants[]`. `ref.index` es la posición en `variants` del cuerpo; al copiar un producto existente se usa `ref.sourceVariantId`.
+  - Productos con lotes: el stock inicial va en `lots` de esa sucursal (misma forma que en el alta).
+- Las marcas, categorías y listas de precios globales son compartidas, así que se copian los mismos ids. Las imágenes se copian como archivos nuevos de la sucursal destino.
+- La respuesta `201` es el producto origen de siempre, más:
+
+```json
+"linkedCopies": {
+  "groupId": "…",
+  "results": [
+    { "tenantId": "norte", "status": "CREATED", "productId": "…" },
+    { "tenantId": "sur", "status": "SKIPPED", "reason": "SKU_TAKEN", "conflictProductId": "…" }
+  ]
+}
+```
+
+- El origen se crea aunque falle alguna sucursal destino. Para reintentar las fallidas se usa 4.2.
+- Si no hay `alsoCreateIn` o ninguna copia se crea, no se forma grupo (`groupId: null`).
+
+### 4.2 `POST /product-links/copies` («Copiar a», también masivo)
+
+```json
+{ "items": [ { "sourceProductId": "…", "targets": [ /* misma forma que alsoCreateIn */ ] } ] }
+```
+
+- El origen es un producto de la sucursal actual. La respuesta es `{ "items": [ { "sourceProductId", "groupId", "results": [...] } ] }`.
+- Es idempotente por sucursal: si el grupo ya tiene un producto en esa sucursal, la respuesta es `SKIPPED` / `ALREADY_LINKED` con ese `productId`. Reintentar nunca duplica.
+
+### 4.3 Razones de `SKIPPED` en una copia
+
+| Razón | Cuándo |
+|---|---|
+| `NOT_A_MEMBER` | el usuario no pertenece a esa sucursal |
+| `NO_PERMISSION` | le falta `create:Product` (o un permiso que exija un campo, p. ej. código de barras) en esa sucursal |
+| `TENANT_INACTIVE` | sucursal inactiva |
+| `ALREADY_LINKED` | el grupo ya tiene producto en esa sucursal (`productId`) |
+| `SKU_TAKEN` / `BARCODE_TAKEN` | ya existe allí; trae `conflictProductId`, y la UI puede ofrecer «vincular con ese» (sección 6) o personalizar el SKU |
+| `VALIDATION` | `code` y `message` del error que daría `POST /products` en esa sucursal |
+
+`FAILED` (`reason: "UNEXPECTED"`) indica un error no previsto. Se puede reintentar.
+
+## 5. Aplicar una edición a los vinculados
+
+Flujo recomendado:
+1. El usuario edita.
+2. Al guardar, si `linkedBranchCount > 0` y la preferencia es `ASK`, se llama a **preview antes de guardar**.
+3. Se muestra «¿Aplicar también en…?».
+4. Se guarda el origen con los endpoints de siempre.
+5. Se llama a **apply**.
+
+Con la preferencia `ALL` se saltan los pasos 2 y 3. Con `NEVER` no se llama a nada.
+
+### 5.1 Claves de cambio (`changes`)
+
+Una lista de claves. Las claves son:
+
+- **Campo del producto:** cualquier campo de `UpdateProductDto`, p. ej. `name`, `priceCents`, `purchaseCost`, `categoryId`, `ivaRate`, `includeInOnlineCatalog`, `sku`, `barcode`. `quantity` y `lots` nunca: se rechazan con `400 LINKED_STOCK_NOT_PROPAGATED`.
+- **Lista de precios:** `priceList:<globalPriceListId>` (precio y escalonados de esa lista).
+- **Variante:** `variant:<variantLinkKey>:<campo>` (`name`, `sku`, `barcode`, `priceCents`, `purchaseCost`, `minQuantity`, `price:<globalPriceListId>`).
+- **Imágenes:** `images` (reemplaza el conjunto).
+- **Operaciones:**
+  - `addVariant:<variantId origen>`: la crea en destino con stock 0 y la vincula.
+  - `removeVariant:<variantLinkKey>`.
+  - `archiveProduct`.
+  - `restoreProduct`.
+
+### 5.2 `POST /products/:id/linked/preview`
+
+Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
+
+```json
+{
+  "source": { "values": { "priceCents": 10000, "name": "Croquetas 2kg" } },
+  "branches": [
+    {
+      "tenantId": "norte", "name": "Norte", "productId": "…", "access": "EDIT",
+      "token": "…",
+      "fields": {
+        "priceCents": { "value": 12000, "sameAsSource": false },
+        "name": { "value": "Croquetas 2kg", "sameAsSource": true },
+        "variant:k1:priceCents": { "missing": true }
+      }
+    },
+    { "tenantId": "sur", "name": "Sur", "access": "READ", "skipReason": "NO_PERMISSION" }
+  ]
+}
+```
+
+- `sameAsSource` compara con el valor **actual guardado** del origen, es decir, el de antes de la edición si se llama antes de guardar. Con `false` el FE avisa «Norte tiene precio propio ($120)».
+- `missing: true` significa que la variante no está vinculada en esa sucursal; apply la reporta como `VARIANT_NOT_LINKED`.
+- Los campos de costo solo traen valor si el usuario tiene `read:ProductCost` en esa sucursal. Si no, traen `{ "redacted": true }`.
+- Las sucursales con `access: NONE` aparecen solo con nombre y `skipReason`.
+
+### 5.3 `POST /products/:id/linked/apply`
+
+```json
+{
+  "changes": ["priceCents", "name"],
+  "targets": [
+    { "tenantId": "norte", "token": "…", "excludeChanges": ["priceCents"] },
+    { "tenantId": "centro2" }
+  ]
+}
+```
+
+- Copia a cada destino el valor **actual** del origen (ya guardado) de cada clave, salvo las de `excludeChanges` de esa sucursal.
+- `token` es opcional y sale del preview. Si viene y alguna de las claves cambió en destino después del preview, esa sucursal se reporta como `CONFLICT` con los valores actuales, y no se escribe nada en ella.
+- Respuesta:
+
+```json
+{
+  "results": [
+    { "tenantId": "norte", "status": "APPLIED", "applied": ["name"], "excluded": ["priceCents"] },
+    { "tenantId": "centro2", "status": "SKIPPED", "reason": "CONFLICT", "fields": { "name": { "value": "Croqueta 2 kg" } } }
+  ]
+}
+```
+
+- `status` puede ser:
+  - `APPLIED`;
+  - `UNCHANGED`: ya tenía los mismos valores;
+  - `SKIPPED`, con `reason`: `NOT_A_MEMBER`, `NO_PERMISSION`, `TENANT_INACTIVE`, `NOT_LINKED`, `CONFLICT`, `VARIANT_NOT_LINKED`, `SKU_TAKEN`, `BARCODE_TAKEN` o `VALIDATION` (+ `code`);
+  - `FAILED`.
+- Cada sucursal es **todo o nada** para sus claves: si una clave falla validación, no se escribe ninguna en esa sucursal.
+- Los permisos son los de la edición equivalente en esa sucursal: `update:Product`, más el permiso de código de barras o de costo cuando la clave lo toca.
+
+## 6. Vincular existentes y desvincular
+
+### 6.1 `GET /product-links/suggestions`
+
+Parámetros: `?tenantIds=norte,sur&match=BARCODE,SKU&onlyUnlinked=true&q=&cursor=&limit=50`.
+
+```json
+{
+  "items": [
+    { "matchedBy": "BARCODE", "value": "7501234567890",
+      "products": [
+        { "tenantId": "centro", "name": "Centro", "productId": "…", "productName": "…", "sku": "…", "barcode": "…", "groupId": null },
+        { "tenantId": "norte", "name": "Norte", "productId": "…", "productName": "…", "sku": "…", "barcode": "…", "groupId": null }
+      ] }
+  ],
+  "nextCursor": "…"
+}
+```
+
+- Solo busca en sucursales donde el usuario tiene `read:Product`. Siempre incluye la actual.
+- SKU sin distinguir mayúsculas. El código de barras incluye el gemelo UPC/EAN, como en traspasos.
+- Está pensada para la importación desde Pulpos y para revisión masiva.
+
+### 6.2 `POST /product-links`
+
+```json
+{ "groups": [ { "members": [ { "tenantId": "centro", "productId": "…" }, { "tenantId": "norte", "productId": "…" } ] } ] }
+```
+
+- Por grupo devuelve `LINKED` (con `groupId` y `variantMatches`) o `SKIPPED` con una de estas razones:
+  - `NO_PERMISSION`: falta `update:Product` en alguna de las sucursales involucradas;
+  - `BRANCH_TWICE`: dos productos de la misma sucursal;
+  - `GROUP_CONFLICT`: los productos ya están en grupos distintos que tienen sucursales en común;
+  - `NOT_FOUND`.
+- Si un miembro ya está en un grupo, los demás se suman a ese grupo. Si están en dos grupos sin sucursales en común, los grupos se fusionan.
+- `variantMatches` lista las variantes emparejadas (por barcode, luego SKU, luego combinación) y las que quedaron sin pareja.
+
+### 6.3 `PUT /products/:id/linked/variants`
+
+Para emparejar a mano: `{ "links": [ { "variantId": "…", "tenantId": "norte", "targetVariantId": "…" | null } ] }`. Con `null` se desvincula esa variante.
+
+### 6.4 `DELETE /products/:id/link`
+
+Saca este producto de su grupo. Exige `update:Product` solo en esta sucursal. Los demás miembros siguen vinculados entre sí, y nada se borra ni se modifica en los productos.
+
+## 7. Preferencia «¿Aplicar también en…?»
+
+Se guarda **en el servidor**, por usuario y para todas las sucursales, para que siga al usuario entre dispositivos. El FE puede cachearla.
+
+- `GET /me/preferences/linked-products` → `{ "applyMode": "ASK" }`
+- `PUT /me/preferences/linked-products` `{ "applyMode": "ASK" | "ALL" | "NEVER" }`
+
+Por defecto es `ASK`. Con `ALL` igual se reportan las sucursales saltadas (sin permiso, conflicto…).
+
+## 8. Auditoría
+
+Cada copia, aplicación, vínculo y desvínculo escribe un `ProductLinkEvent` por sucursal destino, con actor, claves, resultado y motivo. Una lectura `GET /products/:id/linked/history` queda para la fase 4.
+
+## 9. Permisos
+
+**No hacen falta claves nuevas.** Se reusan por sucursal:
+
+| Acción | Permiso en cada sucursal involucrada |
+|---|---|
+| Ver chips, badge y vinculados | `read:Product` |
+| Crear o copiar en otra sucursal | `create:Product` (+ `update:ProductBarcode` si lleva código de barras, como en el alta) |
+| Aplicar edición | `update:Product` (+ el permiso de costo o barcode si la clave lo toca) |
+| Ver costo en preview | `read:ProductCost` |
+| Vincular, emparejar variantes, desvincular | `update:Product` |
+
+Además, siempre se exige ser miembro de la sucursal. Si el dueño quiere poder quitar «actuar en otras sucursales» sin quitar `update:Product`, se puede agregar `manage:ProductLink` (punto abierto 4).
+
+## 10. Errores nuevos
+
+| HTTP | Código | Cuándo |
+|---|---|---|
+| 400 | `LINKED_STOCK_NOT_PROPAGATED` | `changes` o `overrides` con `quantity` o `lots` como edición |
+| 400 | `LINKED_CHANGE_KEY_INVALID` | clave de cambio desconocida |
+| 400 | `LINKED_TARGET_IS_SOURCE` | la sucursal actual aparece como destino |
+| 400 | `LINKED_TARGET_DUPLICATE` | la misma sucursal dos veces |
+| 404 | `PRODUCT_NOT_LINKED` | `DELETE /link` o `apply` sobre un producto sin grupo |
+
+Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca como error HTTP.
+
+## 11. Fases
+
+1. Modelo, `GET /product-links/branches`, `linkedBranchCount`, `GET /products/:id/linked`, `alsoCreateIn` + `POST /product-links/copies`, preferencia.
+2. Preview y apply: campos, listas de precios, variantes, imágenes, `addVariant` / `removeVariant` / `archiveProduct` / `restoreProduct`.
+3. Sugerencias, vincular existentes (masivo), emparejar variantes, desvincular.
+4. Historial de auditoría.
+
+## 12. Decisiones y puntos abiertos
+
+Decidido por el backend:
+- Un grupo admite como máximo un producto por sucursal. Eso hace las copias idempotentes y evita la pregunta «¿a cuál de los dos aplico?».
+- El destino es todo o nada por sucursal. Entre sucursales no hay atomicidad: el origen se guarda primero.
+- La preferencia se guarda en el servidor.
+- Un usuario sin acceso a la otra sucursal solo ve su nombre, el mismo criterio que el dueño eligió para clientes.
+
+Abiertos (con recomendación):
+1. **Catálogo en línea / editorial de la copia:** los campos (`includeInOnlineCatalog`, etc.) se copian, pero el estado editorial de publicación arranca como en un alta normal de esa sucursal. Recomendado.
+2. **`sku` / `barcode` en apply:** se pueden propagar; si chocan en destino, `SKIPPED SKU_TAKEN`. Sugerencia para el FE: dejarlas marcadas como cualquier otro campo.
+3. **Quitar variante** es un borrado (hoy las variantes no se archivan): en destino aplican los mismos bloqueos que tendría hacerlo allí, reportados como `VALIDATION`.
+4. **Permiso propio `manage:ProductLink`:** no hace falta para empezar. Se agrega si el dueño lo pide.
