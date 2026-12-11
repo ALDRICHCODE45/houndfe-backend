@@ -67,7 +67,20 @@ Cada fila suma `linkedBranchCount` (número de **otras** sucursales del grupo; `
 }
 ```
 
-- `access`: `EDIT` (miembro + `update:Product`), `READ` (miembro + `read:Product`), `NONE` (no es miembro o no puede leer). Con `NONE` solo se ve el nombre de la sucursal, el mismo criterio que el dueño eligió para clientes.
+Con `access` `READ` o `EDIT`, cada sucursal trae además:
+
+```json
+"stock": {
+  "stockOnHand": 12, "availableToSell": 10,
+  "stockOnHandDisplay": "12", "availableToSellDisplay": "10", "displayUnit": null,
+  "variants": [ { "variantLinkKey": "…", "variantId": "…", "stockOnHand": 4, "availableToSell": 4, "stockOnHandDisplay": "4", "availableToSellDisplay": "4" } ]
+},
+"differingFields": ["priceCents", "priceList:…", "variant:k1:priceCents"]
+```
+
+- `access`: `EDIT` (miembro + `update:Product`), `READ` (miembro + `read:Product`), `NONE` (no es miembro o no puede leer). Con `NONE` solo se ve el nombre de la sucursal (sin `stock` ni `differingFields`), el mismo criterio que el dueño eligió para clientes.
+- `stock`: mismos significados que el doc 70 (`stockOnHand` = físico, `availableToSell` = disponible) y textos `*Display` / `displayUnit` del doc 73. En productos con variantes los totales suman las variantes y `variants[]` las detalla (solo las vinculadas traen `variantLinkKey`; las demás, `null`). Sirve para el popover «Norte · 12 en stock · Abrir en Norte».
+- `differingFields`: claves de §5.1 cuyo valor en esa sucursal difiere del de la sucursal actual (marca «Varía por sucursal»). Cubre campos del producto, `priceList:*` y `variant:*` de variantes vinculadas. No incluye `images` (se compara por archivo, no aplica) ni stock. Las claves de costo solo se comparan si el usuario tiene `read:ProductCost` en las dos sucursales; si no, se omiten.
 - Sin grupo devuelve `groupId: null, branches: []`.
 - El salto «abrir en Norte» es `POST /auth/switch-tenant` + `GET /products/:productId`, como hoy.
 
@@ -183,6 +196,7 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 - `missing: true` significa que la variante no está vinculada en esa sucursal; apply la reporta como `VARIANT_NOT_LINKED`.
 - Los campos de costo solo traen valor si el usuario tiene `read:ProductCost` en esa sucursal. Si no, traen `{ "redacted": true }`.
 - Las sucursales con `access: NONE` aparecen solo con nombre y `skipReason`.
+- Es solo lectura y sin efectos: se puede llamar en cada guardado de un producto vinculado (también con la preferencia `ALL`, p. ej. para excluir las claves con `sameAsSource: false`). El `token` se puede ignorar.
 
 ### 5.3 `POST /products/:id/linked/apply`
 
@@ -214,6 +228,7 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
   - `UNCHANGED`: ya tenía los mismos valores;
   - `SKIPPED`, con `reason`: `NOT_A_MEMBER`, `NO_PERMISSION`, `TENANT_INACTIVE`, `NOT_LINKED`, `CONFLICT`, `VARIANT_NOT_LINKED`, `SKU_TAKEN`, `BARCODE_TAKEN` o `VALIDATION` (+ `code`);
   - `FAILED`.
+- Reintento de un `FAILED`: volver a llamar a apply solo con esa sucursal en `targets`; el `token` no hace falta.
 - Cada sucursal es **todo o nada** para sus claves: si una clave falla validación, no se escribe ninguna en esa sucursal.
 - Los permisos son los de la edición equivalente en esa sucursal: `update:Product`, más el permiso de código de barras o de costo cuando la clave lo toca.
 
@@ -303,7 +318,7 @@ Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca com
 
 ## 11. Fases
 
-1. Modelo, `GET /product-links/branches`, `linkedBranchCount`, `GET /products/:id/linked`, `alsoCreateIn` + `POST /product-links/copies`, preferencia.
+1. Modelo, `GET /product-links/branches`, `linkedBranchCount`, `GET /products/:id/linked` (con `stock` y `differingFields`), `alsoCreateIn` + `POST /product-links/copies`, preferencia.
 2. Preview y apply: campos, listas de precios, variantes, imágenes, `addVariant` / `removeVariant` / `archiveProduct` / `restoreProduct`.
 3. Sugerencias, vincular existentes (masivo), emparejar variantes, desvincular.
 4. Historial de auditoría.
@@ -316,8 +331,10 @@ Decidido por el backend:
 - La preferencia se guarda en el servidor.
 - Un usuario sin acceso a la otra sucursal solo ve su nombre, el mismo criterio que el dueño eligió para clientes.
 
-Abiertos (con recomendación):
+Confirmados por el FE (2026-12-11), con la recomendación indicada:
 1. **Catálogo en línea / editorial de la copia:** los campos (`includeInOnlineCatalog`, etc.) se copian, pero el estado editorial de publicación arranca como en un alta normal de esa sucursal. Recomendado.
 2. **`sku` / `barcode` en apply:** se pueden propagar; si chocan en destino, `SKIPPED SKU_TAKEN`. Sugerencia para el FE: dejarlas marcadas como cualquier otro campo.
 3. **Quitar variante** es un borrado (hoy las variantes no se archivan): en destino aplican los mismos bloqueos que tendría hacerlo allí, reportados como `VALIDATION`.
 4. **Permiso propio `manage:ProductLink`:** no hace falta para empezar. Se agrega si el dueño lo pide.
+
+Pendiente con el dueño (lado FE): si la preferencia `ALL` significa «todas, salvo valores propios». No requiere cambios del backend.
