@@ -1036,6 +1036,15 @@ export class ProductsService {
         // F1.WU4c4 — unfiltered allowlist load so the list response can
         // report exact supported IDs and the narrowed all-public flag.
         catalogPriceLists: { select: { globalPriceListId: true } },
+        // linked-products / T2 (S6, doc 75 §3.2) — the group's member count
+        // for `linkedBranchCount`, loaded with the page (no per-row query).
+        // The relation goes through the composite (tenantId, productId) FK,
+        // so only this branch's own member rows are read.
+        linkMember: {
+          select: {
+            group: { select: { _count: { select: { members: true } } } },
+          },
+        },
       },
       ...(skip !== undefined ? { skip } : {}),
       ...(take !== undefined ? { take } : {}),
@@ -1098,9 +1107,13 @@ export class ProductsService {
       const publicoPriceCents = product.priceLists?.[0]?.priceCents ?? 0;
       // bulk-selling / T1 (S6) — flags + `*Display` strings (additive).
       const bulk = bulkFields(product);
+      // linked-products / T2 — OTHER branches of the group; a group left
+      // with one member reads as unlinked.
+      const groupMembers = product.linkMember?.group._count.members ?? 0;
       const responseWithPublicPrice = {
         ...baseResponse,
         ...bulk,
+        linkedBranchCount: groupMembers > 1 ? groupMembers - 1 : 0,
         // audit-fixes PRODUCTOS-08.
         archivedAt: product.archivedAt?.toISOString() ?? null,
         archivedBy: product.archivedBy ?? null,

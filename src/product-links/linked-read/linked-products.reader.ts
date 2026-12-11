@@ -1,0 +1,151 @@
+/**
+ * linked-products / T2 (S6, S7, S9, doc 75 §3.3, §9) — `GET
+ * /products/:id/linked`: the other branches of the product's link group,
+ * each with the person's `access` THERE («permisos por sucursal, nunca
+ * roles»):
+ *   - EDIT: member of an active branch with `read:Product` + `update:Product`;
+ *   - READ: member of an active branch with `read:Product`;
+ *   - NONE: not a member, inactive branch, or no `read:Product` there. Only
+ *     the branch name is shown and nothing is read from that branch.
+ * READ / EDIT add `stock` (doc 70 / 73) and `differingFields` (§5.1 keys);
+ * cost keys only when `read:ProductCost` holds in BOTH branches.
+ *
+ * The session product must exist in the session branch, else the same 404
+ * the product detail answers. A group with <= 1 member reads as unlinked.
+ */
+import { Injectable } from '@nestjs/common';
+import type { AppAbility } from '../../auth/authorization/domain/permission';
+import { EntityNotFoundError } from '../../shared/domain/domain-error';
+import { BranchAuthority } from '../branch-authority';
+import { differingFields } from './linked-differing-fields';
+import {
+  LinkedProductsRepository,
+  type LinkedMember,
+} from './linked-products.repository';
+import type { LinkedProductSnapshot } from './linked-snapshot';
+import { linkedStock, type LinkedStock } from './linked-stock';
+
+export type LinkedBranchAccess = 'EDIT' | 'READ' | 'NONE';
+
+export interface LinkedBranchNone {
+  tenantId: string;
+  name: string;
+  access: 'NONE';
+  productId: null;
+  productName: null;
+  archived: null;
+}
+
+export interface LinkedBranchVisible {
+  tenantId: string;
+  name: string;
+  access: 'EDIT' | 'READ';
+  productId: string;
+  productName: string;
+  archived: boolean;
+  stock: LinkedStock;
+  differingFields: string[];
+}
+
+export type LinkedBranchView = LinkedBranchNone | LinkedBranchVisible;
+
+export interface LinkedProductsView {
+  groupId: string | null;
+  branches: LinkedBranchView[];
+}
+
+const UNLINKED: LinkedProductsView = { groupId: null, branches: [] };
+
+const byName = (a: LinkedMember, b: LinkedMember) =>
+  a.name.localeCompare(b.name) || a.tenantId.localeCompare(b.tenantId);
+
+const none = (m: LinkedMember): LinkedBranchNone => ({
+  tenantId: m.tenantId,
+  name: m.name,
+  access: 'NONE',
+  productId: null,
+  productName: null,
+  archived: null,
+});
+
+@Injectable()
+export class LinkedProductsReader {
+  constructor(
+    private readonly repo: LinkedProductsRepository,
+    private readonly authority: BranchAuthority,
+  ) {}
+
+  async read(
+    userId: string,
+    sessionTenantId: string,
+    productId: string,
+  ): Promise<LinkedProductsView> {
+    if (!(await this.repo.productExists(sessionTenantId, productId)))
+      throw new EntityNotFoundError('Product', productId);
+
+    const groupId = await this.repo.groupOf(sessionTenantId, productId);
+    if (!groupId) return { ...UNLINKED, branches: [] };
+    const members = await this.repo.members(groupId);
+    const others = members
+      .filter((m) => m.tenantId !== sessionTenantId)
+      .sort(byName);
+    if (members.length <= 1 || others.length === 0)
+      return { ...UNLINKED, branches: [] };
+
+    const sessionAbility = await this.authority.abilityIn(
+      userId,
+      sessionTenantId,
+    );
+    // Loaded once, only when some branch is visible.
+    let source: Promise<LinkedProductSnapshot | null> | undefined;
+    const sourceSnapshot = () =>
+      (source ??= this.repo.snapshot(sessionTenantId, productId, groupId));
+
+    // Bounded by the group size (at most one product per branch).
+    const branches = await Promise.all(
+      others.map(async (member): Promise<LinkedBranchView> => {
+        const { access, ability } = await this.accessIn(
+          userId,
+          member.tenantId,
+        );
+        if (access === 'NONE' || !ability) return none(member);
+
+        const [target, src, reserved] = await Promise.all([
+          this.repo.snapshot(member.tenantId, member.productId, groupId),
+          sourceSnapshot(),
+          this.repo.reserved(member.tenantId, member.productId),
+        ]);
+        if (!target || !src) return none(member);
+
+        const compareCost =
+          sessionAbility.can('read', 'ProductCost') &&
+          ability.can('read', 'ProductCost');
+        return {
+          tenantId: member.tenantId,
+          name: member.name,
+          access,
+          productId: target.productId,
+          productName: target.name,
+          archived: target.archived,
+          stock: linkedStock(target, reserved),
+          differingFields: differingFields(src, target, { compareCost }),
+        };
+      }),
+    );
+    return { groupId, branches };
+  }
+
+  private async accessIn(
+    userId: string,
+    tenantId: string,
+  ): Promise<{ access: LinkedBranchAccess; ability?: AppAbility }> {
+    const outcome = await this.authority.accessIn(userId, tenantId);
+    if (outcome.kind !== 'OK') return { access: 'NONE' };
+    const { ability } = outcome;
+    if (!ability.can('read', 'Product')) return { access: 'NONE' };
+    return {
+      access: ability.can('update', 'Product') ? 'EDIT' : 'READ',
+      ability,
+    };
+  }
+}
