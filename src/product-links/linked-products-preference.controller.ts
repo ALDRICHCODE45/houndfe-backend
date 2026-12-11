@@ -2,7 +2,7 @@
  * linked-products / T1 (S8, doc 75 §7):
  *
  *   GET /me/preferences/linked-products  → {applyMode}  (default "ASK")
- *   PUT /me/preferences/linked-products  {applyMode: "ASK"|"ALL"|"NEVER"}
+ *   PUT /me/preferences/linked-products  {applyMode: "ASK"|"ALL_EXCEPT_OWN"|"ALL"|"NEVER"}
  *
  * Same guards as `/me/notification-preferences`: `JwtAuthGuard →
  * TenantContextGuard → ActiveUserGuard`. The person comes from the JWT; the

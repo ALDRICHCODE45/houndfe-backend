@@ -282,9 +282,15 @@ Saca este producto de su grupo. Exige `update:Product` solo en esta sucursal. Lo
 Se guarda **en el servidor**, por usuario y para todas las sucursales, para que siga al usuario entre dispositivos. El FE puede cachearla.
 
 - `GET /me/preferences/linked-products` → `{ "applyMode": "ASK" }`
-- `PUT /me/preferences/linked-products` `{ "applyMode": "ASK" | "ALL" | "NEVER" }`
+- `PUT /me/preferences/linked-products` `{ "applyMode": "ASK" | "ALL_EXCEPT_OWN" | "ALL" | "NEVER" }`
 
-Por defecto es `ASK`. Con `ALL` igual se reportan las sucursales saltadas (sin permiso, conflicto…).
+Por defecto es `ASK`. Modos (decisión del dueño, 2026-12-11):
+- `ASK`: muestra «¿Aplicar también en…?».
+- `ALL_EXCEPT_OWN`: «todas, salvo valores propios». El FE llama a preview y excluye en cada sucursal las claves con `sameAsSource: false`.
+- `ALL`: todas, incluso valores propios.
+- `NEVER`: no aplica.
+
+Con `ALL` y `ALL_EXCEPT_OWN` igual se reportan las sucursales saltadas (sin permiso, conflicto…). Un valor guardado desconocido se lee como `ASK`.
 
 ## 8. Auditoría
 
@@ -337,4 +343,4 @@ Confirmados por el FE (2026-12-11), con la recomendación indicada:
 3. **Quitar variante** es un borrado (hoy las variantes no se archivan): en destino aplican los mismos bloqueos que tendría hacerlo allí, reportados como `VALIDATION`.
 4. **Permiso propio `manage:ProductLink`:** no hace falta para empezar. Se agrega si el dueño lo pide.
 
-Pendiente con el dueño (lado FE): si la preferencia `ALL` significa «todas, salvo valores propios». No requiere cambios del backend.
+Resuelto por el dueño (2026-12-11): la preferencia tiene cuatro modos, `ALL_EXCEPT_OWN` incluido (§7).

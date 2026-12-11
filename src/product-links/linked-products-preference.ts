@@ -8,7 +8,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma/prisma.service';
 
 export const LINKED_PRODUCTS_PREFERENCE_KEY = 'linked-products';
-export const APPLY_MODES = ['ASK', 'ALL', 'NEVER'] as const;
+export const APPLY_MODES = ['ASK', 'ALL_EXCEPT_OWN', 'ALL', 'NEVER'] as const;
 export type ApplyMode = (typeof APPLY_MODES)[number];
 
 export interface LinkedProductsPreferenceValue {

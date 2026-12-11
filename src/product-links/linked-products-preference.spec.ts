@@ -101,7 +101,7 @@ describe('linked-products preference (S8, doc 75 §7)', () => {
     expect(res.headers['cache-control']).toBe('no-store');
   });
 
-  it.each(['ALL', 'NEVER', 'ASK'])(
+  it.each(['ALL', 'ALL_EXCEPT_OWN', 'NEVER', 'ASK'])(
     'PUT %s persists it and GET returns it',
     async (applyMode) => {
       const put = await as('u1').put({ applyMode }).expect(200);
