@@ -93,8 +93,10 @@ Igual que `GET /product-links/branches` (doc 75 §3.1) con permisos de cliente: 
   - `LINK`: vincula con ese cliente en vez de crear (si hay uno solo); con varios, `SKIPPED` / `AMBIGUOUS_DUPLICATE`;
   - `CREATE`: crea igual (y guarda el par como `DISTINCT`, porque la persona ya decidió que es otro).
 - Resultado por sucursal como doc 75 §4: `CREATED` (con `customerId`), `LINKED` (con `onDuplicate: LINK`), `SKIPPED` (`NOT_A_MEMBER`, `TENANT_INACTIVE`, `NO_PERMISSION`, `ALREADY_LINKED`, `POSSIBLE_DUPLICATE`, `AMBIGUOUS_DUPLICATE`, `VALIDATION`) o `FAILED`. Idempotente: reintentar devuelve `ALREADY_LINKED`.
-- `POSSIBLE_DUPLICATE` trae `candidates: [{ customerId|null, customerName, matchedBy[] }]` (`customerId` solo con `read:Customer` allí).
-- Permisos en el destino: `create:Customer` (y el de mascotas si se copian, igual que crearlas allí). Respuesta `200`.
+- `POSSIBLE_DUPLICATE` y `AMBIGUOUS_DUPLICATE` traen `candidates: [{ customerId|null, customerName, matchedBy[] }]` (`customerId` solo con `read:Customer` allí). Un candidato ya marcado `DISTINCT` con el origen no cuenta como duplicado (nunca se vuelve a preguntar).
+- `onDuplicate: LINK` con un candidato que ya está en otro grupo: se une o fusiona; si eso dejaría dos clientes de una sucursal, `SKIPPED` `VALIDATION` con `code: "GROUP_CONFLICT"`.
+- Un teléfono sin código de país no se compara (misma regla que el bot); el correo sí.
+- Permisos en el destino: `create:Customer`, más `update:Customer` (lo que pide crear mascotas allí) solo si se copian mascotas y el origen tiene mascotas activas. Respuesta `200`; `groupId` solo con un grupo real (2+ miembros).
 
 ## 5. Duplicados por teléfono o correo
 
