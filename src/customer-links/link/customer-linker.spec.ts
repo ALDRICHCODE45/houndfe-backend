@@ -79,6 +79,7 @@ function setup(
         Promise.resolve(plan.survivorGroupId ?? 'g-new'),
     ),
     removeDecisions: jest.fn(() => Promise.resolve([])),
+    removePendingAmong: jest.fn(() => Promise.resolve([])),
     recordEvents: jest.fn(() => Promise.resolve()),
   };
   const authority = {
@@ -219,6 +220,35 @@ describe('CustomerLinker — POST /customer-links (doc 76 §5.5)', () => {
     expect(store.writePlan).toHaveBeenCalled();
   });
 
+  it('a join removes the PENDING decisions among ALL members of the resulting group (one set-based call), not only the requested pair', async () => {
+    const { link, store } = setup({
+      groups: [
+        {
+          id: 'g1',
+          createdAt: new Date(0),
+          members: [ref('norte', 'n1'), ref('sur', 's1')],
+        },
+      ],
+    });
+    await link([pair]);
+    expect(store.removePendingAmong).toHaveBeenCalledTimes(1);
+    const [tx, refs] = store.removePendingAmong.mock.calls[0] as unknown as [
+      Tx,
+      CustomerRef[],
+    ];
+    expect(tx).toBe(TX);
+    expect(refs).toHaveLength(3);
+    expect(refs).toEqual(
+      expect.arrayContaining([
+        ref('centro', 'c1'),
+        ref('norte', 'n1'),
+        ref('sur', 's1'),
+      ]),
+    );
+    // DISTINCT decisions are kept as a record.
+    expect(store.removeDecisions).not.toHaveBeenCalled();
+  });
+
   it('NOT_FOUND, ALREADY_LINKED (with groupId), GROUP_CONFLICT', async () => {
     const { link } = setup({
       missing: ['gone'],
@@ -279,8 +309,24 @@ describe('CustomerLinker — POST /customer-links (doc 76 §5.5)', () => {
       sourceCustomerId: 'c1',
       targetCustomerId: 'e1',
     });
-    // Only link rows, events and PENDING decisions are written.
-    expect(store.removeDecisions).toHaveBeenCalledWith(TX, pair, ['PENDING']);
+    // Only link rows, events and PENDING decisions are written: the PENDING
+    // ones among every member of the merged group.
+    const refs = store.removePendingAmong.mock.calls[0] as unknown as [
+      Tx,
+      CustomerRef[],
+    ];
+    expect(refs[0]).toBe(TX);
+    expect(refs[1]).toHaveLength(5);
+    expect(refs[1]).toEqual(
+      expect.arrayContaining([
+        ref('centro', 'c1'),
+        ref('sur', 's1'),
+        ref('oeste', 'o1'),
+        ref('norte', 'n1'),
+        ref('este', 'e1'),
+      ]),
+    );
+    expect(store.removeDecisions).not.toHaveBeenCalled();
   });
 
   it('merge that would move rows of a branch where the person is not a member → NOT_A_MEMBER, nothing written', async () => {
@@ -339,6 +385,7 @@ describe('CustomerLinker — POST /customer-links (doc 76 §5.5)', () => {
     expect(dry.store.lockCustomers).not.toHaveBeenCalled();
     expect(dry.store.writePlan).not.toHaveBeenCalled();
     expect(dry.store.removeDecisions).not.toHaveBeenCalled();
+    expect(dry.store.removePendingAmong).not.toHaveBeenCalled();
     expect(dry.store.recordEvents).not.toHaveBeenCalled();
     expect(real.store.lockCustomers).toHaveBeenCalled();
   });

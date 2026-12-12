@@ -78,6 +78,8 @@ function setup(opts: Opts = {}) {
         Promise.resolve(plan.survivorGroupId ?? 'g-new'),
     ),
     removeDecisions: jest.fn(() => Promise.resolve([])),
+    removePendingAmong: jest.fn(() => Promise.resolve([])),
+    lockGroupsOf: jest.fn(() => Promise.resolve()),
     recordEvents: jest.fn(() => Promise.resolve()),
   };
   const authority = {
@@ -372,6 +374,88 @@ describe('CustomerDecisions.answer — POST /customer-links/decisions (doc 76 §
     expect(distinct.store.createDecision).not.toHaveBeenCalled();
     expect(distinct.store.markDistinct).not.toHaveBeenCalled();
     expect(distinct.linkStore.recordEvents).not.toHaveBeenCalled();
+  });
+
+  it('DISTINCT / LATER / resolve DISTINCT lock both customers (advisory, then their groups) before reading the pair state; a merge that won the race → 409 ALREADY_LINKED', async () => {
+    const mine = { tenantId: 'centro', customerId: 'c1' };
+    const other = { tenantId: 'norte', customerId: 'n1' };
+    const runs = [
+      (s: ReturnType<typeof setup>) => s.answer('DISTINCT'),
+      (s: ReturnType<typeof setup>) => s.answer('LATER'),
+      (s: ReturnType<typeof setup>) =>
+        s.service.resolve('ana', 'centro', 'd1', 'DISTINCT'),
+    ];
+    for (const run of runs) {
+      const s = setup({
+        found: {
+          id: 'd1',
+          status: 'PENDING',
+          matchedBy: ['PHONE'],
+          mine,
+          other,
+        },
+      });
+      await run(s);
+      expect(s.linkStore.lockCustomers).toHaveBeenCalledWith(TX, [mine, other]);
+      expect(s.linkStore.lockGroupsOf).toHaveBeenCalledWith(TX, [mine, other]);
+      const order = (m: jest.Mock) => m.mock.invocationCallOrder[0];
+      expect(order(s.linkStore.lockCustomers)).toBeLessThan(
+        order(s.linkStore.lockGroupsOf),
+      );
+      expect(order(s.linkStore.lockGroupsOf)).toBeLessThan(
+        order(s.store.pairState),
+      );
+    }
+    // The merge committed first: under the locks the pair is one group.
+    const raced = setup({ pair: { sameGroupId: 'g1' } });
+    expect(await httpError(raced.answer('DISTINCT'))).toEqual({
+      status: 409,
+      code: 'ALREADY_LINKED',
+    });
+    expect(raced.store.createDecision).not.toHaveBeenCalled();
+    expect(raced.store.markDistinct).not.toHaveBeenCalled();
+  });
+
+  it('SAME joining a group removes the PENDING decisions among every member of the resulting group, keeps DISTINCT ones', async () => {
+    const { answer, linkStore } = setup({
+      linkState: {
+        memberships: [{ tenantId: 'norte', customerId: 'n1', groupId: 'g1' }],
+        groups: [
+          {
+            id: 'g1',
+            createdAt: new Date(),
+            members: [
+              { tenantId: 'norte', customerId: 'n1' },
+              { tenantId: 'sur', customerId: 's1' },
+            ],
+          },
+        ],
+      },
+    });
+    expect(await answer('SAME')).toEqual({ status: 'LINKED', groupId: 'g1' });
+    const [tx, refs] = linkStore.removePendingAmong.mock
+      .calls[0] as unknown as [
+      Tx,
+      Array<{ tenantId: string; customerId: string }>,
+    ];
+    expect(tx).toBe(TX);
+    expect(refs).toHaveLength(3);
+    expect(refs).toEqual(
+      expect.arrayContaining([
+        { tenantId: 'centro', customerId: 'c1' },
+        { tenantId: 'norte', customerId: 'n1' },
+        { tenantId: 'sur', customerId: 's1' },
+      ]),
+    );
+    // Only the answered pair's DISTINCT is resolved (explicit SAME wins).
+    expect(linkStore.removeDecisions).toHaveBeenCalledWith(
+      TX,
+      [
+        { tenantId: 'centro', customerId: 'c1' },
+        { tenantId: 'norte', customerId: 'n1' },
+      ],
+      ['PENDING', 'DISTINCT'],
+    );
   });
 
   it('DISTINCT / LATER of customers that no longer match → 400 CUSTOMERS_DO_NOT_MATCH; of a linked pair → 409 ALREADY_LINKED', async () => {

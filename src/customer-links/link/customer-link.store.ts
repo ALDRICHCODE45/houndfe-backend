@@ -90,6 +90,17 @@ export class CustomerLinkStore {
   }
 
   /**
+   * Locks the groups the customers belong to now (`FOR UPDATE`, sorted,
+   * re-read until stable), like loadState with `lock`. A pair decision
+   * (DISTINCT / LATER) takes it after lockCustomers so it cannot interleave
+   * with a link that joins / merges those groups without naming either
+   * customer.
+   */
+  async lockGroupsOf(tx: Tx, refs: readonly CustomerRef[]): Promise<void> {
+    await this.stableMemberships(tx, refs, true);
+  }
+
+  /**
    * Everything a link decision needs. With `lock`, the groups of the
    * requested customers are locked and the memberships re-read until
    * stable; without (dryRun) one plain read.
@@ -195,6 +206,35 @@ export class CustomerLinkStore {
       });
     }
     return rows;
+  }
+
+  /**
+   * Removes, in ONE statement, every PENDING decision whose two customers
+   * are both in `refs` (the final member set of a group after a link, join
+   * or merge): each side is matched against the explicit tenant/customer
+   * pairs, so the canonical order does not matter. DISTINCT decisions stay
+   * as a record. Returns the removed rows.
+   */
+  async removePendingAmong(
+    tx: Tx,
+    refs: readonly CustomerRef[],
+  ): Promise<Array<{ id: string; status: string }>> {
+    const unique = [
+      ...new Map(
+        refs.map((r) => [`${r.tenantId}:${r.customerId}`, r]),
+      ).values(),
+    ];
+    if (unique.length < 2) return [];
+    const set = Prisma.join(
+      unique.map((r) => Prisma.sql`(${r.tenantId}, ${r.customerId})`),
+    );
+    return tx.$queryRaw<Array<{ id: string; status: string }>>(
+      Prisma.sql`DELETE FROM "customer_pair_decisions"
+        WHERE "status" = 'PENDING'
+          AND ("tenantAId", "customerAId") IN (${set})
+          AND ("tenantBId", "customerBId") IN (${set})
+        RETURNING "id", "status"::text AS "status"`,
+    );
   }
 
   /** Audit rows (doc 76 §7); inside `tx`, or on their own with null. */

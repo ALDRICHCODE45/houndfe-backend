@@ -24,9 +24,10 @@
  *      locks, the group row locks and the state (CustomerLinkStore), then
  *      planCustomerLink: NOT_FOUND, ALREADY_LINKED, GROUP_CONFLICT; the
  *      branches of a group merged away are authorized like step 2 (their
- *      rows move); then the writes, the removal of the PENDING decisions of
- *      the linked pairs (SAME, doc 76 §5.2) and one LINK audit row per
- *      involved branch, committed together.
+ *      rows move); then the writes, the removal (one statement) of the
+ *      PENDING decisions between ANY two members of the resulting group,
+ *      also those joined by a join / merge (doc 76 §5.5; DISTINCT ones stay)
+ *      and one LINK audit row per involved branch, committed together.
  *
  * dryRun runs the same steps and the same planner on the same reads,
  * without the locks and without writing: `WOULD_LINK` (groupId null when a
@@ -230,13 +231,22 @@ export class CustomerLinker {
       plan,
       call.origin,
     );
-    await this.store.removeDecisions(tx, members, ['PENDING']);
     // Each involved branch's customer: the requested one, or the one its
-    // merged-away group had there (read under the same locks).
+    // merged-away group had there (read under the same locks). This is the
+    // resulting group's member set.
     const customers = customersByTenant([
       ...state.groups.flatMap((g) => g.members),
       ...members,
     ]);
+    // PENDING decisions between ANY two members of the resulting group go,
+    // also those joined indirectly (join / merge); DISTINCT ones stay.
+    await this.store.removePendingAmong(
+      tx,
+      [...customers].map(([tenantId, customerId]) => ({
+        tenantId,
+        customerId,
+      })),
+    );
     await this.store.recordEvents(
       tx,
       plan.involvedTenantIds.map((targetTenantId) =>

@@ -16,6 +16,7 @@ import {
 import { DuplicateCheck } from '../duplicates/duplicate-check.service';
 import { DuplicateCheckStore } from '../duplicates/duplicate-check.store';
 import { MatchTokenSealer } from '../duplicates/match-token';
+import { canonicalCustomerPair } from '../customer-link-groups.repository';
 import { CustomerLinkStore } from '../link/customer-link.store';
 import { CustomerLinker } from '../link/customer-linker';
 import { CustomerDecisions } from './customer-decisions.service';
@@ -401,6 +402,124 @@ describeIfDb('Customer duplicates, decisions and links (PostgreSQL)', () => {
       orderBy: { id: 'asc' },
     });
     expect(after).toEqual(before);
+  });
+
+  it('SAME joining a group removes the PENDING decisions among ALL members of the resulting group (not only the answered pair); DISTINCT ones stay', async () => {
+    const w = await world();
+    const n = { tenantId: w.norte, customerId: w.n.id };
+    const s = { tenantId: w.sur, customerId: w.s.id };
+    // PENDING (c1, s1): «Decidir después» on the e-mail match.
+    const later = await decisions.answer(w.actor, w.centro, {
+      customerId: w.c.id,
+      other: { tenantId: w.sur, customerId: w.s.id },
+      answer: 'LATER',
+    });
+    expect(later).toMatchObject({ status: 'PENDING' });
+    const pendingId = (later as { decisionId: string }).decisionId;
+    // A DISTINCT kept as a record between two future members (n1, s1).
+    const distinct = await db().customerPairDecision.create({
+      data: {
+        ...canonicalCustomerPair(n, s),
+        status: 'DISTINCT',
+        matchedBy: ['PHONE'],
+        createdById: w.actor,
+      },
+    });
+    // n1 and s1 linked from a Norte session; c1 is not involved.
+    const grouped = await linker.link(w.actor, w.norte, {
+      groups: [{ members: [n, s] }],
+    });
+    expect(grouped.results[0]).toMatchObject({ status: 'LINKED' });
+    const groupId = (grouped.results[0] as { groupId: string }).groupId;
+    expect(
+      await db().customerPairDecision.count({ where: { id: pendingId } }),
+    ).toBe(1);
+
+    // SAME (c1, n1): c1 joins the group of n1 and s1.
+    expect(
+      await decisions.answer(w.actor, w.centro, {
+        customerId: w.c.id,
+        other: n,
+        answer: 'SAME',
+      }),
+    ).toEqual({ status: 'LINKED', groupId });
+    expect(await db().customerLinkMember.count({ where: { groupId } })).toBe(3);
+    expect(
+      await db().customerPairDecision.count({ where: { id: pendingId } }),
+    ).toBe(0);
+    expect(
+      await db().customerPairDecision.findUnique({
+        where: { id: distinct.id },
+        select: { status: true },
+      }),
+    ).toEqual({ status: 'DISTINCT' });
+    // Now linked: a late DISTINCT / LATER on (c1, s1) is refused.
+    await expect(
+      decisions.answer(w.actor, w.centro, {
+        customerId: w.c.id,
+        other: s,
+        answer: 'DISTINCT',
+      }),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'ALREADY_LINKED' }) as unknown,
+    });
+  });
+
+  it('POST /customer-links merging two groups removes the PENDING decisions between members of either group', async () => {
+    const w = await world();
+    const n = { tenantId: w.norte, customerId: w.n.id };
+    const s = { tenantId: w.sur, customerId: w.s.id };
+    const c = { tenantId: w.centro, customerId: w.c.id };
+    const oeste = await tenant('Oeste');
+    const este = await tenant('Este');
+    await member(w.actor, oeste, []);
+    await member(w.actor, este, []);
+    const o = { tenantId: oeste, customerId: (await customer(oeste, {})).id };
+    const e = { tenantId: este, customerId: (await customer(este, {})).id };
+    // Group A = (c1, o1), group B = (n1, e1).
+    const a = await linker.link(w.actor, w.centro, {
+      groups: [{ members: [c, o] }],
+    });
+    const b = await linker.link(w.actor, w.norte, {
+      groups: [{ members: [n, e] }],
+    });
+    expect([a.results[0].status, b.results[0].status]).toEqual([
+      'LINKED',
+      'LINKED',
+    ]);
+    // PENDING between members of either side (o1, e1) and one with a
+    // customer staying outside (s1); a DISTINCT (o1, n1).
+    const inside = await db().customerPairDecision.create({
+      data: {
+        ...canonicalCustomerPair(e, o),
+        status: 'PENDING',
+        matchedBy: ['PHONE'],
+      },
+    });
+    const outside = await db().customerPairDecision.create({
+      data: {
+        ...canonicalCustomerPair(o, s),
+        status: 'PENDING',
+        matchedBy: ['EMAIL'],
+      },
+    });
+    const kept = await db().customerPairDecision.create({
+      data: {
+        ...canonicalCustomerPair(n, o),
+        status: 'DISTINCT',
+        matchedBy: ['PHONE'],
+      },
+    });
+    // Merge through (c1, n1).
+    const merged = await linker.link(w.actor, w.centro, {
+      groups: [{ members: [c, n] }],
+    });
+    expect(merged.results[0]).toMatchObject({ status: 'LINKED', merged: true });
+    const left = await db().customerPairDecision.findMany({
+      where: { id: { in: [inside.id, outside.id, kept.id] } },
+      select: { id: true },
+    });
+    expect(left.map((r) => r.id).sort()).toEqual([outside.id, kept.id].sort());
   });
 
   it('SAME that would leave two customers of one branch → 409 GROUP_CONFLICT; expired token → 410', async () => {

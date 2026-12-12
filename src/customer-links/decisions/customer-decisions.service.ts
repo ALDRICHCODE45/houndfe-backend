@@ -23,8 +23,11 @@
  *   `other.matchToken` (duplicate-check, access NONE) stands for the hidden
  *   id; expired / invalid → 410 MATCH_TOKEN_EXPIRED.
  * Every write of a pair runs in one transaction under both customers'
- * advisory locks (the linking core's), retried on a concurrent-writer
- * conflict; still colliding → 409 LINKED_CONCURRENT_UPDATE.
+ * advisory locks (the linking core's; DISTINCT / LATER also lock their
+ * current groups before reading the pair), retried on a concurrent-writer
+ * conflict; still colliding → 409 LINKED_CONCURRENT_UPDATE. A link (any
+ * path) removes the PENDING decisions among all members of the resulting
+ * group (CustomerLinker.linkInTx).
  */
 import {
   BadRequestException,
@@ -360,7 +363,13 @@ export class CustomerDecisions {
     answer: 'DISTINCT' | 'LATER',
   ): Promise<DecisionResult> {
     return this.inTx(async (tx) => {
+      // The linking core's locks, before reading the pair: the customers'
+      // advisory locks (sorted), then their current groups (FOR UPDATE), so
+      // a link that merges them into one group, even without naming either
+      // of them, either commits first (409 ALREADY_LINKED below) or waits
+      // and then removes this PENDING decision with the group's others.
       await this.links.lockCustomers(tx, [mine, other]);
+      await this.links.lockGroupsOf(tx, [mine, other]);
       const state = await this.store.pairState(tx, mine, other);
       if (!state.mine || !state.other) throw customerNotFound();
       if (state.sameGroupId) {
