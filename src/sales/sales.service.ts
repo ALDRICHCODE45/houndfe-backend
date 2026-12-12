@@ -75,8 +75,11 @@ import {
   crossSourceTenantIds,
   isCrossStoreCredit,
   normalizeStoreCreditSources,
-  splitStoreCreditRestore,
+  crossSourcesOf,
+  planCancellationRestore,
+  sourceKeyOf,
 } from './shared-store-credit/store-credit-sources';
+import { mapLockRaceToConflict } from '../customer-links/shared-money/shared-credit';
 import {
   assertSourcesCover,
   readCrossSources,
@@ -6510,7 +6513,7 @@ export class SalesService {
         for (const [index, payment] of persisted.entries()) {
           if (!isCrossStoreCredit(payment)) continue;
           await useCrossStoreCredit(this.tenantPrisma.getClient(), {
-            debtorTenantId: tenantId,
+            saleTenantId: tenantId,
             source: sourceOf(crossSources, payment.sourceTenantId!),
             amountCents: payment.amountCents,
             saleId,
@@ -7489,24 +7492,15 @@ export class SalesService {
           : null;
       // T4 (S11) — what the sale was paid with store credit goes back to it
       // whatever the destination: only the rest needs one.
-      const storeCreditPaid =
-        preview !== null && sale.customerId
-          ? ((
-              await client.salePayment.aggregate({
-                where: { tenantId, saleId: sale.id, method: 'STORE_CREDIT' },
-                _sum: { amountCents: true },
-              })
-            )._sum.amountCents ?? 0)
-          : 0;
+      // linked-customers / T14 — the same plan as the restore (parts of other
+      // sucursales included), so this check and the execution agree.
       const expectedRestore =
         preview !== null
-          ? planCancellationStoreCredit({
+          ? await this.expectedCancellationStoreCreditedCents(sale, {
               grossCents: preview.paidCents,
-              storeCreditPaidCents: storeCreditPaid,
               deductionsCents: preview.paidCents - preview.expectedNetCents,
               destinationIsStoreCredit: false,
-              hasCustomer: sale.customerId !== null,
-            }).restoreCents
+            })
           : 0;
       if (
         preview !== null &&
@@ -7603,24 +7597,16 @@ export class SalesService {
       ));
     // T4.1 — the split the approval would write (same plan as
     // `applyCancellation`, with the expected deductions).
-    const storeCreditPaid =
-      refund.paidCents > 0 && sale.customerId
-        ? ((
-            await client.salePayment.aggregate({
-              where: { tenantId, saleId: sale.id, method: 'STORE_CREDIT' },
-              _sum: { amountCents: true },
-            })
-          )._sum.amountCents ?? 0)
-        : 0;
-    const plan = planCancellationStoreCredit({
-      grossCents: refund.paidCents,
-      storeCreditPaidCents: storeCreditPaid,
-      deductionsCents: refund.paidCents - refund.expectedNetCents,
-      destinationIsStoreCredit: destination?.type === 'STORE_CREDIT',
-      hasCustomer: sale.customerId !== null,
-    });
+    // linked-customers / T14 — `planCancellationRestore`, the plan the
+    // restore executes (parts of other sucursales included).
     const expectedStoreCreditedCents =
-      plan.restoreCents + plan.refundCreditCents;
+      refund.paidCents > 0
+        ? await this.expectedCancellationStoreCreditedCents(sale, {
+            grossCents: refund.paidCents,
+            deductionsCents: refund.paidCents - refund.expectedNetCents,
+            destinationIsStoreCredit: destination?.type === 'STORE_CREDIT',
+          })
+        : 0;
     return {
       outcome: 'PENDING_APPROVAL',
       saleId: sale.id,
@@ -9884,7 +9870,7 @@ export class SalesService {
         const movement = await useCrossStoreCredit(
           this.tenantPrisma.getClient(),
           {
-            debtorTenantId: tenantId,
+            saleTenantId: tenantId,
             source: sourceOf(crossSources, payment.sourceTenantId!),
             amountCents: payment.amountCents,
             saleId: sale.id,
@@ -10009,14 +9995,21 @@ export class SalesService {
    * a STORE_CREDIT destination takes the rest of the net for the sale's
    * customer); the restore is split over the parts by
    * `splitStoreCreditRestore` (excess deduction: own part first, then the
-   * other sucursales). Each part of another sucursal goes back to ITS
-   * customer (SALE_CANCEL_RESTORE in its ledger + REVERSAL); a source
-   * customer that no longer exists keeps its share pending in the refund
-   * (like a sale whose customer was deleted). Own parts and the destination
-   * credit need the sale's customer, as before.
+   * other sucursales) and targeted by `planCancellationRestore` (the same
+   * plan the previews use). Each part of another sucursal goes back to ITS
+   * customer (SALE_CANCEL_RESTORE in its ledger + REVERSAL).
+   *
+   * T14 — a source customer that no longer exists: its share is credited to
+   * the SALE's customer (SALE_CANCEL_RESTORE in the own ledger) and NO
+   * REVERSAL is written (the source sucursal's liability to the customer is
+   * gone, so it keeps owing the selling sucursal). Without a sale customer
+   * that share, like the own parts, stays in the refund (money, as before).
+   * The source rows are (re-)locked in (tenant, customer) order before
+   * anything is written; a lost lock race anywhere here is the retryable
+   * 409 CONCURRENT_UPDATE_CONFLICT, never a 500.
    */
   private async restoreCrossStoreCredit(
-    sale: Sale,
+    sale: Pick<Sale, 'id' | 'customerId'>,
     input: {
       parts: Awaited<ReturnType<typeof readStoreCreditParts>>;
       grossCents: number;
@@ -10028,67 +10021,115 @@ export class SalesService {
   ): Promise<void> {
     const tenantId = this.tenantPrisma.getTenantId();
     const client = this.tenantPrisma.getClient();
-    const plan = planCancellationStoreCredit({
+    await mapLockRaceToConflict(async () => {
+      const sources = crossSourcesOf(input.parts);
+      const alive = new Set<string>();
+      for (const [key, source] of sources) {
+        const balance = await lockStoreCreditBalance(
+          client,
+          source.tenantId,
+          source.customerId,
+        );
+        if (balance !== null) alive.add(key);
+      }
+      const customerId = sale.customerId ?? null;
+      const plan = planCancellationRestore({
+        parts: input.parts,
+        grossCents: input.grossCents,
+        deductionsCents: input.deductionsCents,
+        destinationIsStoreCredit: input.destinationIsStoreCredit,
+        hasCustomer: customerId !== null,
+        sourceExists: (source) => alive.has(sourceKeyOf(source)),
+      });
+      const created = await client.saleRefund.findFirstOrThrow({
+        where: { tenantId, saleId: sale.id },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { id: true },
+      });
+      const ownCreditCents = (fromSource: boolean) =>
+        plan.shares
+          .filter(
+            (share) =>
+              share.target === 'OWN_CUSTOMER' &&
+              (share.part.source !== null) === fromSource,
+          )
+          .reduce((sum, share) => sum + share.restoreCents, 0);
+      const toSaleCustomer = (
+        amountCents: number,
+        type: 'SALE_CANCEL_RESTORE' | 'REFUND_CREDIT',
+      ) =>
+        customerId === null
+          ? Promise.resolve()
+          : creditRefundToStoreCredit(client, tenantId, {
+              refundId: created.id,
+              customerId,
+              saleId: sale.id,
+              amountCents,
+              type,
+              actor: input.actor,
+              atCreation: true,
+              now: input.now,
+            });
+      await toSaleCustomer(ownCreditCents(false), 'SALE_CANCEL_RESTORE');
+      for (const { part, restoreCents, target } of plan.shares) {
+        if (target !== 'SOURCE' || part.source === null) continue;
+        await restoreRefundToSourceStoreCredit(client, tenantId, {
+          refundId: created.id,
+          saleId: sale.id,
+          salePaymentId: part.paymentId,
+          source: part.source,
+          amountCents: restoreCents,
+          actor: input.actor,
+          now: input.now,
+        });
+      }
+      // T14 — shares whose source customer was deleted: no REVERSAL.
+      await toSaleCustomer(ownCreditCents(true), 'SALE_CANCEL_RESTORE');
+      await toSaleCustomer(plan.refundCreditCents, 'REFUND_CREDIT');
+    });
+  }
+
+  /**
+   * linked-customers / T14 (doc 76 §9.7) — what a cancellation of the sale
+   * would settle with store credit (`planCancellationRestore`, the plan the
+   * restore executes): the bot's REFUND_DESTINATION_REQUIRED check and the
+   * 202 refundPreview use it so preview and execution agree, also for parts
+   * of other sucursales (live source → back there; deleted source → the
+   * sale's customer; no sale customer → money). Unlocked reads: the parts
+   * and, only when there are parts of other sucursales, which of their
+   * customers still exist.
+   */
+  private async expectedCancellationStoreCreditedCents(
+    sale: Pick<Sale, 'id' | 'customerId'>,
+    input: {
+      grossCents: number;
+      deductionsCents: number;
+      destinationIsStoreCredit: boolean;
+    },
+  ): Promise<number> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const parts = await readStoreCreditParts(client, tenantId, sale.id);
+    const sources = crossSourcesOf(parts);
+    const alive = new Set<string>();
+    if (sources.length > 0) {
+      const ids = sources.map(([, source]) => source.customerId);
+      const rows = await client.$queryRaw<
+        Array<{ tenantId: string; id: string }>
+      >(Prisma.sql`
+        SELECT "tenantId", "id" FROM "customers" WHERE "id" = ANY(${ids})`);
+      for (const row of rows) {
+        alive.add(sourceKeyOf({ tenantId: row.tenantId, customerId: row.id }));
+      }
+    }
+    return planCancellationRestore({
+      parts,
       grossCents: input.grossCents,
-      storeCreditPaidCents: input.parts.reduce(
-        (sum, part) => sum + part.amountCents,
-        0,
-      ),
       deductionsCents: input.deductionsCents,
       destinationIsStoreCredit: input.destinationIsStoreCredit,
-      hasCustomer: true,
-    });
-    const created = await client.saleRefund.findFirstOrThrow({
-      where: { tenantId, saleId: sale.id },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      select: { id: true },
-    });
-    const shares = splitStoreCreditRestore(input.parts, plan.restoreCents);
-    const ownCents = shares
-      .filter(({ part }) => part.source === null)
-      .reduce((sum, share) => sum + share.restoreCents, 0);
-    if (sale.customerId) {
-      await creditRefundToStoreCredit(client, tenantId, {
-        refundId: created.id,
-        customerId: sale.customerId,
-        saleId: sale.id,
-        amountCents: ownCents,
-        type: 'SALE_CANCEL_RESTORE',
-        actor: input.actor,
-        atCreation: true,
-        now: input.now,
-      });
-    }
-    for (const { part, restoreCents } of shares) {
-      if (part.source === null || restoreCents <= 0) continue;
-      const exists = await lockStoreCreditBalance(
-        client,
-        part.source.tenantId,
-        part.source.customerId,
-      );
-      if (exists === null) continue;
-      await restoreRefundToSourceStoreCredit(client, tenantId, {
-        refundId: created.id,
-        saleId: sale.id,
-        salePaymentId: part.paymentId,
-        source: part.source,
-        amountCents: restoreCents,
-        actor: input.actor,
-        now: input.now,
-      });
-    }
-    if (sale.customerId) {
-      await creditRefundToStoreCredit(client, tenantId, {
-        refundId: created.id,
-        customerId: sale.customerId,
-        saleId: sale.id,
-        amountCents: plan.refundCreditCents,
-        type: 'REFUND_CREDIT',
-        actor: input.actor,
-        atCreation: true,
-        now: input.now,
-      });
-    }
+      hasCustomer: (sale.customerId ?? null) !== null,
+      sourceExists: (source) => alive.has(sourceKeyOf(source)),
+    }).storeCreditedCents;
   }
 
   /**

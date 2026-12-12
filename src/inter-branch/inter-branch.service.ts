@@ -1,6 +1,6 @@
 /**
  * linked-customers / T13b (S6, doc 76 §9.8) — the inter-branch store credit
- * account («Norte le debe a Centro»):
+ * account (Norte's sale used Centro's balance → «Centro le debe a Norte»):
  *
  *   balances     net per pair of sucursales (`netBalances`), only pairs
  *                touching a sucursal where the person is an (active) member
@@ -17,8 +17,9 @@
  *                cash, no store credit moves. Concurrent settlements of a
  *                pair serialize on the lock, so they never exceed the net.
  *
- * Only sucursal names, amounts, the debtor sale's folio, the customer's name
- * and the actor are shown — never other data of another sucursal.
+ * Only sucursal names, amounts, the creditor (selling) sucursal's sale
+ * folio, the customer's name and the actor are shown — never other data of
+ * another sucursal.
  */
 import { Injectable } from '@nestjs/common';
 import { BranchAuthority } from '../product-links/branch-authority';

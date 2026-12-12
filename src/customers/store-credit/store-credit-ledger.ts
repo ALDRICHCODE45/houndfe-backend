@@ -197,9 +197,10 @@ interface CrossSaleRow {
  * linked-customers / T13b — the other sucursal's sale (folio + sucursal
  * name) of movements of THIS ledger written by a cross-branch use / its
  * cancellation, joined through the inter-branch row that names this
- * sucursal as the creditor and the movement as `creditorMovementId`. Raw SQL
- * with explicit tenants (the sale is in another sucursal); `saleId` narrows
- * it through its index.
+ * sucursal as the source — the DEBTOR since the T14 direction fix (its
+ * balance was used, it owes the selling sucursal, the creditor) — and the
+ * movement as `sourceMovementId`. Raw SQL with explicit tenants (the sale is
+ * in another sucursal); `saleId` narrows it through its index.
  */
 async function readCrossSales(
   tx: TenantClient,
@@ -210,15 +211,15 @@ async function readCrossSales(
   const saleIds = [...new Set(rows.map((row) => row.saleId!))];
   const movementIds = rows.map((row) => row.id);
   const found = await tx.$queryRaw<CrossSaleRow[]>(Prisma.sql`
-    SELECT ib."creditorMovementId" AS "movementId",
-           ib."debtorTenantId" AS "tenantId", t."name", s."folio"
+    SELECT ib."sourceMovementId" AS "movementId",
+           ib."creditorTenantId" AS "tenantId", t."name", s."folio"
     FROM "inter_branch_store_credit_movements" ib
-    JOIN "tenants" t ON t."id" = ib."debtorTenantId"
+    JOIN "tenants" t ON t."id" = ib."creditorTenantId"
     LEFT JOIN "sales" s
-      ON s."id" = ib."saleId" AND s."tenantId" = ib."debtorTenantId"
-    WHERE ib."creditorTenantId" = ${tenantId}
+      ON s."id" = ib."saleId" AND s."tenantId" = ib."creditorTenantId"
+    WHERE ib."debtorTenantId" = ${tenantId}
       AND ib."saleId" = ANY(${saleIds})
-      AND ib."creditorMovementId" = ANY(${movementIds})
+      AND ib."sourceMovementId" = ANY(${movementIds})
       AND ib."kind" IN ('USE', 'REVERSAL')`);
   return new Map(found.map((row) => [row.movementId, row]));
 }

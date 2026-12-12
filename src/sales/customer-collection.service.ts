@@ -521,7 +521,7 @@ export class CustomerCollectionService {
         }
         if (!input.crossSources) throw sharedStoreCreditDisabled();
         await useCrossStoreCredit(client, {
-          debtorTenantId: tenantId,
+          saleTenantId: tenantId,
           source: sourceOf(input.crossSources, sourceTenantId),
           amountCents: payment.amountCents,
           saleId: sale.saleId,

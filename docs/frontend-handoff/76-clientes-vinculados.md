@@ -268,7 +268,9 @@ Fase 5 (dinero) agrega claves: `update:LinkedCustomerMoneySettings` (§9.4), `re
 
 ## 9. Crédito y saldo a favor compartidos (fase 5, la última)
 
-**Decidido por el dueño (2026-12-12), las tres opciones recomendadas:** saldo a favor compartido = usar el saldo de otra sucursal con cuenta entre sucursales; crédito compartido = deuda total contra el límite de cada sucursal; reporte «Norte le debe a Centro» desde el inicio de la fase 5. Por defecto todo sigue por sucursal.
+**Decidido por el dueño (2026-12-12), las tres opciones recomendadas:** saldo a favor compartido = usar el saldo de otra sucursal con cuenta entre sucursales; crédito compartido = deuda total contra el límite de cada sucursal; reporte de la cuenta entre sucursales desde el inicio de la fase 5. Por defecto todo sigue por sucursal.
+
+> **Corrección de dirección (2026-12-12, T14).** Los ejemplos anteriores decían «Norte le debe a Centro» cuando Norte usa el saldo de Centro: estaba al revés. El saldo a favor de Centro es una deuda de **Centro** con el cliente; si Norte lo usa, la deuda de Centro baja y Norte entregó mercancía sin cobrarla, así que **Centro le debe a Norte**. El concepto elegido por el dueño no cambia; solo la dirección (corrección contable). Todos los ejemplos de abajo ya usan la dirección correcta.
 
 ### 9.1 Cómo funciona hoy (por sucursal)
 - **Crédito:** no hay saldo guardado; la deuda es la suma de lo pendiente de las ventas confirmadas del cliente en esa sucursal. Disponible = límite (del cliente o de la sucursal) − deuda. El POS bloquea o pide PIN según la política de la sucursal.
@@ -283,7 +285,7 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 
 **Saldo a favor compartido (recomendado):** cada sucursal **conserva su propio saldo** (es plata que esa sucursal le debe al cliente); compartir significa que en el cobro de Norte se puede **usar** el saldo que el cliente tiene en Centro.
 - El POS muestra «Saldo a favor: $300 (Norte $100 · Centro $200)» y la persona elige de cuál usar (o «usar todo»).
-- Usar saldo de Centro desde Norte descuenta el saldo del cliente de Centro (con su movimiento en el libro de Centro) y registra una **cuenta entre sucursales**: «Norte le debe a Centro $200». Un reporte muestra esos saldos para conciliarlos.
+- Usar saldo de Centro desde Norte descuenta el saldo del cliente de Centro (con su movimiento en el libro de Centro) y registra una **cuenta entre sucursales**: «Centro le debe a Norte $200» (la deuda de Centro con el cliente bajó $200 y Norte entregó la mercancía sin cobrarla). Un reporte muestra esos saldos para conciliarlos.
 - Prender o apagar el interruptor no mueve dinero: solo habilita o no el uso cruzado.
 
 **Crédito compartido (recomendado):** cada sucursal **conserva su límite y su política**, pero la deuda que cuenta es la **total del cliente en todas sus sucursales vinculadas**.
@@ -307,7 +309,7 @@ No existe hoy un ajuste «de todo el negocio» (todos los ajustes son por sucurs
 ### 9.5 Decisiones del dueño (2026-12-12)
 1. Saldo a favor compartido: «Usar el saldo de otra sucursal (Recomendado)».
 2. Crédito compartido: «Deuda total vs límite de cada sucursal (Recomendado)».
-3. Reporte «Norte le debe a Centro»: «Desde el inicio (Recomendado)».
+3. Reporte de la cuenta entre sucursales (la opción se llamó «Norte le debe a Centro», con la dirección al revés; ver la corrección al inicio de §9): «Desde el inicio (Recomendado)».
 
 ### 9.6 Crédito compartido (`sharedCredit: true`), fase 5a
 
@@ -358,15 +360,22 @@ Cuando está prendido y el cliente está en un grupo real:
 - Todo en una transacción: el saldo de la otra sucursal, la venta y la cuenta entre sucursales se escriben juntos o nada.
 
 **Cancelar / devolver.** Cada parte de saldo a favor vuelve **a la sucursal y al cliente de donde salió** (`SALE_CANCEL_RESTORE` en su libro) y la cuenta entre sucursales se revierte. Devolver a saldo a favor por un reembolso sigue acreditando al cliente de la sucursal de la venta.
-- Si hay deducciones al cancelar (doc 74), salen primero de la parte en dinero, después del saldo a favor de esta sucursal y al final de las partes de otras sucursales (ordenadas por sucursal). Lo que se deduce de una parte de otra sucursal queda en la cuenta entre sucursales (Norte se queda ese dinero); la reversión es solo por lo que se devolvió.
+- Si hay deducciones al cancelar (doc 74), salen primero de la parte en dinero, después del saldo a favor de esta sucursal y al final de las partes de otras sucursales (ordenadas por sucursal). Lo que se deduce de una parte de otra sucursal queda en la cuenta entre sucursales (Norte se queda ese dinero, así que Centro le sigue debiendo esa parte a Norte); la reversión es solo por lo que se devolvió.
+- **Si el cliente de la sucursal de origen ya no existe** (se borró después del uso): esa parte se acredita como saldo a favor al **cliente de la venta** (`SALE_CANCEL_RESTORE` en el libro de esta sucursal) y **no** se escribe `REVERSAL`: la deuda de Centro con ese cliente ya no existe, así que Centro le sigue debiendo a Norte esa parte (y Norte ahora le debe al cliente en su saldo). Si la venta tampoco tiene cliente, esa parte queda pendiente en el reembolso como dinero (igual que las partes de esta sucursal en una venta sin cliente).
+- La vista previa del bot (`refundPreview.expectedStoreCreditedCents` / `expectedRefundPendingCents` y el 422 `REFUND_DESTINATION_REQUIRED`) usa el mismo cálculo que la cancelación: las partes de otras sucursales cuentan como saldo a favor devuelto (a su origen, o al cliente de la venta si el origen se borró); sin cliente en la venta, solo las de origen que todavía existe.
 - La cancelación devuelve el saldo aunque el ajuste esté apagado o el cliente ya no esté vinculado: devolver dinero nunca depende del ajuste.
-- En el historial de reembolsos, la fila `STORE_CREDITED` trae `after.sourceTenantId` para las partes de otra sucursal.
+- En el historial de reembolsos, la fila `STORE_CREDITED` trae `after.sourceTenantId` para las partes de otra sucursal (no en la parte acreditada al cliente de la venta porque el origen se borró).
+- **Concurrencia.** Los usos cruzados (cobro del POS, «Registrar pago», «Cobrar todo») y las cancelaciones de ventas con partes de otras sucursales bloquean los clientes de las sucursales involucradas; si dos operaciones simultáneas chocan, una responde **409 `CONCURRENT_UPDATE_CONFLICT`**: no se escribió nada y se puede reintentar tal cual. Lo mismo puede responder la cancelación del bot aprobada desde la bandeja con mucha concurrencia sobre el mismo cliente (409 reintentable; aprobar de nuevo).
 
-### 9.8 Cuenta entre sucursales («Norte le debe a Centro»), fase 5b
+### 9.8 Cuenta entre sucursales («Centro le debe a Norte»), fase 5b
 
-Cada uso cruzado escribe un movimiento: `USE` (Norte usó $X del saldo de Centro → Norte debe $X a Centro), `REVERSAL` (cancelación) y `SETTLEMENT` (se saldó entre sucursales).
+El saldo a favor de una sucursal es lo que **esa sucursal** le debe al cliente: si una venta de Norte usa el saldo de Centro, la deuda de Centro con el cliente baja y Norte entregó la mercancía sin cobrarla, así que **Centro le debe a Norte** (los ejemplos anteriores a 2026-12-12 decían lo contrario; era un error).
 
-Saldo de un par: lo que Norte debe a Centro = Σ `USE` − Σ `REVERSAL` − Σ `SETTLEMENT` de Norte→Centro, menos lo mismo de Centro→Norte (si Centro también usó saldo de Norte, se compensa). El que queda positivo es el deudor; puede invertirse (una cancelación después de saldar devuelve el saldo al cliente en Centro, y entonces Centro le debe a Norte).
+Cada uso cruzado escribe un movimiento: `USE` (Norte usó $X del saldo de Centro → **Centro** debe $X a **Norte**: deudora = la sucursal del saldo, acreedora = la de la venta), `REVERSAL` (cancelación; misma dirección que su `USE`) y `SETTLEMENT` (se saldó entre sucursales: la deudora le paga a la acreedora).
+
+Saldo de un par: lo que Centro debe a Norte = Σ `USE` − Σ `REVERSAL` − Σ `SETTLEMENT` de Centro→Norte, menos lo mismo de Norte→Centro (si Centro también vendió usando saldo de Norte, se compensa). El que queda positivo es el deudor; puede invertirse (una cancelación después de saldar devuelve el saldo al cliente en Centro, y entonces Norte le debe a Centro).
+
+Datos de desarrollo: los `USE` / `REVERSAL` escritos antes de la corrección (solo en dev) conservan la dirección vieja; no se migran.
 
 Visibilidad: «sucursales que puedo ver» = sucursales activas donde sos miembro con `read:InterBranchBalance` (la de la sesión no hace falta ni alcanza sola). Sin ninguna → 403 `INSUFFICIENT_PERMISSIONS`. Todas las rutas responden `Cache-Control: no-store`.
 
@@ -375,11 +384,11 @@ Visibilidad: «sucursales que puedo ver» = sucursales activas donde sos miembro
 
 ```json
 { "id": "…", "kind": "USE", "amountCents": 2000,
-  "debtor": { "tenantId": "norte", "name": "Norte" }, "creditor": { "tenantId": "centro", "name": "Centro" },
+  "debtor": { "tenantId": "centro", "name": "Centro" }, "creditor": { "tenantId": "norte", "name": "Norte" },
   "sale": { "id": "…", "folio": "N-…" }, "customer": { "name": "Ana López" },
   "note": null, "by": { "id": "…", "name": "Cajera Norte" }, "at": "2026-12-12T16:00:00.000Z" }
 ```
-  `kind`: `USE` | `REVERSAL` | `SETTLEMENT`. `sale` es la venta de la sucursal deudora (solo id y folio); `customer` solo el nombre (el de la venta; si ya no existe, el de la sucursal acreedora). En `SETTLEMENT`, `sale` y `customer` son `null` y `note` trae la nota. `by` es `null` si el usuario se borró.
+  `kind`: `USE` | `REVERSAL` | `SETTLEMENT`. `sale` es la venta de la sucursal **acreedora** (la que vendió; solo id y folio); `customer` solo el nombre (el de la venta; si ya no existe, el del cliente de la sucursal deudora cuyo saldo se usó). En `SETTLEMENT`, `sale` y `customer` son `null` y `note` trae la nota. `by` es `null` si el usuario se borró.
 - `POST /inter-branch/store-credit/settlements` `{ "debtorTenantId", "creditorTenantId", "amountCents", "note"? }` → **201** `{ "movement": { …fila SETTLEMENT como arriba… }, "netCents": 1500 }` (`netCents` = lo que sigue debiendo el deudor después). Registra que se saldó: **no mueve caja ni saldo a favor**, es el registro de la conciliación.
   - Exige `create:InterBranchSettlement` en la sucursal deudora **o** en la acreedora (ser miembro, sucursal activa); si no, 403. La sucursal de la sesión no importa.
   - `amountCents` entero 1–2147483647; `note` opcional hasta 500 (vacía → `null`); ids 1–100 caracteres; otro campo → 400. Deudora = acreedora → 400 `INVALID_ARGUMENT`.
@@ -408,6 +417,7 @@ Visibilidad: «sucursales que puedo ver» = sucursales activas donde sos miembro
 | 422 | `SHARED_STORE_CREDIT_DISABLED` | `sourceTenantId` de otra sucursal con el ajuste apagado |
 | 400 | `STORE_CREDIT_SOURCE_INVALID` / `STORE_CREDIT_SOURCE_DUPLICATE` | origen inválido o repetido (§9.7) |
 | 422 | `SETTLEMENT_EXCEEDS_BALANCE` | registro de saldo entre sucursales mayor a lo que se debe hoy (`netCents`) (§9.8) |
+| 409 | `CONCURRENT_UPDATE_CONFLICT` | uso cruzado de saldo a favor, cancelación con partes de otras sucursales o cancelación del bot aprobada desde la bandeja chocó con otra operación simultánea del mismo cliente; nada se escribió, reintentar (§9.7) |
 
 ## 11. Fases
 

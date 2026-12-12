@@ -10,8 +10,12 @@
  *    cash session only gets the cash;
  *  - refusals write nothing: insufficient (with the sucursal), switch off,
  *    not linked; `sourceTenantId` = own sucursal behaves exactly as today;
+ *  - the inter-branch rows: debtor = Centro (the source; its liability to the
+ *    customer dropped), creditor = Norte (the sale) — T14 direction fix;
  *  - cancelling gives the part back to Centro (SALE_CANCEL_RESTORE) and
- *    writes the REVERSAL;
+ *    writes the REVERSAL; with Centro's customer deleted meanwhile the share
+ *    goes to Norte's customer (no REVERSAL), or stays in the refund (money)
+ *    when the sale has no customer either (T14);
  *  - two concurrent charges in Norte and Sur spending Centro's balance never
  *    overdraft it.
  *
@@ -364,12 +368,13 @@ describeIfDb('shared store credit across linked customers (PostgreSQL)', () => {
     expect(await interBranchOf(saleId)).toEqual([
       expect.objectContaining({
         kind: 'USE',
-        debtorTenantId: norte.tenantId,
-        creditorTenantId: centro.tenantId,
+        // T14 — Centro's balance was spent: Centro owes Norte
+        debtorTenantId: centro.tenantId,
+        creditorTenantId: norte.tenantId,
         amountCents: 2000,
         salePaymentId: crossRow.id,
-        creditorCustomerId: centro.customerId,
-        creditorMovementId: centroDebit.id,
+        sourceCustomerId: centro.customerId,
+        sourceMovementId: centroDebit.id,
         createdById: norte.member.userId,
       }),
     ]);
@@ -498,7 +503,7 @@ describeIfDb('shared store credit across linked customers (PostgreSQL)', () => {
     }
     expect(await balanceOf(centro)).toBe(300);
     const uses = await prisma.interBranchStoreCreditMovement.findMany({
-      where: { creditorTenantId: centro.tenantId },
+      where: { debtorTenantId: centro.tenantId },
     });
     expect(uses.map((u) => u.amountCents)).toEqual([700]);
   });
@@ -663,10 +668,10 @@ describeIfDb('shared store credit across linked customers (PostgreSQL)', () => {
       ['REVERSAL', 2500],
     ]);
     expect(account[1]).toMatchObject({
-      debtorTenantId: norte.tenantId,
-      creditorTenantId: centro.tenantId,
+      debtorTenantId: centro.tenantId,
+      creditorTenantId: norte.tenantId,
       salePaymentId: account[0].salePaymentId,
-      creditorMovementId: restore.id,
+      sourceMovementId: restore.id,
     });
     const refund = await prisma.saleRefund.findFirstOrThrow({
       where: { saleId },
@@ -703,5 +708,95 @@ describeIfDb('shared store credit across linked customers (PostgreSQL)', () => {
     expect(
       (await interBranchOf(saleId)).filter((r) => r.kind === 'REVERSAL'),
     ).toHaveLength(1);
+  });
+  it('T14 — Centro customer deleted after the use: cancelling credits that share to Norte’s customer (SALE_CANCEL_RESTORE), no REVERSAL; the USE stays (Centro keeps owing Norte)', async () => {
+    const { norte, centro } = await linkedPair(500, 4000);
+    const saleId = await draft(norte, 3);
+    const charged = await charge(norte, saleId, {
+      payments: [
+        {
+          method: 'store_credit',
+          amountCents: 2500,
+          sourceTenantId: centro.tenantId,
+        },
+        { method: 'store_credit', amountCents: 500 },
+      ],
+    });
+    expect(charged.status).toBe(201);
+    await prisma.customer.delete({ where: { id: centro.customerId } });
+
+    const res = await request(server())
+      .post(`/sales/${saleId}/cancel`)
+      .set('Authorization', auth(norte))
+      .send({ reason: 'OTHER' });
+    expect([res.status, res.body.error]).toEqual([200, undefined]);
+    expect(res.body.refund).toMatchObject({
+      grossCents: 3000,
+      netCents: 3000,
+      remainingCents: 0,
+    });
+
+    // own 500 + the orphaned 2500, both in Norte's ledger
+    expect(await balanceOf(norte)).toBe(3000);
+    const restores = (await ledgerOf(norte)).filter(
+      (m) => m.type === 'SALE_CANCEL_RESTORE',
+    );
+    expect(restores.map((m) => m.amountCents).sort()).toEqual([2500, 500]);
+    expect(restores.every((m) => m.saleId === saleId)).toBe(true);
+
+    const account = await interBranchOf(saleId);
+    expect(account.map((r) => [r.kind, r.amountCents])).toEqual([
+      ['USE', 2500],
+    ]);
+    expect(account[0]).toMatchObject({
+      debtorTenantId: centro.tenantId,
+      creditorTenantId: norte.tenantId,
+      sourceCustomerId: null,
+    });
+    const refund = await prisma.saleRefund.findFirstOrThrow({
+      where: { saleId },
+    });
+    expect(refund.storeCreditedCents).toBe(3000);
+    expect(refund.settledCents).toBe(3000);
+  });
+
+  it('T14 — Centro customer deleted and the sale has no customer: that share stays in the refund (money), nothing credited, no REVERSAL', async () => {
+    const { norte, centro } = await linkedPair(0, 4000);
+    const saleId = await draft(norte, 3);
+    const charged = await charge(norte, saleId, {
+      payments: [
+        {
+          method: 'store_credit',
+          amountCents: 2500,
+          sourceTenantId: centro.tenantId,
+        },
+        { method: 'cash', amountCents: 500 },
+      ],
+    });
+    expect(charged.status).toBe(201);
+    await prisma.customer.delete({ where: { id: centro.customerId } });
+    await prisma.sale.update({
+      where: { id: saleId },
+      data: { customerId: null },
+    });
+
+    const res = await request(server())
+      .post(`/sales/${saleId}/cancel`)
+      .set('Authorization', auth(norte))
+      .send({ reason: 'OTHER' });
+    expect([res.status, res.body.error]).toEqual([200, undefined]);
+    expect(res.body.refund).toMatchObject({
+      grossCents: 3000,
+      netCents: 3000,
+      remainingCents: 3000,
+    });
+    expect(await balanceOf(norte)).toBe(0);
+    expect(
+      (await interBranchOf(saleId)).map((r) => [r.kind, r.amountCents]),
+    ).toEqual([['USE', 2500]]);
+    const refund = await prisma.saleRefund.findFirstOrThrow({
+      where: { saleId },
+    });
+    expect(refund.storeCreditedCents).toBe(0);
   });
 });

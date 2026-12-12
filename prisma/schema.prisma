@@ -3328,8 +3328,8 @@ model CustomerStoreCreditMovement {
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
   sale     Sale?    @relation(fields: [saleId], references: [id], onDelete: SetNull)
   // linked-customers / T13a — the inter-branch row of a cross-branch use /
-  // reversal (this movement is then in the CREDITOR ledger and `saleId` is
-  // the debtor sucursal's sale).
+  // reversal (this movement is then in the SOURCE sucursal's ledger — the
+  // debtor since T14 — and `saleId` is the selling (creditor) sucursal's sale).
   interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
 
   @@unique([seq])
@@ -7286,8 +7286,11 @@ model BusinessSettingsEvent {
 }
 
 // linked-customers / T13a (S6, doc 76 §9.7, §9.8) — the inter-branch store
-// credit account («Norte le debe a Centro»). One row per cross-branch use
-// (USE: the debtor sucursal's sale used `amountCents` of the creditor
+// credit account. A sucursal's store credit balance is its debt to the
+// customer, so when Norte's sale spends the customer's Centro balance,
+// CENTRO OWES NORTE (T14 direction fix, migration
+// 20270112000200_inter_branch_direction). One row per cross-branch use
+// (USE: the creditor sucursal's sale used `amountCents` of the debtor
 // sucursal's store credit), per cancellation of such a part (REVERSAL) and
 // per settlement between sucursales (SETTLEMENT, T13b; a record only, no
 // cash). Net debt of a pair = Σ USE − Σ REVERSAL − Σ SETTLEMENT. Append-only.
@@ -7303,31 +7306,35 @@ enum InterBranchStoreCreditMovementKind {
 }
 
 model InterBranchStoreCreditMovement {
-  id                 String                             @id @default(uuid())
-  kind               InterBranchStoreCreditMovementKind
-  // The sucursal whose sale used the credit (it owes the money).
-  debtorTenantId     String
-  // The sucursal whose customer's balance was used (it is owed).
-  creditorTenantId   String
-  amountCents        Int
-  // The debtor's sale and its STORE_CREDIT payment row (USE / REVERSAL).
-  saleId             String?
-  salePaymentId      String?
-  // The creditor's customer and its ledger movement (SALE_DEBIT on USE,
-  // SALE_CANCEL_RESTORE on REVERSAL).
-  creditorCustomerId String?
-  creditorMovementId String?
-  note               String?
-  createdById        String?
-  createdAt          DateTime                           @default(now())
+  id               String                             @id @default(uuid())
+  kind             InterBranchStoreCreditMovementKind
+  // USE / REVERSAL: the SOURCE sucursal, whose customer's balance was used
+  // (its liability to the customer dropped: it owes the selling sucursal).
+  // SETTLEMENT: the sucursal that pays.
+  debtorTenantId   String
+  // USE / REVERSAL: the sucursal of the sale (it delivered the goods; it is
+  // owed). SETTLEMENT: the sucursal that is paid.
+  creditorTenantId String
+  amountCents      Int
+  // The creditor's (selling sucursal's) sale and its STORE_CREDIT payment
+  // row (USE / REVERSAL).
+  saleId           String?
+  salePaymentId    String?
+  // The source (debtor) sucursal's customer and its ledger movement
+  // (SALE_DEBIT on USE, SALE_CANCEL_RESTORE on REVERSAL).
+  sourceCustomerId String?
+  sourceMovementId String?
+  note             String?
+  createdById      String?
+  createdAt        DateTime                           @default(now())
 
-  debtor           Tenant                       @relation("InterBranchStoreCreditDebtor", fields: [debtorTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  creditor         Tenant                       @relation("InterBranchStoreCreditCreditor", fields: [creditorTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  sale             Sale?                        @relation(fields: [saleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  salePayment      SalePayment?                 @relation(fields: [salePaymentId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  creditorCustomer Customer?                    @relation(fields: [creditorCustomerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  creditorMovement CustomerStoreCreditMovement? @relation(fields: [creditorMovementId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  createdBy        User?                        @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  debtor         Tenant                       @relation("InterBranchStoreCreditDebtor", fields: [debtorTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  creditor       Tenant                       @relation("InterBranchStoreCreditCreditor", fields: [creditorTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  sale           Sale?                        @relation(fields: [saleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  salePayment    SalePayment?                 @relation(fields: [salePaymentId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  sourceCustomer Customer?                    @relation(fields: [sourceCustomerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  sourceMovement CustomerStoreCreditMovement? @relation(fields: [sourceMovementId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  createdBy      User?                        @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   @@index([debtorTenantId, creditorTenantId, createdAt])
   @@index([creditorTenantId, createdAt])

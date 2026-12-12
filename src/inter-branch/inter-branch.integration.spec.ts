@@ -4,8 +4,10 @@
  * PostgreSQL through the production routes (JWT → tenant → CASL), with the
  * SAME customer linked in two or three sucursales:
  *
- *  - after a cross spend (T13a POS charge) the balances show «Norte le debe
- *    a Centro», the movements list it with the sale folio and the customer;
+ *  - after a cross spend (T13a POS charge: Norte's sale paid with the
+ *    customer's Centro balance) the balances show «Centro le debe a Norte»
+ *    (T14: Centro's liability to the customer dropped, Norte delivered the
+ *    goods), the movements list it with the sale folio and the customer;
  *    Centro's store credit ledger shows Norte's folio and name; cancelling
  *    reduces the net;
  *  - settlements need create:InterBranchSettlement in the debtor or the
@@ -245,23 +247,26 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
     return saleId;
   }
 
-  /** A sale in `debtor` paid entirely with `creditor`'s store credit. */
+  /**
+   * A sale in `seller` paid entirely with `source`'s store credit (T14:
+   * `source` then owes `seller`).
+   */
   async function crossSale(
-    debtor: Branch,
-    creditor: Branch,
+    seller: Branch,
+    source: Branch,
     quantity: number,
   ): Promise<string> {
-    const saleId = await draft(debtor, quantity);
+    const saleId = await draft(seller, quantity);
     const res = await request(server())
       .post(`/sales/drafts/${saleId}/charge`)
-      .set('Authorization', auth(debtor))
+      .set('Authorization', auth(seller))
       .set('Idempotency-Key', randomUUID())
       .send({
         payments: [
           {
             method: 'store_credit',
             amountCents: quantity * PRICE,
-            sourceTenantId: creditor.tenantId,
+            sourceTenantId: source.tenantId,
           },
         ],
       });
@@ -292,7 +297,7 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
   // Balances, movements, ledger view, cancellation
   // ---------------------------------------------------------------------------
 
-  it('cross spend → Norte owes Centro (balances, movements, Centro ledger with Norte folio); cancel reduces it; visibility by key + membership', async () => {
+  it('cross spend in Norte with Centro balance → CENTRO owes NORTE (balances, movements, Centro ledger with Norte folio); cancel reduces it; visibility by key + membership', async () => {
     const { norte, centro } = await linkedPair(0, 5000);
     const sur = await branch('Sur');
     const sale1 = await crossSale(norte, centro, 2); // 2000
@@ -308,11 +313,13 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
     const res = await balances(centroManager);
     expect(res.status).toBe(200);
     expect(res.headers['cache-control']).toBe('no-store');
+    // T14 — Centro's liability to the customer dropped by 3000 and Norte
+    // delivered the goods: Centro owes Norte.
     expect(res.body).toEqual({
       items: [
         {
-          debtor: { tenantId: norte.tenantId, name: 'Norte' },
-          creditor: { tenantId: centro.tenantId, name: 'Centro' },
+          debtor: { tenantId: centro.tenantId, name: 'Centro' },
+          creditor: { tenantId: norte.tenantId, name: 'Norte' },
           netCents: 3000,
         },
       ],
@@ -338,8 +345,8 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
         id: expect.any(String),
         kind: 'USE',
         amountCents: 1000,
-        debtor: { tenantId: norte.tenantId, name: 'Norte' },
-        creditor: { tenantId: centro.tenantId, name: 'Centro' },
+        debtor: { tenantId: centro.tenantId, name: 'Centro' },
+        creditor: { tenantId: norte.tenantId, name: 'Norte' },
         sale: { id: sale2, folio: folioOf.get(sale2) },
         customer: { name: 'Ana López' },
         note: null,
@@ -410,23 +417,23 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
   it('settlement: key in debtor or creditor, capped at the net (422), records a SETTLEMENT (no cash), concurrent ones never exceed', async () => {
     const { norte, centro } = await linkedPair(0, 5000);
     const sur = await branch('Sur');
-    await crossSale(norte, centro, 2); // Norte owes 2000
+    await crossSale(norte, centro, 2); // T14: Centro owes Norte 2000
 
     const body = (amountCents: number) => ({
-      debtorTenantId: norte.tenantId,
-      creditorTenantId: centro.tenantId,
+      debtorTenantId: centro.tenantId,
+      creditorTenantId: norte.tenantId,
       amountCents,
       note: 'transferencia 12/12',
     });
 
     // permissions: read only → 403; the key in an unrelated sucursal → 403
-    const reader = await manager(centro, [READ]);
+    const reader = await manager(norte, [READ]);
     expect((await settle(reader, body(100))).status).toBe(403);
     const outsider = await manager(sur, [SETTLE, READ]);
     expect((await settle(outsider, body(100))).status).toBe(403);
 
-    // the creditor's key is enough
-    const creditorManager = await manager(centro, [SETTLE, READ]);
+    // the creditor's (Norte's) key is enough
+    const creditorManager = await manager(norte, [SETTLE, READ]);
     const over = await settle(creditorManager, body(2001));
     expect(over.status).toBe(422);
     expect(over.body).toMatchObject({
@@ -441,8 +448,8 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
         id: expect.any(String),
         kind: 'SETTLEMENT',
         amountCents: 500,
-        debtor: { tenantId: norte.tenantId, name: 'Norte' },
-        creditor: { tenantId: centro.tenantId, name: 'Centro' },
+        debtor: { tenantId: centro.tenantId, name: 'Centro' },
+        creditor: { tenantId: norte.tenantId, name: 'Norte' },
         sale: null,
         customer: null,
         note: 'transferencia 12/12',
@@ -451,17 +458,18 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
       },
       netCents: 1500,
     });
-    // wrong direction (Centro owes nothing) → 422 netCents 0
+    // wrong direction (Norte owes nothing) → 422 netCents 0
     const reverse = await settle(creditorManager, {
       ...body(1),
-      debtorTenantId: centro.tenantId,
-      creditorTenantId: norte.tenantId,
+      debtorTenantId: norte.tenantId,
+      creditorTenantId: centro.tenantId,
     });
     expect(reverse.status).toBe(422);
     expect(reverse.body.netCents).toBe(0);
 
-    // the debtor's key, concurrently: 5 × 400 against 1500 → exactly 3 pass
-    const debtorManager = await manager(norte, [SETTLE]);
+    // the debtor's (Centro's) key, concurrently: 5 × 400 against 1500 →
+    // exactly 3 pass
+    const debtorManager = await manager(centro, [SETTLE]);
     const results = await Promise.all(
       Array.from({ length: 5 }, () => settle(debtorManager, body(400))),
     );
@@ -472,7 +480,7 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
       expect.objectContaining({ netCents: 300 }),
     ]);
     const rows = await prisma.interBranchStoreCreditMovement.findMany({
-      where: { debtorTenantId: norte.tenantId, kind: 'SETTLEMENT' },
+      where: { debtorTenantId: centro.tenantId, kind: 'SETTLEMENT' },
     });
     expect(rows.reduce((s, r) => s + r.amountCents, 0)).toBe(1700);
     expect(rows.every((r) => r.saleId === null)).toBe(true);

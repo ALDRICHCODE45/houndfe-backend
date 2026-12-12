@@ -89,9 +89,10 @@ export class InterBranchStore {
 
   /**
    * Movements touching `tenantIds` (as debtor or creditor), newest first by
-   * (createdAt, id), strictly after `after`. The sale is the DEBTOR's sale
-   * (folio only); the customer name is that sale's customer, else the
-   * creditor's customer whose balance was used.
+   * (createdAt, id), strictly after `after`. The sale is the CREDITOR's sale
+   * (T14: the selling sucursal is owed; folio only); the customer name is
+   * that sale's customer, else the source (debtor) customer whose balance
+   * was used.
    */
   page(input: {
     tenantIds: readonly string[];
@@ -116,12 +117,12 @@ export class InterBranchStore {
       JOIN "tenants" dt ON dt."id" = ib."debtorTenantId"
       JOIN "tenants" ct ON ct."id" = ib."creditorTenantId"
       LEFT JOIN "sales" s
-        ON s."id" = ib."saleId" AND s."tenantId" = ib."debtorTenantId"
+        ON s."id" = ib."saleId" AND s."tenantId" = ib."creditorTenantId"
       LEFT JOIN "customers" sc
         ON sc."id" = s."customerId" AND sc."tenantId" = s."tenantId"
       LEFT JOIN "customers" cc
-        ON cc."id" = ib."creditorCustomerId"
-       AND cc."tenantId" = ib."creditorTenantId"
+        ON cc."id" = ib."sourceCustomerId"
+       AND cc."tenantId" = ib."debtorTenantId"
       LEFT JOIN "users" u ON u."id" = ib."createdById"
       WHERE (ib."debtorTenantId" = ANY(${ids})
              OR ib."creditorTenantId" = ANY(${ids}))

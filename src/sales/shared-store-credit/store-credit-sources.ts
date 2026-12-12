@@ -9,6 +9,7 @@
  * pre-T13a ones.
  */
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
+import { planCancellationStoreCredit } from '../refunds/refund-store-credit';
 
 export interface SourcedTender {
   method: string;
@@ -110,8 +111,9 @@ export interface StoreCreditPart {
  * order: the own-sucursal parts, then the other sucursales' parts by
  * (tenantId, customerId, paymentId). So while the own part can absorb a
  * deduction the inter-branch account is reversed in full; a part that
- * absorbs some keeps that much as a USE without REVERSAL (the debtor
- * sucursal kept the money as the deduction).
+ * absorbs some keeps that much as a USE without REVERSAL (the selling
+ * sucursal kept the money as the deduction, so the source sucursal keeps
+ * owing it).
  *
  * Returns every part (input order) with what goes back to it (0 … amount).
  */
@@ -139,4 +141,99 @@ export function splitStoreCreditRestore<P extends StoreCreditPart>(
     part,
     restoreCents: part.amountCents - (absorbed.get(part) ?? 0),
   }));
+}
+
+/** Stable key of a source customer (`tenant` NUL `customer`). */
+export function sourceKeyOf(source: StoreCreditSourceRef): string {
+  return `${source.tenantId}\u0000${source.customerId}`;
+}
+
+/**
+ * The distinct sources of the parts of other sucursales, sorted by
+ * (tenant, customer) — the lock order of `SharedStoreCredit.lockForRestore`.
+ */
+export function crossSourcesOf(
+  parts: readonly StoreCreditPart[],
+): Array<[string, StoreCreditSourceRef]> {
+  const sources = new Map<string, StoreCreditSourceRef>();
+  for (const part of parts) {
+    if (part.source !== null)
+      sources.set(sourceKeyOf(part.source), part.source);
+  }
+  return [...sources.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+}
+
+/**
+ * Where a share of the store credit of a cancelled sale goes:
+ *   OWN_CUSTOMER — SALE_CANCEL_RESTORE for the sale's customer (an own part,
+ *                  or a part whose source customer was deleted: no REVERSAL,
+ *                  the source sucursal keeps owing the selling one);
+ *   SOURCE       — back to the source customer + REVERSAL;
+ *   NONE         — nothing to credit (zero share, or no customer to receive
+ *                  it: it stays in the refund, i.e. money).
+ */
+export type RestoreTarget = 'OWN_CUSTOMER' | 'SOURCE' | 'NONE';
+
+export interface CancellationRestorePlan<P extends StoreCreditPart> {
+  shares: Array<{ part: P; restoreCents: number; target: RestoreTarget }>;
+  /** REFUND_CREDIT for the sale's customer (STORE_CREDIT destination). */
+  refundCreditCents: number;
+  /** Everything the cancellation settles with store credit. */
+  storeCreditedCents: number;
+}
+
+/**
+ * linked-customers / T14 (doc 76 §9.7) — THE plan of the store credit of a
+ * cancellation, shared by the restore (`SalesService.restoreCrossStoreCredit`)
+ * and the previews (bot REFUND_DESTINATION_REQUIRED, the 202 refundPreview),
+ * so both always agree. The amounts are `planCancellationStoreCredit`'s (the
+ * deduction rule does not depend on who receives the credit) split by
+ * `splitStoreCreditRestore`; the targets:
+ *   - own part → the sale's customer, else NONE (stays in the refund);
+ *   - part of another sucursal → its source customer when it still exists;
+ *     otherwise the sale's customer, else NONE;
+ *   - the REFUND_CREDIT needs the sale's customer.
+ * With only own parts the totals equal the pre-T14 ones exactly.
+ */
+export function planCancellationRestore<P extends StoreCreditPart>(input: {
+  parts: readonly P[];
+  grossCents: number;
+  deductionsCents: number;
+  destinationIsStoreCredit: boolean;
+  hasCustomer: boolean;
+  sourceExists: (source: StoreCreditSourceRef) => boolean;
+}): CancellationRestorePlan<P> {
+  const plan = planCancellationStoreCredit({
+    grossCents: input.grossCents,
+    storeCreditPaidCents: input.parts.reduce(
+      (sum, part) => sum + part.amountCents,
+      0,
+    ),
+    deductionsCents: input.deductionsCents,
+    destinationIsStoreCredit: input.destinationIsStoreCredit,
+    hasCustomer: true,
+  });
+  const shares = splitStoreCreditRestore(input.parts, plan.restoreCents).map(
+    ({ part, restoreCents }) => {
+      let target: RestoreTarget;
+      if (restoreCents <= 0) target = 'NONE';
+      else if (part.source !== null && input.sourceExists(part.source)) {
+        target = 'SOURCE';
+      } else target = input.hasCustomer ? 'OWN_CUSTOMER' : 'NONE';
+      return { part, restoreCents, target };
+    },
+  );
+  const refundCreditCents = input.hasCustomer ? plan.refundCreditCents : 0;
+  return {
+    shares,
+    refundCreditCents,
+    storeCreditedCents:
+      shares.reduce(
+        (sum, share) =>
+          share.target === 'NONE' ? sum : sum + share.restoreCents,
+        0,
+      ) + refundCreditCents,
+  };
 }

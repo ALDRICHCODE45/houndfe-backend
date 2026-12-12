@@ -1,13 +1,18 @@
 /**
  * linked-customers / T13b (S6, doc 76 §9.8) — the arithmetic of the
- * inter-branch store credit account («Norte le debe a Centro»). Pure.
+ * inter-branch store credit account. Pure.
+ *
+ * Direction (T14): a sucursal's store credit balance is its debt to the
+ * customer, so when Norte's sale uses the customer's Centro balance, Centro
+ * owes Norte (USE rows: debtor = the source sucursal, creditor = the sale's).
  *
  * Per directed pair X→Y (X = debtor of the rows): Σ USE − Σ REVERSAL −
- * Σ SETTLEMENT. A pair of sucursales nets BOTH directions (Centro using
- * Norte's credit reduces what Norte owes Centro), so what a pair owes is
- * net(X→Y) − net(Y→X); the side with a positive net is the debtor. It can
- * flip: a cancellation after a settlement gives the credit back to the
- * customer in the creditor sucursal, which then owes the debtor.
+ * Σ SETTLEMENT. A pair of sucursales nets BOTH directions (Norte's sale using
+ * Centro's credit is offset by Centro's sale using Norte's credit), so what a
+ * pair owes is net(X→Y) − net(Y→X); the side with a positive net is the
+ * debtor. It can flip: a cancellation after a settlement gives the credit
+ * back to the customer in the source (debtor) sucursal, so the selling
+ * sucursal then owes it.
  */
 export type InterBranchKind = 'USE' | 'REVERSAL' | 'SETTLEMENT';
 

@@ -1,6 +1,6 @@
 /**
  * linked-customers / T13b (S6, doc 76 §9.8) — the inter-branch store credit
- * account («Norte le debe a Centro»):
+ * account (Norte's sale used Centro's balance → «Centro le debe a Norte»):
  *
  *   GET  /inter-branch/store-credit/balances
  *   GET  /inter-branch/store-credit/movements?tenantId=&cursor=&limit=

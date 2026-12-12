@@ -4,12 +4,18 @@
  * locks (`SharedStoreCredit.lockSources` / `lockForRestore`):
  *
  *   USE       — SALE_DEBIT in the SOURCE sucursal's ledger (its customer,
- *               `saleId` = the debtor's sale), the debtor's STORE_CREDIT
- *               payment row marked with its source, and one
- *               `inter_branch_store_credit_movements` USE row («Norte le
- *               debe a Centro»);
+ *               `saleId` = the selling sucursal's sale), the sale's
+ *               STORE_CREDIT payment row marked with its source, and one
+ *               `inter_branch_store_credit_movements` USE row;
  *   REVERSAL  — SALE_CANCEL_RESTORE in the source ledger and one REVERSAL
  *               row (cancellation gives the part back where it came from).
+ *
+ * Direction (T14): a sucursal's store credit balance is ITS debt to the
+ * customer. When Norte's sale spends the customer's Centro balance, Centro's
+ * liability drops and Norte delivered the goods unpaid → CENTRO OWES NORTE.
+ * So USE / REVERSAL rows carry debtor = the SOURCE sucursal, creditor = the
+ * sucursal of the sale, and the source's customer / ledger movement in
+ * `sourceCustomerId` / `sourceMovementId`.
  *
  * Every statement is raw SQL with explicit tenants (the movement table and
  * the inter-branch table are written for ANOTHER sucursal / no sucursal).
@@ -68,13 +74,15 @@ async function insertInterBranchRow(
   tx: RawTxClient,
   row: {
     kind: InterBranchKind;
+    /** The SOURCE sucursal (its balance was used: it owes). */
     debtorTenantId: string;
+    /** The sucursal of the sale (it delivered the goods: it is owed). */
     creditorTenantId: string;
     amountCents: number;
     saleId: string;
     salePaymentId: string;
-    creditorCustomerId: string;
-    creditorMovementId: string;
+    sourceCustomerId: string;
+    sourceMovementId: string;
     createdById: string | null;
   },
 ): Promise<string> {
@@ -82,24 +90,26 @@ async function insertInterBranchRow(
   await tx.$executeRaw(Prisma.sql`
     INSERT INTO "inter_branch_store_credit_movements"
       ("id", "kind", "debtorTenantId", "creditorTenantId", "amountCents",
-       "saleId", "salePaymentId", "creditorCustomerId", "creditorMovementId",
+       "saleId", "salePaymentId", "sourceCustomerId", "sourceMovementId",
        "createdById")
     VALUES (${id}, ${row.kind}::"InterBranchStoreCreditMovementKind",
       ${row.debtorTenantId}, ${row.creditorTenantId}, ${row.amountCents},
-      ${row.saleId}, ${row.salePaymentId}, ${row.creditorCustomerId},
-      ${row.creditorMovementId}, ${row.createdById})`);
+      ${row.saleId}, ${row.salePaymentId}, ${row.sourceCustomerId},
+      ${row.sourceMovementId}, ${row.createdById})`);
   return id;
 }
 
 /**
  * One cross-branch use: SALE_DEBIT in the source ledger, the payment row's
- * source columns, the USE row. `salePaymentId` is the debtor's STORE_CREDIT
- * row of `amountCents` (already written by the caller).
+ * source columns, the USE row (source owes the sale's sucursal).
+ * `salePaymentId` is the sale's STORE_CREDIT row of `amountCents` (already
+ * written by the caller).
  */
 export async function useCrossStoreCredit(
   tx: RawTxClient,
   input: {
-    debtorTenantId: string;
+    /** The session sucursal, owner of the sale. */
+    saleTenantId: string;
     source: StoreCreditSourceRef;
     amountCents: number;
     saleId: string;
@@ -119,7 +129,7 @@ export async function useCrossStoreCredit(
     SET "storeCreditSourceTenantId" = ${input.source.tenantId},
         "storeCreditSourceCustomerId" = ${input.source.customerId}
     WHERE "id" = ${input.salePaymentId}
-      AND "tenantId" = ${input.debtorTenantId}
+      AND "tenantId" = ${input.saleTenantId}
       AND "saleId" = ${input.saleId}
       AND "method" = 'STORE_CREDIT'
       AND "amountCents" = ${input.amountCents}`);
@@ -130,27 +140,47 @@ export async function useCrossStoreCredit(
   }
   await insertInterBranchRow(tx, {
     kind: 'USE',
-    debtorTenantId: input.debtorTenantId,
-    creditorTenantId: input.source.tenantId,
+    debtorTenantId: input.source.tenantId,
+    creditorTenantId: input.saleTenantId,
     amountCents: input.amountCents,
     saleId: input.saleId,
     salePaymentId: input.salePaymentId,
-    creditorCustomerId: input.source.customerId,
-    creditorMovementId: movement.id,
+    sourceCustomerId: input.source.customerId,
+    sourceMovementId: movement.id,
     createdById: input.byUserId,
   });
   return movement;
 }
 
 /**
+ * The sucursal of the sale of a reversal. `debtorTenantId` is the name the
+ * refund writer (`restoreRefundToSourceStoreCredit`) still passes: it has
+ * ALWAYS meant the sale's sucursal, which is the CREDITOR since the T14
+ * direction fix — prefer `saleTenantId`.
+ */
+type ReversalSaleTenant =
+  | { saleTenantId: string; debtorTenantId?: never }
+  | {
+      /** @deprecated the SALE's sucursal (creditor since T14); use saleTenantId. */
+      debtorTenantId: string;
+      saleTenantId?: never;
+    };
+
+function saleTenantOf(input: ReversalSaleTenant): string {
+  if (input.saleTenantId !== undefined) return input.saleTenantId;
+  if (input.debtorTenantId !== undefined) return input.debtorTenantId;
+  throw new Error('reverseCrossStoreCredit: the sale sucursal is required');
+}
+
+/**
  * Cancellation of a cross-branch part: SALE_CANCEL_RESTORE of `amountCents`
- * (≤ the part) in the source ledger and the REVERSAL row. Returns the
- * movement (the refund's STORE_CREDITED history references it).
+ * (≤ the part) in the source ledger and the REVERSAL row (same orientation as
+ * its USE). Returns the movement (the refund's STORE_CREDITED history
+ * references it).
  */
 export async function reverseCrossStoreCredit(
   tx: RawTxClient,
-  input: {
-    debtorTenantId: string;
+  input: ReversalSaleTenant & {
     source: StoreCreditSourceRef;
     amountCents: number;
     saleId: string;
@@ -167,15 +197,16 @@ export async function reverseCrossStoreCredit(
     refundId: input.refundId,
     byUserId: input.byUserId,
   });
+  const saleTenantId = saleTenantOf(input);
   await insertInterBranchRow(tx, {
     kind: 'REVERSAL',
-    debtorTenantId: input.debtorTenantId,
-    creditorTenantId: input.source.tenantId,
+    debtorTenantId: input.source.tenantId,
+    creditorTenantId: saleTenantId,
     amountCents: input.amountCents,
     saleId: input.saleId,
     salePaymentId: input.salePaymentId,
-    creditorCustomerId: input.source.customerId,
-    creditorMovementId: movement.id,
+    sourceCustomerId: input.source.customerId,
+    sourceMovementId: movement.id,
     createdById: input.byUserId,
   });
   return movement;

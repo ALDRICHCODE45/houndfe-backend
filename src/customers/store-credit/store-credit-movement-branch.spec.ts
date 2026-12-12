@@ -4,8 +4,9 @@
  * written in THIS sucursal's ledger by another sucursal's sale (cross-branch
  * use / its cancellation) shows that sale's folio and the sucursal name
  * (`sale.branch`), joined through the inter-branch row
- * (`creditorMovementId`, creditor = this sucursal). Nothing else of the
- * other sucursal; own-sucursal rows keep `{ id, folio }` exactly.
+ * (`sourceMovementId`; T14: debtor = this sucursal, the source whose balance
+ * was used; creditor = the sale's sucursal). Nothing else of the other
+ * sucursal; own-sucursal rows keep `{ id, folio }` exactly.
  */
 import type { StoreCreditMovementRow } from './store-credit-ledger';
 import { toMovementViews } from './store-credit-ledger';
@@ -88,13 +89,18 @@ describe('toMovementViews — cross-branch sale', () => {
       },
       { id: 's-own', folio: 'A-1' },
     ]);
-    // the join names this sucursal as the creditor and only the unknown sales
+    // the join names this sucursal as the debtor (T14: the source owes the
+    // sale's sucursal) and only the unknown sales
     const sql = (
       tx.$queryRaw.mock.calls[0] as unknown as [
         { strings: string[]; values: unknown[] },
       ]
     )[0];
-    expect(sql.strings.join('?')).toMatch(/ib\."creditorTenantId" = \?/);
+    const text = sql.strings.join('?');
+    expect(text).toMatch(/ib\."debtorTenantId" = \?/);
+    expect(text).toMatch(/ib\."sourceMovementId" = ANY/);
+    expect(text).toMatch(/s\."tenantId" = ib\."creditorTenantId"/);
+    expect(text).not.toMatch(/creditorMovementId/);
     expect(sql.values).toEqual(
       expect.arrayContaining([
         't-centro',
