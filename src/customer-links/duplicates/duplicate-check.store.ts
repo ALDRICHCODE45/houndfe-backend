@@ -5,10 +5,12 @@
  *
  * Cost: ONE SQL statement for every searched branch. For each branch (a
  * LATERAL over the branch ids) the candidates are read through
- * `customers (tenantId, phoneCountryCode, phone)` for the phone forms and,
- * for the email (no index on lower(btrim(email))), within that branch's
- * rows only (`customers (tenantId)`); every exclusion runs before the
- * per-branch LIMIT, so a real match is never cut by excluded rows.
+ * `customers (tenantId, phoneCountryCode, phone)` for the phone forms and
+ * the migration-only expression index `customers_tenantId_email_lower_idx`
+ * ("tenantId", lower(btrim("email"))) WHERE "email" IS NOT NULL for the
+ * email (20270111000100_customer_email_lookup_index: keep the predicate
+ * textually `lower(btrim(c."email")) = $1`); every exclusion runs before
+ * the per-branch LIMIT, so a real match is never cut by excluded rows.
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';

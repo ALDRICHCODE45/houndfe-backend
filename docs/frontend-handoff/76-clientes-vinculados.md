@@ -1,6 +1,6 @@
 # 76 — Clientes vinculados entre sucursales
 
-Estado: **fase 1 implementada** en la rama `feat/linked-customers` (fases 2-5 pendientes). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+Estado: **fases 1-2 implementadas** en la rama `feat/linked-customers` (fases 3-5 pendientes). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
 
 Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
 
@@ -124,7 +124,8 @@ Se llama al crear o editar un cliente, antes de guardar.
 - `customerId` (opcional): el cliente que estás editando; excluye a sus vinculados.
 - Pensado para llamarse mientras se escribe (con espera de ~400 ms): una sola consulta indexada por sucursal legible, sin efectos. Cada coincidencia trae `matchToken`, estable para la misma entrada (mismo cliente, mismo par). Si falla, el FE no debe bloquear el alta.
 - No aparecen: clientes archivados, clientes ya vinculados con este, pares con decisión `DISTINCT`. Un par `PENDING` aparece con `decision: "PENDING"`.
-- Permiso: `create:Customer` o `update:Customer` en la sucursal actual. Máximo 20 coincidencias.
+- Permiso: `create:Customer` o `update:Customer` en la sucursal actual. Máximo 20 coincidencias (ordenadas por sucursal y antigüedad del cliente).
+- `decision` (`PENDING`) y la exclusión de pares `DISTINCT` solo aplican cuando mandás `customerId` (un cliente nuevo todavía no tiene pares).
 
 ### 5.2 Responder: `POST /customer-links/decisions`
 
@@ -133,27 +134,30 @@ Se llama al crear o editar un cliente, antes de guardar.
 ```
 
 - El cliente de la sucursal actual tiene que existir (guardalo primero si es un alta).
-- `SAME`: vincula los dos (se suma al grupo del otro si ya tiene; `GROUP_CONFLICT` si eso dejaría dos clientes de una sucursal). Borra una decisión `PENDING` del par.
+- `SAME`: vincula los dos (se suma al grupo del otro si ya tiene; `GROUP_CONFLICT` si eso dejaría dos clientes de una sucursal). Borra la decisión del par, sea `PENDING` o `DISTINCT` (la decisión explícita de vincular gana, como en productos).
 - `DISTINCT`: guarda la decisión (o convierte la `PENDING`). Visible en los dos clientes; el par no se vuelve a preguntar.
 - `LATER`: guarda el par como `PENDING` en la bandeja.
 - Para vincular alcanza `update:Customer` en la sucursal actual y **ser miembro** de la otra (sin permisos allí): vincular no escribe datos del otro cliente (S5: «puede vincular»). Para `DISTINCT` y `LATER`, igual.
-- Si el `other.customerId` no lo podés leer (porque vino como `null`), mandá en cambio `other.matchToken` que devuelve §5.1 para esa coincidencia (opaco, válido 1 hora).
+- Si el `other.customerId` no lo podés leer (porque vino como `null`), mandá en cambio `other.matchToken` que devuelve §5.1 para esa coincidencia (opaco, cifrado, válido al menos 1 hora y como máximo 2).
+- `DISTINCT` / `LATER` exigen que los dos clientes todavía compartan teléfono o correo (si no, 400 `CUSTOMERS_DO_NOT_MATCH`) y que no estén ya vinculados (409 `ALREADY_LINKED`). `LATER` nunca baja un `DISTINCT` a `PENDING`.
+- Otros errores: 404 `CUSTOMER_NOT_FOUND`, 403 `NOT_A_MEMBER` / `TENANT_INACTIVE` / `NO_PERMISSION`, 409 `LINKED_CONCURRENT_UPDATE` (reintentá), 400 `INVALID_ARGUMENT`.
 - Respuesta `200`: `{ "status": "LINKED" | "DISTINCT" | "PENDING", "groupId"?, "decisionId"? }`.
 
 ### 5.3 «Traer sus datos»: `GET /customers/:id/linked/:tenantId/prefill`
 
-Con `SAME`, el FE puede ofrecer completar este cliente con los datos del otro. Devuelve los valores de §6.1 del cliente vinculado en esa sucursal **campo por campo** (`fields: { firstName: {value}, phone: {value} | {redacted:true}, … }`), más sus direcciones (`addresses: [{ id, …campos }]`) y mascotas activas (`pets: [{ id, name, … }]`) para que la persona elija qué traer, **solo con `read:Customer` allí** (si no, 403). Teléfono solo con `read:CustomerPhone` allí. No escribe nada: el FE los pone en el formulario y la persona guarda.
+Con `SAME`, el FE puede ofrecer completar este cliente con los datos del otro. Para `:tenantId` igual a la sucursal actual o sin cliente vinculado allí: 404 `CUSTOMER_NOT_LINKED`. Devuelve exactamente `{ fields, addresses, pets }`: los valores de §6.1 del cliente vinculado en esa sucursal **campo por campo** (`fields: { firstName: {value}, phone: {value} | {redacted:true}, … }`), más sus direcciones (`addresses: [{ id, …campos }]`) y mascotas activas (`pets: [{ id, name, … }]`) para que la persona elija qué traer, **solo con `read:Customer` allí** (si no, 403). Teléfono solo con `read:CustomerPhone` allí. No escribe nada: el FE los pone en el formulario y la persona guarda.
 
 ### 5.4 Bandeja de posibles duplicados
 
-- `GET /customer-links/decisions?status=PENDING|DISTINCT&cursor=&limit=50` → pares de la sucursal actual: `{ items: [{ id, status, matchedBy, customer: {customerId, customerName}, other: {tenantId, name, customerId|null, customerName}, by, at }], nextCursor }`. Más nuevos primero.
+- `GET /customer-links/decisions?status=PENDING|DISTINCT&cursor=&limit=50` (`status` por defecto `PENDING`; `limit` 1–50) → pares de la sucursal actual, del más nuevo al más viejo; `at` es la fecha de resolución si existe, si no la de creación: `{ items: [{ id, status, matchedBy, customer: {customerId, customerName}, other: {tenantId, name, customerId|null, customerName}, by, at }], nextCursor }`. Más nuevos primero.
 - `POST /customer-links/decisions/:id/resolve` `{ "answer": "SAME" | "DISTINCT" }`.
-- `DELETE /customer-links/decisions/:id` → deshace un `DISTINCT` o descarta un `PENDING` (el par puede volver a preguntarse). `204`.
+- `DELETE /customer-links/decisions/:id` → deshace un `DISTINCT` o descarta un `PENDING` (el par puede volver a preguntarse). `204`; 404 `DECISION_NOT_FOUND` si no existe o no involucra a la sucursal actual.
 - Permisos: leer con `read:Customer`, resolver o deshacer con `update:Customer` en la sucursal actual (y ser miembro de la otra).
 - La bandeja solo se llena con `LATER` (y con `POSSIBLE_DUPLICATE` no respondidos si el FE elige `LATER`). Un barrido automático de duplicados existentes queda para después.
 
 ### 5.5 Vincular y desvincular sin coincidencia
-- `POST /customer-links` y `DELETE /customers/:id/link`: igual que doc 75 §6.2 y §6.4 (con `dryRun`, fusión, `GROUP_CONFLICT`, resultados por grupo), con la regla de permisos de §5.2 (actual: `update:Customer`; otras: ser miembro). No hay emparejamiento de variantes.
+- `POST /customer-links`: igual que doc 75 §6.2 (`dryRun`, fusión, `GROUP_CONFLICT`, `ALREADY_LINKED` con `groupId`, resultados por grupo `{ status, groupId, merged }`), con la regla de permisos de §5.2 (actual: `update:Customer`; otras: ser miembro). Cada grupo tiene que incluir un cliente de la sucursal actual; si no, `SKIPPED` `SESSION_BRANCH_REQUIRED`. No hay emparejamiento de variantes. Las decisiones `PENDING` entre clientes que quedan vinculados se borran; los `DISTINCT` se conservan como registro.
+- `DELETE /customers/:id/link`: igual que doc 75 §6.4 (`update:Customer` en la sucursal actual, `204`, el grupo se disuelve si queda uno; 404 `CUSTOMER_NOT_LINKED`).
 
 ## 6. Ediciones vinculadas
 

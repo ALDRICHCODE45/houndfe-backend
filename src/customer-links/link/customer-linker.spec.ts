@@ -173,11 +173,50 @@ describe('CustomerLinker — POST /customer-links (doc 76 §5.5)', () => {
     ]);
   });
 
-  it('a group without the session branch: the session still needs update:Customer, the others membership', async () => {
-    const { link } = setup();
-    expect(
-      (await link([[ref('norte', 'n1'), ref('sur', 's1')]])).results,
-    ).toEqual([{ status: 'LINKED', groupId: 'g-new', merged: false }]);
+  it.each([false, true])(
+    'a group without a customer of the session branch → SESSION_BRANCH_REQUIRED, nothing read nor written (dryRun %s)',
+    async (dryRun) => {
+      const { link, store, authority } = setup();
+      const out = await link(
+        [[ref('norte', 'n1'), ref('sur', 's1')], pair],
+        dryRun,
+      );
+      expect(out.results).toEqual([
+        { status: 'SKIPPED', reason: 'SESSION_BRANCH_REQUIRED' },
+        dryRun
+          ? { status: 'WOULD_LINK', groupId: null, merged: false }
+          : { status: 'LINKED', groupId: 'g-new', merged: false },
+      ]);
+      // Only the second group reached the store and the authority.
+      expect(store.transaction).toHaveBeenCalledTimes(1);
+      expect(store.loadState).toHaveBeenCalledTimes(1);
+      expect(store.loadState.mock.calls[0][1]).toEqual(pair);
+      expect(authority.accessIn.mock.calls.map((c) => c[1])).not.toContain(
+        'sur',
+      );
+      expect(store.writePlan).toHaveBeenCalledTimes(dryRun ? 0 : 1);
+      // Answered like a malformed group: not audited.
+      const audited = store.recordEvents.mock.calls.flatMap(
+        (c) => (c as unknown[])[1] as Array<{ status: string }>,
+      );
+      expect(audited.every((e) => e.status === 'LINKED')).toBe(true);
+    },
+  );
+
+  it('the session customer may join a group made only of other branches (membership there is enough)', async () => {
+    const { link, store } = setup({
+      groups: [
+        {
+          id: 'g1',
+          createdAt: new Date(0),
+          members: [ref('norte', 'n1'), ref('sur', 's1')],
+        },
+      ],
+    });
+    expect((await link([pair])).results).toEqual([
+      { status: 'LINKED', groupId: 'g1', merged: false },
+    ]);
+    expect(store.writePlan).toHaveBeenCalled();
   });
 
   it('NOT_FOUND, ALREADY_LINKED (with groupId), GROUP_CONFLICT', async () => {

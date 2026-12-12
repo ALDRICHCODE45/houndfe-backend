@@ -8,10 +8,15 @@
  * no permission needed there: linking writes only link rows and audit rows,
  * never the other customer's data (S5 «puede vincular»).
  *
+ * Every group must include a customer of the SESSION branch (L11): a person
+ * may not link two customers of other branches with membership only.
+ *
  * Up to 200 groups (else 400 INVALID_ARGUMENT before anything is read).
  * Each group is decided on its own, in order, results in request order:
- *   1. the shape (checkCustomerLinkShape): BRANCH_TWICE, TOO_FEW_MEMBERS
- *      (answered, not audited);
+ *   1. the shape (checkCustomerLinkShape): BRANCH_TWICE, TOO_FEW_MEMBERS,
+ *      then SESSION_BRANCH_REQUIRED (answered, not audited, nothing read,
+ *      also in a dryRun). A group merged away may still bring branches
+ *      without the session branch; they need membership (step 3);
  *   2. the session branch (member, active, update:Customer) then each
  *      requested branch (member, active), memoized for the whole call:
  *      NOT_A_MEMBER, TENANT_INACTIVE, NO_PERMISSION;
@@ -276,6 +281,11 @@ export class CustomerLinker {
     // A malformed group touches no branch: answered, not audited.
     if (!shape.ok) return { status: 'SKIPPED', reason: shape.reason };
     const members = shape.members;
+    // Only POST /customer-links: a SAME decision always names the session
+    // customer. Like a malformed group: answered, not audited.
+    if (!members.some((m) => m.tenantId === call.sessionTenantId)) {
+      return { status: 'SKIPPED', reason: 'SESSION_BRANCH_REQUIRED' };
+    }
     const denied = await this.firstDenied(
       call,
       members.map((m) => m.tenantId),

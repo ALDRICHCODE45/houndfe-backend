@@ -3258,6 +3258,11 @@ model Customer {
   @@unique([tenantId, id])
   @@index([tenantId])
   @@index([tenantId, phoneCountryCode, phone])
+  // Migration-only expression index (20270111000100_customer_email_lookup_index):
+  // `customers_tenantId_email_lower_idx` ("tenantId", lower(btrim("email")))
+  // WHERE "email" IS NOT NULL — the exact e-mail lookup of POST
+  // /customers/duplicate-check and of the copy duplicate check
+  // (src/customer-links/). Prisma cannot express an expression index.
   @@map("customers")
 }
 

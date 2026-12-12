@@ -574,9 +574,10 @@ describeIfDb('Customer duplicates, decisions and links (PostgreSQL)', () => {
     // Merge: g3 {centro c3, norte n} with a new sur customer's group.
     const s3 = await customer(w.sur, { firstName: 'S3' });
     const e3 = await tenant('Este');
-    await member(w.actor, e3, []);
+    // Seeded from an Este session: every group needs a session customer.
+    await member(w.actor, e3, [['update', 'Customer']]);
     const x3 = await customer(e3, { firstName: 'X3' });
-    const g4 = await linker.link(w.actor, w.centro, {
+    const g4 = await linker.link(w.actor, e3, {
       groups: [
         {
           members: [
@@ -626,5 +627,40 @@ describeIfDb('Customer duplicates, decisions and links (PostgreSQL)', () => {
       orderBy: { id: 'asc' },
     });
     expect(after).toEqual(before);
+  });
+
+  it('POST /customer-links: a Centro session linking only Norte + Sur → SKIPPED SESSION_BRANCH_REQUIRED, nothing written (dryRun too)', async () => {
+    const w = await world();
+    const request = {
+      groups: [
+        {
+          members: [
+            { tenantId: w.norte, customerId: w.n.id },
+            { tenantId: w.sur, customerId: w.s.id },
+          ],
+        },
+      ],
+    };
+    const skipped = [{ status: 'SKIPPED', reason: 'SESSION_BRANCH_REQUIRED' }];
+    expect(
+      (await linker.link(w.actor, w.centro, { ...request, dryRun: true }))
+        .results,
+    ).toEqual(skipped);
+    expect((await linker.link(w.actor, w.centro, request)).results).toEqual(
+      skipped,
+    );
+    expect(
+      await db().customerLinkMember.count({
+        where: { customerId: { in: [w.n.id, w.s.id] } },
+      }),
+    ).toBe(0);
+    expect(
+      await db().customerLinkGroup.count({
+        where: { createdById: w.actor },
+      }),
+    ).toBe(0);
+    expect(
+      await db().customerLinkEvent.count({ where: { actorId: w.actor } }),
+    ).toBe(0);
   });
 });

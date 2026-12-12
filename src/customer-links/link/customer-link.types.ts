@@ -19,6 +19,8 @@ export type CustomerLinkSkipReason =
   | 'NOT_FOUND'
   | 'BRANCH_TWICE'
   | 'TOO_FEW_MEMBERS'
+  /** POST /customer-links: no requested customer of the session branch. */
+  | 'SESSION_BRANCH_REQUIRED'
   | 'GROUP_CONFLICT'
   | 'ALREADY_LINKED';
 
