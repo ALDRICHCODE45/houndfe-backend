@@ -178,6 +178,27 @@ function variantOptions(
 }
 
 /**
+ * linked-products / T8 (S7, doc 75 §3.3) — the variant's `variantLinkKey` in
+ * its own branch from the detail's `linkRows` include; null when unlinked,
+ * when its group has <= 1 member (reads as unlinked), or when the row was
+ * read without the relation.
+ */
+function variantLinkKeyOf(variant: unknown): string | null {
+  const rows = (
+    variant as {
+      linkRows?: Array<{
+        variantLinkKey: string;
+        member?: { group?: { _count?: { members?: number } } } | null;
+      }>;
+    }
+  ).linkRows;
+  const link = rows?.[0];
+  if (!link) return null;
+  const members = link.member?.group?._count?.members ?? 0;
+  return members > 1 ? link.variantLinkKey : null;
+}
+
+/**
  * S6 — response shape of a variant row: internal multi-axis columns out,
  * `options` in (additive).
  */
@@ -1159,7 +1180,9 @@ export class ProductsService {
   }
 
   async findOne(id: string) {
-    return this.buildFullResponse(id);
+    // linked-products / T8 (S7, doc 75 §3.3) — only the detail carries
+    // `variantLinkKey` on its variants.
+    return this.buildFullResponse(id, { variantLinkKeys: true });
   }
 
   async update(id: string, dto: UpdateProductDto) {
@@ -3419,11 +3442,15 @@ export class ProductsService {
     );
   }
 
-  private async buildFullResponse(productId: string) {
+  private async buildFullResponse(
+    productId: string,
+    options: { variantLinkKeys?: boolean } = {},
+  ) {
     const product = await this.productRepo.findById(productId);
     if (!product) throw new EntityNotFoundError('Product', productId);
 
     const tenantClient = this.tenantPrisma.getClient();
+    const withLinkKeys = options.variantLinkKeys === true;
 
     const [relations, priceLists, variants, images, lots, reserved, satKey] =
       await Promise.all([
@@ -3471,6 +3498,27 @@ export class ProductsService {
                     tierPrices: { orderBy: { minQuantity: 'asc' } },
                   },
                 },
+                // linked-products / T8 (S7) — the variant's link key in THIS
+                // branch (explicit tenant filter) and its group size, in the
+                // same query (no read per variant).
+                // Other detail reads (update, archive…) skip it (false).
+                linkRows: withLinkKeys
+                  ? {
+                      where: { tenantId: this.tenantPrisma.getTenantId() },
+                      select: {
+                        variantLinkKey: true,
+                        member: {
+                          select: {
+                            group: {
+                              select: {
+                                _count: { select: { members: true } },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }
+                  : false,
               },
               orderBy: { createdAt: 'asc' },
             })
@@ -3528,8 +3576,8 @@ export class ProductsService {
         priceLists: priceLists.map((pl) =>
           this.enrichPriceListResponse(pl, product),
         ),
-        variants: variants.map((variant) =>
-          this.enrichVariantResponse(
+        variants: variants.map((variant) => {
+          const enriched = this.enrichVariantResponse(
             variant,
             product,
             reservedBreakdown(
@@ -3538,8 +3586,11 @@ export class ProductsService {
               (variant as { id: string }).id,
             ),
             bulk,
-          ),
-        ),
+          );
+          return withLinkKeys
+            ? { ...enriched, variantLinkKey: variantLinkKeyOf(variant) }
+            : enriched;
+        }),
         images,
         lots: (lots as Array<{ quantity: number }>).map((lot) =>
           withQuantityDisplays(lot, bulk.quantityScale),

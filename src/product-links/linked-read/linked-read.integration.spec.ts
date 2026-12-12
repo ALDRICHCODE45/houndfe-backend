@@ -6,6 +6,9 @@
  *   - `GET /products/:id/linked`: READ in a member branch with stock and
  *     differingFields, NONE (name only) in a branch the person does not
  *     belong to, and the product-detail 404 for another branch's product.
+ *   - T8 (S7): `differingValues` (the other branch's value of each differing
+ *     key, cost only with read:ProductCost in both branches) and
+ *     `variantLinkKey` on the `GET /products/:id` variants.
  */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -213,6 +216,11 @@ describeIfDb('linked product reads (PostgreSQL, linked-products T2)', () => {
             variants: [],
           },
           differingFields: ['location', `priceList:${list.id}`],
+          // T8 — Norte's own value of each differing key (preview shape).
+          differingValues: {
+            location: 'Pasillo 3',
+            [`priceList:${list.id}`]: { priceCents: 1200, tiers: [] },
+          },
         },
         {
           tenantId: sur,
@@ -243,5 +251,129 @@ describeIfDb('linked product reads (PostgreSQL, linked-products T2)', () => {
       ...foreignDetail.body,
       timestamp: null,
     });
+  });
+
+  it('T8: differingValues per branch (cost only with read:ProductCost in both) and variantLinkKey on the detail variants', async () => {
+    const centro = await world.tenant('Centro');
+    const norte = await world.tenant('Norte');
+    const sur = await world.tenant('Sur');
+    const person = await world.member(centro, 'Gerente vínculos', [
+      'Product:read',
+      'ProductCost:read',
+    ]);
+    await alsoMemberOf(person.userId, norte, [
+      'Product:read',
+      'ProductCost:read',
+    ]);
+    // Sur: member without cost visibility → cost keys neither compared nor shown.
+    await alsoMemberOf(person.userId, sur, ['Product:read']);
+
+    const withVariants = (
+      tenantId: string,
+      cost: number,
+      variants: Array<{ name: string; sku: string; cost: number }>,
+    ) =>
+      prisma.product.create({
+        data: {
+          tenantId,
+          name: 'Collar',
+          hasVariants: true,
+          purchaseNetCostCents: cost,
+          purchaseGrossCostCents: cost,
+          variants: {
+            create: variants.map((v) => ({
+              tenantId,
+              name: v.name,
+              sku: v.sku,
+              purchaseNetCostCents: v.cost,
+            })),
+          },
+        },
+        include: { variants: { orderBy: { name: 'asc' } } },
+      });
+
+    const pc = await withVariants(centro, 5000, [
+      { name: 'Chico', sku: `C-${randomUUID()}`, cost: 100 },
+      { name: 'Grande', sku: `G-${randomUUID()}`, cost: 300 },
+    ]);
+    const pn = await withVariants(norte, 7000, [
+      { name: 'Chico', sku: `N-${randomUUID()}`, cost: 150 },
+    ]);
+    const ps = await withVariants(sur, 9000, [
+      { name: 'Chico', sku: pc.variants[0].sku!, cost: 999 },
+    ]);
+    const groupId = await group([
+      { tenantId: centro, id: pc.id },
+      { tenantId: norte, id: pn.id },
+      { tenantId: sur, id: ps.id },
+    ]);
+    const k1 = randomUUID();
+    for (const [tenantId, variantId] of [
+      [centro, pc.variants[0].id],
+      [norte, pn.variants[0].id],
+      [sur, ps.variants[0].id],
+    ]) {
+      await prisma.productVariantLink.create({
+        data: { groupId, variantLinkKey: k1, tenantId, variantId },
+      });
+    }
+    // Centro's «Grande» has no link row: unlinked.
+
+    const auth = { Authorization: `Bearer ${person.token}` };
+    const linked = await request(server())
+      .get(`/products/${pc.id}/linked`)
+      .set(auth);
+    expect(linked.status).toBe(200);
+    const { branches } = linked.body as {
+      branches: Array<{
+        name: string;
+        differingFields?: string[];
+        differingValues?: Record<string, unknown>;
+      }>;
+    };
+    const byName = (name: string) => branches.find((b) => b.name === name)!;
+
+    const nb = byName('Norte');
+    expect(nb.differingFields).toEqual([
+      'purchaseCost',
+      `variant:${k1}:sku`,
+      `variant:${k1}:purchaseCost`,
+    ]);
+    expect(nb.differingValues).toEqual({
+      purchaseCost: { mode: 'NET', netCents: 7000, grossCents: 7000 },
+      [`variant:${k1}:sku`]: pn.variants[0].sku,
+      [`variant:${k1}:purchaseCost`]: 150,
+    });
+
+    // Sur: costs differ but are not compared; the variant sku is the same.
+    const sb = byName('Sur');
+    expect(sb.differingFields).toEqual([]);
+    expect(sb.differingValues).toEqual({});
+
+    // GET /products/:id — each variant with its key in this branch.
+    const detail = await request(server()).get(`/products/${pc.id}`).set(auth);
+    expect(detail.status).toBe(200);
+    type DetailVariants = {
+      variants: Array<{ id: string; variantLinkKey: unknown }>;
+    };
+    expect(
+      (detail.body as DetailVariants).variants
+        .map((v) => [v.id, v.variantLinkKey])
+        .sort(),
+    ).toEqual(
+      [
+        [pc.variants[0].id, k1],
+        [pc.variants[1].id, null],
+      ].sort(),
+    );
+
+    // Group left with one member → the key reads null.
+    await prisma.productLinkMember.deleteMany({
+      where: { groupId, tenantId: { in: [norte, sur] } },
+    });
+    const alone = await request(server()).get(`/products/${pc.id}`).set(auth);
+    expect(
+      (alone.body as DetailVariants).variants.map((v) => v.variantLinkKey),
+    ).toEqual([null, null]);
   });
 });

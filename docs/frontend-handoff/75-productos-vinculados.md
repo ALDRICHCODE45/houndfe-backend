@@ -75,12 +75,19 @@ Con `access` `READ` o `EDIT`, cada sucursal trae además:
   "stockOnHandDisplay": "12", "availableToSellDisplay": "10", "displayUnit": null,
   "variants": [ { "variantLinkKey": "…", "variantId": "…", "stockOnHand": 4, "availableToSell": 4, "stockOnHandDisplay": "4", "availableToSellDisplay": "4" } ]
 },
-"differingFields": ["priceCents", "priceList:…", "variant:k1:priceCents"]
+"differingFields": ["priceCents", "priceList:…", "variant:k1:priceCents"],
+"differingValues": {
+  "priceCents": 72000,
+  "priceList:…": { "priceCents": 70000, "tiers": [] },
+  "variant:k1:priceCents": 1200
+}
 ```
 
 - `access`: `EDIT` (miembro + `update:Product`), `READ` (miembro + `read:Product`), `NONE` (no es miembro o no puede leer). Con `NONE` solo se ve el nombre de la sucursal (sin `stock` ni `differingFields`), el mismo criterio que el dueño eligió para clientes.
 - `stock`: mismos significados que el doc 70 (`stockOnHand` = físico, `availableToSell` = disponible) y textos `*Display` / `displayUnit` del doc 73. En productos con variantes los totales suman las variantes y `variants[]` las detalla (solo las vinculadas traen `variantLinkKey`; las demás, `null`). Sirve para el popover «Norte · 12 en stock · Abrir en Norte».
 - `differingFields`: claves de §5.1 cuyo valor en esa sucursal difiere del de la sucursal actual (marca «Varía por sucursal»). Cubre campos del producto, `priceList:*` y `variant:*` de variantes vinculadas. No incluye `images` (su comparación está en preview, §5.2) ni stock. Las claves de costo solo se comparan si el usuario tiene `read:ProductCost` en las dos sucursales; si no, se omiten.
+- `differingValues`: el valor **actual en esa sucursal** de exactamente cada clave de `differingFields` (ni más ni menos), con la misma forma que `fields[clave].value` del preview (§5.2): escalares tal cual (`"location": "Pasillo 3"`), `purchaseCost` como `{ mode, netCents, grossCents }` y `variant:<k>:purchaseCost` en centavos, `priceList:*` y `variant:<k>:price:*` como `{ priceCents, tiers: [{ minQuantity, priceCents }] }` (o `null` si esa sucursal no tiene precio en esa lista). Sirve para «Norte tiene precio propio ($720)» sin llamar al preview. Las claves de costo solo aparecen cuando aparecen en `differingFields` (`read:ProductCost` en las dos sucursales). Con `access: NONE` no viene.
+- Para ubicar `variant:<variantLinkKey>:<campo>` en una fila: cada variante de `GET /products/:id` trae `variantLinkKey` (su clave en la sucursal actual; `null` si no está vinculada o si su grupo quedó con una sola sucursal).
 - Sin grupo devuelve `groupId: null, branches: []`.
 - El salto «abrir en Norte» es `POST /auth/switch-tenant` + `GET /products/:productId`, como hoy.
 

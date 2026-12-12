@@ -235,6 +235,11 @@ describe('LinkedProductsReader (linked-products T2, S6, S7, S9)', () => {
       stock: STOCK_7,
       // read:ProductCost in Centro AND Norte → cost compared.
       differingFields: ['purchaseCost', 'priceCents'],
+      // T8 — Norte's own value of each differing key.
+      differingValues: {
+        purchaseCost: { mode: 'NET', netCents: 2, grossCents: 2 },
+        priceCents: 12000,
+      },
     });
     // No read:ProductCost in Sur → the (different) cost is omitted.
     expect(sur).toMatchObject({
@@ -243,7 +248,17 @@ describe('LinkedProductsReader (linked-products T2, S6, S7, S9)', () => {
       archived: true,
       stock: STOCK_7,
       differingFields: [],
+      differingValues: {},
     });
+  });
+
+  it('gives NONE branches no differingValues (T8)', async () => {
+    const result = await reader(fakeRepo()).read('u1', 't-centro', 'p-centro');
+
+    for (const b of result.branches.filter((x) => x.access === 'NONE')) {
+      expect(b).not.toHaveProperty('differingValues');
+      expect(b).not.toHaveProperty('differingFields');
+    }
   });
 
   it('omits cost keys when the session branch lacks read:ProductCost', async () => {
@@ -261,6 +276,8 @@ describe('LinkedProductsReader (linked-products T2, S6, S7, S9)', () => {
         tenantId: 't-norte',
         access: 'READ',
         differingFields: ['priceCents'],
+        // T8 — no cost value without read:ProductCost in the session branch.
+        differingValues: { priceCents: 12000 },
       }),
     ]);
   });

@@ -7,8 +7,9 @@
  *   - READ: member of an active branch with `read:Product`;
  *   - NONE: not a member, inactive branch, or no `read:Product` there. Only
  *     the branch name is shown and nothing is read from that branch.
- * READ / EDIT add `stock` (doc 70 / 73) and `differingFields` (§5.1 keys);
- * cost keys only when `read:ProductCost` holds in BOTH branches.
+ * READ / EDIT add `stock` (doc 70 / 73), `differingFields` (§5.1 keys) and
+ * `differingValues` (T8: that branch's value of each of those keys); cost
+ * keys only when `read:ProductCost` holds in BOTH branches.
  *
  * The session product must exist in the session branch, else the same 404
  * the product detail answers. A group with <= 1 member reads as unlinked.
@@ -18,6 +19,7 @@ import type { AppAbility } from '../../auth/authorization/domain/permission';
 import { EntityNotFoundError } from '../../shared/domain/domain-error';
 import { BranchAuthority, type BranchAccess } from '../branch-authority';
 import { differingFields } from './linked-differing-fields';
+import { differingValues } from './linked-differing-values';
 import {
   LinkedProductsRepository,
   type LinkedMember,
@@ -71,6 +73,11 @@ export interface LinkedBranchVisible {
   archived: boolean;
   stock: LinkedStock;
   differingFields: string[];
+  /**
+   * T8 — this branch's value of exactly each `differingFields` key, in the
+   * preview value shape (§5.2).
+   */
+  differingValues: Record<string, unknown>;
 }
 
 export type LinkedBranchView = LinkedBranchNone | LinkedBranchVisible;
@@ -146,6 +153,7 @@ export class LinkedProductsReader {
         const compareCost =
           sessionAbility.can('read', 'ProductCost') &&
           ability.can('read', 'ProductCost');
+        const keys = differingFields(src, target, { compareCost });
         return {
           tenantId: member.tenantId,
           name: member.name,
@@ -154,7 +162,8 @@ export class LinkedProductsReader {
           productName: target.name,
           archived: target.archived,
           stock: linkedStock(target, reserved),
-          differingFields: differingFields(src, target, { compareCost }),
+          differingFields: keys,
+          differingValues: differingValues(target, keys),
         };
       }),
     );
