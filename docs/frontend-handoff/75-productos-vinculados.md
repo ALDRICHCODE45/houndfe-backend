@@ -369,48 +369,115 @@ Usan `POST /products/:id/archive` y `POST /products/:id/restore` en esa sucursal
 
 ## 6. Vincular existentes y desvincular
 
+Fase 3. Principios del diseño (FE, artboard 06): explicar por qué coincide, nunca vincular solo, mostrar el resultado antes de confirmar. Ninguna sugerencia se aplica sola: siempre la confirma una persona con `POST /product-links`.
+
 ### 6.1 `GET /product-links/suggestions`
 
-Parámetros: `?tenantIds=norte,sur&match=BARCODE,SKU&onlyUnlinked=true&q=&cursor=&limit=50`.
+Parámetros: `?tenantIds=norte,sur&includePossible=false&includeDismissed=false&onlyUnlinked=true&q=&cursor=&limit=50` (`limit` máximo 50; `tenantIds` opcional = todas las sucursales donde podés leer productos).
+
+Una fila por **grupo propuesto**: un producto de la sucursal actual y sus candidatos en las otras sucursales.
 
 ```json
 {
   "items": [
-    { "matchedBy": "BARCODE", "value": "7501234567890",
-      "products": [
-        { "tenantId": "centro", "name": "Centro", "productId": "…", "productName": "…", "sku": "…", "barcode": "…", "groupId": null },
-        { "tenantId": "norte", "name": "Norte", "productId": "…", "productName": "…", "sku": "…", "barcode": "…", "groupId": null }
-      ] }
+    {
+      "product": { "productId": "…", "productName": "Croquetas 2kg", "sku": "CR-2", "barcode": "7501234567890", "groupId": null, "linkedBranchCount": 0 },
+      "candidates": [
+        { "tenantId": "norte", "name": "Norte", "productId": "…", "productName": "Croquetas 2 kg", "sku": "cr-2", "barcode": "7501234567890",
+          "groupId": null, "reasons": ["BARCODE", "SKU"], "confidence": "EXACT", "dismissed": null }
+      ],
+      "ambiguousBranches": []
+    }
   ],
   "nextCursor": "…"
 }
 ```
 
-- Solo busca en sucursales donde el usuario tiene `read:Product`. Siempre incluye la actual.
-- SKU sin distinguir mayúsculas. El código de barras incluye el gemelo UPC/EAN, como en traspasos.
-- Está pensada para la importación desde Pulpos y para revisión masiva.
+- `reasons`: por qué coincide. `SKU` (sin distinguir mayúsculas ni espacios), `BARCODE` (igual), `BARCODE_TWIN` (UPC-A ↔ EAN-13 con cero inicial, como en traspasos), `NAME` (nombre parecido).
+- `confidence`: `EXACT` si hay al menos una coincidencia de código (`SKU`, `BARCODE`, `BARCODE_TWIN`); `POSSIBLE` si solo coincide el nombre.
+- `NAME` solo aparece con `includePossible=true`, nunca cuenta como `EXACT` y nunca debe entrar en un «vincular todos los exactos».
+- `ambiguousBranches`: sucursales con más de un candidato para el mismo producto. La persona elige uno; el FE no debe elegir solo.
+- Filtros:
+  - `onlyUnlinked=true` (por defecto): el producto y los candidatos sin grupo real. Con `false` también aparecen productos vinculados (`groupId`), excepto los candidatos que ya están en el mismo grupo que el producto.
+  - Un par descartado (§6.5) no aparece. Con `includeDismissed=true` aparece con `dismissed: { "id", "by", "at" }`.
+  - `q`: filtra por nombre, SKU o código del producto de la sucursal actual.
+  - Productos archivados no se sugieren.
+- Permisos: `read:Product` en la sucursal actual. Solo se busca en sucursales donde sos miembro con `read:Product`; las demás no aparecen.
+- Orden: nombre del producto y luego id. `nextCursor` es opaco; `null` al final.
 
 ### 6.2 `POST /product-links`
 
 ```json
-{ "groups": [ { "members": [ { "tenantId": "centro", "productId": "…" }, { "tenantId": "norte", "productId": "…" } ] } ] }
+{
+  "dryRun": false,
+  "groups": [
+    { "members": [ { "tenantId": "centro", "productId": "…" }, { "tenantId": "norte", "productId": "…" } ] }
+  ]
+}
 ```
 
-- Por grupo devuelve `LINKED` (con `groupId` y `variantMatches`) o `SKIPPED` con una de estas razones:
-  - `NO_PERMISSION`: falta `update:Product` en alguna de las sucursales involucradas;
+- Hasta 200 grupos por llamada (400 `INVALID_ARGUMENT` si hay más). Cada grupo se procesa en su propia transacción; entre grupos no hay atomicidad.
+- `dryRun: true` no escribe nada y devuelve exactamente lo que pasaría (para la pantalla de confirmación «Vincular N»).
+- Resultado por grupo, en el mismo orden:
+
+```json
+{
+  "results": [
+    {
+      "status": "LINKED",
+      "groupId": "…",
+      "merged": false,
+      "variantMatches": {
+        "matched": [
+          { "variantLinkKey": "…", "matchedBy": "BARCODE",
+            "variants": [ { "tenantId": "centro", "variantId": "…", "name": "Rojo / M" }, { "tenantId": "norte", "variantId": "…", "name": "Rojo / M" } ] }
+        ],
+        "unmatched": [ { "tenantId": "norte", "variantId": "…", "name": "Azul / L" } ]
+      }
+    },
+    { "status": "SKIPPED", "reason": "GROUP_CONFLICT" }
+  ]
+}
+```
+
+- `status`: `LINKED`, `WOULD_LINK` (con `dryRun`) o `SKIPPED` con `reason`:
+  - `NOT_A_MEMBER` / `TENANT_INACTIVE` / `NO_PERMISSION`: en alguna sucursal del grupo no sos miembro, está inactiva o te falta `update:Product`;
+  - `NOT_FOUND`: algún producto no existe en su sucursal o está archivado;
   - `BRANCH_TWICE`: dos productos de la misma sucursal;
-  - `GROUP_CONFLICT`: los productos ya están en grupos distintos que tienen sucursales en común;
-  - `NOT_FOUND`.
-- Si un miembro ya está en un grupo, los demás se suman a ese grupo. Si están en dos grupos sin sucursales en común, los grupos se fusionan.
-- `variantMatches` lista las variantes emparejadas (por barcode, luego SKU, luego combinación) y las que quedaron sin pareja.
+  - `TOO_FEW_MEMBERS`: menos de dos sucursales distintas;
+  - `GROUP_CONFLICT`: los productos están en grupos distintos que comparten una sucursal (fusionarlos dejaría dos productos de la misma sucursal);
+  - `ALREADY_LINKED`: todos ya están en el mismo grupo (no es error; `groupId` viene informado).
+- Fusión: si un miembro ya está en un grupo, los demás se suman a ese grupo. Si hay dos o más grupos sin sucursales en común, se fusionan en uno (`merged: true`); los vínculos de variantes existentes se conservan.
+- `variantMatches`: emparejamiento automático de variantes por código de barras (incluido el gemelo), luego SKU, luego combinación de opciones (`combinationKey`). Solo se empareja cuando la coincidencia es única en cada sucursal; lo demás queda en `unmatched` para emparejar a mano (§6.3). Una variante ya vinculada conserva su vínculo.
+- Vincular un par descartado (§6.5) está permitido: la decisión explícita de vincular gana. El descarte queda registrado.
+- No se modifica ningún campo de los productos ni su stock. Cada grupo escribe un evento de auditoría por sucursal (`op: LINK`).
 
 ### 6.3 `PUT /products/:id/linked/variants`
 
-Para emparejar a mano: `{ "links": [ { "variantId": "…", "tenantId": "norte", "targetVariantId": "…" | null } ] }`. Con `null` se desvincula esa variante.
+Emparejar o desemparejar variantes a mano, dentro del grupo del producto.
+
+```json
+{ "links": [ { "variantId": "…", "tenantId": "norte", "targetVariantId": "…" } ] }
+```
+
+- `variantId`: variante de este producto (sucursal actual). `targetVariantId`: variante del producto vinculado en `tenantId`, o `null` para desvincular esa pareja.
+- Emparejar a una variante que ya tiene pareja la mueve (la pareja anterior queda sin vincular). Una variante queda vinculada como máximo a una por sucursal.
+- Exige `update:Product` en la sucursal actual y en `tenantId`. Todo el cuerpo se aplica en una transacción (todo o nada); errores: 400 `INVALID_ARGUMENT` (variante que no es de esos productos), 403 sin permiso, 404 `PRODUCT_NOT_LINKED`.
+- Respuesta: el mapa actualizado `{ "variants": [ { "variantId", "name", "variantLinkKey", "linkedIn": [ { "tenantId", "variantId" } ] } ] }` (solo sucursales con `read:Product`).
 
 ### 6.4 `DELETE /products/:id/link`
 
-Saca este producto de su grupo. Exige `update:Product` solo en esta sucursal. Los demás miembros siguen vinculados entre sí, y nada se borra ni se modifica en los productos.
+Saca este producto de su grupo (y sus vínculos de variantes). Exige `update:Product` solo en esta sucursal. Los demás miembros siguen vinculados entre sí; si queda uno solo, el grupo se disuelve. Nada se borra ni se modifica en los productos. Respuesta `204`; sin grupo, 404 `PRODUCT_NOT_LINKED`. Evento de auditoría `op: UNLINK`.
+
+### 6.5 «No son el mismo»: descartes
+
+Un descarte es la decisión, visible y permanente, de que dos productos de distintas sucursales **no** son el mismo. Mismo criterio que el dueño eligió para clientes: queda visible y no se vuelve a preguntar.
+
+- `POST /product-links/dismissals` `{ "pairs": [ { "a": { "tenantId", "productId" }, "b": { "tenantId", "productId" } } ] }` (hasta 200). Respuesta por par: `DISMISSED` (con `id`), `ALREADY_DISMISSED` (con `id`) o `SKIPPED` con `NOT_A_MEMBER` / `NO_PERMISSION` / `NOT_FOUND` / `SAME_BRANCH`.
+- `GET /product-links/dismissals?productId=` → descartes de ese producto de la sucursal actual: `{ "items": [ { "id", "other": { "tenantId", "name", "productId", "productName" }, "by": { "userId", "name" }, "at" } ] }`. Si no podés leer productos en la otra sucursal, `other` trae solo `tenantId` y `name`.
+- `DELETE /product-links/dismissals/:id` deshace el descarte (`204`).
+- Permisos: `read:Product` en las dos sucursales del par (descartar solo afecta sugerencias).
+- El par se guarda sin orden (A–B = B–A). Si uno de los productos se borra, el descarte se borra con él.
 
 ## 7. Preferencia «¿Aplicar también en…?»
 
@@ -473,7 +540,7 @@ Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca com
 
 1. Modelo, `GET /product-links/branches`, `linkedBranchCount`, `GET /products/:id/linked` (con `stock` y `differingFields`), `alsoCreateIn` + `POST /product-links/copies`, preferencia.
 2. Preview y apply: campos, listas de precios, variantes, imágenes, `addVariant` / `removeVariant` / `archiveProduct` / `restoreProduct`.
-3. Sugerencias, vincular existentes (masivo), emparejar variantes, desvincular.
+3. Sugerencias agrupadas con motivos y confianza (`includePossible` por nombre), vincular existentes (masivo, con `dryRun`), emparejar variantes, desvincular, descartes «No son el mismo» (§6). Cambios pedidos por el FE el 2026-12-12.
 4. Historial de auditoría.
 
 ## 12. Decisiones y puntos abiertos
