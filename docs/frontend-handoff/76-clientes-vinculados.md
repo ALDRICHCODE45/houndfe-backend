@@ -264,7 +264,7 @@ No hacen falta claves nuevas para las fases 1-4:
 | Traer sus datos | `read:Customer` en la otra (teléfono: `read:CustomerPhone` allí) |
 | Preview / aplicar edición | `read:Customer` (actual) + `update:Customer` en cada destino (`phone`: `read:CustomerPhone` en la actual) |
 
-Fase 5 (dinero) agrega una clave: ver §9.4.
+Fase 5 (dinero) agrega claves: `update:LinkedCustomerMoneySettings` (§9.4), `read:InterBranchBalance` y `create:InterBranchSettlement` (§9.8).
 
 ## 9. Crédito y saldo a favor compartidos (fase 5, la última)
 
@@ -296,15 +296,70 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 - Un saldo único del grupo: obligaría a mover plata entre sucursales al prender o apagar y a decidir de quién es cada peso.
 - Cobrar en una sucursal ventas de otra: rompe el corte de caja por sucursal. Si se pide, es otra feature.
 
-### 9.4 Permiso y alcance
-- Clave nueva `update:LinkedCustomerMoneySettings`. Para cambiar el ajuste hay que tenerla **en todas las sucursales activas** (afecta a todas).
-- El bot sigue sin rechazar ventas a crédito; con crédito compartido usa la deuda total para el aviso al personal.
-- Riesgo alto (dinero): bloqueos de varias sucursales en orden fijo, pruebas de concurrencia, verificación independiente y revisión.
+### 9.4 Ajuste del negocio
+
+No existe hoy un ajuste «de todo el negocio» (todos los ajustes son por sucursal). Se agrega uno, con una sola fila:
+
+- `GET /business-settings/linked-customers` → `{ "sharedStoreCredit": false, "sharedCredit": false, "updatedAt", "updatedBy": { "userId", "name" } | null }`. Lo puede leer cualquier persona con `read:Customer` en su sucursal.
+- `PUT /business-settings/linked-customers` `{ "sharedStoreCredit"?: boolean, "sharedCredit"?: boolean }`. Exige la clave nueva `update:LinkedCustomerMoneySettings` **en todas las sucursales activas** (si falta en alguna: 403 `NO_PERMISSION_IN_ALL_BRANCHES` con la lista de sucursales). Queda auditado (quién, cuándo, antes y después).
+- Prender o apagar no mueve dinero ni reescribe nada: solo cambia cómo se leen y usan los saldos desde ese momento.
 
 ### 9.5 Decisiones del dueño (2026-12-12)
 1. Saldo a favor compartido: «Usar el saldo de otra sucursal (Recomendado)».
 2. Crédito compartido: «Deuda total vs límite de cada sucursal (Recomendado)».
 3. Reporte «Norte le debe a Centro»: «Desde el inicio (Recomendado)».
+
+### 9.6 Crédito compartido (`sharedCredit: true`), fase 5a
+
+Cuando está prendido y el cliente está en un grupo real:
+- **Deuda que cuenta** = deuda pendiente del cliente en esta sucursal + la de sus clientes vinculados en las demás sucursales del grupo. **Vencido** = hay deuda vencida en cualquiera de ellas.
+- **Límite, días y política** (bloquear / PIN / avisar) siguen siendo los de **esta** sucursal. `availableCents = límite de esta sucursal − deuda total`.
+- El cobro bloquea a todos los clientes del grupo en orden fijo antes de decidir, así dos cajas de sucursales distintas no pueden pasarse del límite a la vez.
+- El bloque `credit` del cliente (doc 72 §4) suma `shared`:
+
+```json
+"credit": { "...": "lo de siempre (openDebtCents = solo esta sucursal)",
+  "shared": { "openDebtCents": 150000, "overdueDebtCents": 20000, "availableCents": 50000,
+    "branches": [ { "tenantId": "centro", "name": "Centro", "openDebtCents": 100000, "overdueDebtCents": 20000 } ] } }
+```
+  - `shared` solo existe con el ajuste prendido y un grupo real. Los totales se muestran siempre (deciden si se vende); el desglose por sucursal solo de sucursales donde tenés `read:CustomerCredit` (o `read:Sale`); las demás se suman en una fila `{ "tenantId": null, "name": "Otras sucursales", … }`.
+- Los cobros (abonos) siguen siendo por sucursal: un abono en Norte paga ventas de Norte.
+- El bot sigue sin rechazar ventas a crédito; su aviso al personal usa la deuda total.
+- Los avisos y recordatorios de vencidos siguen siendo por sucursal (cada sucursal recuerda sus ventas).
+
+### 9.7 Saldo a favor compartido (`sharedStoreCredit: true`), fase 5b
+
+**Lectura.** En el cliente (detalle, borrador/venta, cobro) se suma:
+
+```json
+"linkedStoreCredit": { "totalAvailableCents": 30000,
+  "branches": [ { "tenantId": "norte", "name": "Norte", "balanceCents": 10000, "current": true },
+                { "tenantId": "centro", "name": "Centro", "balanceCents": 20000, "current": false } ] }
+```
+Con el ajuste prendido, el negocio decidió que el saldo es usable en cualquier sucursal vinculada: los saldos por sucursal se muestran a quien puede cobrar en la actual, aunque no tenga acceso a la otra sucursal (solo nombre de sucursal y monto; ningún otro dato del cliente de allá).
+
+**Uso.** El pago `{ "method": "store_credit", "amountCents", "sourceTenantId"? }` en el cobro del POS y en abonos (`POST /sales/:id/payments`, `POST /customers/:id/collections`):
+- sin `sourceTenantId` (o igual a la sucursal actual): como hoy;
+- con otra sucursal del grupo: descuenta el saldo del cliente vinculado **en esa sucursal** (su movimiento `SALE_DEBIT` queda en el libro de esa sucursal, con la venta y la sucursal que lo usaron) y registra la cuenta entre sucursales. Se pueden mandar varias partes de distintas sucursales.
+- Errores: 422 `STORE_CREDIT_INSUFFICIENT` (`{ tenantId, availableCents }`), 422 `STORE_CREDIT_SOURCE_NOT_LINKED` (esa sucursal no tiene cliente vinculado), 422 `SHARED_STORE_CREDIT_DISABLED` (ajuste apagado).
+- El bot usa solo el saldo de su sucursal en esta versión.
+- Todo en una transacción: el saldo de la otra sucursal, la venta y la cuenta entre sucursales se escriben juntos o nada.
+
+**Cancelar / devolver.** Cada parte de saldo a favor vuelve **a la sucursal y al cliente de donde salió** (`SALE_CANCEL_RESTORE` en su libro) y la cuenta entre sucursales se revierte. Devolver a saldo a favor por un reembolso sigue acreditando al cliente de la sucursal de la venta.
+
+### 9.8 Cuenta entre sucursales («Norte le debe a Centro»), fase 5b
+
+Cada uso cruzado escribe un movimiento: `USE` (Norte usó $X del saldo de Centro → Norte debe $X a Centro), `REVERSAL` (cancelación) y `SETTLEMENT` (se saldó entre sucursales).
+
+- `GET /inter-branch/store-credit/balances` → saldo neto por par de sucursales: `{ items: [ { "debtor": { tenantId, name }, "creditor": { tenantId, name }, "netCents": 20000 } ] }` (solo pares que tocan sucursales donde tenés la clave de lectura).
+- `GET /inter-branch/store-credit/movements?tenantId=&cursor=&limit=` → movimientos con venta (folio), cliente, monto, quién y cuándo.
+- `POST /inter-branch/store-credit/settlements` `{ debtorTenantId, creditorTenantId, amountCents, note }` → registra que se saldó (no mueve caja; es el registro de la conciliación).
+- Claves nuevas: `read:InterBranchBalance` y `create:InterBranchSettlement` (en la sucursal deudora o acreedora del par).
+
+### 9.9 Lo que no cambia
+- Pagos de saldo a favor a transferencia (`payouts`), ajustes manuales y el bloqueo de borrar un cliente con saldo: siguen siendo por sucursal.
+- El saldo a favor nunca entra al efectivo del corte de caja (igual que hoy).
+- Reportes de ventas: una venta de Norte pagada con saldo de Centro es venta de Norte.
 
 ## 10. Errores nuevos
 
@@ -317,6 +372,9 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 | 404 | `CUSTOMER_NOT_LINKED` | apply, prefill o desvincular sin grupo real |
 | 409 | `GROUP_CONFLICT` | `SAME` dejaría dos clientes de una sucursal en el grupo |
 | 410 | `MATCH_TOKEN_EXPIRED` | `matchToken` vencido o inválido |
+| 403 | `NO_PERMISSION_IN_ALL_BRANCHES` | cambiar el ajuste del negocio sin la clave en todas las sucursales activas |
+| 422 | `STORE_CREDIT_SOURCE_NOT_LINKED` | `sourceTenantId` sin cliente vinculado allí |
+| 422 | `SHARED_STORE_CREDIT_DISABLED` | `sourceTenantId` de otra sucursal con el ajuste apagado |
 
 ## 11. Fases
 
@@ -324,7 +382,7 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 2. Duplicate check, decisiones `SAME` / `DISTINCT` / `LATER`, bandeja, «traer sus datos», vincular y desvincular sin coincidencia.
 3. Preview y apply (§6).
 4. Historial (§7).
-5. Crédito y saldo a favor compartidos (§9), después de la decisión del dueño.
+5. Crédito y saldo a favor compartidos (§9): 5a ajuste del negocio + crédito compartido (§9.4, §9.6); 5b saldo a favor compartido + cuenta entre sucursales (§9.7, §9.8).
 
 ## 12. Decisiones y puntos abiertos
 
