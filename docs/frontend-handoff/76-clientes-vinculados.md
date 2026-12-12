@@ -1,6 +1,6 @@
 # 76 — Clientes vinculados entre sucursales
 
-Estado: **fases 1-4 y 5a implementadas; 5b en curso** en la rama `feat/linked-customers`. Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+Estado: **fases 1-5 implementadas** en la rama `feat/linked-customers` (en dev :3003). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
 
 Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
 
