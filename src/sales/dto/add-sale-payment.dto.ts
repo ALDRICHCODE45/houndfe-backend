@@ -4,6 +4,7 @@ import {
   IsArray,
   IsIn,
   IsInt,
+  IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
@@ -66,6 +67,17 @@ export class AddSalePaymentEntryDto {
   @IsOptional()
   @IsUUID('all', { message: 'INVALID_PAYMENT_METHOD_ID' })
   paymentMethodId?: string;
+
+  // linked-customers / T13a (doc 76 §9.7) — `store_credit` only: the
+  // sucursal whose balance (of the same, linked, customer) pays this part.
+  // Absent or this sucursal = the sale customer's own balance. The service
+  // answers 400 STORE_CREDIT_SOURCE_INVALID on any other tender (also on
+  // the handover and the route stop, which refuse `store_credit` itself).
+  // Only omission is optional: null is a 400, never «no source».
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  sourceTenantId?: string;
 }
 
 export class AddSalePaymentDto {
@@ -90,6 +102,14 @@ export class AddSalePaymentDto {
   @IsOptional()
   @IsUUID('all', { message: 'INVALID_PAYMENT_METHOD_ID' })
   paymentMethodId?: string;
+
+  // linked-customers / T13a — the single-payment form of
+  // `payments[].sourceTenantId`.
+  // Only omission is optional: null is a 400, never «no source».
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  sourceTenantId?: string;
 
   @IsOptional()
   @IsArray()

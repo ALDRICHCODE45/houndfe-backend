@@ -565,6 +565,9 @@ model Tenant {
   // bot-sale-cancel / T2
   saleRefundEvents          SaleRefundEvent[]
   storeCreditMovements      CustomerStoreCreditMovement[]
+  // linked-customers / T13a (doc 76 §9.8) — inter-branch store credit account.
+  interBranchStoreCreditAsDebtor   InterBranchStoreCreditMovement[] @relation("InterBranchStoreCreditDebtor")
+  interBranchStoreCreditAsCreditor InterBranchStoreCreditMovement[] @relation("InterBranchStoreCreditCreditor")
   saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
@@ -2387,6 +2390,8 @@ model Sale {
   refunds            SaleRefund[]
   // bot-sale-cancel / T4 (S11) — store credit movements tied to this sale.
   storeCreditMovements CustomerStoreCreditMovement[]
+  // linked-customers / T13a — store credit of another sucursal used by it.
+  interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
   // bot-sale-cancel / T2 (S9) — the bot's cancellation requests (CANCELLATION).
   cancellationRequests SaleCancellationRequest[]
   comments           SaleComment[]
@@ -2567,6 +2572,14 @@ model SalePayment {
   // checked at statement end so the tenant cascade still removes both.
   collectionId String?
   collection   SaleCollection? @relation(fields: [collectionId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  // linked-customers / T13a (doc 76 §9.7) — set ONLY on a STORE_CREDIT part
+  // paid with the store credit of the linked customer of ANOTHER sucursal:
+  // where the money came from (and goes back to on cancellation). Both or
+  // neither, never this row's tenant (CHECK, migration-only). Plain ids (no
+  // FK): the payment keeps its origin even if that customer is deleted.
+  storeCreditSourceTenantId       String?
+  storeCreditSourceCustomerId     String?
+  interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
 
   @@index([saleId])
   @@index([tenantId])
@@ -3053,6 +3066,7 @@ model User {
   // settings row (SetNull) and its audit actor (Restrict).
   businessSettingsUpdated       BusinessSettings[]
   businessSettingsEvents        BusinessSettingsEvent[]
+  interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
 
   @@map("users")
 }
@@ -3244,6 +3258,8 @@ model Customer {
   // charge), never by the profile writes.
   storeCreditBalanceCents Int                           @default(0)
   storeCreditMovements    CustomerStoreCreditMovement[]
+  // linked-customers / T13a — its balance used by another sucursal.
+  interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
   // bot-sale-cancel / T4 (doc 74 §8.3) — store credit payouts (refunds).
   storeCreditPayouts      SaleRefund[]
 
@@ -3311,6 +3327,10 @@ model CustomerStoreCreditMovement {
   tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
   sale     Sale?    @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  // linked-customers / T13a — the inter-branch row of a cross-branch use /
+  // reversal (this movement is then in the CREDITOR ledger and `saleId` is
+  // the debtor sucursal's sale).
+  interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
 
   @@unique([seq])
   @@index([tenantId, customerId, seq])
@@ -7263,4 +7283,55 @@ model BusinessSettingsEvent {
 
   @@index([key, createdAt(sort: Desc)])
   @@map("business_settings_events")
+}
+
+// linked-customers / T13a (S6, doc 76 §9.7, §9.8) — the inter-branch store
+// credit account («Norte le debe a Centro»). One row per cross-branch use
+// (USE: the debtor sucursal's sale used `amountCents` of the creditor
+// sucursal's store credit), per cancellation of such a part (REVERSAL) and
+// per settlement between sucursales (SETTLEMENT, T13b; a record only, no
+// cash). Net debt of a pair = Σ USE − Σ REVERSAL − Σ SETTLEMENT. Append-only.
+//
+// NOT tenant-scoped (no tenantId; not in TENANT_SCOPED_MODELS): every reader
+// and writer names debtorTenantId / creditorTenantId explicitly. CHECKs
+// (migration-only): debtor <> creditor, amount > 0. Partial unique indexes
+// (migration-only): one USE and one REVERSAL per sale payment row.
+enum InterBranchStoreCreditMovementKind {
+  USE
+  REVERSAL
+  SETTLEMENT
+}
+
+model InterBranchStoreCreditMovement {
+  id                 String                             @id @default(uuid())
+  kind               InterBranchStoreCreditMovementKind
+  // The sucursal whose sale used the credit (it owes the money).
+  debtorTenantId     String
+  // The sucursal whose customer's balance was used (it is owed).
+  creditorTenantId   String
+  amountCents        Int
+  // The debtor's sale and its STORE_CREDIT payment row (USE / REVERSAL).
+  saleId             String?
+  salePaymentId      String?
+  // The creditor's customer and its ledger movement (SALE_DEBIT on USE,
+  // SALE_CANCEL_RESTORE on REVERSAL).
+  creditorCustomerId String?
+  creditorMovementId String?
+  note               String?
+  createdById        String?
+  createdAt          DateTime                           @default(now())
+
+  debtor           Tenant                       @relation("InterBranchStoreCreditDebtor", fields: [debtorTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  creditor         Tenant                       @relation("InterBranchStoreCreditCreditor", fields: [creditorTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  sale             Sale?                        @relation(fields: [saleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  salePayment      SalePayment?                 @relation(fields: [salePaymentId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  creditorCustomer Customer?                    @relation(fields: [creditorCustomerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  creditorMovement CustomerStoreCreditMovement? @relation(fields: [creditorMovementId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  createdBy        User?                        @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([debtorTenantId, creditorTenantId, createdAt])
+  @@index([creditorTenantId, createdAt])
+  @@index([saleId])
+  @@index([salePaymentId])
+  @@map("inter_branch_store_credit_movements")
 }

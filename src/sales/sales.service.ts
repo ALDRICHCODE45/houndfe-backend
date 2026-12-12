@@ -64,7 +64,26 @@ import {
 import {
   creditRefundToStoreCredit,
   planCancellationStoreCredit,
+  restoreRefundToSourceStoreCredit,
 } from './refunds/refund-store-credit';
+import {
+  SharedStoreCredit,
+  sharedStoreCreditDisabled,
+  type LockedStoreCreditSource,
+} from '../customer-links/shared-money/shared-store-credit';
+import {
+  crossSourceTenantIds,
+  isCrossStoreCredit,
+  normalizeStoreCreditSources,
+  splitStoreCreditRestore,
+} from './shared-store-credit/store-credit-sources';
+import {
+  assertSourcesCover,
+  readCrossSources,
+  readStoreCreditParts,
+  sourceOf,
+  useCrossStoreCredit,
+} from './shared-store-credit/cross-store-credit';
 import { enqueueRefundSettledIfBotSale } from './refunds/refund-settled-feed';
 import type { SaleCancelRefundBlock } from '../chatbot-requests/domain/chatbot-feed';
 import { enqueueRefundBotCancelPendingNotice } from '../notifications/infrastructure/refund-notice.writer';
@@ -286,6 +305,16 @@ import {
 } from './credit/sale-credit-check';
 
 /**
+ * linked-customers / T13a — the cross-branch store credit locks taken before
+ * the sale row (see `SalesService.lockCrossStoreCredit`).
+ */
+interface CrossStoreCreditLock {
+  customerId: string | null;
+  sources: LockedStoreCreditSource[];
+  refusal: BusinessRuleViolationError | null;
+}
+
+/**
  * customer-credit / T1 (S4) — the outcome of the charge credit check: the
  * effective term (S5), the WARN warning and the approved override to audit.
  */
@@ -365,6 +394,9 @@ type CollectionPaymentEntry = {
   metadataJson?: unknown;
   // Custom Payment Methods (custom-payment-methods / WU2 — D5)
   paymentMethodId?: string;
+  // linked-customers / T13a — `store_credit` of another sucursal (only
+  // present for another sucursal, see `normalizeStoreCreditSources`).
+  sourceTenantId?: string;
 };
 
 /**
@@ -388,6 +420,10 @@ export type ChargePaymentEntry = {
   reference?: string;
   // Custom Payment Methods (custom-payment-methods / WU2 — D5)
   paymentMethodId?: string;
+  // linked-customers / T13a (doc 76 §9.7) — `store_credit` of another
+  // sucursal. Present ONLY for another sucursal (normalized away when it is
+  // the session's own), so legacy tenders hash and persist unchanged.
+  sourceTenantId?: string;
 };
 
 export type CanonicalChargePayment = PersistedChargePayment;
@@ -926,6 +962,11 @@ function normalizeChargeRequestPayments(
         amountCents: entry.amountCents,
         reference: entry.reference,
         paymentMethodId: entry.paymentMethodId,
+        // linked-customers / T13a — only when sent (legacy entries keep
+        // exactly their keys).
+        ...(entry.sourceTenantId !== undefined
+          ? { sourceTenantId: entry.sourceTenantId }
+          : {}),
       };
     });
   }
@@ -1022,10 +1063,12 @@ export async function toCanonicalChargePayments(
 export function sortPaymentsForHash(
   payments: ChargePaymentEntry[],
 ): ChargePaymentEntry[] {
+  // linked-customers / T13a — the store credit source joins the key only
+  // when present (legacy keys unchanged).
   const key = (p: ChargePaymentEntry) =>
     `${p.method}|${p.amountCents}|${p.reference ?? ''}${
       p.paymentMethodId ? `|${p.paymentMethodId}` : ''
-    }`;
+    }${p.sourceTenantId ? `|src:${p.sourceTenantId}` : ''}`;
   return [...payments].sort((left, right) =>
     key(left).localeCompare(key(right)),
   );
@@ -1099,11 +1142,13 @@ function normalizeCollectionRequestPayments(
     reference?: string;
     // Custom Payment Methods (custom-payment-methods / WU2 — D5)
     paymentMethodId?: string;
+    sourceTenantId?: string;
     payments?: Array<{
       method: string;
       amountCents: number;
       reference?: string;
       paymentMethodId?: string;
+      sourceTenantId?: string;
     }>;
   },
   options: { allowStoreCredit: boolean } = { allowStoreCredit: false },
@@ -1145,6 +1190,10 @@ function normalizeCollectionRequestPayments(
         amountCents: entry.amountCents,
         reference: entry.reference,
         paymentMethodId: entry.paymentMethodId,
+        // linked-customers / T13a — only when sent.
+        ...(entry.sourceTenantId !== undefined
+          ? { sourceTenantId: entry.sourceTenantId }
+          : {}),
       };
     });
   }
@@ -1169,6 +1218,10 @@ function normalizeCollectionRequestPayments(
       amountCents: dto.amountCents,
       reference: dto.reference,
       paymentMethodId: dto.paymentMethodId,
+      // linked-customers / T13a — only when sent.
+      ...(dto.sourceTenantId !== undefined
+        ? { sourceTenantId: dto.sourceTenantId }
+        : {}),
     },
   ];
 }
@@ -1405,6 +1458,12 @@ export class SalesService {
     // behaviour (no check, 15-day term) — the same as the default settings.
     @Optional()
     private readonly saleCredit?: SaleCreditService,
+    // linked-customers / T13a (S6, doc 76 §9.7) — store credit of another
+    // sucursal (switch, group, locks). Provided by the global
+    // SharedMoneyModule; absent = a `sourceTenantId` of another sucursal is
+    // 422 SHARED_STORE_CREDIT_DISABLED (own-sucursal store credit unchanged).
+    @Optional()
+    private readonly sharedStoreCredit?: SharedStoreCredit,
   ) {}
 
   /**
@@ -5841,8 +5900,14 @@ export class SalesService {
     idempotencyKey: string,
     cashSessionId: string | undefined,
   ) {
-    const normalizedPayments = normalizeChargeRequestPayments(dto);
+    // linked-customers / T13a (doc 76 §9.7) — a `sourceTenantId` equal to
+    // this sucursal is dropped here (the legacy tender, hash included).
+    const normalizedPayments = normalizeStoreCreditSources(
+      normalizeChargeRequestPayments(dto),
+      this.tenantPrisma.getTenantId(),
+    );
     const hashPayments = sortPaymentsForHash(normalizedPayments);
+    const crossTenantIds = crossSourceTenantIds(normalizedPayments);
 
     // pos-sale-delivery -- include the `delivery` flag in the
     // idempotency requestHash (ADR-4). `?? false` makes omitted /
@@ -5931,6 +5996,15 @@ export class SalesService {
       // customer takes it (FOR NO KEY UPDATE: does not block the FK key-share
       // of unrelated sale writes; only same-customer charges/edits/DELETE
       // serialize). The id is read unlocked, so it is re-checked below.
+      //
+      // linked-customers / T13a (doc 76 §9.7) — store credit of another
+      // sucursal: the group advisory keys and the customer rows (this
+      // customer + the sources, sorted) BEFORE everything below (the sale
+      // row included). Without such a part nothing changes here.
+      const cross =
+        crossTenantIds.length > 0
+          ? await this.lockCrossStoreCredit(saleId, crossTenantIds)
+          : null;
       const preLockedCustomerId = this.saleCredit
         ? await this.saleCredit.lockDraftCustomer(saleId)
         : null;
@@ -5953,6 +6027,9 @@ export class SalesService {
           'SALE_ALREADY_CONFIRMED',
         );
       }
+      // T13a — the refusals of the source lock answer only now (after the
+      // sale's own 404 / 409), and the sources were locked for THIS customer.
+      const crossSources = this.crossSourcesFor(cross, sale.customerId);
       // The draft's customer changed between the unlocked read and the sale
       // lock: locking the new customer now would invert the order again, so
       // abort (nothing written yet) with the retryable 409 — the client
@@ -6242,17 +6319,47 @@ export class SalesService {
       // by `lockDraftCustomer`; re-locking is a no-op): 422
       // STORE_CREDIT_INSUFFICIENT {availableCents} above the balance, before
       // any stock, folio or money write.
-      if (storeCreditCents > 0 && sale.customerId) {
+      //
+      // linked-customers / T13a — only the OWN-sucursal parts here (the same
+      // sum as before when no part names another sucursal); the parts of
+      // other sucursales are checked against their locked balances now (422
+      // STORE_CREDIT_INSUFFICIENT {tenantId, availableCents}) and debited
+      // after the payment rows exist (their USE rows reference them).
+      const ownStoreCreditCents = crossSources
+        ? normalizedPayments.reduce(
+            (acc, payment) =>
+              payment.method === 'store_credit' && !isCrossStoreCredit(payment)
+                ? acc + payment.amountCents
+                : acc,
+            0,
+          )
+        : storeCreditCents;
+      if (ownStoreCreditCents > 0 && sale.customerId) {
         await applyStoreCreditMovement(
           this.tenantPrisma.getClient(),
           tenantId,
           {
             customerId: sale.customerId,
             type: 'SALE_DEBIT',
-            amountCents: -storeCreditCents,
+            amountCents: -ownStoreCreditCents,
             saleId,
             byUserId: actorId,
           },
+        );
+      }
+      if (crossSources) {
+        assertSourcesCover(
+          normalizedPayments.flatMap((payment) =>
+            isCrossStoreCredit(payment)
+              ? [
+                  {
+                    sourceTenantId: payment.sourceTenantId!,
+                    amountCents: payment.amountCents,
+                  },
+                ]
+              : [],
+          ),
+          crossSources,
         );
       }
 
@@ -6391,6 +6498,27 @@ export class SalesService {
         // (W1 + C2).
         appliedOrderPromotion: sale.appliedOrderPromotion,
       });
+
+      // linked-customers / T13a — each part of another sucursal: SALE_DEBIT
+      // in its ledger, its payment row's source, the USE row (same
+      // transaction). `createdPayments` keeps the canonical order, which is
+      // `normalizedPayments` without `credit` (never combined with others).
+      if (crossSources) {
+        const persisted = normalizedPayments.filter(
+          (payment) => payment.method !== 'credit',
+        );
+        for (const [index, payment] of persisted.entries()) {
+          if (!isCrossStoreCredit(payment)) continue;
+          await useCrossStoreCredit(this.tenantPrisma.getClient(), {
+            debtorTenantId: tenantId,
+            source: sourceOf(crossSources, payment.sourceTenantId!),
+            amountCents: payment.amountCents,
+            saleId,
+            salePaymentId: createdPayments[index].paymentId,
+            byUserId: actorId,
+          });
+        }
+      }
 
       // Cash-register closing / T4 — record the initial tender + change in
       // the SAME transaction as the SalePayment rows. Payments keep the
@@ -6918,10 +7046,14 @@ export class SalesService {
       const storeCreditRefused =
         error instanceof BusinessRuleViolationError &&
         error.code === 'STORE_CREDIT_CUSTOMER_REQUIRED';
+      // linked-customers / T13a — a lost lock race (retryable 409) rolled
+      // everything back: the retry must run, not answer IN_FLIGHT.
+      const lockRaceLost = error instanceof ConcurrentLockConflictError;
       if (
         isShipmentActiveError(error) ||
         deductionRefused ||
-        storeCreditRefused
+        storeCreditRefused ||
+        lockRaceLost
       ) {
         await this.tenantPrisma.getClient().saleIdempotency.deleteMany({
           where: {
@@ -6960,6 +7092,10 @@ export class SalesService {
       // customer row comes FIRST (FOR NO KEY UPDATE): the store credit ledger
       // locks it, and every other writer takes customer → sale (charge, bot
       // checkout, customer DELETE).
+      // linked-customers / T13a — store credit of other sucursales comes
+      // back to them: their customers (and this one) are locked first, in
+      // the use order (advisory keys → customer rows, sorted).
+      await this.lockCrossStoreCreditRestore(saleId);
       await this.saleCredit?.lockDraftCustomer(saleId);
       await lockSaleCancellation(client, tenantId, saleId);
       const pendingApprovals = await lockOpenCancellationRequests(
@@ -7268,6 +7404,9 @@ export class SalesService {
       // Same lock order as the POS cancel: the customer (T4, store credit),
       // the sale's cancel lock (one open CANCELLATION request per sale is
       // decided under it), its open CANCELLATION requests, receipts, the sale.
+      // linked-customers / T13a — the sources of store credit of other
+      // sucursales first (see cancelLocked).
+      await this.lockCrossStoreCreditRestore(input.saleId);
       await this.saleCredit?.lockDraftCustomer(input.saleId);
       await lockSaleCancellation(client, tenantId, input.saleId);
       const pendingApprovals = await lockOpenCancellationRequests(
@@ -7595,6 +7734,10 @@ export class SalesService {
       // Follow-up D1: the command store already locked it before the cancel
       // lock and the request row (lockSaleCancellationOfRequest), so this is
       // a re-entrant no-op unless the sale's customer changed meanwhile.
+      // linked-customers / T13a — the sources of store credit of other
+      // sucursales: here after the request row (the command store locked it
+      // first); a lock race is the retryable 409.
+      await this.lockCrossStoreCreditRestore(wrapped.saleId);
       await this.saleCredit?.lockDraftCustomer(wrapped.saleId);
       await lockReceiptRequestsOfSale(client, tenantId, wrapped.saleId);
       const sale = await this.saleRepo.findByIdForUpdate(wrapped.saleId);
@@ -7899,7 +8042,31 @@ export class SalesService {
     // of the net: automatic `store_credit` settlements of the new refund
     // (it never stays pending for that part). Deductions come out of the part
     // not paid with store credit first (owner open point, doc 74 §13-11).
-    if (refunds.length > 0 && sale.customerId) {
+    // linked-customers / T13a (doc 76 §9.7) — parts paid with the store
+    // credit of OTHER sucursales go back there (`restoreCrossStoreCredit`);
+    // without such a part the block below runs exactly as before.
+    const storeCreditParts =
+      refunds.length > 0
+        ? await readStoreCreditParts(
+            this.tenantPrisma.getClient(),
+            tenantId,
+            saleId,
+          )
+        : [];
+    if (storeCreditParts.some((part) => part.source !== null)) {
+      await this.restoreCrossStoreCredit(sale, {
+        parts: storeCreditParts,
+        grossCents: refundedCents,
+        deductionsCents: sumDeductions(deductions),
+        destinationIsStoreCredit:
+          input.refundDestination?.type === 'STORE_CREDIT',
+        now: canceledSale.canceledAt ?? new Date(),
+        actor:
+          input.stockActor.kind === 'user'
+            ? await this.actorRef(actorId)
+            : null,
+      });
+    } else if (refunds.length > 0 && sale.customerId) {
       const plan = planCancellationStoreCredit({
         grossCents: refundedCents,
         storeCreditPaidCents: (detail?.payments ?? []).reduce(
@@ -9059,6 +9226,8 @@ export class SalesService {
       reference?: string;
       // Custom Payment Methods (custom-payment-methods / WU2 — D5)
       paymentMethodId?: string;
+      // linked-customers / T13a — `store_credit` of another sucursal.
+      sourceTenantId?: string;
       payments?: Array<{
         method:
           | 'cash'
@@ -9072,6 +9241,7 @@ export class SalesService {
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
+        sourceTenantId?: string;
       }>;
       // Cash-register closing / T4 — optional explicit POS session binding.
       cashSessionId?: string;
@@ -9126,6 +9296,8 @@ export class SalesService {
       reference?: string;
       // Custom Payment Methods (custom-payment-methods / WU2 — D5)
       paymentMethodId?: string;
+      // linked-customers / T13a — `store_credit` of another sucursal.
+      sourceTenantId?: string;
       payments?: Array<{
         method:
           | 'cash'
@@ -9139,6 +9311,7 @@ export class SalesService {
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
+        sourceTenantId?: string;
       }>;
       cashSessionId?: string;
     },
@@ -9157,13 +9330,20 @@ export class SalesService {
       );
     }
 
-    const normalizedPayments = normalizeCollectionRequestPayments(dto, {
-      allowStoreCredit: authMode === 'owner',
-    });
+    // linked-customers / T13a (doc 76 §9.7) — a `sourceTenantId` equal to
+    // this sucursal is dropped (the legacy tender, hash included); one on
+    // any other tender is 400. Non-owner modes refuse `store_credit` above.
+    const normalizedPayments = normalizeStoreCreditSources(
+      normalizeCollectionRequestPayments(dto, {
+        allowStoreCredit: authMode === 'owner',
+      }),
+      this.tenantPrisma.getTenantId(),
+    );
     const hashPayments = sortPaymentsForHash(normalizedPayments);
     const paysWithStoreCredit = normalizedPayments.some(
       (payment) => payment.method === 'store_credit',
     );
+    const crossTenantIds = crossSourceTenantIds(normalizedPayments);
 
     // Cash-register closing / T4 — `cashSessionId` participates ONLY when
     // present, so an omitted session keeps the exact legacy hash while a
@@ -9217,6 +9397,14 @@ export class SalesService {
       // credit ledger, the POS charge, the cancellation and the customer
       // DELETE). The customer id is read unlocked here and re-checked under
       // the sale lock below.
+      //
+      // linked-customers / T13a — parts of other sucursales: the group
+      // advisory keys and the customer rows (this customer + sources,
+      // sorted) first; the own row lock below is then a no-op.
+      const cross =
+        crossTenantIds.length > 0
+          ? await this.lockCrossStoreCredit(saleId, crossTenantIds)
+          : null;
       const preLockedCustomerId = paysWithStoreCredit
         ? await this.lockSaleCustomer(saleId)
         : null;
@@ -9271,12 +9459,15 @@ export class SalesService {
           throw new ConcurrentLockConflictError();
         }
       }
+      // T13a — refusals of the source lock (switch, link) answer here.
+      const crossSources = this.crossSourcesFor(cross, sale.customerId);
       const updated = await this.collectPayments(
         sale,
         actorId,
         normalizedPayments,
         authMode,
         cashSessionId,
+        crossSources,
       );
 
       const payload = {
@@ -9292,6 +9483,11 @@ export class SalesService {
               storeCreditAppliedCents: updated.storeCredit.appliedCents,
               storeCreditBalanceCents: updated.storeCredit.balanceAfterCents,
             }
+          : {}),
+        // linked-customers / T13a — only when a part came from another
+        // sucursal: what each one gave and its balance left.
+        ...(updated.storeCreditSources
+          ? { storeCreditSources: updated.storeCreditSources }
           : {}),
       };
 
@@ -9387,15 +9583,21 @@ export class SalesService {
         amountCents: number;
         reference?: string;
         paymentMethodId?: string;
+        sourceTenantId?: string;
       }>;
       cashSessionId?: string;
     },
     idempotencyKey: string,
   ): Promise<HandoverOrderResult> {
     const cashSessionId = dto.cashSessionId;
+    // linked-customers / T13a — the handover refuses `store_credit` (any
+    // source); a `sourceTenantId` on another tender is 400 like the abono.
     const normalizedPayments =
       dto.payments && dto.payments.length > 0
-        ? normalizeCollectionRequestPayments({ payments: dto.payments })
+        ? normalizeStoreCreditSources(
+            normalizeCollectionRequestPayments({ payments: dto.payments }),
+            this.tenantPrisma.getTenantId(),
+          )
         : [];
     const requestHash = createHash('sha256')
       .update(
@@ -9555,6 +9757,9 @@ export class SalesService {
     normalizedPayments: CollectionPaymentEntry[],
     authMode: AddPaymentAuthMode,
     cashSessionId: string | undefined,
+    // linked-customers / T13a — the locked sources of the parts of other
+    // sucursales (null = none: the pre-T13a path).
+    crossSources: LockedStoreCreditSource[] | null = null,
   ) {
     const tenantId = this.tenantPrisma.getTenantId();
     // Custom Payment Methods (custom-payment-methods / WU2 — D5):
@@ -9567,6 +9772,7 @@ export class SalesService {
       reference?: string;
       metadataJson?: unknown;
       paymentMethodId?: string;
+      sourceTenantId?: string;
     }>;
     if (authMode === 'reviewer') {
       paymentsToPersist = normalizedPayments.map((payment) => ({
@@ -9620,9 +9826,17 @@ export class SalesService {
     // (SALE_DEBIT, under the customer row lock the caller took first; 422
     // STORE_CREDIT_INSUFFICIENT {availableCents} rolls the payment rows
     // back). It is never money of the cash session (filtered below).
+    //
+    // linked-customers / T13a — `storeCreditCents` is the OWN-sucursal part
+    // (identical to before without parts of other sucursales); each part of
+    // another sucursal is debited in ITS ledger (locked source balance,
+    // 422 STORE_CREDIT_INSUFFICIENT {tenantId, availableCents}) with its
+    // payment row's source and a USE row.
     const storeCreditCents = paymentsToPersist.reduce(
       (sum, payment) =>
-        payment.method === 'store_credit' ? sum + payment.amountCents : sum,
+        payment.method === 'store_credit' && !isCrossStoreCredit(payment)
+          ? sum + payment.amountCents
+          : sum,
       0,
     );
     let storeCredit: {
@@ -9645,6 +9859,60 @@ export class SalesService {
       storeCredit = {
         appliedCents: storeCreditCents,
         balanceAfterCents: movement.balanceAfterCents,
+      };
+    }
+    let storeCreditSources: Array<{
+      tenantId: string;
+      appliedCents: number;
+      balanceAfterCents: number;
+    }> | null = null;
+    const crossParts = paymentsToPersist.flatMap((payment, index) =>
+      isCrossStoreCredit(payment) ? [{ payment, index }] : [],
+    );
+    if (crossParts.length > 0) {
+      if (!sale.customerId) throw storeCreditCustomerRequired();
+      if (!crossSources) throw sharedStoreCreditDisabled();
+      assertSourcesCover(
+        crossParts.map(({ payment }) => ({
+          sourceTenantId: payment.sourceTenantId!,
+          amountCents: payment.amountCents,
+        })),
+        crossSources,
+      );
+      storeCreditSources = [];
+      for (const { payment, index } of crossParts) {
+        const movement = await useCrossStoreCredit(
+          this.tenantPrisma.getClient(),
+          {
+            debtorTenantId: tenantId,
+            source: sourceOf(crossSources, payment.sourceTenantId!),
+            amountCents: payment.amountCents,
+            saleId: sale.id,
+            salePaymentId: updated.paymentIds[index],
+            byUserId: actorId,
+          },
+        );
+        storeCreditSources.push({
+          tenantId: payment.sourceTenantId!,
+          appliedCents: payment.amountCents,
+          balanceAfterCents: movement.balanceAfterCents,
+        });
+      }
+      // The response's store credit figures cover every part; the balance
+      // left stays this sucursal's (read under its row lock).
+      const ownBalance =
+        storeCredit?.balanceAfterCents ??
+        (await lockStoreCreditBalance(
+          this.tenantPrisma.getClient(),
+          tenantId,
+          sale.customerId,
+        )) ??
+        0;
+      storeCredit = {
+        appliedCents:
+          storeCreditCents +
+          crossParts.reduce((sum, { payment }) => sum + payment.amountCents, 0),
+        balanceAfterCents: ownBalance,
       };
     }
 
@@ -9702,7 +9970,189 @@ export class SalesService {
       });
     }
 
-    return { ...updated, storeCredit };
+    return { ...updated, storeCredit, storeCreditSources };
+  }
+
+  /**
+   * linked-customers / T13a (S6, doc 76 §9.7) — the first locks of a
+   * cancellation of a sale paid (in part) with store credit of other
+   * sucursales: its payment sources and customer are read WITHOUT a lock,
+   * then `SharedStoreCredit.lockForRestore` (advisory keys of the sale
+   * customer and every source, then their rows, sorted) — the order of a
+   * use. No such part = nothing (the pre-T13a path). Money always goes back
+   * where it came from: no switch or group check here. Payments added
+   * between this read and the sale lock (a concurrent abono) are restored
+   * too; their source row is then locked late (still inside this
+   * transaction; a deadlock is the retryable 409).
+   */
+  private async lockCrossStoreCreditRestore(saleId: string): Promise<void> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const { customerId, sources } = await readCrossSources(
+      client,
+      tenantId,
+      saleId,
+    );
+    if (sources.length === 0) return;
+    if (!this.sharedStoreCredit) return;
+    await this.sharedStoreCredit.lockForRestore(
+      client,
+      customerId ? { tenantId, customerId } : null,
+      sources,
+    );
+  }
+
+  /**
+   * T13a — the store credit of a cancelled sale that has parts of other
+   * sucursales. Same totals as `planCancellationStoreCredit` (what was paid
+   * with store credit comes back, deductions first out of the money part,
+   * a STORE_CREDIT destination takes the rest of the net for the sale's
+   * customer); the restore is split over the parts by
+   * `splitStoreCreditRestore` (excess deduction: own part first, then the
+   * other sucursales). Each part of another sucursal goes back to ITS
+   * customer (SALE_CANCEL_RESTORE in its ledger + REVERSAL); a source
+   * customer that no longer exists keeps its share pending in the refund
+   * (like a sale whose customer was deleted). Own parts and the destination
+   * credit need the sale's customer, as before.
+   */
+  private async restoreCrossStoreCredit(
+    sale: Sale,
+    input: {
+      parts: Awaited<ReturnType<typeof readStoreCreditParts>>;
+      grossCents: number;
+      deductionsCents: number;
+      destinationIsStoreCredit: boolean;
+      now: Date;
+      actor: { id: string; name: string | null } | null;
+    },
+  ): Promise<void> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const plan = planCancellationStoreCredit({
+      grossCents: input.grossCents,
+      storeCreditPaidCents: input.parts.reduce(
+        (sum, part) => sum + part.amountCents,
+        0,
+      ),
+      deductionsCents: input.deductionsCents,
+      destinationIsStoreCredit: input.destinationIsStoreCredit,
+      hasCustomer: true,
+    });
+    const created = await client.saleRefund.findFirstOrThrow({
+      where: { tenantId, saleId: sale.id },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true },
+    });
+    const shares = splitStoreCreditRestore(input.parts, plan.restoreCents);
+    const ownCents = shares
+      .filter(({ part }) => part.source === null)
+      .reduce((sum, share) => sum + share.restoreCents, 0);
+    if (sale.customerId) {
+      await creditRefundToStoreCredit(client, tenantId, {
+        refundId: created.id,
+        customerId: sale.customerId,
+        saleId: sale.id,
+        amountCents: ownCents,
+        type: 'SALE_CANCEL_RESTORE',
+        actor: input.actor,
+        atCreation: true,
+        now: input.now,
+      });
+    }
+    for (const { part, restoreCents } of shares) {
+      if (part.source === null || restoreCents <= 0) continue;
+      const exists = await lockStoreCreditBalance(
+        client,
+        part.source.tenantId,
+        part.source.customerId,
+      );
+      if (exists === null) continue;
+      await restoreRefundToSourceStoreCredit(client, tenantId, {
+        refundId: created.id,
+        saleId: sale.id,
+        salePaymentId: part.paymentId,
+        source: part.source,
+        amountCents: restoreCents,
+        actor: input.actor,
+        now: input.now,
+      });
+    }
+    if (sale.customerId) {
+      await creditRefundToStoreCredit(client, tenantId, {
+        refundId: created.id,
+        customerId: sale.customerId,
+        saleId: sale.id,
+        amountCents: plan.refundCreditCents,
+        type: 'REFUND_CREDIT',
+        actor: input.actor,
+        atCreation: true,
+        now: input.now,
+      });
+    }
+  }
+
+  /**
+   * linked-customers / T13a (S6, doc 76 §9.7) — the first locks of a charge
+   * or an abono that uses the store credit of other sucursales: reads the
+   * sale's customer WITHOUT a lock and takes `SharedStoreCredit.lockSources`
+   * (group advisory keys, then the customer rows of this customer and the
+   * sources, sorted). Runs BEFORE every other customer / sale lock of the
+   * caller. The switch / link refusals are kept (`refusal`) and answered by
+   * `crossSourcesFor` after the sale's own checks (a 404 of someone else's
+   * sale stays a 404). No customer at the read = nothing locked.
+   */
+  private async lockCrossStoreCredit(
+    saleId: string,
+    sourceTenantIds: readonly string[],
+  ): Promise<CrossStoreCreditLock> {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const client = this.tenantPrisma.getClient();
+    const [row] = await client.$queryRaw<Array<{ customerId: string | null }>>(
+      Prisma.sql`
+        SELECT s."customerId" FROM "sales" s
+        WHERE s."id" = ${saleId} AND s."tenantId" = ${tenantId}`,
+    );
+    const customerId = row?.customerId ?? null;
+    if (!customerId) return { customerId: null, sources: [], refusal: null };
+    if (!this.sharedStoreCredit) {
+      return { customerId, sources: [], refusal: sharedStoreCreditDisabled() };
+    }
+    try {
+      const sources = await this.sharedStoreCredit.lockSources(
+        client,
+        { tenantId, customerId },
+        sourceTenantIds,
+      );
+      return { customerId, sources, refusal: null };
+    } catch (error) {
+      if (
+        error instanceof BusinessRuleViolationError &&
+        (error.code === 'SHARED_STORE_CREDIT_DISABLED' ||
+          error.code === 'STORE_CREDIT_SOURCE_NOT_LINKED')
+      ) {
+        return { customerId, sources: [], refusal: error };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * T13a — under the sale lock: null = no part of another sucursal; [] = the
+   * sale has no customer (STORE_CREDIT_CUSTOMER_REQUIRED answers later); a
+   * customer other than the one locked → retryable 409 (locking the new one
+   * now would invert the order); then the kept refusal, else the sources.
+   */
+  private crossSourcesFor(
+    cross: CrossStoreCreditLock | null,
+    saleCustomerId: string | null,
+  ): LockedStoreCreditSource[] | null {
+    if (cross === null) return null;
+    if (saleCustomerId === null) return [];
+    if (cross.customerId !== saleCustomerId) {
+      throw new ConcurrentLockConflictError();
+    }
+    if (cross.refusal) throw cross.refusal;
+    return cross.sources;
   }
 
   /**

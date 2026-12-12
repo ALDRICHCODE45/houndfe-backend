@@ -192,8 +192,11 @@ export async function mapLockRaceToConflict<T>(
   }
 }
 
-/** Every member of the customer's group (itself included), sorted. */
-async function readMembers(
+/**
+ * Every member of the customer's group (itself included), sorted. Exported
+ * for the read-only shared store credit check (T13a preview).
+ */
+export async function readMembers(
   client: RawSqlClient,
   tenantId: string,
   customerId: string,

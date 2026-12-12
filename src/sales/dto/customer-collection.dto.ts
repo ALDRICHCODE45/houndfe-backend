@@ -14,6 +14,7 @@ import {
   IsArray,
   IsIn,
   IsInt,
+  IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
@@ -79,6 +80,19 @@ export class CustomerCollectionTenderDto {
   @IsOptional()
   @IsUUID('all', { message: 'INVALID_PAYMENT_METHOD_ID' })
   paymentMethodId?: string;
+
+  /**
+   * linked-customers / T13a (doc 76 §9.7) — `store_credit` only: the
+   * sucursal whose balance (of the same, linked, customer) pays this tender.
+   * Absent or this sucursal = this customer's own balance. On another tender
+   * → 400 STORE_CREDIT_SOURCE_INVALID; the same other sucursal twice → 400
+   * STORE_CREDIT_SOURCE_DUPLICATE (service).
+   */
+  // Only omission is optional: null is a 400, never «no source».
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  sourceTenantId?: string;
 }
 
 /** Preview: 0–5 tenders (0 = just show the debt and the order). */
@@ -152,6 +166,8 @@ export interface CollectionTenderResponseDto {
   /** Tendered amount (cash includes the change). */
   amountCents: number;
   catalog: CollectionCatalogSnapshotDto | null;
+  /** T13a — only on a `store_credit` tender of another sucursal. */
+  sourceTenantId?: string;
 }
 
 export interface CollectionSaleResponseDto {

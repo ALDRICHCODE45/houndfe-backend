@@ -5,7 +5,10 @@
  *   - SharedMoneySettings: the business switches, request-cached;
  *   - SharedCredit: group members, ordered group locks, group debt
  *     (SaleCreditService: POS charge check and bot notice);
- *   - SharedCreditBlockReader: `credit.shared` (CustomersService detail).
+ *   - SharedCreditBlockReader: `credit.shared` (CustomersService detail);
+ *   - SharedStoreCredit (T13a, §9.7): switch / group checks and the locks of
+ *     a cross-branch store credit use or restore (SalesService,
+ *     CustomerCollectionService).
  *
  * Global so SalesModule / CustomersModule get them without importing the
  * linked-customers modules (their consumers inject them `@Optional()`: a
@@ -18,11 +21,22 @@ import { SharedMoneySettings } from '../../business-settings/shared-money-settin
 import { ProductLinksModule } from '../../product-links/product-links.module';
 import { SharedCredit } from './shared-credit';
 import { SharedCreditBlockReader } from './shared-credit-block.reader';
+import { SharedStoreCredit } from './shared-store-credit';
 
 @Global()
 @Module({
   imports: [ProductLinksModule],
-  providers: [SharedMoneySettings, SharedCredit, SharedCreditBlockReader],
-  exports: [SharedMoneySettings, SharedCredit, SharedCreditBlockReader],
+  providers: [
+    SharedMoneySettings,
+    SharedCredit,
+    SharedCreditBlockReader,
+    SharedStoreCredit,
+  ],
+  exports: [
+    SharedMoneySettings,
+    SharedCredit,
+    SharedCreditBlockReader,
+    SharedStoreCredit,
+  ],
 })
 export class SharedMoneyModule {}

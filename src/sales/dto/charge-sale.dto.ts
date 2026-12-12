@@ -7,6 +7,7 @@ import {
   IsIn,
   IsInt,
   IsISO8601,
+  IsNotEmpty,
   IsObject,
   IsOptional,
   IsString,
@@ -45,6 +46,17 @@ export class ChargePaymentEntryDto {
   @IsOptional()
   @IsUUID('all', { message: 'INVALID_PAYMENT_METHOD_ID' })
   paymentMethodId?: string;
+
+  // linked-customers / T13a (doc 76 §9.7) — `store_credit` only: the
+  // sucursal whose balance (of the same, linked, customer) pays this part.
+  // Absent or this sucursal = the customer's own balance (unchanged). The
+  // service answers 400 STORE_CREDIT_SOURCE_INVALID on another tender and
+  // STORE_CREDIT_SOURCE_DUPLICATE for the same other sucursal twice.
+  // Only omission is optional: null is a 400, never «no source».
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsString()
+  @IsNotEmpty()
+  sourceTenantId?: string;
 }
 
 /**

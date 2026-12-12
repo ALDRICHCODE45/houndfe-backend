@@ -52,6 +52,20 @@
  * sale gives back exactly its part). Store credit rows never reach the cash
  * ledger. The preview checks the balance without locks.
  *
+ * linked-customers / T13a (S6, doc 76 §9.7) — a `store_credit` tender may
+ * name `sourceTenantId`: the store credit of the SAME customer (linked) in
+ * another sucursal. Absent or this sucursal → everything above, unchanged.
+ * Another sucursal (each at most once): `SharedStoreCredit.lockSources`
+ * BEFORE the own customer lock (group advisory keys → customer rows of this
+ * customer and the sources, sorted; switch off → 422
+ * SHARED_STORE_CREDIT_DISABLED, no linked customer there → 422
+ * STORE_CREDIT_SOURCE_NOT_LINKED {tenantId}, answered after the customer's
+ * own 404), the source balance checked under that lock (422
+ * STORE_CREDIT_INSUFFICIENT {tenantId, availableCents}) before any write,
+ * and per (sale, part) one SALE_DEBIT in THAT sucursal's ledger, the payment
+ * row's source columns and one inter-branch USE row. The preview checks the
+ * same without locks.
+ *
  * S4/Q6: no listener notifies the CUSTOMER on `sale.payment.received` /
  * `sale.fully.paid` today (only the audit log listener), so the per-sale
  * events stay as they are and `customer.collection.recorded` is the single
@@ -75,6 +89,21 @@ import {
   lockStoreCreditBalance,
   storeCreditInsufficient,
 } from '../customers/store-credit/store-credit-ledger';
+import {
+  SharedStoreCredit,
+  sharedStoreCreditDisabled,
+  type LockedStoreCreditSource,
+} from '../customer-links/shared-money/shared-store-credit';
+import {
+  assertSourcesCover,
+  sourceOf,
+  useCrossStoreCredit,
+} from './shared-store-credit/cross-store-credit';
+import {
+  crossSourceTenantIds,
+  isCrossStoreCredit,
+  normalizeStoreCreditSources,
+} from './shared-store-credit/store-credit-sources';
 import { BusinessRuleViolationError } from '../shared/domain/domain-error';
 import { OutboxWriterService } from '../shared/outbox/outbox-writer.service';
 import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
@@ -121,6 +150,8 @@ interface RequestTender {
   amountCents: number;
   reference?: string;
   paymentMethodId?: string;
+  /** T13a — `store_credit` of another sucursal (absent = this one). */
+  sourceTenantId?: string;
 }
 
 /** A tender with its resolved catalog snapshot (`metadataJson.catalog`). */
@@ -130,12 +161,34 @@ interface ResolvedTender extends RequestTender {
 
 type Allocation = CollectionAllocation<CollectionSaleRow>;
 
-/** Σ of the `store_credit` tenders (0: none). */
+/**
+ * Σ of the OWN-sucursal `store_credit` tenders (0: none). T13a — the tenders
+ * of other sucursales are not this customer's balance (identical to before
+ * when no tender names one).
+ */
 function storeCreditTendered(tenders: readonly RequestTender[]): number {
   return tenders.reduce(
     (sum, tender) =>
-      tender.method === 'store_credit' ? sum + tender.amountCents : sum,
+      tender.method === 'store_credit' && !isCrossStoreCredit(tender)
+        ? sum + tender.amountCents
+        : sum,
     0,
+  );
+}
+
+/** T13a — the tenders of other sucursales as `assertSourcesCover` parts. */
+function crossParts(
+  tenders: readonly RequestTender[],
+): Array<{ sourceTenantId: string; amountCents: number }> {
+  return tenders.flatMap((tender) =>
+    isCrossStoreCredit(tender)
+      ? [
+          {
+            sourceTenantId: tender.sourceTenantId!,
+            amountCents: tender.amountCents,
+          },
+        ]
+      : [],
   );
 }
 
@@ -168,6 +221,9 @@ function toRequestTenders(
     ...(payment.paymentMethodId !== undefined
       ? { paymentMethodId: payment.paymentMethodId }
       : {}),
+    ...(payment.sourceTenantId !== undefined
+      ? { sourceTenantId: payment.sourceTenantId }
+      : {}),
   }));
 }
 
@@ -190,6 +246,11 @@ export class CustomerCollectionService {
     private readonly clock?: () => Date,
     @Optional()
     private readonly config?: ConfigService,
+    // linked-customers / T13a — store credit of another sucursal (global
+    // SharedMoneyModule); absent = such a tender is 422
+    // SHARED_STORE_CREDIT_DISABLED.
+    @Optional()
+    private readonly sharedStoreCredit?: SharedStoreCredit,
   ) {}
 
   // ─────────────────────────────── preview ───────────────────────────────
@@ -204,9 +265,24 @@ export class CustomerCollectionService {
       dto.saleIds,
       false,
     );
-    const tenders = toRequestTenders(dto.payments);
+    const tenders = normalizeStoreCreditSources(
+      toRequestTenders(dto.payments),
+      this.tenantPrisma.getTenantId(),
+    );
     const allocation = allocateCollection(candidates, tenders);
     await this.assertStoreCredit(customerId, tenders, false);
+    const crossIds = crossSourceTenantIds(tenders);
+    if (crossIds.length > 0) {
+      if (!this.sharedStoreCredit) throw sharedStoreCreditDisabled();
+      assertSourcesCover(
+        crossParts(tenders),
+        await this.sharedStoreCredit.readSources(
+          this.tenantPrisma.getClient(),
+          { tenantId: this.tenantPrisma.getTenantId(), customerId },
+          crossIds,
+        ),
+      );
+    }
     const resolved = await this.resolveTenders(tenders);
     return this.buildPreview(customer, allocation, resolved, dto.saleIds);
   }
@@ -224,7 +300,13 @@ export class CustomerCollectionService {
     if (cashSessionId === undefined) {
       throw ruleError('CASH_SESSION_REQUIRED');
     }
-    const tenders = toRequestTenders(dto.payments);
+    // T13a — a `sourceTenantId` equal to this sucursal is dropped (legacy
+    // tender and hash); the same other sucursal twice → 400.
+    const tenders = normalizeStoreCreditSources(
+      toRequestTenders(dto.payments),
+      this.tenantPrisma.getTenantId(),
+    );
+    const crossIds = crossSourceTenantIds(tenders);
     const requestHash = this.requestHash(customerId, actorId, tenders, dto);
 
     return this.tenantPrisma.runInTransaction(async () => {
@@ -252,6 +334,14 @@ export class CustomerCollectionService {
       // lock, taken before the weaker KEY SHARE of `requireCustomer` so the
       // transaction never upgrades a shared lock), so two collections /
       // abonos cannot spend the same balance.
+      //
+      // T13a — tenders of other sucursales: the group advisory keys and the
+      // customer rows (this one + the sources, sorted) BEFORE that lock (a
+      // no-op re-lock then). Refusals answer after the customer's 404.
+      const cross =
+        crossIds.length > 0
+          ? await this.lockSources(customerId, crossIds)
+          : null;
       if (storeCreditTendered(tenders) > 0) {
         await lockStoreCreditBalance(
           this.tenantPrisma.getClient(),
@@ -260,6 +350,7 @@ export class CustomerCollectionService {
         );
       }
       const customer = await this.requireCustomer(customerId, true);
+      if (cross?.refusal) throw cross.refusal;
       const { candidates, fitsLockedSet } =
         dto.saleIds === undefined
           ? await this.lockReachedSales(customerId, tenders)
@@ -275,6 +366,7 @@ export class CustomerCollectionService {
       // SALE_NOT_ELIGIBLE) answer before the debt-changed checks.
       const allocation = allocateCollection(candidates, tenders);
       await this.assertStoreCredit(customerId, tenders, true);
+      if (cross) assertSourcesCover(crossParts(tenders), cross.sources);
       const resolved = await this.resolveTenders(tenders);
 
       if (
@@ -300,6 +392,7 @@ export class CustomerCollectionService {
         resolved,
         saleIds: dto.saleIds,
         ledger,
+        crossSources: cross?.sources ?? null,
       });
       await this.saleRepo.markCollectionIdempotencySucceeded(
         idempotency.token,
@@ -317,6 +410,8 @@ export class CustomerCollectionService {
     resolved: ResolvedTender[];
     saleIds: readonly string[] | undefined;
     ledger: ICashLedger;
+    /** T13a — locked sources of the tenders of other sucursales. */
+    crossSources: LockedStoreCreditSource[] | null;
   }): Promise<CollectionResponseDto> {
     const { customer, actorId, cashSessionId, allocation, resolved } = input;
     const tenantId = this.tenantPrisma.getTenantId();
@@ -359,6 +454,10 @@ export class CustomerCollectionService {
           metadataJson: tender.metadataJson,
         };
       });
+      // T13a — the source of each row (parallel to `rows`; absent = own).
+      const rowSources = share.parts.map(
+        (part) => resolved[part.tenderIndex].sourceTenantId,
+      );
       const updated = await this.saleRepo.persistCollectedPayments({
         saleId: sale.saleId,
         userId: actorId,
@@ -377,8 +476,10 @@ export class CustomerCollectionService {
       // Store credit: one SALE_DEBIT per sale (the customer row is locked
       // since the start of the apply). Never money of the cash session.
       const saleStoreCreditCents = rows.reduce(
-        (sum, payment) =>
-          payment.method === 'store_credit' ? sum + payment.amountCents : sum,
+        (sum, payment, index) =>
+          payment.method === 'store_credit' && rowSources[index] === undefined
+            ? sum + payment.amountCents
+            : sum,
         0,
       );
       if (saleStoreCreditCents > 0) {
@@ -387,6 +488,23 @@ export class CustomerCollectionService {
           type: 'SALE_DEBIT',
           amountCents: -saleStoreCreditCents,
           saleId: sale.saleId,
+          byUserId: actorId,
+        });
+      }
+      // T13a — each part of another sucursal: SALE_DEBIT in its ledger, the
+      // row's source columns and a USE row (the source rows are locked).
+      for (const [index, payment] of rows.entries()) {
+        const sourceTenantId = rowSources[index];
+        if (payment.method !== 'store_credit' || sourceTenantId === undefined) {
+          continue;
+        }
+        if (!input.crossSources) throw sharedStoreCreditDisabled();
+        await useCrossStoreCredit(client, {
+          debtorTenantId: tenantId,
+          source: sourceOf(input.crossSources, sourceTenantId),
+          amountCents: payment.amountCents,
+          saleId: sale.saleId,
+          salePaymentId: updated.paymentIds[index],
           byUserId: actorId,
         });
       }
@@ -508,6 +626,42 @@ export class CustomerCollectionService {
   }
 
   // ─────────────────────────────── helpers ───────────────────────────────
+
+  /**
+   * T13a — `SharedStoreCredit.lockSources` for the collection's customer;
+   * the switch / link refusals are returned (answered after the customer's
+   * own 404), anything else (a lost lock race → 409) is thrown.
+   */
+  private async lockSources(
+    customerId: string,
+    sourceTenantIds: readonly string[],
+  ): Promise<{
+    sources: LockedStoreCreditSource[];
+    refusal: BusinessRuleViolationError | null;
+  }> {
+    if (!this.sharedStoreCredit) {
+      return { sources: [], refusal: sharedStoreCreditDisabled() };
+    }
+    try {
+      return {
+        sources: await this.sharedStoreCredit.lockSources(
+          this.tenantPrisma.getClient(),
+          { tenantId: this.tenantPrisma.getTenantId(), customerId },
+          sourceTenantIds,
+        ),
+        refusal: null,
+      };
+    } catch (error) {
+      if (
+        error instanceof BusinessRuleViolationError &&
+        (error.code === 'SHARED_STORE_CREDIT_DISABLED' ||
+          error.code === 'STORE_CREDIT_SOURCE_NOT_LINKED')
+      ) {
+        return { sources: [], refusal: error };
+      }
+      throw error;
+    }
+  }
 
   /**
    * 422 STORE_CREDIT_INSUFFICIENT {availableCents} when the store credit
@@ -663,6 +817,10 @@ export class CustomerCollectionService {
       method: tender.method,
       amountCents: tender.amountCents,
       catalog: tender.metadataJson?.catalog ?? null,
+      // T13a — only on a tender of another sucursal.
+      ...(tender.sourceTenantId !== undefined
+        ? { sourceTenantId: tender.sourceTenantId }
+        : {}),
     }));
   }
 
