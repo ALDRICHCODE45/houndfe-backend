@@ -442,15 +442,16 @@ Una fila por **grupo propuesto**: un producto de la sucursal actual y sus candid
 }
 ```
 
-- `status`: `LINKED`, `WOULD_LINK` (con `dryRun`) o `SKIPPED` con `reason`:
-  - `NOT_A_MEMBER` / `TENANT_INACTIVE` / `NO_PERMISSION`: en alguna sucursal del grupo no sos miembro, está inactiva o te falta `update:Product`;
+- Respuesta `200`. `status`: `LINKED`, `WOULD_LINK` (con `dryRun`), `FAILED` (`reason: "UNEXPECTED"`, solo ese grupo; se puede reintentar) o `SKIPPED` con `reason`:
+  - `NOT_A_MEMBER` / `TENANT_INACTIVE` / `NO_PERMISSION`: en alguna sucursal involucrada no sos miembro, está inactiva o te falta `update:Product`. Sucursales involucradas = las del pedido más las de los grupos que se fusionan en otro (sus filas se mueven). Las demás sucursales del grupo que sobrevive no se escriben y no exigen permiso;
   - `NOT_FOUND`: algún producto no existe en su sucursal o está archivado;
   - `BRANCH_TWICE`: dos productos de la misma sucursal;
   - `TOO_FEW_MEMBERS`: menos de dos sucursales distintas;
   - `GROUP_CONFLICT`: los productos están en grupos distintos que comparten una sucursal (fusionarlos dejaría dos productos de la misma sucursal);
   - `ALREADY_LINKED`: todos ya están en el mismo grupo (no es error; `groupId` viene informado).
 - Fusión: si un miembro ya está en un grupo, los demás se suman a ese grupo. Si hay dos o más grupos sin sucursales en común, se fusionan en uno (`merged: true`); los vínculos de variantes existentes se conservan.
-- `variantMatches`: emparejamiento automático de variantes por código de barras (incluido el gemelo), luego SKU, luego combinación de opciones (`combinationKey`). Solo se empareja cuando la coincidencia es única en cada sucursal; lo demás queda en `unmatched` para emparejar a mano (§6.3). Una variante ya vinculada conserva su vínculo.
+- Con `dryRun`, `groupId` es `null` si se crearía un grupo nuevo; en una unión o fusión es el id del grupo que sobrevive. El resto del resultado es idéntico al de la ejecución real sobre los mismos datos.
+- `variantMatches`: emparejamiento automático de variantes por código de barras (incluido el gemelo), luego SKU, luego combinación de opciones (`combinationKey`). `matchedBy`: `BARCODE` (también para el gemelo), `SKU` o `COMBINATION`. Solo se empareja cuando la coincidencia es única en cada sucursal; lo demás queda en `unmatched` para emparejar a mano (§6.3). Una variante ya vinculada conserva su vínculo.
 - Vincular un par descartado (§6.5) está permitido: la decisión explícita de vincular gana. El descarte queda registrado.
 - No se modifica ningún campo de los productos ni su stock. Cada grupo escribe un evento de auditoría por sucursal (`op: LINK`).
 
