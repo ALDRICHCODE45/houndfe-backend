@@ -6999,6 +6999,14 @@ model ProductLinkEvent {
   status         String
   reason         String?
   createdAt      DateTime @default(now())
+  // T12 (doc 75 §8.1) — plain ids, NO foreign key: the history of a
+  // product survives the deletion of the other one. Null on rows written
+  // before phase 4 (no backfill) and on a side without a product.
+  sourceProductId String?
+  targetProductId String?
+  excludedKeys    String[] @default([])
+  warnings        String[] @default([])
+  code            String?
 
   group        ProductLinkGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   actor        User              @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
@@ -7006,6 +7014,9 @@ model ProductLinkEvent {
   targetTenant Tenant?           @relation("ProductLinkEventTarget", fields: [targetTenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([groupId, createdAt])
+  // T12 — GET /products/:id/link-history, newest first per side.
+  @@index([sourceTenantId, sourceProductId, createdAt(sort: Desc), id(sort: Desc)], map: "product_link_events_source_history_idx")
+  @@index([targetTenantId, targetProductId, createdAt(sort: Desc), id(sort: Desc)], map: "product_link_events_target_history_idx")
   @@map("product_link_events")
 }
 

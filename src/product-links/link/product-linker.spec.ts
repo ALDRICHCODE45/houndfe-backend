@@ -361,6 +361,105 @@ describe('ProductLinker.link (doc 75 §6.2)', () => {
     expect(out.results[0]).toEqual({ status: 'FAILED', reason: 'UNEXPECTED' });
   });
 
+  describe('T12 — event products (doc 75 §8.1)', () => {
+    const linkEvent = (
+      targetTenantId: string,
+      targetProductId: string,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      groupId: 'g-new',
+      actorId: 'u',
+      sourceTenantId: 'A',
+      targetTenantId,
+      sourceProductId: 'pa',
+      targetProductId,
+      op: 'LINK',
+      fields: [],
+      excludedKeys: [],
+      warnings: [],
+      status: 'LINKED',
+      reason: null,
+      code: null,
+      ...extra,
+    });
+
+    it('source = the session branch product, target = the product of each branch', async () => {
+      const { linker, store } = setup({ writeGroupId: 'g-new' });
+      await linker.link('u', 'A', { groups: [AB] });
+      expect(store.recordEvents).toHaveBeenCalledWith(TX, [
+        linkEvent('A', 'pa'),
+        linkEvent('B', 'pb'),
+      ]);
+    });
+
+    it('a merged-away branch gets the product its group had there; no session product = null source', async () => {
+      const state: LinkState = {
+        ...emptyState(),
+        memberships: [
+          { tenantId: 'A', productId: 'pa', groupId: 'g1' },
+          { tenantId: 'B', productId: 'pb', groupId: 'g2' },
+        ],
+        groups: [
+          {
+            id: 'g1',
+            createdAt: new Date('2026-01-01'),
+            members: [
+              { tenantId: 'A', productId: 'pa' },
+              { tenantId: 'Y', productId: 'py' },
+            ],
+            links: [],
+          },
+          {
+            id: 'g2',
+            createdAt: new Date('2026-01-01'),
+            members: [
+              { tenantId: 'B', productId: 'pb' },
+              { tenantId: 'Z', productId: 'pz' },
+            ],
+            links: [],
+          },
+        ],
+      };
+      const { linker, store } = setup({ state });
+      await linker.link('u', 'S', { groups: [AB] });
+      const [, events] = store.recordEvents.mock.calls[0] as unknown as [
+        unknown,
+        Array<Record<string, unknown>>,
+      ];
+      expect(
+        events.map((e) => [
+          e.targetTenantId,
+          e.targetProductId,
+          e.sourceTenantId,
+          e.sourceProductId,
+        ]),
+      ).toEqual([
+        ['A', 'pa', 'S', null],
+        ['B', 'pb', 'S', null],
+        ['Z', 'pz', 'S', null],
+      ]);
+    });
+
+    it('a SKIPPED group audits the requested product of each branch', async () => {
+      const { linker, store } = setup({
+        state: { ...emptyState(), products: [] },
+      });
+      await linker.link('u', 'A', { groups: [AB] });
+      expect(store.recordEvents).toHaveBeenCalledWith(null, [
+        linkEvent('A', 'pa', {
+          groupId: null,
+          status: 'SKIPPED',
+          reason: 'NOT_FOUND',
+        }),
+        linkEvent('B', 'pb', {
+          groupId: null,
+          status: 'SKIPPED',
+          reason: 'NOT_FOUND',
+        }),
+      ]);
+    });
+  });
+
   it('asks the authority once per branch for the whole call', async () => {
     const { linker, authority } = setup({});
     await linker.link('u', 'S', { dryRun: true, groups: [AB, AB, AB] });

@@ -26,6 +26,7 @@ import {
   lockLinkGroups,
   lockProductLinks,
 } from '../product-link-groups.repository';
+import type { LinkEventData } from '../history/link-event';
 import type {
   LinkMemberRef,
   LinkPlan,
@@ -35,15 +36,10 @@ import type {
 
 type Tx = Prisma.TransactionClient;
 
-export interface LinkEvent {
-  groupId: string | null;
-  actorId: string;
-  sourceTenantId: string;
+/** T12 — LINK / UNLINK / PAIR_VARIANTS rows (history/link-event.ts). */
+export interface LinkEvent extends LinkEventData {
   targetTenantId: string;
-  op: 'LINK' | 'UNLINK';
-  fields: string[];
-  status: string;
-  reason: string | null;
+  op: 'LINK' | 'UNLINK' | 'PAIR_VARIANTS';
 }
 
 export interface Membership {

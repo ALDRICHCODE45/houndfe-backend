@@ -257,14 +257,20 @@ export class LinkedChangesApply {
     const event = (
       status: ApplyEvent['status'],
       reason: string | null,
+      extra: { warnings?: string[]; code?: string | null } = {},
     ): ApplyEvent => ({
       groupId: run.groupId,
       actorId: run.actorId,
       sourceTenantId: run.sourceTenantId,
       targetTenantId: tenantId,
+      sourceProductId: run.source.productId,
+      targetProductId: run.members.get(tenantId) ?? null,
       fields,
+      excludedKeys: plan.excluded,
+      warnings: extra.warnings ?? [],
       status,
       reason,
+      code: extra.code ?? null,
     });
     const finish = async (result: ApplyResult): Promise<ApplyResult> => {
       if (result.status !== 'APPLIED') {
@@ -274,6 +280,12 @@ export class LinkedChangesApply {
             result.status === 'SKIPPED' || result.status === 'FAILED'
               ? result.reason
               : null,
+            {
+              code:
+                result.status === 'SKIPPED' && result.reason === 'VALIDATION'
+                  ? result.code
+                  : null,
+            },
           ),
         );
       }
@@ -362,7 +374,11 @@ export class LinkedChangesApply {
     plan: Plan,
     productId: string,
     { canReadProduct, canReadCost }: TargetSight,
-    event: (status: ApplyEvent['status'], reason: string | null) => ApplyEvent,
+    event: (
+      status: ApplyEvent['status'],
+      reason: string | null,
+      extra?: { warnings?: string[] },
+    ) => ApplyEvent,
     prepared: PreparedImages | null,
   ): Promise<{ outcome: TxOutcome; written: LinkedRunResult | null }> {
     const { tenantId } = plan;
@@ -432,7 +448,9 @@ export class LinkedChangesApply {
       c.handler.write(c, sourceValue(c), target, context),
     );
     const written = await this.executor.run(productId, ops);
-    await this.store.recordEventInTx(event('APPLIED', null));
+    await this.store.recordEventInTx(
+      event('APPLIED', null, { warnings: written?.warnings ?? [] }),
+    );
     return {
       outcome: {
         tenantId,

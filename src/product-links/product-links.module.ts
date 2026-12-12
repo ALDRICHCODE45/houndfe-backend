@@ -10,7 +10,8 @@
  * `TenantModule` the TenantRunnerService (act as the person in a target);
  * `FilesModule` the FilesService T6 copies image files with. T10's
  * `POST /product-links`, `PUT /products/:id/linked/variants` and
- * `DELETE /products/:id/link` (doc 75 §6.2-§6.4) live in `link/`.
+ * `DELETE /products/:id/link` (doc 75 §6.2-§6.4) live in `link/`; T12's
+ * `GET /products/:id/link-history` (doc 75 §8.1) in `history/`.
  */
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -40,6 +41,9 @@ import { ProductLinkStore } from './link/product-link.store';
 import { ProductLinker } from './link/product-linker';
 import { ProductUnlinker } from './link/product-unlinker';
 import { ProductLinksController } from './product-links.controller';
+import { LinkHistoryController } from './history/link-history.controller';
+import { LinkHistory } from './history/link-history.service';
+import { LinkHistoryStore } from './history/link-history.store';
 
 @Module({
   imports: [AuthModule, ProductsModule, TenantModule, FilesModule],
@@ -53,6 +57,8 @@ import { ProductLinksController } from './product-links.controller';
     // T10 — link existing / pair variants / unlink (doc 75 §6.2-§6.4).
     ProductLinkController,
     LinkedVariantsController,
+    // T12 — GET /products/:id/link-history (doc 75 §8.1).
+    LinkHistoryController,
   ],
   providers: [
     ActiveUserGuard,
@@ -72,6 +78,9 @@ import { ProductLinksController } from './product-links.controller';
     ProductLinker,
     LinkedVariantPairing,
     ProductUnlinker,
+    // T12 — link history.
+    LinkHistoryStore,
+    LinkHistory,
   ],
   exports: [BranchAuthority, LinkedProductsPreference],
 })

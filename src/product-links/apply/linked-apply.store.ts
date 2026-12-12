@@ -24,14 +24,25 @@ import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { lockProductLinks } from '../product-link-groups.repository';
 
+/**
+ * T12 — `fields` = the applied (non-excluded) keys, `excludedKeys` = the
+ * target's excludeChanges, `warnings` of an APPLIED run, `code` of a SKIPPED
+ * VALIDATION; source / target = the session product and the target's member
+ * product (null when the branch has none in the group).
+ */
 export interface ApplyEvent {
   groupId: string | null;
   actorId: string;
   sourceTenantId: string;
   targetTenantId: string;
+  sourceProductId: string;
+  targetProductId: string | null;
   fields: string[];
+  excludedKeys: string[];
+  warnings: string[];
   status: 'APPLIED' | 'UNCHANGED' | 'SKIPPED' | 'FAILED';
   reason: string | null;
+  code: string | null;
 }
 
 export const APPLY_OP = 'APPLY';

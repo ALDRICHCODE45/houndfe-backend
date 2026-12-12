@@ -86,6 +86,11 @@ export function isRetryableLinkError(error: unknown): boolean {
   return /40P01|40001|deadlock detected/.test(text);
 }
 
+/** Branch → product; later entries win (the requested ones go last). */
+function productsByTenant(refs: readonly LinkMemberRef[]): Map<string, string> {
+  return new Map(refs.map((r) => [r.tenantId, r.productId]));
+}
+
 @Injectable()
 export class ProductLinker {
   private readonly logger = new Logger(ProductLinker.name);
@@ -195,10 +200,16 @@ export class ProductLinker {
       return { status: 'WOULD_LINK', groupId: plan.survivorGroupId, ...answer };
     }
     const groupId = await this.store.writePlan(tx, call.actorId, plan);
+    // T12 — each involved branch's product: the requested one, or the one
+    // its merged-away group had there (read under the same locks).
+    const products = productsByTenant([
+      ...state.groups.flatMap((g) => g.members),
+      ...members,
+    ]);
     await this.store.recordEvents(
       tx,
       plan.involvedTenantIds.map((targetTenantId) =>
-        this.event(call, groupId, targetTenantId, 'LINKED', null),
+        this.event(call, products, groupId, targetTenantId, 'LINKED', null),
       ),
     );
     return { status: 'LINKED', groupId, ...answer };
@@ -225,8 +236,14 @@ export class ProductLinker {
     return access;
   }
 
+  /**
+   * T12 — source = the session branch and its product in the group (null
+   * when the session branch is not part of it); target = the branch and its
+   * product.
+   */
   private event(
     call: Call,
+    products: ReadonlyMap<string, string>,
     groupId: string | null,
     targetTenantId: string,
     status: string,
@@ -237,10 +254,15 @@ export class ProductLinker {
       actorId: call.actorId,
       sourceTenantId: call.sessionTenantId,
       targetTenantId,
+      sourceProductId: products.get(call.sessionTenantId) ?? null,
+      targetProductId: products.get(targetTenantId) ?? null,
       op: 'LINK',
       fields: [],
+      excludedKeys: [],
+      warnings: [],
       status,
       reason,
+      code: null,
     };
   }
 
@@ -257,12 +279,20 @@ export class ProductLinker {
         ? result.groupId
         : null;
     try {
+      const products = productsByTenant(members);
       const events: LinkEvent[] = [];
       for (const tenantId of [...new Set(members.map((m) => m.tenantId))]) {
         const access = await this.accessIn(call, tenantId);
         if (access.kind === 'NOT_A_MEMBER') continue;
         events.push(
-          this.event(call, groupId, tenantId, result.status, result.reason),
+          this.event(
+            call,
+            products,
+            groupId,
+            tenantId,
+            result.status,
+            result.reason,
+          ),
         );
       }
       await this.store.recordEvents(null, events);

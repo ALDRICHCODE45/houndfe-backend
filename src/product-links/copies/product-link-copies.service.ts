@@ -112,6 +112,8 @@ type SkipFn = (
   extra?: Partial<SkippedResult>,
   groupId?: string | null,
   fields?: string[],
+  /** T12 — the product of that branch for the audit row (ALREADY_LINKED). */
+  targetProductId?: string | null,
 ) => Promise<CopyResult>;
 
 /** A group with the source alone is not a link (doc 75 §1). */
@@ -216,16 +218,14 @@ export class ProductLinkCopies {
       extra = {},
       groupId = null,
       fields = [],
+      targetProductId = null,
     ) => {
-      await this.audit(
-        actorId,
-        source,
-        tenantId,
-        groupId,
-        fields,
-        'SKIPPED',
+      await this.audit(actorId, source, tenantId, groupId, fields, {
+        status: 'SKIPPED',
         reason,
-      );
+        code: extra.code ?? null,
+        targetProductId,
+      });
       return { tenantId, status: 'SKIPPED', reason, ...extra };
     };
 
@@ -243,6 +243,8 @@ export class ProductLinkCopies {
         'ALREADY_LINKED',
         { productId: canRead ? there.productId : null },
         linkedGroupId(group),
+        [],
+        there.productId,
       );
     }
 
@@ -302,6 +304,7 @@ export class ProductLinkCopies {
             targetProductId: productId,
             variants: payload.variants,
             fields: payload.fields,
+            warnings: payload.costNotCopied ? ['COST_NOT_COPIED'] : [],
             bulk: payload.bulk,
           });
           if (payload.bulk) {
@@ -332,6 +335,7 @@ export class ProductLinkCopies {
       !(await this.copyImages(source, tenantId, actorId, productId, finished))
     ) {
       warnings.push('IMAGES_NOT_COPIED');
+      await this.auditWarning(finished.eventId, 'IMAGES_NOT_COPIED');
     }
     return {
       tenantId,
@@ -512,6 +516,8 @@ export class ProductLinkCopies {
         'ALREADY_LINKED',
         { productId: canRead ? error.productId : null },
         linkedGroupId(group),
+        [],
+        error.productId,
       );
     }
     const there = group?.members.find((m) => m.tenantId === tenantId);
@@ -520,6 +526,8 @@ export class ProductLinkCopies {
         'ALREADY_LINKED',
         { productId: canRead ? there.productId : null },
         linkedGroupId(group),
+        [],
+        there.productId,
       );
     }
     // The bulk conversion / presentations answer like their own routes.
@@ -603,16 +611,28 @@ export class ProductLinkCopies {
       `Copy of product ${source.id} (${source.tenantId}) to ${tenantId} failed`,
       error instanceof Error ? error.stack : String(error),
     );
-    await this.audit(
-      actorId,
-      source,
-      tenantId,
-      groupId,
-      fields,
-      'FAILED',
-      'UNEXPECTED',
-    );
+    await this.audit(actorId, source, tenantId, groupId, fields, {
+      status: 'FAILED',
+      reason: 'UNEXPECTED',
+      code: null,
+      targetProductId: null,
+    });
     return { tenantId, status: 'FAILED', reason: 'UNEXPECTED' };
+  }
+
+  /**
+   * T12 — a warning learnt after the CREATED row committed; best effort,
+   * never changes the result.
+   */
+  private async auditWarning(eventId: string, warning: string): Promise<void> {
+    try {
+      await this.store.appendEventWarning(eventId, warning);
+    } catch (error) {
+      this.logger.error(
+        `Could not record ${warning} on copy event ${eventId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
   }
 
   /** One audit row per target (doc 75 §8); never changes the result. */
@@ -622,8 +642,12 @@ export class ProductLinkCopies {
     targetTenantId: string,
     groupId: string | null,
     fields: string[],
-    status: 'SKIPPED' | 'FAILED',
-    reason: string,
+    outcome: {
+      status: 'SKIPPED' | 'FAILED';
+      reason: string;
+      code: string | null;
+      targetProductId: string | null;
+    },
   ): Promise<void> {
     try {
       await this.store.recordEvent({
@@ -631,9 +655,13 @@ export class ProductLinkCopies {
         actorId,
         sourceTenantId: source.tenantId,
         targetTenantId,
+        sourceProductId: source.id,
+        targetProductId: outcome.targetProductId,
         fields,
-        status,
-        reason,
+        warnings: [],
+        status: outcome.status,
+        reason: outcome.reason,
+        code: outcome.code,
       });
     } catch (error) {
       this.logger.error(

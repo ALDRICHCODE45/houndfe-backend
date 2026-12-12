@@ -547,9 +547,11 @@ Parámetros: `?cursor=&limit=50` (`limit` 1–50; fuera de rango o cursor invál
 - `reason` y `code`: los mismos motivos y códigos que devolvió la operación (p. ej. `SKIPPED` + `CONFLICT`, `VALIDATION` + `SKU_TAKEN`).
 - `keys`: solo en `APPLY` (claves de §5.1 aplicadas y excluidas en esa sucursal) y en `PAIR_VARIANTS` (`applied` = `variantLinkKey` afectadas). En las demás operaciones, `{ "applied": [], "excluded": [] }`.
 - `warnings`: los avisos de la operación (`COST_NOT_COPIED`, `IMAGES_NOT_COPIED`).
-- `by`: `null` si la persona fue borrada.
-- `source` / `target`: el nombre de la sucursal siempre se muestra. `productId` y `productName` solo si tenés `read:Product` en esa sucursal (en la actual, siempre); si no, `null`. `target` es `null` en eventos sin sucursal destino.
-- Eventos anteriores a la fase 4 (solo en dev) no guardaban el producto: aparecen si son del grupo actual del producto y tocan a la sucursal actual, con `productId: null` en el otro lado.
+- `by`: quién lo hizo. En la práctica siempre viene (una persona con eventos no se puede borrar); el FE igual debe tolerar `null`.
+- `source` / `target`: el nombre de la sucursal siempre se muestra. `productId` y `productName` solo si tenés `read:Product` en esa sucursal (en la actual, siempre); si no, `null`. `target` es `null` en eventos sin sucursal destino. En `LINK`, `source.productId` es `null` cuando la sucursal actual no forma parte de ese vínculo. En `UNLINK`, origen y destino son el mismo producto.
+- `PAIR_VARIANTS` escribe un evento por cada sucursal nombrada en el pedido, aunque allí no haya cambiado nada (`keys.applied` vacío).
+- Eventos anteriores a la fase 4 (solo en dev) no guardaban el producto: aparecen si son del grupo actual del producto y tocan a la sucursal actual, con `productId: null` en el otro lado. Los descartes anteriores a la fase 4 no aparecen (no tenían grupo).
+- El historial sobrevive al borrado del otro producto (su `productId` queda; `productName` viene `null`).
 
 ## 9. Permisos
 

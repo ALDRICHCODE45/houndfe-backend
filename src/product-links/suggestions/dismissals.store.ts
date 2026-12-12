@@ -8,6 +8,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../shared/prisma/prisma.service';
+import type { LinkEventData } from '../history/link-event';
 import type { CanonicalPair } from './dismissal-pair';
 
 export type { CanonicalPair } from './dismissal-pair';
@@ -39,6 +40,35 @@ const errorCode = (e: unknown) =>
 const otherTenant = (pair: CanonicalPair, sessionTenantId: string) =>
   pair.tenantAId === sessionTenantId ? pair.tenantBId : pair.tenantAId;
 
+/**
+ * T12 (doc 75 §8.1) — the audit row of a dismissal decision: source = the
+ * session branch's side of the pair, target = the other side, each with its
+ * product; `fields` keeps the canonical pair (T9 meaning).
+ */
+function pairEvent(
+  pair: CanonicalPair,
+  ctx: ActorContext,
+  op: 'DISMISS' | 'UNDISMISS',
+  status: 'DISMISSED' | 'UNDISMISSED',
+): LinkEventData {
+  const sessionIsA = pair.tenantAId === ctx.sessionTenantId;
+  return {
+    groupId: null,
+    actorId: ctx.actorId,
+    sourceTenantId: ctx.sessionTenantId,
+    targetTenantId: otherTenant(pair, ctx.sessionTenantId),
+    sourceProductId: sessionIsA ? pair.productAId : pair.productBId,
+    targetProductId: sessionIsA ? pair.productBId : pair.productAId,
+    op,
+    fields: [pair.productAId, pair.productBId],
+    excludedKeys: [],
+    warnings: [],
+    status,
+    reason: null,
+    code: null,
+  };
+}
+
 @Injectable()
 export class DismissalsStore {
   constructor(private readonly prisma: PrismaService) {}
@@ -69,15 +99,7 @@ export class DismissalsStore {
           select: { id: true },
         });
         await tx.productLinkEvent.create({
-          data: {
-            groupId: null,
-            actorId: ctx.actorId,
-            sourceTenantId: ctx.sessionTenantId,
-            targetTenantId: otherTenant(pair, ctx.sessionTenantId),
-            op: 'DISMISS',
-            fields: [pair.productAId, pair.productBId],
-            status: 'DISMISSED',
-          },
+          data: pairEvent(pair, ctx, 'DISMISS', 'DISMISSED'),
         });
         return { id: row.id, created: true };
       });
@@ -167,15 +189,7 @@ export class DismissalsStore {
       });
       if (count === 0) return false;
       await tx.productLinkEvent.create({
-        data: {
-          groupId: null,
-          actorId: ctx.actorId,
-          sourceTenantId: ctx.sessionTenantId,
-          targetTenantId: otherTenant(d, ctx.sessionTenantId),
-          op: 'UNDISMISS',
-          fields: [d.productAId, d.productBId],
-          status: 'UNDISMISSED',
-        },
+        data: pairEvent(d, ctx, 'UNDISMISS', 'UNDISMISSED'),
       });
       return true;
     });

@@ -104,8 +104,14 @@ function setup() {
     findBarcodeOwner: jest.fn().mockResolvedValue('owner-barcode'),
     finishCopyInTx: jest.fn((): Promise<unknown> => {
       scopes.push({ step: 'link', ...current!, inTx });
-      return Promise.resolve({ groupId: 'g-1', variants: [], lots: [] });
+      return Promise.resolve({
+        groupId: 'g-1',
+        eventId: 'ev-1',
+        variants: [],
+        lots: [],
+      });
     }),
+    appendEventWarning: jest.fn().mockResolvedValue(undefined),
     createImages: jest.fn((): Promise<unknown> => {
       scopes.push({ step: 'images', ...current!, inTx });
       return Promise.resolve();
@@ -397,6 +403,7 @@ describe('ProductLinkCopies.copy', () => {
       ctx.store.loadSource.mockResolvedValue(withImages());
       ctx.store.finishCopyInTx.mockResolvedValue({
         groupId: 'g-1',
+        eventId: 'ev-1',
         variants: [{ sourceVariantId: 'v-src', targetVariantId: 'v-new' }],
         lots: [],
       });
@@ -413,6 +420,12 @@ describe('ProductLinkCopies.copy', () => {
       expect(ctx.store.createImages).not.toHaveBeenCalled();
       expect(ctx.files.delete).toHaveBeenCalledWith('file-new-1');
       expect(ctx.products.remove).not.toHaveBeenCalled();
+      // T12 — the CREATED event (written in the link transaction) gets the
+      // warning afterwards.
+      expect(ctx.store.appendEventWarning).toHaveBeenCalledWith(
+        'ev-1',
+        'IMAGES_NOT_COPIED',
+      );
     });
 
     it('warns IMAGES_NOT_COPIED when the image rows cannot be written, deleting every copied file', async () => {
@@ -690,9 +703,13 @@ describe('ProductLinkCopies.copy', () => {
         actorId: 'user-ana',
         sourceTenantId: 'centro',
         targetTenantId: 'norte',
+        sourceProductId: 'src-1',
+        targetProductId: null,
         fields: [],
+        warnings: [],
         status: 'SKIPPED',
         reason,
+        code: null,
       });
     },
   );
@@ -730,7 +747,13 @@ describe('ProductLinkCopies.copy', () => {
     });
     expect(ctx.products.create).not.toHaveBeenCalled();
     expect(ctx.store.recordEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ groupId: 'g-1', reason: 'ALREADY_LINKED' }),
+      expect.objectContaining({
+        groupId: 'g-1',
+        reason: 'ALREADY_LINKED',
+        sourceProductId: 'src-1',
+        // T12 — the product of that branch (shown only with read:Product).
+        targetProductId: 'p-norte',
+      }),
     );
   });
 
@@ -855,7 +878,12 @@ describe('ProductLinkCopies.copy', () => {
       },
     ]);
     expect(ctx.store.recordEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 'SKIPPED', reason: 'VALIDATION' }),
+      expect.objectContaining({
+        status: 'SKIPPED',
+        reason: 'VALIDATION',
+        code: 'INVALID_ARGUMENT',
+        targetProductId: null,
+      }),
     );
   });
 
@@ -1165,6 +1193,11 @@ describe('ProductLinkCopies.copy', () => {
         productId: 'new-product',
         warnings: ['COST_NOT_COPIED'],
       });
+      // T12 — the CREATED event carries it (written in the transaction).
+      expect(ctx.store.finishCopyInTx).toHaveBeenCalledWith(
+        expect.objectContaining({ warnings: ['COST_NOT_COPIED'] }),
+      );
+      expect(ctx.store.appendEventWarning).not.toHaveBeenCalled();
     });
 
     it('does not warn when the source has no cost', async () => {

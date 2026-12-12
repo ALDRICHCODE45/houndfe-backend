@@ -223,6 +223,66 @@ describe('LinkedVariantPairing.pair (doc 75 §6.3)', () => {
     });
   });
 
+  describe('T12 — PAIR_VARIANTS audit (doc 75 §8.1)', () => {
+    const pairEvent = (
+      tenantId: string,
+      productId: string,
+      keys: string[],
+    ) => ({
+      groupId: 'g1',
+      actorId: 'u',
+      sourceTenantId: 'A',
+      targetTenantId: tenantId,
+      sourceProductId: 'pa',
+      targetProductId: productId,
+      op: 'PAIR_VARIANTS',
+      fields: keys,
+      excludedKeys: [],
+      warnings: [],
+      status: 'PAIRED',
+      reason: null,
+      code: null,
+    });
+
+    it('writes one PAIRED event per other branch of the body, in the same transaction, with the affected keys', async () => {
+      const { pairing, store } = setup();
+      await pairing.pair('u', 'A', 'pa', [
+        ...pairB,
+        { variantId: 'a1', tenantId: 'C', targetVariantId: null },
+      ]);
+      expect(store.recordEvents).toHaveBeenCalledTimes(1);
+      expect(store.recordEvents).toHaveBeenCalledWith(TX, [
+        pairEvent('B', 'pb', ['k1']),
+        pairEvent('C', 'pc', ['k1']),
+      ]);
+    });
+
+    it('a new key: both rows share it; the event of that branch lists it once', async () => {
+      const { pairing, store } = setup();
+      await pairing.pair('u', 'A', 'pa', [
+        { variantId: 'a2', tenantId: 'B', targetVariantId: 'b1' },
+      ]);
+      const [, events] = store.recordEvents.mock.calls[0] as unknown as [
+        unknown,
+        Array<{ targetTenantId: string; fields: string[] }>,
+      ];
+      expect(events).toHaveLength(1);
+      expect(events[0].targetTenantId).toBe('B');
+      expect(events[0].fields).toHaveLength(1);
+      expect(events[0].fields[0]).not.toBe('k1');
+    });
+
+    it('no event when the body is refused (400), nothing written', async () => {
+      const { pairing, store } = setup();
+      await expect(
+        pairing.pair('u', 'A', 'pa', [
+          { variantId: 'a1', tenantId: 'B', targetVariantId: 'c1' },
+        ]),
+      ).rejects.toBeInstanceOf(InvalidArgumentError);
+      expect(store.recordEvents).not.toHaveBeenCalled();
+    });
+  });
+
   it('400 INVALID_ARGUMENT for a variant of another product, nothing written', async () => {
     const { pairing, store } = setup();
     await expect(
@@ -247,10 +307,15 @@ describe('ProductUnlinker.unlink (doc 75 §6.4)', () => {
         actorId: 'u',
         sourceTenantId: 'A',
         targetTenantId: 'A',
+        sourceProductId: 'pa',
+        targetProductId: 'pa',
         op: 'UNLINK',
         fields: [],
+        excludedKeys: [],
+        warnings: [],
         status: 'UNLINKED',
         reason: null,
+        code: null,
       },
     ]);
     expect(store.removeMember).toHaveBeenCalledWith(TX, 'g1', {

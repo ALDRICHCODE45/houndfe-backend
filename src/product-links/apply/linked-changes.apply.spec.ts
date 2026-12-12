@@ -310,12 +310,94 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
         actorId: 'u1',
         sourceTenantId: 't-centro',
         targetTenantId: 't-norte',
+        sourceProductId: 'p-centro',
+        targetProductId: 'p-norte',
         fields: ['name', 'priceCents'],
+        excludedKeys: [],
+        warnings: [],
         status: 'APPLIED',
         reason: null,
+        code: null,
         inTx: true,
       },
     ]);
+  });
+
+  describe('T12 — event columns (doc 75 §8.1)', () => {
+    it('APPLIED: fields = applied keys, excludedKeys = excluded, warnings of the run', async () => {
+      const h = harness();
+      h.repo.snaps['t-norte'].fields.sku = 'OTRO';
+      h.executor.run.mockImplementationOnce(() =>
+        Promise.resolve({
+          obsoleteFileIds: [],
+          usedFileIds: [],
+          warnings: ['COST_NOT_COPIED'],
+        }),
+      );
+      await h.apply(
+        ['name', 'priceCents', 'sku'],
+        [{ tenantId: 't-norte', excludeChanges: ['priceCents'] }],
+      );
+      expect(h.events).toEqual([
+        expect.objectContaining({
+          status: 'APPLIED',
+          fields: ['name', 'sku'],
+          excludedKeys: ['priceCents'],
+          warnings: ['COST_NOT_COPIED'],
+          code: null,
+          sourceProductId: 'p-centro',
+          targetProductId: 'p-norte',
+        }),
+      ]);
+    });
+
+    it('UNCHANGED keeps the excluded keys too', async () => {
+      const h = harness();
+      await h.apply(
+        ['name', 'priceCents'],
+        [{ tenantId: 't-norte', excludeChanges: ['priceCents'] }],
+      );
+      expect(h.events).toEqual([
+        expect.objectContaining({
+          status: 'UNCHANGED',
+          fields: ['name'],
+          excludedKeys: ['priceCents'],
+        }),
+      ]);
+    });
+
+    it('SKIPPED VALIDATION records its code', async () => {
+      const h = harness();
+      h.repo.snaps['t-norte'].fields.sku = 'OTRO';
+      h.executor.run.mockImplementationOnce(() =>
+        Promise.reject(
+          new InvalidArgumentError('Catalog price list selection is invalid'),
+        ),
+      );
+      await h.apply(['sku'], [{ tenantId: 't-norte' }]);
+      expect(h.events).toEqual([
+        expect.objectContaining({
+          status: 'SKIPPED',
+          reason: 'VALIDATION',
+          code: 'INVALID_ARGUMENT',
+          targetProductId: 'p-norte',
+          inTx: false,
+        }),
+      ]);
+    });
+
+    it('a branch outside the group has no target product', async () => {
+      const h = harness();
+      await h.apply(['name'], [{ tenantId: 't-libre' }]);
+      expect(h.events).toEqual([
+        expect.objectContaining({
+          targetTenantId: 't-libre',
+          sourceProductId: 'p-centro',
+          targetProductId: null,
+          code: null,
+        }),
+      ]);
+    });
   });
 
   it('never writes the excluded keys and reports them', async () => {

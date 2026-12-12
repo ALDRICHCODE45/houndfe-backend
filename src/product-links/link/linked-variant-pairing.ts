@@ -12,7 +12,8 @@
  *   3. ONE transaction: the product lock, the group lock (re-checking the
  *      group), the pairing planned in memory (variant-pairing.plan: 400
  *      INVALID_ARGUMENT for a variant that is not of those products, nothing
- *      written) and its rows written — all or nothing;
+ *      written) and its rows written, with T12's PAIR_VARIANTS audit rows
+ *      (one per other branch of the body) — all or nothing;
  *   4. T11 — that transaction retried on a unique / foreign key violation,
  *      serialization failure or deadlock (the product-linker classifier),
  *      at most 3 attempts; then 409 LINKED_CONCURRENT_UPDATE.
@@ -37,7 +38,11 @@ import type {
   VariantLinkRow,
   VariantPairInput,
 } from './link.types';
-import { type Membership, ProductLinkStore } from './product-link.store';
+import {
+  type LinkEvent,
+  type Membership,
+  ProductLinkStore,
+} from './product-link.store';
 import { isRetryableLinkError, MAX_LINK_TX_ATTEMPTS } from './product-linker';
 import { planPairing } from './variant-pairing.plan';
 
@@ -126,6 +131,19 @@ export class LinkedVariantPairing {
           plan.deletes,
           plan.inserts,
         );
+        // T12 — one PAIR_VARIANTS row per other branch of the body, in this
+        // transaction (all or nothing with the pairing).
+        await this.store.recordEvents(
+          tx,
+          pairEvents({
+            actorId,
+            sessionTenantId,
+            productId,
+            membership: locked,
+            targets,
+            changed: [...plan.deletes, ...plan.inserts],
+          }),
+        );
         const removed = new Set(plan.deletes.map((d) => d.variantId));
         return {
           membership: locked,
@@ -168,6 +186,45 @@ export class LinkedVariantPairing {
       }
     }
   }
+}
+
+/**
+ * T12 (doc 75 §8.1) — PAIR_VARIANTS, status PAIRED, per other branch named
+ * in the body: source = this product, target = that branch's member
+ * product; `fields` = the variantLinkKeys whose row of that branch was
+ * inserted or deleted (first-seen order; empty when nothing changed there).
+ */
+function pairEvents(input: {
+  actorId: string;
+  sessionTenantId: string;
+  productId: string;
+  membership: Membership;
+  targets: readonly string[];
+  changed: readonly VariantLinkRow[];
+}): LinkEvent[] {
+  return input.targets.map((tenantId) => ({
+    groupId: input.membership.groupId,
+    actorId: input.actorId,
+    sourceTenantId: input.sessionTenantId,
+    targetTenantId: tenantId,
+    sourceProductId: input.productId,
+    targetProductId:
+      input.membership.members.find((m) => m.tenantId === tenantId)
+        ?.productId ?? null,
+    op: 'PAIR_VARIANTS',
+    fields: [
+      ...new Set(
+        input.changed
+          .filter((r) => r.tenantId === tenantId)
+          .map((r) => r.variantLinkKey),
+      ),
+    ],
+    excludedKeys: [],
+    warnings: [],
+    status: 'PAIRED',
+    reason: null,
+    code: null,
+  }));
 }
 
 function concurrentUpdate(): ConflictException {

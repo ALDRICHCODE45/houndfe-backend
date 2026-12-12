@@ -37,14 +37,23 @@ export class AlreadyLinkedError extends Error {
   }
 }
 
+/**
+ * T12 — a COPY row that is not CREATED (those are written by
+ * `finishCopyInTx`). `targetProductId`: the branch's product when there is
+ * one (ALREADY_LINKED), else null; `code`: the code of a VALIDATION.
+ */
 export interface CopyEvent {
   groupId: string | null;
   actorId: string;
   sourceTenantId: string;
   targetTenantId: string;
+  sourceProductId: string;
+  targetProductId: string | null;
   fields: string[];
+  warnings: string[];
   status: CopyResult['status'];
   reason: string | null;
+  code: string | null;
 }
 
 export interface FinishCopyInput {
@@ -54,12 +63,16 @@ export interface FinishCopyInput {
   targetProductId: string;
   variants: VariantPlan[];
   fields: string[];
+  /** T12 — warnings known before the commit (COST_NOT_COPIED). */
+  warnings?: string[];
   /** Bulk source: exact base-unit values, written after the conversion. */
   bulk?: BulkCopyPlan | null;
 }
 
 export interface FinishCopyResult {
   groupId: string;
+  /** T12 — the CREATED event (IMAGES_NOT_COPIED is appended after). */
+  eventId: string;
   /** Source variant → created target variant (paired ones only). */
   variants: Array<{ sourceVariantId: string; targetVariantId: string }>;
   /** The copy's lots (read only when a bulk plan carries lot stock). */
@@ -278,7 +291,18 @@ export class ProductLinkCopyStore {
   /** Audit row of a target that was not created (doc 75 §8). */
   async recordEvent(event: CopyEvent): Promise<void> {
     await this.prisma.productLinkEvent.create({
-      data: { ...event, op: 'COPY' },
+      data: { ...event, op: 'COPY', excludedKeys: [] },
+    });
+  }
+
+  /**
+   * T12 — a warning learnt after the CREATED row committed (the images are
+   * copied after the link transaction, doc 75 §4.1.2).
+   */
+  async appendEventWarning(eventId: string, warning: string): Promise<void> {
+    await this.prisma.productLinkEvent.update({
+      where: { id: eventId },
+      data: { warnings: { push: warning } },
     });
   }
 
@@ -526,17 +550,23 @@ export class ProductLinkCopyStore {
       await tx.productVariantLink.createMany({ data: rows });
     }
 
-    await tx.productLinkEvent.create({
+    const event = await tx.productLinkEvent.create({
       data: {
         groupId,
         actorId,
         sourceTenantId: source.tenantId,
         targetTenantId,
+        sourceProductId: source.id,
+        targetProductId,
         op: 'COPY',
         fields: input.fields,
+        excludedKeys: [],
+        warnings: input.warnings ?? [],
         status: 'CREATED',
         reason: null,
+        code: null,
       },
+      select: { id: true },
     });
     const lots = input.bulk?.lots.length
       ? await tx.lot.findMany({
@@ -546,6 +576,7 @@ export class ProductLinkCopyStore {
       : [];
     return {
       groupId,
+      eventId: event.id,
       variants: pairs.map(({ plan, target }) => ({
         sourceVariantId: plan.source.id,
         targetVariantId: target.id,

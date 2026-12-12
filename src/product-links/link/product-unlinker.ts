@@ -40,10 +40,16 @@ export class ProductUnlinker {
           actorId,
           sourceTenantId: sessionTenantId,
           targetTenantId: sessionTenantId,
+          // T12 — the product that leaves is both sides of its own unlink.
+          sourceProductId: productId,
+          targetProductId: productId,
           op: 'UNLINK',
           fields: [],
+          excludedKeys: [],
+          warnings: [],
           status: 'UNLINKED',
           reason: null,
+          code: null,
         },
       ]);
       await this.store.removeMember(tx, membership.groupId, ref);
