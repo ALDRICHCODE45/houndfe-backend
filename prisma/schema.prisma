@@ -880,6 +880,10 @@ model Product {
   bulkPresentations BulkPresentation[]
   // linked-products / T1 — its cross-branch link group membership (0..1).
   linkMember ProductLinkMember?
+  // linked-products / T9 (doc 75 §6.5) — «No son el mismo» pairs, as side A
+  // or side B of the canonical order (deleting the product deletes them).
+  linkDismissalsA ProductLinkDismissal[] @relation("ProductLinkDismissalA")
+  linkDismissalsB ProductLinkDismissal[] @relation("ProductLinkDismissalB")
 
   @@unique([tenantId, id])
   @@index([tenantId])
@@ -3030,6 +3034,8 @@ model User {
   productLinkMembersLinked    ProductLinkMember[]
   productLinkEvents           ProductLinkEvent[]
   preferences                 UserPreference[]
+  // linked-products / T9 — who dismissed a pair (SetNull, attribution only).
+  productLinkDismissals       ProductLinkDismissal[]
 
   @@map("users")
 }
@@ -7015,4 +7021,31 @@ model UserPreference {
 
   @@id([userId, key])
   @@map("user_preferences")
+}
+
+// linked-products / T9 (doc 75 §6.5) — «No son el mismo»: two products of
+// different sucursales that a person decided are NOT the same product; the
+// pair stops appearing in GET /product-links/suggestions. Stored once per
+// unordered pair in canonical order: side A has the smaller tenant id (byte
+// order). Migration-only CHECK "tenantAId" < "tenantBId" (COLLATE "C")
+// enforces the order and that both sides are in different sucursales. Names
+// two tenants, so NOT in TENANT_SCOPED_MODELS: every query names its tenants.
+model ProductLinkDismissal {
+  id          String   @id @default(uuid())
+  tenantAId   String
+  productAId  String
+  tenantBId   String
+  productBId  String
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  // Composite FKs: each product lives in its sucursal; deleting either one
+  // deletes the dismissal.
+  productA  Product @relation("ProductLinkDismissalA", fields: [tenantAId, productAId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  productB  Product @relation("ProductLinkDismissalB", fields: [tenantBId, productBId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  createdBy User?   @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([tenantAId, productAId, tenantBId, productBId], map: "product_link_dismissals_pair_key")
+  @@index([tenantBId, productBId])
+  @@map("product_link_dismissals")
 }

@@ -396,14 +396,16 @@ Una fila por **grupo propuesto**: un producto de la sucursal actual y sus candid
 - `reasons`: por qué coincide. `SKU` (sin distinguir mayúsculas ni espacios), `BARCODE` (igual), `BARCODE_TWIN` (UPC-A ↔ EAN-13 con cero inicial, como en traspasos), `NAME` (nombre parecido).
 - `confidence`: `EXACT` si hay al menos una coincidencia de código (`SKU`, `BARCODE`, `BARCODE_TWIN`); `POSSIBLE` si solo coincide el nombre.
 - `NAME` solo aparece con `includePossible=true`, nunca cuenta como `EXACT` y nunca debe entrar en un «vincular todos los exactos».
-- `ambiguousBranches`: sucursales con más de un candidato para el mismo producto. La persona elige uno; el FE no debe elegir solo.
+- `ambiguousBranches`: ids de las sucursales (`tenantId`) con más de un candidato para el mismo producto. La persona elige uno; el FE no debe elegir solo.
+- Como máximo 10 candidatos por producto y sucursal, primero los de código.
 - Filtros:
   - `onlyUnlinked=true` (por defecto): el producto y los candidatos sin grupo real. Con `false` también aparecen productos vinculados (`groupId`), excepto los candidatos que ya están en el mismo grupo que el producto.
   - Un par descartado (§6.5) no aparece. Con `includeDismissed=true` aparece con `dismissed: { "id", "by", "at" }`.
   - `q`: filtra por nombre, SKU o código del producto de la sucursal actual.
   - Productos archivados no se sugieren.
 - Permisos: `read:Product` en la sucursal actual. Solo se busca en sucursales donde sos miembro con `read:Product`; las demás no aparecen.
-- Orden: nombre del producto y luego id. `nextCursor` es opaco; `null` al final.
+- Orden: nombre del producto y luego id. `nextCursor` es opaco; `null` al final. `limit` fuera de 1–50 o un cursor inválido → 400 `INVALID_ARGUMENT`. Las sucursales de `tenantIds` que no podés leer se ignoran.
+- `NAME` compara el nombre normalizado (minúsculas, sin acentos, espacios simples): nombres iguales tras normalizar. No hay similitud aproximada por ahora.
 
 ### 6.2 `POST /product-links`
 
@@ -473,9 +475,10 @@ Saca este producto de su grupo (y sus vínculos de variantes). Exige `update:Pro
 
 Un descarte es la decisión, visible y permanente, de que dos productos de distintas sucursales **no** son el mismo. Mismo criterio que el dueño eligió para clientes: queda visible y no se vuelve a preguntar.
 
-- `POST /product-links/dismissals` `{ "pairs": [ { "a": { "tenantId", "productId" }, "b": { "tenantId", "productId" } } ] }` (hasta 200). Respuesta por par: `DISMISSED` (con `id`), `ALREADY_DISMISSED` (con `id`) o `SKIPPED` con `NOT_A_MEMBER` / `NO_PERMISSION` / `NOT_FOUND` / `SAME_BRANCH`.
+- `POST /product-links/dismissals` `{ "pairs": [ { "a": { "tenantId", "productId" }, "b": { "tenantId", "productId" } } ] }` (hasta 200). Respuesta `200` `{ "results": [...] }` en el orden pedido, por par: `DISMISSED` (con `id`), `ALREADY_DISMISSED` (con `id`) o `SKIPPED` con `NOT_A_MEMBER` (también si la sucursal está inactiva) / `NO_PERMISSION` / `NOT_FOUND` / `SAME_BRANCH`.
 - `GET /product-links/dismissals?productId=` → descartes de ese producto de la sucursal actual: `{ "items": [ { "id", "other": { "tenantId", "name", "productId", "productName" }, "by": { "userId", "name" }, "at" } ] }`. Si no podés leer productos en la otra sucursal, `other` trae solo `tenantId` y `name`.
-- `DELETE /product-links/dismissals/:id` deshace el descarte (`204`).
+- `DELETE /product-links/dismissals/:id` deshace el descarte (`204`). 404 si no existe o no involucra a la sucursal actual; 403 `NO_PERMISSION` si no podés leer productos en la otra sucursal.
+- Un producto archivado se puede descartar y aparece en `GET`; solo queda fuera de las sugerencias.
 - Permisos: `read:Product` en las dos sucursales del par (descartar solo afecta sugerencias).
 - El par se guarda sin orden (A–B = B–A). Si uno de los productos se borra, el descarte se borra con él.
 
