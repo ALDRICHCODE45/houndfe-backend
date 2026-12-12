@@ -1,0 +1,267 @@
+# 76 — Clientes vinculados entre sucursales
+
+Estado: **contrato propuesto (diseño)**, sin implementar. Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+
+Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
+
+## 1. Conceptos
+
+- **Cliente** = un `Customer` de una sucursal. Sigue siendo por sucursal: sus ventas, deuda, crédito, saldo a favor, direcciones y mascotas son de esa sucursal (S3).
+- **Grupo de clientes vinculados** (`CustomerLinkGroup`): «es el mismo cliente» en varias sucursales. Máximo **un cliente por sucursal** en un grupo; un cliente está en cero o un grupo; un grupo con un solo miembro se disuelve. La UI lo muestra como «Mismo cliente que en Centro».
+- **Decisión de par** (`CustomerPairDecision`): para dos clientes de sucursales distintas que coinciden por teléfono o correo, la persona decide:
+  - `SAME` («Es el mismo») → se vinculan (y la decisión no se guarda como pendiente);
+  - `DISTINCT` («Es otro cliente») → queda guardado, visible en los dos clientes, y ese par **nunca se vuelve a preguntar**;
+  - `LATER` («Decidir después») → queda en la bandeja de posibles duplicados.
+- **Privacidad (S5):** sin acceso de lectura a la otra sucursal se ve **solo el nombre del cliente y la sucursal**, nada más. Aun así se puede vincular.
+- **Dinero (S6):** por defecto el crédito y el saldo a favor son **por sucursal**, igual que hoy. Compartirlos entre clientes vinculados es un ajuste del negocio y es la **última fase** (§9), porque toca dinero.
+- Nunca se copia ni se propaga: ventas, deuda, crédito (límite, días, nota), saldo a favor, historial, cobros.
+
+## 2. Modelo de datos (backend)
+
+```
+CustomerLinkGroup     id, createdAt, createdById
+CustomerLinkMember    groupId, tenantId, customerId, origin (COPY | LINK | DUPLICATE_CHECK), linkedAt, linkedById
+                      unique (tenantId, customerId); unique (groupId, tenantId)
+CustomerPairDecision  id, tenantAId, customerAId, tenantBId, customerBId (par en orden canónico),
+                      status (PENDING | DISTINCT), matchedBy[] (PHONE | EMAIL), createdById, createdAt,
+                      resolvedById?, resolvedAt?
+                      unique par; FK compuestas a customers con borrado en cascada
+CustomerLinkEvent     como ProductLinkEvent (doc 75 §8): op, status, reason, code, source/target sucursal y cliente,
+                      claves aplicadas/excluidas, avisos
+UserPreference        clave nueva `linked-customers` (mismos modos que doc 75 §7)
+```
+
+Las tablas son entre sucursales (no van en el filtro automático por sucursal): cada consulta nombra las sucursales explícitamente, igual que en productos.
+
+## 3. Lecturas
+
+### 3.1 `GET /customer-links/branches`
+Igual que `GET /product-links/branches` (doc 75 §3.1) con permisos de cliente: `canRead` = `read:Customer`, `canCreate` = `create:Customer`, `canEdit` = `update:Customer`, en cada sucursal.
+
+### 3.2 Filas de la lista de clientes
+`GET /customers/listing` y `GET /customers` suman `linkedBranchCount` (otras sucursales del grupo; `0` sin grupo real). Para el badge «En 3 sucursales».
+
+### 3.3 `GET /customers/:id/linked`
+
+```json
+{
+  "groupId": "…",
+  "branches": [
+    { "tenantId": "norte", "name": "Norte", "access": "EDIT", "customerId": "…", "customerName": "Roberto Pérez",
+      "archived": false, "differingFields": ["email"], "differingValues": { "email": "roberto@otro.mx" } },
+    { "tenantId": "sur", "name": "Sur", "access": "NONE", "customerId": null, "customerName": "Roberto Pérez",
+      "archived": null }
+  ],
+  "decisions": [
+    { "id": "…", "status": "DISTINCT", "other": { "tenantId": "sur", "name": "Sur", "customerId": null, "customerName": "Roberto P." },
+      "matchedBy": ["PHONE"], "by": { "userId": "…", "name": "Ana" }, "at": "…" }
+  ]
+}
+```
+
+- `access`: `EDIT` (miembro + `update:Customer`), `READ` (miembro + `read:Customer`), `NONE` (no miembro o sin lectura).
+- **Con `NONE` se muestra el nombre del cliente** (a diferencia de productos), porque el dueño eligió «Nombre y sucursal, nada más» para clientes. Ningún otro dato.
+- `differingFields` / `differingValues`: claves de §6.1 que difieren de este cliente, solo con `READ`/`EDIT`. El teléfono solo se compara y muestra si tenés `read:CustomerPhone` en las dos sucursales; si no, se omite.
+- `decisions`: los pares `DISTINCT` y `PENDING` de este cliente, para que «es otro cliente» quede visible en los dos clientes (S3). Del otro lado, `customerId` solo con `read:Customer` allí.
+
+## 4. Copiar a otras sucursales
+
+### 4.1 `POST /customer-links/copies` («Copiar a», también masivo)
+
+```json
+{
+  "items": [
+    { "sourceCustomerId": "…",
+      "targets": [
+        { "tenantId": "norte", "include": { "data": true, "fiscal": true, "commercial": false, "notes": true, "addresses": true, "pets": true },
+          "onDuplicate": "ASK" }
+      ] }
+  ]
+}
+```
+
+- Qué copia cada grupo de `include` (todo opcional; por defecto todo `true` salvo `commercial`):
+  - `data`: nombre, apellido, teléfono, correo;
+  - `fiscal`: razón social, RFC, régimen, CP fiscal, domicilio fiscal;
+  - `commercial`: lista de precios asignada (`globalPriceListId`) y forma de pago preferida;
+  - `notes`: comentarios del cliente;
+  - `addresses`: direcciones de envío (copias nuevas);
+  - `pets`: mascotas activas (copias nuevas).
+- **Nunca** se copia: crédito, saldo a favor, ventas, cobros, «cliente de confianza» (`isTrusted`), archivado.
+- `onDuplicate` (si en la sucursal destino ya hay un cliente con el mismo teléfono o correo que no está vinculado):
+  - `ASK` (por defecto): no crea; devuelve `SKIPPED` / `POSSIBLE_DUPLICATE` con el candidato (para preguntar «¿es el mismo?»);
+  - `LINK`: vincula con ese cliente en vez de crear (si hay uno solo); con varios, `SKIPPED` / `AMBIGUOUS_DUPLICATE`;
+  - `CREATE`: crea igual (y guarda el par como `DISTINCT`, porque la persona ya decidió que es otro).
+- Resultado por sucursal como doc 75 §4: `CREATED` (con `customerId`), `LINKED` (con `onDuplicate: LINK`), `SKIPPED` (`NOT_A_MEMBER`, `TENANT_INACTIVE`, `NO_PERMISSION`, `ALREADY_LINKED`, `POSSIBLE_DUPLICATE`, `AMBIGUOUS_DUPLICATE`, `VALIDATION`) o `FAILED`. Idempotente: reintentar devuelve `ALREADY_LINKED`.
+- `POSSIBLE_DUPLICATE` trae `candidates: [{ customerId|null, customerName, matchedBy[] }]` (`customerId` solo con `read:Customer` allí).
+- Permisos en el destino: `create:Customer` (y el de mascotas si se copian, igual que crearlas allí). Respuesta `200`.
+
+## 5. Duplicados por teléfono o correo
+
+### 5.1 `POST /customers/duplicate-check`
+
+Se llama al crear o editar un cliente, antes de guardar.
+
+```json
+{ "phoneCountryCode": "52", "phone": "5512345678", "email": "roberto@mail.mx", "customerId": null }
+```
+
+```json
+{
+  "matches": [
+    { "tenantId": "norte", "branchName": "Norte", "customerId": "…", "customerName": "Roberto Pérez",
+      "matchedBy": ["PHONE"], "access": "EDIT", "linked": false, "decision": null }
+  ]
+}
+```
+
+- Teléfono normalizado como el bot (E.164: `52`/`521` México, NANP); correo en minúsculas y sin espacios.
+- Busca solo en **otras** sucursales activas donde sos miembro. `customerId` y el nombre completo: con `read:Customer` allí; con `NONE`, solo `customerName` y la sucursal (S5).
+- `customerId` (opcional): el cliente que estás editando; excluye a sus vinculados.
+- No aparecen: clientes archivados, clientes ya vinculados con este, pares con decisión `DISTINCT`. Un par `PENDING` aparece con `decision: "PENDING"`.
+- Permiso: `create:Customer` o `update:Customer` en la sucursal actual. Máximo 20 coincidencias.
+
+### 5.2 Responder: `POST /customer-links/decisions`
+
+```json
+{ "customerId": "…", "other": { "tenantId": "norte", "customerId": "…" }, "answer": "SAME" }
+```
+
+- El cliente de la sucursal actual tiene que existir (guardalo primero si es un alta).
+- `SAME`: vincula los dos (se suma al grupo del otro si ya tiene; `GROUP_CONFLICT` si eso dejaría dos clientes de una sucursal). Borra una decisión `PENDING` del par.
+- `DISTINCT`: guarda la decisión (o convierte la `PENDING`). Visible en los dos clientes; el par no se vuelve a preguntar.
+- `LATER`: guarda el par como `PENDING` en la bandeja.
+- Para vincular alcanza `update:Customer` en la sucursal actual y **ser miembro** de la otra (sin permisos allí): vincular no escribe datos del otro cliente (S5: «puede vincular»). Para `DISTINCT` y `LATER`, igual.
+- Si el `other.customerId` no lo podés leer (porque vino como `null`), mandá en cambio `other.matchToken` que devuelve §5.1 para esa coincidencia (opaco, válido 1 hora).
+- Respuesta `200`: `{ "status": "LINKED" | "DISTINCT" | "PENDING", "groupId"?, "decisionId"? }`.
+
+### 5.3 «Traer sus datos»: `GET /customers/:id/linked/:tenantId/prefill`
+
+Con `SAME`, el FE puede ofrecer completar este cliente con los datos del otro. Devuelve los valores de §6.1 del cliente vinculado en esa sucursal, **solo con `read:Customer` allí** (si no, 403). Teléfono solo con `read:CustomerPhone` allí. No escribe nada: el FE los pone en el formulario y la persona guarda.
+
+### 5.4 Bandeja de posibles duplicados
+
+- `GET /customer-links/decisions?status=PENDING|DISTINCT&cursor=&limit=50` → pares de la sucursal actual: `{ items: [{ id, status, matchedBy, customer: {customerId, customerName}, other: {tenantId, name, customerId|null, customerName}, by, at }], nextCursor }`. Más nuevos primero.
+- `POST /customer-links/decisions/:id/resolve` `{ "answer": "SAME" | "DISTINCT" }`.
+- `DELETE /customer-links/decisions/:id` → deshace un `DISTINCT` o descarta un `PENDING` (el par puede volver a preguntarse). `204`.
+- Permisos: leer con `read:Customer`, resolver o deshacer con `update:Customer` en la sucursal actual (y ser miembro de la otra).
+- La bandeja solo se llena con `LATER` (y con `POSSIBLE_DUPLICATE` no respondidos si el FE elige `LATER`). Un barrido automático de duplicados existentes queda para después.
+
+### 5.5 Vincular y desvincular sin coincidencia
+- `POST /customer-links` y `DELETE /customers/:id/link`: igual que doc 75 §6.2 y §6.4 (con `dryRun`, fusión, `GROUP_CONFLICT`, resultados por grupo), con la regla de permisos de §5.2 (actual: `update:Customer`; otras: ser miembro). No hay emparejamiento de variantes.
+
+## 6. Ediciones vinculadas
+
+Igual que doc 75 §5: `POST /customers/:id/linked/preview` y `POST /customers/:id/linked/apply`, con `sameAsSource`, `token`, `CONFLICT`, `excludeChanges` por sucursal, todo o nada por sucursal, resultados `APPLIED` / `UNCHANGED` / `SKIPPED` / `FAILED`, y la preferencia `GET/PUT /me/preferences/linked-customers` (`ASK` / `ALL_EXCEPT_OWN` / `ALL` / `NEVER`).
+
+### 6.1 Claves
+
+| Clave | Qué es |
+|---|---|
+| `firstName`, `lastName` | nombre |
+| `phone` | código de país + teléfono, juntos |
+| `email` | correo |
+| `businessName`, `rfc`, `fiscalRegime`, `fiscalZipCode` | datos fiscales |
+| `billingAddress` | domicilio fiscal completo (calle, números, CP, colonia, municipio, ciudad, estado) |
+| `comments` | notas |
+| `globalPriceListId`, `preferredPaymentMethod` | comerciales |
+| `addAddress:<id de la dirección origen>` | agrega una copia de esa dirección (no borra ni edita las de allá) |
+| `addPet:<id de la mascota origen>` | agrega esa mascota; si allá ya hay una activa con el mismo nombre, `UNCHANGED` |
+| `archiveCustomer`, `restoreCustomer` | archivar / restaurar |
+
+- **Nunca:** crédito (`creditEnabled`, límite, días, nota), saldo a favor, `isTrusted`, ventas → 400 `LINKED_MONEY_NOT_PROPAGATED`. Clave desconocida → 400 `LINKED_CHANGE_KEY_INVALID`.
+- Editar o borrar direcciones y mascotas ya existentes en la otra sucursal no se propaga en esta versión (las ventas apuntan a direcciones; borrarlas tiene reglas propias).
+- Permisos en el destino: `update:Customer` (y el permiso de mascotas para `addPet`). `phone` necesita además `read:CustomerPhone` en la sucursal actual (para no copiar un teléfono que no podés ver); su valor en preview solo con `read:CustomerPhone` allí, si no `{ "redacted": true }`.
+- Si el teléfono o correo nuevo coincide con otro cliente no vinculado de esa sucursal, el apply igual escribe (los duplicados dentro de una sucursal ya se permiten hoy) y avisa `warnings: ["POSSIBLE_DUPLICATE_THERE"]`.
+
+## 7. Historial
+
+`GET /customers/:id/link-history` igual que doc 75 §8.1. `op`: `COPY`, `APPLY`, `LINK`, `UNLINK`, `DECISION` (`status` `DISTINCT` / `PENDING` / `RESOLVED_SAME` / `UNDONE`). Nunca guarda valores, solo nombres de claves. Del otro lado, `customerId` con `read:Customer` allí; con `NONE`, nombre del cliente y sucursal.
+
+## 8. Permisos
+
+No hacen falta claves nuevas para las fases 1-4:
+
+| Acción | Permiso |
+|---|---|
+| Ver vinculados, bandeja, historial | `read:Customer` (actual) |
+| Copiar a | `create:Customer` en cada destino |
+| Duplicate check | `create:Customer` o `update:Customer` (actual) |
+| Decidir SAME / DISTINCT / LATER, vincular, desvincular | `update:Customer` (actual) + ser miembro de la otra sucursal |
+| Traer sus datos | `read:Customer` en la otra (teléfono: `read:CustomerPhone` allí) |
+| Aplicar edición | `update:Customer` en cada destino |
+
+Fase 5 (dinero) agrega una clave: ver §9.4.
+
+## 9. Crédito y saldo a favor compartidos (fase 5, la última)
+
+**Decisión pendiente del dueño** sobre qué significa «compartido» (§9.5). Hasta entonces todo sigue por sucursal, que es el valor por defecto que el dueño ya eligió.
+
+### 9.1 Cómo funciona hoy (por sucursal)
+- **Crédito:** no hay saldo guardado; la deuda es la suma de lo pendiente de las ventas confirmadas del cliente en esa sucursal. Disponible = límite (del cliente o de la sucursal) − deuda. El POS bloquea o pide PIN según la política de la sucursal.
+- **Saldo a favor:** un saldo en el cliente de esa sucursal con su libro de movimientos; se bloquea la fila del cliente al usarlo.
+
+### 9.2 Propuesta: dos interruptores independientes del negocio
+
+Personalización antes que bipolaridad: crédito y saldo a favor se comparten por separado, en un ajuste del negocio (todas las sucursales):
+
+- `sharedStoreCredit`: `false` (por defecto) | `true`
+- `sharedCredit`: `false` (por defecto) | `true`
+
+**Saldo a favor compartido (recomendado):** cada sucursal **conserva su propio saldo** (es plata que esa sucursal le debe al cliente); compartir significa que en el cobro de Norte se puede **usar** el saldo que el cliente tiene en Centro.
+- El POS muestra «Saldo a favor: $300 (Norte $100 · Centro $200)» y la persona elige de cuál usar (o «usar todo»).
+- Usar saldo de Centro desde Norte descuenta el saldo del cliente de Centro (con su movimiento en el libro de Centro) y registra una **cuenta entre sucursales**: «Norte le debe a Centro $200». Un reporte muestra esos saldos para conciliarlos.
+- Prender o apagar el interruptor no mueve dinero: solo habilita o no el uso cruzado.
+
+**Crédito compartido (recomendado):** cada sucursal **conserva su límite y su política**, pero la deuda que cuenta es la **total del cliente en todas sus sucursales vinculadas**.
+- Disponible en Norte = límite de Norte − (deuda en Norte + deuda en las otras sucursales vinculadas).
+- Una venta vencida en cualquier sucursal vinculada cuenta como vencida para la política de Norte.
+- Los cobros siguen siendo por sucursal: un abono en Norte paga ventas de Norte.
+- El POS muestra «Deuda total del cliente: $1,500 (Norte $500 · Centro $1,000)» y el disponible con esa deuda.
+
+### 9.3 Lo que no se haría
+- Un saldo único del grupo: obligaría a mover plata entre sucursales al prender o apagar y a decidir de quién es cada peso.
+- Cobrar en una sucursal ventas de otra: rompe el corte de caja por sucursal. Si se pide, es otra feature.
+
+### 9.4 Permiso y alcance
+- Clave nueva `update:LinkedCustomerMoneySettings`. Para cambiar el ajuste hay que tenerla **en todas las sucursales activas** (afecta a todas).
+- El bot sigue sin rechazar ventas a crédito; con crédito compartido usa la deuda total para el aviso al personal.
+- Riesgo alto (dinero): bloqueos de varias sucursales en orden fijo, pruebas de concurrencia, verificación independiente y revisión.
+
+### 9.5 Preguntas para el dueño
+1. Saldo a favor compartido: ¿«usar el saldo de otra sucursal con cuenta entre sucursales» (recomendado) o un saldo único del grupo?
+2. Crédito compartido: ¿«deuda total contra el límite de cada sucursal» (recomendado) o un límite único del grupo?
+3. ¿El reporte «Norte le debe a Centro» es necesario desde el inicio o basta con el registro de movimientos?
+
+## 10. Errores nuevos
+
+| HTTP | Código | Cuándo |
+|---|---|---|
+| 400 | `LINKED_MONEY_NOT_PROPAGATED` | clave de crédito, saldo a favor, `isTrusted` o ventas en preview/apply |
+| 400 | `LINKED_CHANGE_KEY_INVALID` | clave desconocida |
+| 400 | `LINKED_TARGET_IS_SOURCE` / `LINKED_TARGET_DUPLICATE` | como doc 75 |
+| 404 | `CUSTOMER_NOT_LINKED` | apply, prefill o desvincular sin grupo real |
+| 409 | `GROUP_CONFLICT` | `SAME` dejaría dos clientes de una sucursal en el grupo |
+| 410 | `MATCH_TOKEN_EXPIRED` | `matchToken` vencido o inválido |
+
+## 11. Fases
+
+1. Modelo, `GET /customer-links/branches`, `linkedBranchCount`, `GET /customers/:id/linked`, `POST /customer-links/copies` (con `onDuplicate`), preferencia.
+2. Duplicate check, decisiones `SAME` / `DISTINCT` / `LATER`, bandeja, «traer sus datos», vincular y desvincular sin coincidencia.
+3. Preview y apply (§6).
+4. Historial (§7).
+5. Crédito y saldo a favor compartidos (§9), después de la decisión del dueño.
+
+## 12. Decisiones y puntos abiertos
+
+Decidido por el backend (cambiable si el FE o el dueño prefiere otra cosa):
+- Con `NONE` se ve el nombre del cliente (regla del dueño para clientes), a diferencia de productos.
+- Vincular solo pide `update:Customer` en la sucursal actual y membresía en la otra, porque no escribe datos allá (S5).
+- `onDuplicate: ASK` por defecto en copias, para no crear duplicados sin preguntar.
+- Direcciones y mascotas se agregan, no se editan ni se borran a través del vínculo (v1).
+- `isTrusted` no se copia ni se propaga (es una decisión de confianza de cada sucursal).
+
+Abiertos:
+- §9.5 (dueño).
+- Barrido automático de duplicados existentes para llenar la bandeja (después; útil tras la importación de Pulpos).
+- Reportes que cuentan a los vinculados como una persona: fuera de este alcance.
