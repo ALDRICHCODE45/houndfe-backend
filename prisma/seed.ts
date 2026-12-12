@@ -1485,6 +1485,11 @@ async function main() {
       // movements and manual adjustments, Manager only.
       permissionKey('CustomerStoreCredit', 'read'),
       permissionKey('CustomerStoreCredit', 'update'),
+      // linked-customers / T12 (doc 76 §8, §9.4, §9.8) — shared money
+      // switches and the inter-branch account, Manager only.
+      permissionKey('LinkedCustomerMoneySettings', 'update'),
+      permissionKey('InterBranchBalance', 'read'),
+      permissionKey('InterBranchSettlement', 'create'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

@@ -3049,6 +3049,10 @@ model User {
   customerLinkEvents            CustomerLinkEvent[]
   customerPairDecisionsMade     CustomerPairDecision[] @relation("CustomerPairDecisionCreatedBy")
   customerPairDecisionsResolved CustomerPairDecision[] @relation("CustomerPairDecisionResolvedBy")
+  // linked-customers / T12 (doc 76 §9.4) — last editor of the business
+  // settings row (SetNull) and its audit actor (Restrict).
+  businessSettingsUpdated       BusinessSettings[]
+  businessSettingsEvents        BusinessSettingsEvent[]
 
   @@map("users")
 }
@@ -7217,4 +7221,46 @@ model CustomerLinkEvent {
   @@index([sourceTenantId, sourceCustomerId, createdAt(sort: Desc), id(sort: Desc)], map: "customer_link_events_source_history_idx")
   @@index([targetTenantId, targetCustomerId, createdAt(sort: Desc), id(sort: Desc)], map: "customer_link_events_target_history_idx")
   @@map("customer_link_events")
+}
+
+// ============================================================================
+// linked-customers / T12 (doc 76 §9.4, S6) — business-wide settings
+// ============================================================================
+
+// The ONE settings row of the whole business (every sucursal), id 'default'
+// (CHECK in the migration). Not tenant-scoped: no tenantId, NOT in
+// TENANT_SCOPED_MODELS. Switching a flag moves no money and rewrites
+// nothing: it only changes how balances are read / used from then on.
+// Missing row = both flags off (readers fall back to the defaults).
+model BusinessSettings {
+  id                String   @id @default("default")
+  // §9.7 (phase 5b) — use the store credit of a linked customer of another
+  // sucursal.
+  sharedStoreCredit Boolean  @default(false)
+  // §9.6 (phase 5a) — the credit check counts the debt of the whole group.
+  sharedCredit      Boolean  @default(false)
+  updatedAt         DateTime @default(now())
+  // Attribution only (SetNull).
+  updatedById       String?
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@map("business_settings")
+}
+
+// Append-only audit of the business settings (§9.4: who, when, before,
+// after). `key` names the settings group ('linked-customers'); `before` /
+// `after` hold that group's flags. Actor Restrict (audit evidence).
+model BusinessSettingsEvent {
+  id        String   @id @default(uuid())
+  key       String
+  actorId   String
+  before    Json
+  after     Json
+  createdAt DateTime @default(now())
+
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([key, createdAt(sort: Desc)])
+  @@map("business_settings_events")
 }

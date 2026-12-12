@@ -301,7 +301,7 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 No existe hoy un ajuste «de todo el negocio» (todos los ajustes son por sucursal). Se agrega uno, con una sola fila:
 
 - `GET /business-settings/linked-customers` → `{ "sharedStoreCredit": false, "sharedCredit": false, "updatedAt", "updatedBy": { "userId", "name" } | null }`. Lo puede leer cualquier persona con `read:Customer` en su sucursal.
-- `PUT /business-settings/linked-customers` `{ "sharedStoreCredit"?: boolean, "sharedCredit"?: boolean }`. Exige la clave nueva `update:LinkedCustomerMoneySettings` **en todas las sucursales activas** (si falta en alguna: 403 `NO_PERMISSION_IN_ALL_BRANCHES` con la lista de sucursales). Queda auditado (quién, cuándo, antes y después).
+- `PUT /business-settings/linked-customers` `{ "sharedStoreCredit"?: boolean, "sharedCredit"?: boolean }` (al menos uno; si no, 400). Un PUT que no cambia nada no escribe auditoría. Se aplica a las operaciones que empiezan después de guardarlo. Exige la clave nueva `update:LinkedCustomerMoneySettings` **en todas las sucursales activas** (si falta en alguna: 403 `NO_PERMISSION_IN_ALL_BRANCHES` con la lista de sucursales). Queda auditado (quién, cuándo, antes y después).
 - Prender o apagar no mueve dinero ni reescribe nada: solo cambia cómo se leen y usan los saldos desde ese momento.
 
 ### 9.5 Decisiones del dueño (2026-12-12)
@@ -322,7 +322,9 @@ Cuando está prendido y el cliente está en un grupo real:
   "shared": { "openDebtCents": 150000, "overdueDebtCents": 20000, "availableCents": 50000,
     "branches": [ { "tenantId": "centro", "name": "Centro", "openDebtCents": 100000, "overdueDebtCents": 20000 } ] } }
 ```
-  - `shared` solo existe con el ajuste prendido y un grupo real. Los totales se muestran siempre (deciden si se vende); el desglose por sucursal solo de sucursales donde tenés `read:CustomerCredit` (o `read:Sale`); las demás se suman en una fila `{ "tenantId": null, "name": "Otras sucursales", … }`.
+  - `shared` solo existe con el ajuste prendido y un grupo real, y solo en el detalle del cliente (`GET /customers/:id` y las respuestas de alta/edición); la lista de clientes no cambia. `branches` lista solo las **otras** sucursales (esta sucursal es el bloque mismo). Los totales se muestran siempre (deciden si se vende); el desglose por sucursal solo de sucursales donde tenés `read:CustomerCredit` (o `read:Sale`); las demás se suman en una fila `{ "tenantId": null, "name": "Otras sucursales", … }`.
+- Con el ajuste prendido, los rechazos y avisos de crédito (`CREDIT_LIMIT_EXCEEDED`, vencido, PIN) traen en `openDebtCents` / `overdueDebtCents` / `availableCents` los **totales del grupo**.
+- Los cobros de clientes vinculados se hacen uno a la vez entre sucursales mientras el ajuste está prendido (también los de contado); es imperceptible salvo cobros simultáneos del mismo cliente.
 - Los cobros (abonos) siguen siendo por sucursal: un abono en Norte paga ventas de Norte.
 - El bot sigue sin rechazar ventas a crédito; su aviso al personal usa la deuda total.
 - Los avisos y recordatorios de vencidos siguen siendo por sucursal (cada sucursal recuerda sus ventas).

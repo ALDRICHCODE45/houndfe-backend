@@ -21,6 +21,7 @@ import {
 } from './customer-search.sql';
 import { safeTimeZone } from './credit/customer-credit';
 import { readCustomerCreditBlocks } from './credit/customer-credit.reader';
+import { SharedCreditBlockReader } from '../customer-links/shared-money/shared-credit-block.reader';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   overdueCutoff,
@@ -106,6 +107,11 @@ export class CustomersService {
     // Optional so existing `new CustomersService(repo, prisma, tenantPrisma)`
     // callers keep compiling (default Mexico City).
     @Optional() private readonly config?: ConfigService,
+    // linked-customers / T12 (doc 76 §9.6) — `credit.shared` of the detail
+    // read. Provided by the global SharedMoneyModule; absent (direct unit
+    // constructors, modules booted without it) = no `shared` key.
+    @Optional()
+    private readonly sharedCreditBlocks?: SharedCreditBlockReader,
   ) {}
 
   // ==================== Customer CRUD ====================
@@ -593,16 +599,25 @@ export class CustomersService {
       this.config?.get<string>('PROMOTIONS_BUSINESS_TIMEZONE'),
       DEFAULT_BUSINESS_TIMEZONE,
     );
+    const overdueBefore = overdueCutoff(new Date(), timeZone);
     const blocks = await readCustomerCreditBlocks(
       this.tenantPrisma.getClient(),
       {
         tenantId,
         customerIds: [customerId],
-        overdueBefore: overdueCutoff(new Date(), timeZone),
+        overdueBefore,
       },
     );
     const block = blocks.get(customerId);
     if (!block) throw new EntityNotFoundError('Customer', customerId);
-    return block;
+    // linked-customers / T12 (§9.6) — the group debt, only with shared credit
+    // on and a real group; the block's own numbers stay this sucursal's.
+    const shared = await this.sharedCreditBlocks?.read({
+      tenantId,
+      customerId,
+      overdueBefore,
+      block,
+    });
+    return shared ? { ...block, shared } : block;
   }
 }

@@ -15,6 +15,7 @@ import {
   BOT_SALE_CANCEL_GRANTS,
   CUSTOMER_CREDIT_GRANTS,
   DEFAULT_TENANT_ROLES,
+  LINKED_CUSTOMER_MONEY_GRANTS,
   DRIVER_DEFAULT_GRANTS,
   MANAGER_DEFAULT_GRANTS,
   OBSOLETE_ROLE_GRANTS,
@@ -203,6 +204,7 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
+          ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -347,6 +349,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode de
         ...keys(BRANCH_TRANSFER_GRANTS[name] ?? []),
         ...keys(CUSTOMER_CREDIT_GRANTS[name] ?? []),
         ...keys(BOT_SALE_CANCEL_GRANTS[name] ?? []),
+        ...keys(LINKED_CUSTOMER_MONEY_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -615,6 +618,7 @@ describe('po-receiving — procurement receiving grants', () => {
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
+          ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -708,6 +712,7 @@ describe('branch-transfers — transfer grants', () => {
           ...keys(BRANCH_TRANSFER_GRANTS[r.name] ?? []),
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
+          ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -794,6 +799,7 @@ describe('customer-credit — credit grants', () => {
         const delta = new Set([
           ...keys(CUSTOMER_CREDIT_GRANTS[r.name] ?? []),
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
+          ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -889,7 +895,105 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
       })),
     ).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
-        const delta = new Set(keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []));
+        const delta = new Set([
+          ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
+          ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
+        ]);
+        return {
+          name: r.name,
+          grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
+        };
+      }),
+    );
+  });
+});
+
+/**
+ * linked-customers / T12 (S6, doc 76 §8, §9.4, §9.8) — the phase 5 money
+ * keys: update:LinkedCustomerMoneySettings (the business setting, §9.4),
+ * read:InterBranchBalance and create:InterBranchSettlement (phase 5b, §9.8;
+ * registered now, no route yet). The factory Manager is the top factory role
+ * (no owner/admin role exists), so it gets the three, like the comparable
+ * money keys (update:CustomerStoreCredit, update:CustomerCredit); nobody
+ * else. Existing databases:
+ * scripts/ops/grant-linked-customer-money-permissions.cjs, run after the
+ * sale-cancel script.
+ */
+describe('linked-customers — shared money grants', () => {
+  const moneyScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-linked-customer-money-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+      FACTORY_PRE_LINKED_MONEY_ROLES: Array<{
+        name: string;
+        grants: Array<{ subject: string; action: string }>;
+      }>;
+    };
+  const NEW_KEYS = [
+    'LinkedCustomerMoneySettings:update',
+    'InterBranchBalance:read',
+    'InterBranchSettlement:create',
+  ];
+
+  it('the delta is exactly the three keys, Manager only', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(LINKED_CUSTOMER_MONEY_GRANTS).map(([k, v]) => [
+          k,
+          keys(v),
+        ]),
+      ),
+    ).toEqual({ Manager: NEW_KEYS });
+  });
+
+  it('they are every registered LinkedCustomerMoneySettings / InterBranchBalance / InterBranchSettlement permission', () => {
+    expect(
+      PERMISSION_REGISTRY.filter((p) =>
+        [
+          'LinkedCustomerMoneySettings',
+          'InterBranchBalance',
+          'InterBranchSettlement',
+        ].includes(String(p.subject)),
+      )
+        .map(grantKey)
+        .sort(),
+    ).toEqual([...NEW_KEYS].sort());
+  });
+
+  it('only the factory Manager holds them', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of NEW_KEYS)
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+    }
+  });
+
+  it('prisma/seed.ts gives the Manager all of them', () => {
+    const manager = seedArray('managerPermissionKeys');
+    for (const key of NEW_KEYS) expect(manager).toContain(key);
+  });
+
+  it('the ops script mirrors LINKED_CUSTOMER_MONEY_GRANTS', () => {
+    expect(moneyScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(LINKED_CUSTOMER_MONEY_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+
+  it('the script pre-linked-money baseline = DEFAULT_TENANT_ROLES minus this delta', () => {
+    const toSorted = (list: string[]) => [...new Set(list)].sort();
+    expect(
+      moneyScript.FACTORY_PRE_LINKED_MONEY_ROLES.map((r) => ({
+        name: r.name,
+        grants: toSorted(r.grants.map((gr) => `${gr.subject}:${gr.action}`)),
+      })),
+    ).toEqual(
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const delta = new Set(keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []));
         return {
           name: r.name,
           grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),

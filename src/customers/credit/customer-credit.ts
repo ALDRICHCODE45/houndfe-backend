@@ -102,6 +102,84 @@ export interface CustomerCreditBlock {
   /** null = no limit; 0 when credit is disabled or the limit is used up. */
   availableCents: number | null;
   source: CreditSource;
+  /**
+   * linked-customers / T12 (doc 76 §9.6) — only on GET /customers/:id (and
+   * the POST / PATCH detail responses), only with `sharedCredit` on and a
+   * real link group. Absent otherwise (the listing never has it).
+   */
+  shared?: SharedCreditBlock;
+}
+
+/** One row of `credit.shared.branches` (tenantId null = «Otras sucursales»). */
+export interface SharedCreditBranch {
+  tenantId: string | null;
+  name: string;
+  openDebtCents: number;
+  overdueDebtCents: number;
+}
+
+/** linked-customers / T12 (§9.6) — the debt of the whole link group. */
+export interface SharedCreditBlock {
+  /** Every member's open debt (this sucursal included). */
+  openDebtCents: number;
+  overdueDebtCents: number;
+  /** This sucursal's limit − the group debt (same rules as the block). */
+  availableCents: number | null;
+  /** The OTHER sucursales of the group (this one is the block itself). */
+  branches: SharedCreditBranch[];
+}
+
+export const OTHER_BRANCHES_NAME = 'Otras sucursales';
+
+/** §9.6 — totals always; `availableCents` against THIS sucursal's limit. */
+export function toSharedCreditBlock(
+  credit: Pick<EffectiveCredit, 'enabled' | 'limitCents'>,
+  totals: { openDebtCents: number; overdueDebtCents: number },
+  branches: SharedCreditBranch[],
+): SharedCreditBlock {
+  return {
+    openDebtCents: totals.openDebtCents,
+    overdueDebtCents: totals.overdueDebtCents,
+    availableCents: !credit.enabled
+      ? 0
+      : credit.limitCents === null
+        ? null
+        : Math.max(0, credit.limitCents - totals.openDebtCents),
+    branches,
+  };
+}
+
+/**
+ * §9.6 privacy — the sucursales the person may read (read:CustomerCredit or
+ * read:Sale there) by name (then id); every other one summed into ONE
+ * `{ tenantId: null, name: 'Otras sucursales' }` row (absent when none).
+ */
+export function sharedCreditBranches(
+  others: Array<SharedCreditBranch & { tenantId: string; readable: boolean }>,
+): SharedCreditBranch[] {
+  const visible = others
+    .filter((b) => b.readable)
+    .sort(
+      (a, b) =>
+        a.name.localeCompare(b.name) || a.tenantId.localeCompare(b.tenantId),
+    )
+    .map(({ tenantId, name, openDebtCents, overdueDebtCents }) => ({
+      tenantId,
+      name,
+      openDebtCents,
+      overdueDebtCents,
+    }));
+  const hidden = others.filter((b) => !b.readable);
+  if (hidden.length === 0) return visible;
+  return [
+    ...visible,
+    {
+      tenantId: null,
+      name: OTHER_BRANCHES_NAME,
+      openDebtCents: hidden.reduce((sum, b) => sum + b.openDebtCents, 0),
+      overdueDebtCents: hidden.reduce((sum, b) => sum + b.overdueDebtCents, 0),
+    },
+  ];
 }
 
 export function toCreditBlock(

@@ -9,7 +9,7 @@
  * without it keep the legacy behaviour (no credit check, 15-day term), which
  * is exactly what the default settings do.
  */
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
@@ -22,6 +22,7 @@ import {
 } from '../../customers/credit/customer-credit';
 import { readBranchCredit } from '../../customers/credit/customer-credit.reader';
 import { customerSalesMetricsSql } from '../../customers/listing/customer-sales-metrics.sql';
+import { SharedCredit } from '../../customer-links/shared-money/shared-credit';
 import { enqueueCreditBotOverLimitNotice } from '../../notifications/infrastructure/credit-notice.writer';
 import { botSaleCreditReasons } from './sale-credit-check';
 
@@ -32,9 +33,21 @@ export interface ChargeCreditSnapshot {
   overdueDebtCents: number;
 }
 
+type DebtRow = {
+  openDebtCents: bigint | number;
+  overdueDebtCents: bigint | number;
+};
+
 @Injectable()
 export class SaleCreditService {
-  constructor(private readonly tenantPrisma: TenantPrismaService) {}
+  constructor(
+    private readonly tenantPrisma: TenantPrismaService,
+    // linked-customers / T12 (S6, doc 76 §9.6) — shared credit across the
+    // customer's link group. Provided by the global SharedMoneyModule;
+    // absent (direct unit constructors, modules booted without it) = the
+    // per-branch behaviour, exactly as with the switch off.
+    @Optional() private readonly sharedCredit?: SharedCredit,
+  ) {}
 
   /**
    * customer-credit / T3 (verify N1) — the first lock of a POS charge: reads
@@ -50,6 +63,27 @@ export class SaleCreditService {
   async lockDraftCustomer(saleId: string): Promise<string | null> {
     const tenantId = this.tenantPrisma.getTenantId();
     const prisma = this.tenantPrisma.getClient();
+    // linked-customers / T12 (S6, §9.6) — with shared credit on, a charge
+    // (the sale is still a DRAFT) of a customer in a real group first takes
+    // the advisory locks of every member (sorted), BEFORE this customer row
+    // lock: two charges in different sucursales cannot both pass a shared
+    // limit, and linking / linked edits (advisory → customer row) keep one
+    // order with the charge. Cancel paths (CONFIRMED sales) take no group
+    // lock. Switch off: the statement below, unchanged.
+    if (this.sharedCredit && (await this.sharedCredit.enabled(prisma))) {
+      const [draft] = await prisma.$queryRaw<
+        Array<{ customerId: string | null; status: string }>
+      >(Prisma.sql`
+        SELECT s."customerId", s."status" FROM "sales" s
+        WHERE s."id" = ${saleId} AND s."tenantId" = ${tenantId}`);
+      if (draft?.customerId && draft.status === 'DRAFT') {
+        await this.sharedCredit.lockMembersOf(
+          prisma,
+          tenantId,
+          draft.customerId,
+        );
+      }
+    }
     const rows = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
       SELECT c."id"
       FROM "customers" c
@@ -77,6 +111,12 @@ export class SaleCreditService {
   ): Promise<ChargeCreditSnapshot> {
     const tenantId = this.tenantPrisma.getTenantId();
     const prisma = this.tenantPrisma.getClient();
+    // linked-customers / T12 (S6, §9.6) — shared credit: the group's advisory
+    // locks (sorted; re-entrant, already held since lockDraftCustomer on the
+    // POS charge) BEFORE the customer row; null = per-branch path.
+    const group = this.sharedCredit
+      ? await this.sharedCredit.lockGroupFor(prisma, tenantId, customerId)
+      : null;
     const locked = await prisma.$queryRaw<CustomerCreditFields[]>(Prisma.sql`
       SELECT "creditEnabled", "creditLimitCents", "creditDays", "creditNote"
       FROM "customers"
@@ -88,18 +128,19 @@ export class SaleCreditService {
         'CUSTOMER_NOT_FOUND',
       );
     }
-    const [debt] = await prisma.$queryRaw<
-      Array<{
-        openDebtCents: bigint | number;
-        overdueDebtCents: bigint | number;
-      }>
-    >(
-      customerSalesMetricsSql({
-        tenantId,
-        customerId: Prisma.sql`${customerId}`,
-        overdueBefore,
-      }),
-    );
+    // §9.6 — with a group: debt = every member's open debt, overdue = any
+    // member's overdue debt; limit / days / policy stay this sucursal's.
+    const debt: DebtRow | undefined = group
+      ? await this.sharedCredit!.debtOf(prisma, group, overdueBefore)
+      : (
+          await prisma.$queryRaw<DebtRow[]>(
+            customerSalesMetricsSql({
+              tenantId,
+              customerId: Prisma.sql`${customerId}`,
+              overdueBefore,
+            }),
+          )
+        )[0];
     const branch = await this.branchCredit();
     return {
       credit: effectiveCredit(locked[0], branch),
@@ -133,18 +174,22 @@ export class SaleCreditService {
     if (input.requestedCents <= 0) return [];
     const tenantId = this.tenantPrisma.getTenantId();
     const prisma = this.tenantPrisma.getClient();
-    const [debt] = await prisma.$queryRaw<
-      Array<{
-        openDebtCents: bigint | number;
-        overdueDebtCents: bigint | number;
-      }>
-    >(
-      customerSalesMetricsSql({
-        tenantId,
-        customerId: Prisma.sql`${input.customer.id}`,
-        overdueBefore: input.overdueBefore,
-      }),
-    );
+    // linked-customers / T12 (S6, §9.6) — the notice uses the group debt when
+    // shared credit applies (reads only, like the per-branch path).
+    const group = this.sharedCredit
+      ? await this.sharedCredit.groupFor(prisma, tenantId, input.customer.id)
+      : null;
+    const debt: DebtRow | undefined = group
+      ? await this.sharedCredit!.debtOf(prisma, group, input.overdueBefore)
+      : (
+          await prisma.$queryRaw<DebtRow[]>(
+            customerSalesMetricsSql({
+              tenantId,
+              customerId: Prisma.sql`${input.customer.id}`,
+              overdueBefore: input.overdueBefore,
+            }),
+          )
+        )[0];
     const branch = await this.branchCredit();
     const credit = effectiveCredit(input.customer, branch);
     const openDebtCents = Number(debt?.openDebtCents ?? 0);

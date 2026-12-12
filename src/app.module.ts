@@ -123,6 +123,8 @@ import { CustomerLinksModule } from './customer-links/customer-links.module';
 import { CustomerLinkCopiesModule } from './customer-links/copies/customer-link-copies.module';
 import { CustomerLinkPrefillModule } from './customer-links/prefill/customer-link-prefill.module';
 import { CustomerLinkUnlinkModule } from './customer-links/unlink/customer-link-unlink.module';
+import { SharedMoneyModule } from './customer-links/shared-money/shared-money.module';
+import { BusinessSettingsModule } from './business-settings/business-settings.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -300,6 +302,11 @@ import { TransfersModule } from './transfers/transfers.module';
     // and DELETE /customers/:id/link.
     CustomerLinkPrefillModule,
     CustomerLinkUnlinkModule,
+    // linked-customers / T12 (doc 76 §9.4, §9.6) — shared money across
+    // linked customers (global: SalesModule / CustomersModule inject it
+    // optionally) and GET|PUT /business-settings/linked-customers.
+    SharedMoneyModule,
+    BusinessSettingsModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +

@@ -156,6 +156,13 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // movements and manual adjustments. Manager only; removable from Admin →
   // Roles.
   ...g('CustomerStoreCredit', 'read', 'update'),
+  // linked-customers / T12 (S6; doc 76 §8, §9.4, §9.8) — the business-wide
+  // shared money switches and (phase 5b) the inter-branch account. Manager
+  // only (top factory role, like the other money keys); removable from Admin
+  // → Roles.
+  ...g('LinkedCustomerMoneySettings', 'update'),
+  ...g('InterBranchBalance', 'read'),
+  ...g('InterBranchSettlement', 'create'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -396,6 +403,25 @@ export const BOT_SALE_CANCEL_GRANTS: Readonly<
     ...g('RefundBankDetails', 'read'),
     // T4 (doc 74 §10) — store credit movements and adjustments (L5).
     ...g('CustomerStoreCredit', 'read', 'update'),
+  ],
+};
+
+/**
+ * linked-customers / T12 delta for EXISTING databases (S6; doc 76 §8, §9.4,
+ * §9.8: the factory Manager gets them) = new defaults − sale-cancel defaults
+ * (pinned by default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-linked-customer-money-permissions.cjs AFTER the
+ * sale-cancel script; same role matching. The Manager is the top factory
+ * role, so nothing propagates (custom roles above it are reported).
+ */
+export const LINKED_CUSTOMER_MONEY_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [
+    ...g('LinkedCustomerMoneySettings', 'update'),
+    // Phase 5b (doc 76 §9.8), registered with phase 5a.
+    ...g('InterBranchBalance', 'read'),
+    ...g('InterBranchSettlement', 'create'),
   ],
 };
 
