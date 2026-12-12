@@ -91,5 +91,12 @@ export interface LinkedProductSnapshot {
   fields: Record<LinkedProductField, unknown>;
   /** By globalPriceListId. */
   priceLists: Record<string, LinkedPrice>;
+  /**
+   * T5 — the product's own PriceList row id by globalPriceListId (what the
+   * price-list and variant-price edit routes take). Filled by the repository.
+   */
+  priceListRowIds?: Record<string, string>;
+  /** T5 — the globalPriceListId of the default list (variant `priceCents`). */
+  defaultPriceListId?: string | null;
   variants: LinkedVariantSnapshot[];
 }

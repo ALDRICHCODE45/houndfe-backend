@@ -1,0 +1,349 @@
+/**
+ * linked-products / T5 (S9, S10, S11, S12, doc 75 §5.3, §8, §10) — POST
+ * /products/:id/linked/apply: copy the SOURCE's current saved value of each
+ * key to the chosen linked branches.
+ *
+ * Request level, before anything is read in a target or written (400 / 404 /
+ * 403, nothing per branch):
+ *   - keys (linked-change-keys.ts): LINKED_STOCK_NOT_PROPAGATED /
+ *     LINKED_CHANGE_KEY_INVALID; targets: LINKED_TARGET_IS_SOURCE /
+ *     LINKED_TARGET_DUPLICATE; `excludeChanges` must be keys of `changes`;
+ *   - the product must be in the session branch (404 like GET /products/:id)
+ *     and have a real group (404 PRODUCT_NOT_LINKED); every key must be one
+ *     the source can supply (400 LINKED_CHANGE_KEY_INVALID);
+ *   - a cost key needs `read:ProductCost` in the SESSION branch (403
+ *     LINKED_COST_NOT_READABLE): copying a cost the person cannot read to a
+ *     branch where they can would reveal it.
+ *
+ * Per target, in the order given (one never stops the others; the source is
+ * never written):
+ *   1. BranchAuthority.accessIn → SKIPPED NOT_A_MEMBER / TENANT_INACTIVE;
+ *   2. the branch has no member in the group → NOT_LINKED;
+ *   3. the permissions of the equivalent edit routes there (every T5 key:
+ *      `update:Product`) → NO_PERMISSION;
+ *   4. as the person in that branch (TenantRunnerService.runAsUser, a fresh
+ *      CLS scope) in ONE transaction of that branch:
+ *        a. the PATCH /products/:id locks (LinkedApplyStore.lockTargetInTx);
+ *        b. the target re-read on that transaction;
+ *        c. `token` given and different from the token of the current values
+ *           → SKIPPED CONFLICT with `fields` (current values, cost redacted
+ *           without `read:ProductCost` there); nothing written;
+ *        d. a non-excluded variant key whose variant is not linked there →
+ *           SKIPPED VARIANT_NOT_LINKED (the whole branch);
+ *        e. every non-excluded key already equal → UNCHANGED (a cost key the
+ *           person cannot read there is never compared: always written);
+ *        f. the differing keys written through the normal ProductsService
+ *           update paths (LinkedApplyExecutor) and the APPLIED audit row, in
+ *           that same transaction: all or nothing for the branch;
+ *   5. errors → SKU_TAKEN / BARCODE_TAKEN / VALIDATION (code, message), or
+ *      FAILED UNEXPECTED (logged).
+ * One ProductLinkEvent (op APPLY) per target. Stock is never written: no T5
+ * key maps to a stock field (stock keys are rejected at parse time).
+ */
+import {
+  ForbiddenException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { InvalidArgumentError } from '../../shared/domain/domain-error';
+import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { TenantRunnerService } from '../../shared/tenant/tenant-runner.service';
+import { BranchAuthority } from '../branch-authority';
+import {
+  classifyCopyError,
+  LINKED_TARGET_DUPLICATE,
+  LINKED_TARGET_IS_SOURCE,
+} from '../copies/linked-copy-payload';
+import {
+  LinkedProductsRepository,
+  type SnapshotClient,
+} from '../linked-read/linked-products.repository';
+import type { LinkedProductSnapshot } from '../linked-read/linked-snapshot';
+import { LinkedApplyExecutor } from './linked-apply.executor';
+import { LinkedApplyStore, type ApplyEvent } from './linked-apply.store';
+import {
+  LINKED_CHANGE_KEY_INVALID,
+  parseChangeKeys,
+} from './linked-change-keys';
+import { fieldViews, linkedToken } from './linked-change-view';
+import type { LinkedChange } from './linked-change.types';
+import { loadLinkedSource } from './linked-changes.source';
+import type {
+  ApplyInput,
+  ApplyResult,
+  ApplyOutcome,
+  ApplyTargetInput,
+} from './linked-changes.types';
+
+export const PRODUCT_NOT_LINKED = 'PRODUCT_NOT_LINKED';
+export const LINKED_COST_NOT_READABLE = 'LINKED_COST_NOT_READABLE';
+
+interface Plan {
+  tenantId: string;
+  token?: string;
+  /** Non-excluded changes, in request order. */
+  effective: LinkedChange[];
+  excluded: string[];
+}
+
+interface Run {
+  actorId: string;
+  sourceTenantId: string;
+  groupId: string;
+  members: Map<string, string>;
+  changes: LinkedChange[];
+  source: LinkedProductSnapshot;
+}
+
+/** Request-level 400s of the targets (doc 75 §10). */
+function planTargets(
+  sessionTenantId: string,
+  changes: readonly LinkedChange[],
+  targets: readonly ApplyTargetInput[],
+): Plan[] {
+  if (!Array.isArray(targets as unknown) || targets.length === 0) {
+    throw new InvalidArgumentError('targets: give at least one branch');
+  }
+  const keys = new Set(changes.map((c) => c.key));
+  const seen = new Set<string>();
+  return targets.map((target, i) => {
+    const label = `targets[${i}]`;
+    if (typeof target?.tenantId !== 'string' || !target.tenantId.trim()) {
+      throw new InvalidArgumentError(`${label}.tenantId: is required`);
+    }
+    if (target.tenantId === sessionTenantId) {
+      throw new InvalidArgumentError(
+        `${label}.tenantId: the current branch cannot be a target`,
+        LINKED_TARGET_IS_SOURCE,
+      );
+    }
+    if (seen.has(target.tenantId)) {
+      throw new InvalidArgumentError(
+        `${label}.tenantId: the branch "${target.tenantId}" is listed twice`,
+        LINKED_TARGET_DUPLICATE,
+      );
+    }
+    seen.add(target.tenantId);
+    const excluded = [...new Set(target.excludeChanges ?? [])];
+    for (const key of excluded) {
+      if (!keys.has(key)) {
+        throw new InvalidArgumentError(
+          `${label}.excludeChanges: "${key}" is not one of the changes`,
+          LINKED_CHANGE_KEY_INVALID,
+        );
+      }
+    }
+    const out = new Set(excluded);
+    return {
+      tenantId: target.tenantId,
+      token: target.token,
+      effective: changes.filter((c) => !out.has(c.key)),
+      excluded: changes.filter((c) => out.has(c.key)).map((c) => c.key),
+    };
+  });
+}
+
+type TxOutcome =
+  | Extract<ApplyResult, { status: 'APPLIED' | 'UNCHANGED' }>
+  | Extract<ApplyResult, { status: 'SKIPPED' }>;
+
+@Injectable()
+export class LinkedChangesApply {
+  private readonly logger = new Logger(LinkedChangesApply.name);
+
+  constructor(
+    private readonly repo: LinkedProductsRepository,
+    private readonly authority: BranchAuthority,
+    private readonly runner: TenantRunnerService,
+    private readonly tenantPrisma: TenantPrismaService,
+    private readonly executor: LinkedApplyExecutor,
+    private readonly store: LinkedApplyStore,
+  ) {}
+
+  async apply(
+    userId: string,
+    sessionTenantId: string,
+    productId: string,
+    input: ApplyInput,
+  ): Promise<ApplyOutcome> {
+    const changes = parseChangeKeys(input.changes);
+    const plans = planTargets(sessionTenantId, changes, input.targets);
+    const { groupId, members, snapshot } = await loadLinkedSource(
+      this.repo,
+      sessionTenantId,
+      productId,
+      changes,
+    );
+    if (!groupId) {
+      throw new NotFoundException({
+        statusCode: HttpStatus.NOT_FOUND,
+        error: PRODUCT_NOT_LINKED,
+        code: PRODUCT_NOT_LINKED,
+        message: 'The product is not linked to other branches',
+      });
+    }
+    if (changes.some((c) => c.handler.isCost(c))) {
+      const session = await this.authority.abilityIn(userId, sessionTenantId);
+      if (!session.can('read', 'ProductCost')) {
+        throw new ForbiddenException({
+          statusCode: HttpStatus.FORBIDDEN,
+          error: LINKED_COST_NOT_READABLE,
+          code: LINKED_COST_NOT_READABLE,
+          message:
+            'Copying a cost needs read:ProductCost in the current branch',
+        });
+      }
+    }
+
+    const run: Run = {
+      actorId: userId,
+      sourceTenantId: sessionTenantId,
+      groupId,
+      members: new Map(members.map((m) => [m.tenantId, m.productId])),
+      changes,
+      source: snapshot,
+    };
+    const results: ApplyResult[] = [];
+    for (const plan of plans) results.push(await this.applyOne(run, plan));
+    return { results };
+  }
+
+  private async applyOne(run: Run, plan: Plan): Promise<ApplyResult> {
+    const { tenantId } = plan;
+    const fields = plan.effective.map((c) => c.key);
+    const event = (
+      status: ApplyEvent['status'],
+      reason: string | null,
+    ): ApplyEvent => ({
+      groupId: run.groupId,
+      actorId: run.actorId,
+      sourceTenantId: run.sourceTenantId,
+      targetTenantId: tenantId,
+      fields,
+      status,
+      reason,
+    });
+    const finish = async (result: ApplyResult): Promise<ApplyResult> => {
+      if (result.status !== 'APPLIED') {
+        await this.store.recordEvent(
+          event(
+            result.status,
+            result.status === 'SKIPPED' || result.status === 'FAILED'
+              ? result.reason
+              : null,
+          ),
+        );
+      }
+      return result;
+    };
+    const skip = (
+      reason: Extract<ApplyResult, { status: 'SKIPPED' }>['reason'],
+    ) => finish({ tenantId, status: 'SKIPPED', reason });
+
+    const access = await this.authority.accessIn(run.actorId, tenantId);
+    if (access.kind !== 'OK') return skip(access.kind);
+    const productId = run.members.get(tenantId);
+    if (!productId) return skip('NOT_LINKED');
+    const allowed = run.changes.every((c) =>
+      c.handler
+        .permissions(c)
+        .every(([action, subject]) => access.ability.can(action, subject)),
+    );
+    if (!allowed) return skip('NO_PERMISSION');
+    const canReadCost = access.ability.can('read', 'ProductCost');
+
+    try {
+      const outcome = await this.runner.runAsUser(tenantId, run.actorId, () =>
+        this.tenantPrisma.runInTransaction(() =>
+          this.applyInTx(run, plan, productId, canReadCost, event),
+        ),
+      );
+      return finish(outcome);
+    } catch (error) {
+      const kind = classifyCopyError(error);
+      switch (kind.kind) {
+        case 'SKU_TAKEN':
+        case 'BARCODE_TAKEN':
+          return skip(kind.kind);
+        case 'VALIDATION':
+          return finish({
+            tenantId,
+            status: 'SKIPPED',
+            reason: 'VALIDATION',
+            code: kind.code,
+            message: kind.message,
+          });
+        default:
+          this.logger.error(
+            `Apply of product ${run.source.productId} to ${tenantId} failed`,
+            error instanceof Error ? error.stack : String(error),
+          );
+          return finish({ tenantId, status: 'FAILED', reason: 'UNEXPECTED' });
+      }
+    }
+  }
+
+  /** Inside the target transaction, as the person in that branch. */
+  private async applyInTx(
+    run: Run,
+    plan: Plan,
+    productId: string,
+    canReadCost: boolean,
+    event: (status: ApplyEvent['status'], reason: string | null) => ApplyEvent,
+  ): Promise<TxOutcome> {
+    const { tenantId } = plan;
+    await this.store.lockTargetInTx(tenantId, productId);
+    const target = await this.repo.snapshot(
+      tenantId,
+      productId,
+      run.groupId,
+      this.tenantPrisma.getClient() as unknown as SnapshotClient,
+    );
+    if (!target) return { tenantId, status: 'SKIPPED', reason: 'NOT_LINKED' };
+
+    if (plan.token !== undefined) {
+      const views = fieldViews(run.changes, target, canReadCost);
+      if (plan.token !== linkedToken(tenantId, productId, views)) {
+        return {
+          tenantId,
+          status: 'SKIPPED',
+          reason: 'CONFLICT',
+          fields: views,
+        };
+      }
+    }
+    if (plan.effective.some((c) => !c.handler.read(target, c).found)) {
+      return { tenantId, status: 'SKIPPED', reason: 'VARIANT_NOT_LINKED' };
+    }
+
+    const sourceValue = (c: LinkedChange) => {
+      const read = c.handler.read(run.source, c);
+      return read.found ? (read.value ?? null) : null;
+    };
+    const differing = plan.effective.filter((c) => {
+      if (c.handler.isCost(c) && !canReadCost) return true;
+      const current = c.handler.read(target, c);
+      return (
+        !current.found ||
+        !c.handler.same(c, sourceValue(c), current.value ?? null)
+      );
+    });
+    if (!differing.length) {
+      return { tenantId, status: 'UNCHANGED', excluded: plan.excluded };
+    }
+
+    const ops = differing.flatMap((c) =>
+      c.handler.write(c, sourceValue(c), target),
+    );
+    await this.executor.run(productId, ops);
+    await this.store.recordEventInTx(event('APPLIED', null));
+    return {
+      tenantId,
+      status: 'APPLIED',
+      applied: plan.effective.map((c) => c.key),
+      excluded: plan.excluded,
+    };
+  }
+}

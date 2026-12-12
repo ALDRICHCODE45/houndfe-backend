@@ -24,6 +24,9 @@ export interface LinkedMember {
 
 type TierRow = { minQuantity: number; priceCents: number };
 
+/** Any client with the product delegate (root, or a transaction client). */
+export type SnapshotClient = Pick<PrismaService, 'product'>;
+
 const tiers = (rows: TierRow[]) =>
   rows.map(({ minQuantity, priceCents }) => ({ minQuantity, priceCents }));
 
@@ -73,6 +76,7 @@ function snapshotSelect(tenantId: string, groupId: string) {
     priceLists: {
       where: { tenantId },
       select: {
+        id: true,
         globalPriceListId: true,
         priceCents: true,
         globalPriceList: { select: { isDefault: true } },
@@ -148,26 +152,37 @@ export class LinkedProductsRepository {
     }));
   }
 
-  /** The comparable picture of a product in `tenantId`; null if absent. */
+  /**
+   * The comparable picture of a product in `tenantId`; null if absent.
+   * `client`: T5 apply re-reads the target inside its own transaction (the
+   * tenant transaction client of that branch); default the root client.
+   */
   async snapshot(
     tenantId: string,
     productId: string,
     groupId: string,
+    client: SnapshotClient = this.prisma,
   ): Promise<LinkedProductSnapshot | null> {
-    const p = await this.prisma.product.findFirst({
+    const p = await client.product.findFirst({
       where: { id: productId, tenantId },
       select: snapshotSelect(tenantId, groupId),
     });
     if (!p) return null;
 
     const priceLists: Record<string, LinkedPrice> = {};
+    const priceListRowIds: Record<string, string> = {};
     let defaultPrice = 0;
+    let defaultPriceListId: string | null = null;
     for (const pl of p.priceLists) {
       priceLists[pl.globalPriceListId] = {
         priceCents: pl.priceCents,
         tiers: tiers(pl.tierPrices),
       };
-      if (pl.globalPriceList.isDefault) defaultPrice = pl.priceCents;
+      priceListRowIds[pl.globalPriceListId] = pl.id;
+      if (pl.globalPriceList.isDefault) {
+        defaultPrice = pl.priceCents;
+        defaultPriceListId = pl.globalPriceListId;
+      }
     }
 
     return {
@@ -218,6 +233,8 @@ export class LinkedProductsRepository {
           : null,
       },
       priceLists,
+      priceListRowIds,
+      defaultPriceListId,
       variants: p.variants.map((v) => {
         const prices: Record<string, LinkedPrice> = {};
         let variantDefault: number | null = null;

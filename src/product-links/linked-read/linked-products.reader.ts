@@ -16,7 +16,7 @@
 import { Injectable } from '@nestjs/common';
 import type { AppAbility } from '../../auth/authorization/domain/permission';
 import { EntityNotFoundError } from '../../shared/domain/domain-error';
-import { BranchAuthority } from '../branch-authority';
+import { BranchAuthority, type BranchAccess } from '../branch-authority';
 import { differingFields } from './linked-differing-fields';
 import {
   LinkedProductsRepository,
@@ -26,6 +26,32 @@ import type { LinkedProductSnapshot } from './linked-snapshot';
 import { linkedStock, type LinkedStock } from './linked-stock';
 
 export type LinkedBranchAccess = 'EDIT' | 'READ' | 'NONE';
+
+/** Why a branch is NONE (T5 preview `skipReason`). */
+export type LinkedNoneReason =
+  | 'NOT_A_MEMBER'
+  | 'TENANT_INACTIVE'
+  | 'NO_PERMISSION';
+
+export type LinkedAccess =
+  | { access: 'NONE'; reason: LinkedNoneReason }
+  | { access: 'EDIT' | 'READ'; ability: AppAbility };
+
+/**
+ * The §3.3 access of a branch from BranchAuthority.accessIn: EDIT = member
+ * of an active branch with `read:Product` + `update:Product`; READ = with
+ * `read:Product`; else NONE with its reason. Shared with T5 preview.
+ */
+export function linkedAccess(outcome: BranchAccess): LinkedAccess {
+  if (outcome.kind !== 'OK') return { access: 'NONE', reason: outcome.kind };
+  const { ability } = outcome;
+  if (!ability.can('read', 'Product'))
+    return { access: 'NONE', reason: 'NO_PERMISSION' };
+  return {
+    access: ability.can('update', 'Product') ? 'EDIT' : 'READ',
+    ability,
+  };
+}
 
 export interface LinkedBranchNone {
   tenantId: string;
@@ -104,11 +130,11 @@ export class LinkedProductsReader {
     // Bounded by the group size (at most one product per branch).
     const branches = await Promise.all(
       others.map(async (member): Promise<LinkedBranchView> => {
-        const { access, ability } = await this.accessIn(
-          userId,
-          member.tenantId,
+        const branch = linkedAccess(
+          await this.authority.accessIn(userId, member.tenantId),
         );
-        if (access === 'NONE' || !ability) return none(member);
+        if (branch.access === 'NONE') return none(member);
+        const { access, ability } = branch;
 
         const [target, src, reserved] = await Promise.all([
           this.repo.snapshot(member.tenantId, member.productId, groupId),
@@ -133,19 +159,5 @@ export class LinkedProductsReader {
       }),
     );
     return { groupId, branches };
-  }
-
-  private async accessIn(
-    userId: string,
-    tenantId: string,
-  ): Promise<{ access: LinkedBranchAccess; ability?: AppAbility }> {
-    const outcome = await this.authority.accessIn(userId, tenantId);
-    if (outcome.kind !== 'OK') return { access: 'NONE' };
-    const { ability } = outcome;
-    if (!ability.can('read', 'Product')) return { access: 'NONE' };
-    return {
-      access: ability.can('update', 'Product') ? 'EDIT' : 'READ',
-      ability,
-    };
   }
 }

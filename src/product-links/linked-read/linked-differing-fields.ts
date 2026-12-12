@@ -33,8 +33,11 @@ const SET_FIELDS: ReadonlySet<string> = new Set([
   'supportedCatalogPriceListIds',
 ]);
 
-/** Order-independent for object keys; arrays keep their order. */
-function canonical(value: unknown): string {
+/**
+ * Order-independent for object keys; arrays keep their order. Exported for
+ * the phase-2 preview token (T5).
+ */
+export function canonical(value: unknown): string {
   if (value === undefined || value === null) return 'null';
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (typeof value === 'object') {
@@ -46,7 +49,12 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function same(field: string, a: unknown, b: unknown): boolean {
+/**
+ * Equality of two values of a §5.1 key (`field` = the product / variant
+ * field, or `price` for a price-list entry). Shared with T5 preview / apply,
+ * so «Varía por sucursal» and `sameAsSource` always agree.
+ */
+export function sameValue(field: string, a: unknown, b: unknown): boolean {
   if (SET_FIELDS.has(field) && Array.isArray(a) && Array.isArray(b)) {
     const sorted = (list: unknown[]) => list.map(canonical).sort();
     return (
@@ -63,7 +71,9 @@ function differingPrices(
   target: Record<string, LinkedPrice>,
 ): string[] {
   const ids = [...new Set([...Object.keys(source), ...Object.keys(target)])];
-  return ids.filter((id) => !same('price', source[id], target[id])).sort(byKey);
+  return ids
+    .filter((id) => !sameValue('price', source[id], target[id]))
+    .sort(byKey);
 }
 
 function linkedByKey(variants: LinkedVariantSnapshot[]) {
@@ -85,7 +95,7 @@ export function differingFields(
 
   for (const field of LINKED_PRODUCT_FIELDS) {
     if (!allowed(field)) continue;
-    if (!same(field, source.fields[field], target.fields[field]))
+    if (!sameValue(field, source.fields[field], target.fields[field]))
       keys.push(field);
   }
 
@@ -102,7 +112,7 @@ export function differingFields(
     if (!tv) continue;
     for (const field of LINKED_VARIANT_FIELDS) {
       if (!allowed(field)) continue;
-      if (!same(field, sv.fields[field], tv.fields[field]))
+      if (!sameValue(field, sv.fields[field], tv.fields[field]))
         keys.push(`variant:${linkKey}:${field}`);
     }
     for (const id of differingPrices(sv.prices, tv.prices)) {
