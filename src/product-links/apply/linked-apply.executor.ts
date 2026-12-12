@@ -146,7 +146,10 @@ export class LinkedApplyExecutor {
    * variant link: the source variant's key in the group, or a new key with
    * the source row too (`tenantId` of each row from its variant row). A
    * per-source-variant advisory lock serializes two applies creating the
-   * key; a key already linked there writes nothing.
+   * key; a key already linked there writes nothing. T11: the caller
+   * (LinkedChangesApply.applyInTx) holds the target's link locks and has
+   * re-checked that `productId` is still the group's member of this branch,
+   * so the variant link rows are never written for a non-member.
    *
    * T7 (S9) — without `copyCost` (no `read:ProductCost` in the session
    * branch) the variant is created WITHOUT the source cost: copying a cost

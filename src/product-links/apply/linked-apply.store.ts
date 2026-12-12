@@ -22,6 +22,7 @@ import { lockCatalogLifecycle } from '../../catalog-editorial/infrastructure/pri
 import { EntityNotFoundError } from '../../shared/domain/domain-error';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { lockProductLinks } from '../product-link-groups.repository';
 
 export interface ApplyEvent {
   groupId: string | null;
@@ -77,6 +78,39 @@ export class LinkedApplyStore {
       throw new Error('linked apply must run inside the target transaction');
     }
     return this.tenantPrisma.getClient();
+  }
+
+  /**
+   * T11 — inside the TARGET transaction and BEFORE `lockTargetInTx`, the
+   * locks every membership change takes (T10 order: the product's advisory
+   * lock — the key of link / unlink / copies — then the group row), then
+   * whether `productId` is still the member of `tenantId` in the group.
+   * Unlink and link of this product wait on the advisory lock; a merge that
+   * moves its member row, or a dissolve, waits on the group row (`FOR
+   * SHARE`: applies of other members of the group do not wait for each
+   * other; link / unlink / merge take it `FOR UPDATE`). Both are held until
+   * the transaction ends, so the answer stays true for every write of the
+   * branch (variant link rows of addVariant included). False: the branch is
+   * NOT_LINKED and nothing is written.
+   */
+  async lockMembershipInTx(
+    groupId: string,
+    tenantId: string,
+    productId: string,
+  ): Promise<boolean> {
+    const tx = this.txClient();
+    await lockProductLinks(tx as unknown as Prisma.TransactionClient, [
+      { tenantId, productId },
+    ]);
+    const group = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT "id" FROM "product_link_groups" WHERE "id" = ${groupId} FOR SHARE
+    `);
+    if (group.length !== 1) return false;
+    const member = await tx.$queryRaw<{ productId: string }[]>(Prisma.sql`
+      SELECT "productId" FROM "product_link_members"
+        WHERE "groupId" = ${groupId} AND "tenantId" = ${tenantId}
+    `);
+    return member.length === 1 && member[0].productId === productId;
   }
 
   async lockTargetInTx(tenantId: string, productId: string): Promise<void> {

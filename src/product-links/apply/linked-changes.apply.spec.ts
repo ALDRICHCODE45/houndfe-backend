@@ -89,6 +89,14 @@ function harness(options: RepoOptions = {}) {
   };
   const events: Array<Record<string, unknown> & { inTx: boolean }> = [];
   const store = {
+    // T11 — the target's link locks + member re-check (true: still member).
+    lockMembershipInTx: jest.fn<
+      Promise<boolean>,
+      [groupId: string, tenantId: string, productId: string]
+    >(() => {
+      if (!scope.inTx) throw new Error('lock outside the transaction');
+      return Promise.resolve(true);
+    }),
     lockTargetInTx: jest.fn(() => {
       if (!scope.inTx) throw new Error('lock outside the transaction');
       return Promise.resolve();
@@ -700,6 +708,54 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
         excluded: [],
       });
       expect(linked.executor.run).not.toHaveBeenCalled();
+    });
+
+    it('T11 — re-checks the membership under the link locks in the target transaction: unlinked (and another product linked) meanwhile → SKIPPED NOT_LINKED, nothing written', async () => {
+      const h = harness();
+      h.repo.snaps['t-centro'].variants.push(
+        variant('v-new', null, { name: 'Grande' }),
+      );
+      // Between loading the group and the target transaction, p-norte left
+      // the group (and another Norte product may have joined it).
+      h.store.lockMembershipInTx.mockResolvedValue(false);
+      const out = await h.apply(
+        ['addVariant:v-new', 'name'],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(out.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'SKIPPED',
+        reason: 'NOT_LINKED',
+      });
+      expect(h.store.lockMembershipInTx).toHaveBeenCalledWith(
+        'g-1',
+        't-norte',
+        'p-norte',
+      );
+      expect(h.executor.run).not.toHaveBeenCalled();
+      expect(h.store.recordEventInTx).not.toHaveBeenCalled();
+      expect(h.repo.snapshot).not.toHaveBeenCalledWith(
+        't-norte',
+        expect.anything(),
+        expect.anything(),
+        h.TX_CLIENT,
+      );
+      expect(h.events).toEqual([
+        expect.objectContaining({
+          targetTenantId: 't-norte',
+          status: 'SKIPPED',
+          reason: 'NOT_LINKED',
+          inTx: false,
+        }),
+      ]);
+    });
+
+    it('T11 — the link locks come first in the target transaction (product advisory, group), then the edit locks', async () => {
+      const h = harness();
+      await h.apply(['name', 'priceCents'], [{ tenantId: 't-norte' }]);
+      const [membership] = h.store.lockMembershipInTx.mock.invocationCallOrder;
+      const [target] = h.store.lockTargetInTx.mock.invocationCallOrder;
+      expect(membership).toBeLessThan(target);
     });
 
     it('addVariant of a variant the source does not have → 400 LINKED_CHANGE_KEY_INVALID', async () => {

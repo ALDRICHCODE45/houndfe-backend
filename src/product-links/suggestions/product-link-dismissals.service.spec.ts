@@ -129,6 +129,27 @@ describe('ProductLinkDismissals.dismiss', () => {
     expect(store.dismiss).not.toHaveBeenCalled();
   });
 
+  it('T11 — a pair without the session branch → SKIPPED NOT_SESSION_BRANCH, nothing read or written', async () => {
+    const { service, store } = setup();
+    // u1 may read products in Centro and Norte, but the session is Sur.
+    await expect(
+      service.dismiss('u1', 't-sur', [
+        { a: side('t-centro', 'c1'), b: side('t-norte', 'n1') },
+      ]),
+    ).resolves.toEqual({
+      results: [{ status: 'SKIPPED', reason: 'NOT_SESSION_BRANCH' }],
+    });
+    expect(store.productExists).not.toHaveBeenCalled();
+    expect(store.dismiss).not.toHaveBeenCalled();
+
+    // Either side may be the session branch.
+    await expect(
+      service.dismiss('u1', 't-norte', [
+        { a: side('t-centro', 'c1'), b: side('t-norte', 'n1') },
+      ]),
+    ).resolves.toEqual({ results: [{ status: 'DISMISSED', id: 'd-1' }] });
+  });
+
   it('checks the product only after the person may read both branches', async () => {
     const { service, store } = setup();
     await service.dismiss('u1', 't-centro', [

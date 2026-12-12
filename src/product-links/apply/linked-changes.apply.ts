@@ -29,6 +29,12 @@
  *      IMAGES_NOT_COPIED with nothing touched there;
  *   4. as the person in that branch (TenantRunnerService.runAsUser, a fresh
  *      CLS scope) in ONE transaction of that branch:
+ *        a0. T11: the link locks of the target product (its advisory lock,
+ *           then the group row, T10 order) and the re-check that it is
+ *           still the group's member there, else SKIPPED NOT_LINKED with
+ *           nothing written (LinkedApplyStore.lockMembershipInTx) — an
+ *           unlink + relink between step 2 and here cannot get a field,
+ *           a variant or a variant link row of a non-member written;
  *        a. the PATCH /products/:id locks (LinkedApplyStore.lockTargetInTx);
  *        b. the target re-read on that transaction;
  *        c. `token` given and different from the token of the current values
@@ -360,6 +366,15 @@ export class LinkedChangesApply {
     prepared: PreparedImages | null,
   ): Promise<{ outcome: TxOutcome; written: LinkedRunResult | null }> {
     const { tenantId } = plan;
+    const done = (outcome: TxOutcome) => ({ outcome, written: null });
+    // T11 — the group was read before this transaction: the product may have
+    // been unlinked (and another one of this branch linked) meanwhile. Under
+    // the link locks, held to the end, it must still be the member here;
+    // else nothing is written (no field, no variant, no variant link row).
+    if (
+      !(await this.store.lockMembershipInTx(run.groupId, tenantId, productId))
+    )
+      return done({ tenantId, status: 'SKIPPED', reason: 'NOT_LINKED' });
     await this.store.lockTargetInTx(tenantId, productId);
     const target = await this.repo.snapshot(
       tenantId,
@@ -367,7 +382,6 @@ export class LinkedChangesApply {
       run.groupId,
       this.tenantPrisma.getClient() as unknown as SnapshotClient,
     );
-    const done = (outcome: TxOutcome) => ({ outcome, written: null });
     if (!target)
       return done({ tenantId, status: 'SKIPPED', reason: 'NOT_LINKED' });
 

@@ -48,6 +48,7 @@ import { PrismaExceptionFilter } from '../../shared/filters/prisma-exception.fil
 import { createAppValidationPipe } from '../../shared/listing/app-validation.pipe';
 import { DatabaseModule } from '../../shared/prisma/prisma.module';
 import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
+import { type BranchAccess, BranchAuthority } from '../branch-authority';
 import { ProductLinksModule } from '../product-links.module';
 
 const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
@@ -684,6 +685,76 @@ describeIfDb(
       expect(
         await prisma.fileObject.count({ where: { tenantId: norte } }),
       ).toBe(1);
+    });
+
+    it("T11 — addVariant after Norte's product was unlinked and another Norte product linked meanwhile → SKIPPED NOT_LINKED, nothing written", async () => {
+      const { centro, norte, pc, pn, group, apply } = await linkedPair(true);
+      const vc = await prisma.variant.create({
+        data: {
+          tenantId: centro,
+          productId: pc.id,
+          name: 'Grande',
+          sku: 'RACE-GR',
+        },
+      });
+      await prisma.variant.create({
+        data: { tenantId: norte, productId: pn.id, name: 'Chica' },
+      });
+      const other = await prisma.product.create({
+        data: { tenantId: norte, name: 'Otra playera', hasVariants: true },
+      });
+      // The race window: apply has read the group (pn is Norte's member);
+      // before its Norte transaction, pn is unlinked and `other` linked.
+      // (apply's only accessIn call is the Norte target's.)
+      const authority = app.get(BranchAuthority);
+      const spy = jest.spyOn(authority, 'accessIn');
+      spy.mockImplementationOnce(
+        async (userId: string, tenantId: string): Promise<BranchAccess> => {
+          expect(tenantId).toBe(norte);
+          await prisma.productLinkMember.delete({
+            where: {
+              tenantId_productId: { tenantId: norte, productId: pn.id },
+            },
+          });
+          await prisma.productLinkMember.create({
+            data: {
+              groupId: group.id,
+              tenantId: norte,
+              productId: other.id,
+              origin: 'LINK_EXISTING',
+            },
+          });
+          spy.mockRestore();
+          return authority.accessIn(userId, tenantId);
+        },
+      );
+      try {
+        const res = await apply([`addVariant:${vc.id}`]);
+        expect(res.status).toBe(200);
+        expect(resultOf(res)).toEqual({
+          tenantId: norte,
+          status: 'SKIPPED',
+          reason: 'NOT_LINKED',
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      // Nothing written in the unlinked product, nor in the new member.
+      expect(
+        await prisma.variant.findMany({
+          where: { tenantId: norte, productId: { in: [pn.id, other.id] } },
+          select: { name: true },
+        }),
+      ).toEqual([{ name: 'Chica' }]);
+      expect(
+        await prisma.productVariantLink.count({ where: { groupId: group.id } }),
+      ).toBe(0);
+      expect(
+        await prisma.productLinkEvent.findMany({
+          where: { groupId: group.id, targetTenantId: norte, op: 'APPLY' },
+          select: { status: true, reason: true },
+        }),
+      ).toEqual([{ status: 'SKIPPED', reason: 'NOT_LINKED' }]);
     });
   },
 );

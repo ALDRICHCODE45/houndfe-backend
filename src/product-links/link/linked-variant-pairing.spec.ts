@@ -8,8 +8,12 @@
  * links, dissolves a singleton and audits op UNLINK.
  */
 import { createMongoAbility } from '@casl/ability';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import type { AppAbility } from '../../auth/authorization/domain/permission';
 import {
   EntityNotFoundError,
@@ -162,6 +166,62 @@ describe('LinkedVariantPairing.pair (doc 75 §6.3)', () => {
       expect(store.transaction).not.toHaveBeenCalled();
     },
   );
+
+  describe('T11 — concurrent writers (unique index, serialization, deadlock)', () => {
+    const known = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError(`conflict ${code}`, {
+        code,
+        clientVersion: 'test',
+      });
+
+    it.each([
+      ['a unique violation (P2002)', known('P2002')],
+      ['a serialization failure (P2034)', known('P2034')],
+      ['a deadlock (40P01)', new Error('ERROR: deadlock detected (40P01)')],
+    ])(
+      'retries the transaction after %s and answers the new state',
+      async (_label, error) => {
+        const { pairing, store } = setup();
+        store.applyPairing.mockRejectedValueOnce(error);
+        const out = await pairing.pair('u', 'A', 'pa', pairB);
+        expect(store.transaction).toHaveBeenCalledTimes(2);
+        expect(out.variants[0].linkedIn).toEqual(
+          expect.arrayContaining([{ tenantId: 'B', variantId: 'b1' }]),
+        );
+      },
+    );
+
+    it('after 3 attempts answers 409 LINKED_CONCURRENT_UPDATE', async () => {
+      const { pairing, store } = setup();
+      store.applyPairing.mockRejectedValue(known('P2002'));
+      const error = await pairing
+        .pair('u', 'A', 'pa', pairB)
+        .catch((e: unknown) => e);
+      expect(store.transaction).toHaveBeenCalledTimes(3);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        statusCode: 409,
+        code: 'LINKED_CONCURRENT_UPDATE',
+      });
+    });
+
+    it('does not retry a 400 / 404 decided inside the transaction, nor an unknown error', async () => {
+      const { pairing, store } = setup();
+      await expect(
+        pairing.pair('u', 'A', 'pa', [
+          { variantId: 'a1', tenantId: 'B', targetVariantId: 'c1' },
+        ]),
+      ).rejects.toBeInstanceOf(InvalidArgumentError);
+      expect(store.transaction).toHaveBeenCalledTimes(1);
+
+      const boom = setup();
+      boom.store.applyPairing.mockRejectedValue(new Error('boom'));
+      await expect(boom.pairing.pair('u', 'A', 'pa', pairB)).rejects.toThrow(
+        'boom',
+      );
+      expect(boom.store.transaction).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('400 INVALID_ARGUMENT for a variant of another product, nothing written', async () => {
     const { pairing, store } = setup();

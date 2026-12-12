@@ -12,11 +12,15 @@
  *   3. ONE transaction: the product lock, the group lock (re-checking the
  *      group), the pairing planned in memory (variant-pairing.plan: 400
  *      INVALID_ARGUMENT for a variant that is not of those products, nothing
- *      written) and its rows written — all or nothing.
+ *      written) and its rows written — all or nothing;
+ *   4. T11 — that transaction retried on a unique / foreign key violation,
+ *      serialization failure or deadlock (the product-linker classifier),
+ *      at most 3 attempts; then 409 LINKED_CONCURRENT_UPDATE.
  * The answer is the updated map of the product's variants; `linkedIn` lists
  * only branches where the person has read:Product.
  */
 import {
+  ConflictException,
   ForbiddenException,
   HttpStatus,
   Injectable,
@@ -34,9 +38,11 @@ import type {
   VariantPairInput,
 } from './link.types';
 import { type Membership, ProductLinkStore } from './product-link.store';
+import { isRetryableLinkError, MAX_LINK_TX_ATTEMPTS } from './product-linker';
 import { planPairing } from './variant-pairing.plan';
 
 export const PRODUCT_NOT_LINKED = 'PRODUCT_NOT_LINKED';
+export const LINKED_CONCURRENT_UPDATE = 'LINKED_CONCURRENT_UPDATE';
 
 export function productNotLinked(): NotFoundException {
   return new NotFoundException({
@@ -86,8 +92,8 @@ export class LinkedVariantPairing {
     }
 
     const ref = { tenantId: sessionTenantId, productId };
-    const { membership, variants, rows } = await this.store.transaction(
-      async (tx) => {
+    const { membership, variants, rows } = await this.withRetry(() =>
+      this.store.transaction(async (tx) => {
         await this.store.lockProducts(tx, [ref]);
         const locked = await this.store.lockedMembership(tx, ref);
         if (!isRealGroup(locked)) throw productNotLinked();
@@ -129,7 +135,7 @@ export class LinkedVariantPairing {
             ...plan.inserts,
           ],
         };
-      },
+      }),
     );
 
     const readable = new Set<string>();
@@ -142,6 +148,36 @@ export class LinkedVariantPairing {
     }
     return { variants: viewOf(sessionTenantId, variants, rows, readable) };
   }
+
+  /**
+   * T11 — a concurrent writer of the same link rows outside these locks (a
+   * copy, apply's addVariant, another pairing of a member) can abort the
+   * transaction with a unique / foreign key violation, a serialization
+   * failure or a deadlock: the whole transaction is retried (it re-reads
+   * the state), like POST /product-links. After the last attempt: 409
+   * LINKED_CONCURRENT_UPDATE (nothing written; the client may retry).
+   * 400 / 403 / 404 decided inside are never retried.
+   */
+  private async withRetry<T>(run: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await run();
+      } catch (error) {
+        if (!isRetryableLinkError(error)) throw error;
+        if (attempt >= MAX_LINK_TX_ATTEMPTS) throw concurrentUpdate();
+      }
+    }
+  }
+}
+
+function concurrentUpdate(): ConflictException {
+  return new ConflictException({
+    statusCode: HttpStatus.CONFLICT,
+    error: LINKED_CONCURRENT_UPDATE,
+    code: LINKED_CONCURRENT_UPDATE,
+    message:
+      'The linked variants changed at the same time; nothing was written, try again',
+  });
 }
 
 function viewOf(

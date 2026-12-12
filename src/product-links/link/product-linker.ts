@@ -44,7 +44,9 @@ import type {
 import { LinkEvent, ProductLinkStore } from './product-link.store';
 
 export const MAX_LINK_GROUPS = 200;
-const MAX_ATTEMPTS = 3;
+/** Attempts of one link-rows transaction (T11: also manual pairing). */
+export const MAX_LINK_TX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = MAX_LINK_TX_ATTEMPTS;
 
 export interface LinkRequest {
   dryRun?: boolean;
@@ -71,7 +73,12 @@ class Skip extends Error {
   }
 }
 
-function isRetryable(error: unknown): boolean {
+/**
+ * A conflict with a concurrent writer of the link rows: a unique or foreign
+ * key violation, a serialization failure or a deadlock. Retrying the whole
+ * transaction re-reads the state and decides again.
+ */
+export function isRetryableLinkError(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
     if (['P2002', 'P2003', 'P2034'].includes(error.code)) return true;
   }
@@ -138,7 +145,7 @@ export class ProductLinker {
       } catch (error) {
         if (error instanceof Skip) {
           result = error.result;
-        } else if (isRetryable(error) && attempt < MAX_ATTEMPTS) {
+        } else if (isRetryableLinkError(error) && attempt < MAX_ATTEMPTS) {
           continue;
         } else {
           this.logger.error(

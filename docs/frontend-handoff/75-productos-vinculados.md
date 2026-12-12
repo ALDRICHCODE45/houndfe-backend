@@ -329,6 +329,7 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
   - `FAILED`.
 - Reintento de un `FAILED`: volver a llamar a apply solo con esa sucursal en `targets`; el `token` no hace falta.
 - Cada sucursal es **todo o nada** para sus claves: si una clave falla validación, no se escribe ninguna en esa sucursal. Se garantiza con **una sola transacción por sucursal**: se toman los mismos bloqueos que `PATCH /products/:id` (producto `FOR UPDATE`), se relee el destino, se revisa el `token` y todas las escrituras más la fila de auditoría `APPLIED` se confirman o se deshacen juntas.
+- Antes de esos bloqueos, en la misma transacción, se toman los del vínculo (los mismos que vincular y desvincular, ese orden: el del producto y luego el del grupo) y se vuelve a comprobar que ese producto **sigue siendo** el de esa sucursal en el grupo. Si mientras tanto se desvinculó (y quizá se vinculó otro producto de esa sucursal), la sucursal sale `SKIPPED` / `NOT_LINKED` y no se escribe nada: ni campos, ni variantes, ni vínculos de variantes. Mientras dura el apply de esa sucursal, desvincular o vincular ese producto espera.
 - Los permisos son los de la ruta equivalente en esa sucursal (tabla por clave en §9): `update:Product` para todas las claves salvo `removeVariant`, que pide `delete:Product` como `DELETE /products/:id/variants/:variantId`. `PATCH /products/:id` escribe el código de barras y el costo con `update:Product`; el costo solo se **oculta** en respuestas sin `read:ProductCost`. Si falta un permiso para alguna de las claves pedidas, la sucursal entera sale `NO_PERMISSION`.
 - `VALIDATION` trae `code` y `message` del error que daría esa edición allí. `FAILED` (`reason: "UNEXPECTED"`) es un error no previsto (queda en el log).
 - Cada sucursal destino deja un `ProductLinkEvent` (`op: "APPLY"`, claves no excluidas, `status`, `reason`).
@@ -351,7 +352,7 @@ Una imagen de una variante del origen que no está vinculada, o cuya variante no
 - Crea la variante con la misma operación que `POST /products/:id/variants` en esa sucursal: mismos valores de los ejes (por nombre de eje) o el mismo nombre si no hay ejes, SKU, código de barras, mínimo y costo. Nunca `quantity`: **stock 0**.
 - El costo se copia solo si el usuario tiene `read:ProductCost` en la sucursal **actual** (como §4.1). Si no, la variante se crea sin costo y la sucursal sale `APPLIED` con `warnings: ["COST_NOT_COPIED"]`, solo si la variante del origen tenía un costo distinto de 0.
 - Luego, con las rutas de edición de allí: sus precios y escalonados por lista (`PUT …/prices/:id`; las listas que el producto no tiene allí se saltan); sus campos de catálogo (`PATCH …/variants/:id`), y su empaque (como `PUT …/variants/:id/packaging`, que también pide `update:Product`). Las imágenes de la variante no: van con `images`.
-- Por último crea el par de vínculo de variante con la `variantLinkKey` que la variante ya tiene en el grupo, o con una nueva (y entonces también la fila del origen). El `tenantId` de cada fila sale de la fila de su variante.
+- Por último crea el par de vínculo de variante con la `variantLinkKey` que la variante ya tiene en el grupo, o con una nueva (y entonces también la fila del origen). El `tenantId` de cada fila sale de la fila de su variante. Solo se crea si el producto de destino sigue en el grupo (§5.3: si no, `NOT_LINKED` y nada escrito).
 - Si ya está vinculada allí: `UNCHANGED`.
 - Valen las mismas validaciones del alta allí: ejes incompatibles, combinación repetida, etc. salen `SKIPPED` / `VALIDATION` con el `code` de esa ruta. Un SKU o código de barras tomado sale `SKU_TAKEN` / `BARCODE_TAKEN`.
 - Si el producto de destino **no tiene variantes**, sale `SKIPPED` / `VALIDATION` con `code: "LINKED_STOCK_NOT_PROPAGATED"`: agregar la primera variante pondría en 0 el stock propio del producto allí, igual que `hasVariants` (§5.1).
@@ -465,7 +466,8 @@ Emparejar o desemparejar variantes a mano, dentro del grupo del producto.
 
 - `variantId`: variante de este producto (sucursal actual). `targetVariantId`: variante del producto vinculado en `tenantId`, o `null` para desvincular esa pareja.
 - Emparejar a una variante que ya tiene pareja la mueve (la pareja anterior queda sin vincular). Una variante queda vinculada como máximo a una por sucursal.
-- Exige `update:Product` en la sucursal actual y en `tenantId`. Todo el cuerpo se aplica en una transacción (todo o nada); errores: 400 `INVALID_ARGUMENT` (variante que no es de esos productos), 403 sin permiso, 404 `PRODUCT_NOT_LINKED`.
+- Exige `update:Product` en la sucursal actual y en `tenantId`. Todo el cuerpo se aplica en una transacción (todo o nada); errores: 400 `INVALID_ARGUMENT` (variante que no es de esos productos), 403 sin permiso, 404 `PRODUCT_NOT_LINKED`, 409 `LINKED_CONCURRENT_UPDATE`.
+- Si otra escritura de los mismos vínculos choca a la vez (otro emparejamiento, un `addVariant`, una copia), el backend reintenta la transacción entera hasta 3 veces releyendo el estado, igual que `POST /product-links`. Si sigue chocando responde 409 `LINKED_CONCURRENT_UPDATE` sin escribir nada; se puede volver a enviar el mismo cuerpo.
 - Respuesta: el mapa actualizado `{ "variants": [ { "variantId", "name", "variantLinkKey", "linkedIn": [ { "tenantId", "variantId" } ] } ] }` (solo sucursales con `read:Product`).
 
 ### 6.4 `DELETE /products/:id/link`
@@ -476,7 +478,8 @@ Saca este producto de su grupo (y sus vínculos de variantes). Exige `update:Pro
 
 Un descarte es la decisión, visible y permanente, de que dos productos de distintas sucursales **no** son el mismo. Mismo criterio que el dueño eligió para clientes: queda visible y no se vuelve a preguntar.
 
-- `POST /product-links/dismissals` `{ "pairs": [ { "a": { "tenantId", "productId" }, "b": { "tenantId", "productId" } } ] }` (hasta 200). Respuesta `200` `{ "results": [...] }` en el orden pedido, por par: `DISMISSED` (con `id`), `ALREADY_DISMISSED` (con `id`) o `SKIPPED` con `NOT_A_MEMBER` (también si la sucursal está inactiva) / `NO_PERMISSION` / `NOT_FOUND` / `SAME_BRANCH`.
+- `POST /product-links/dismissals` `{ "pairs": [ { "a": { "tenantId", "productId" }, "b": { "tenantId", "productId" } } ] }` (hasta 200). Respuesta `200` `{ "results": [...] }` en el orden pedido, por par: `DISMISSED` (con `id`), `ALREADY_DISMISSED` (con `id`) o `SKIPPED` con `NOT_A_MEMBER` (también si la sucursal está inactiva) / `NO_PERMISSION` / `NOT_FOUND` / `SAME_BRANCH` / `NOT_SESSION_BRANCH`.
+- Cada par debe incluir la sucursal actual (en `a` o en `b`): se descarta desde la sucursal de uno de los dos productos, como en las sugerencias. Un par entre otras dos sucursales sale `SKIPPED` / `NOT_SESSION_BRANCH` y no se guarda nada. Orden de las comprobaciones por par: `SAME_BRANCH`, `NOT_SESSION_BRANCH`, `NOT_A_MEMBER` / `NO_PERMISSION` (lado `a` y luego `b`), `NOT_FOUND`.
 - `GET /product-links/dismissals?productId=` → descartes de ese producto de la sucursal actual: `{ "items": [ { "id", "other": { "tenantId", "name", "productId", "productName" }, "by": { "userId", "name" }, "at" } ] }`. Si no podés leer productos en la otra sucursal, `other` trae solo `tenantId` y `name`.
 - `DELETE /product-links/dismissals/:id` deshace el descarte (`204`). 404 si no existe o no involucra a la sucursal actual; 403 `NO_PERMISSION` si no podés leer productos en la otra sucursal.
 - Un producto archivado se puede descartar y aparece en `GET`; solo queda fuera de las sugerencias.
@@ -532,6 +535,7 @@ Además, siempre se exige ser miembro de la sucursal. Si el dueño quiere poder 
 | 400 | `LINKED_TARGET_IS_SOURCE` | la sucursal actual aparece como destino |
 | 400 | `LINKED_TARGET_DUPLICATE` | la misma sucursal dos veces |
 | 404 | `PRODUCT_NOT_LINKED` | `DELETE /link` o `apply` sobre un producto sin grupo (preview responde `branches: []`) |
+| 409 | `LINKED_CONCURRENT_UPDATE` | `PUT /products/:id/linked/variants` siguió chocando con otra escritura de los mismos vínculos tras 3 intentos; nada escrito, se puede reintentar (§6.3) |
 
 Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca como error HTTP. Entre ellos, `VALIDATION` con:
 - `code: "IMAGES_NOT_COPIED"` (§5.3.1);

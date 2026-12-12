@@ -6,6 +6,10 @@
  * branch, BranchAuthority), plus read:Product in the session branch (route
  * guard). Per pair, in order:
  *   1. SAME_BRANCH — both sides in one branch;
+ *   1b. T11 NOT_SESSION_BRANCH — neither side is the session branch: a
+ *      decision taken from one branch is about ITS products (the
+ *      suggestions only pair a product of the session branch), so the
+ *      session branch must be in the pair; nothing is read or written;
  *   2. NOT_A_MEMBER / NO_PERMISSION — side a, then side b (an inactive
  *      branch counts as NOT_A_MEMBER: it is not one of the person's
  *      branches anywhere in the product-links UI);
@@ -30,7 +34,8 @@ export type DismissSkipReason =
   | 'NOT_A_MEMBER'
   | 'NO_PERMISSION'
   | 'NOT_FOUND'
-  | 'SAME_BRANCH';
+  | 'SAME_BRANCH'
+  | 'NOT_SESSION_BRANCH';
 
 export type DismissResult =
   | { status: 'DISMISSED' | 'ALREADY_DISMISSED'; id: string }
@@ -137,6 +142,8 @@ export class ProductLinkDismissals {
   ): Promise<DismissResult> {
     if (a.tenantId === b.tenantId)
       return { status: 'SKIPPED', reason: 'SAME_BRANCH' };
+    if (a.tenantId !== sessionTenantId && b.tenantId !== sessionTenantId)
+      return { status: 'SKIPPED', reason: 'NOT_SESSION_BRANCH' };
     const refusal = (await denied(a.tenantId)) ?? (await denied(b.tenantId));
     if (refusal) return { status: 'SKIPPED', reason: refusal };
     const [aExists, bExists] = await Promise.all([
