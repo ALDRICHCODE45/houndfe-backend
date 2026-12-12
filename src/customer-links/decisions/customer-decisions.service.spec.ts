@@ -186,10 +186,23 @@ describe('CustomerDecisions.answer — POST /customer-links/decisions (doc 76 §
     ]);
   });
 
-  it('SAME removes the pair decision (PENDING or DISTINCT) and audits RESOLVED_SAME', async () => {
+  it('SAME on a PENDING pair: the link core removes it and audits RESOLVED_SAME exactly once (T10)', async () => {
     const { answer, linkStore } = setup({
       pair: { decision: { id: 'd1', status: 'PENDING', matchedBy: ['PHONE'] } },
     });
+    // The core's set-based removal takes the pair's PENDING decision.
+    linkStore.removePendingAmong.mockImplementation(() =>
+      Promise.resolve([
+        {
+          id: 'd1',
+          status: 'PENDING',
+          tenantAId: 'norte',
+          customerAId: 'n1',
+          tenantBId: 'centro',
+          customerBId: 'c1',
+        },
+      ] as never),
+    );
     await answer('SAME');
     expect(linkStore.removeDecisions).toHaveBeenCalledWith(
       TX,
@@ -199,15 +212,48 @@ describe('CustomerDecisions.answer — POST /customer-links/decisions (doc 76 §
       ],
       ['PENDING', 'DISTINCT'],
     );
-    expect(events(linkStore)).toContainEqual(
+    const resolved = events(linkStore).filter(
+      (e) => e.status === 'RESOLVED_SAME',
+    );
+    expect(resolved).toEqual([
       expect.objectContaining({
         op: 'DECISION',
         status: 'RESOLVED_SAME',
+        groupId: 'g-new',
+        sourceTenantId: 'centro',
+        sourceCustomerId: 'c1',
         targetTenantId: 'norte',
         targetCustomerId: 'n1',
-        sourceCustomerId: 'c1',
       }),
+    ]);
+  });
+
+  it('SAME on a DISTINCT pair: removed by the answer itself and audited RESOLVED_SAME once', async () => {
+    const { answer, linkStore } = setup({
+      pair: {
+        decision: { id: 'd1', status: 'DISTINCT', matchedBy: ['PHONE'] },
+      },
+    });
+    linkStore.removeDecisions.mockImplementation(() =>
+      Promise.resolve([{ id: 'd1', status: 'DISTINCT' }] as never),
     );
+    await answer('SAME');
+    expect(
+      events(linkStore).filter((e) => e.status === 'RESOLVED_SAME'),
+    ).toEqual([
+      expect.objectContaining({
+        op: 'DECISION',
+        sourceCustomerId: 'c1',
+        targetTenantId: 'norte',
+        targetCustomerId: 'n1',
+      }),
+    ]);
+  });
+
+  it('SAME without any decision of the pair: no DECISION row', async () => {
+    const { answer, linkStore } = setup();
+    await answer('SAME');
+    expect(events(linkStore).some((e) => e.op === 'DECISION')).toBe(false);
   });
 
   it('SAME on an already linked pair answers LINKED with the group (idempotent)', async () => {

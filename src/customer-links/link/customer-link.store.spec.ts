@@ -51,6 +51,10 @@ describe('CustomerLinkStore', () => {
     expect(sql.sql).toMatch(/"status" = 'PENDING'/);
     expect(sql.sql).toMatch(/\("tenantAId", "customerAId"\) IN/);
     expect(sql.sql).toMatch(/\("tenantBId", "customerBId"\) IN/);
+    // The pair of each removed row, for its DECISION audit row (doc 76 §7).
+    expect(sql.sql).toMatch(
+      /RETURNING "id", "status"::text AS "status", "tenantAId", "customerAId", "tenantBId", "customerBId"/,
+    );
     // The member set, deduplicated, once per side.
     expect(sql.values).toEqual([
       'centro',

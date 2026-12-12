@@ -27,7 +27,9 @@
  *      rows move); then the writes, the removal (one statement) of the
  *      PENDING decisions between ANY two members of the resulting group,
  *      also those joined by a join / merge (doc 76 §5.5; DISTINCT ones stay)
- *      and one LINK audit row per involved branch, committed together.
+ *      and one LINK audit row per involved branch plus one DECISION /
+ *      RESOLVED_SAME row per removed PENDING pair (doc 76 §7), committed
+ *      together.
  *
  * dryRun runs the same steps and the same planner on the same reads,
  * without the locks and without writing: `WOULD_LINK` (groupId null when a
@@ -57,6 +59,7 @@ import {
 import {
   CustomerLinkEventRow,
   CustomerLinkStore,
+  type RemovedPairDecision,
   type Tx,
 } from './customer-link.store';
 import type {
@@ -240,19 +243,20 @@ export class CustomerLinker {
     ]);
     // PENDING decisions between ANY two members of the resulting group go,
     // also those joined indirectly (join / merge); DISTINCT ones stay.
-    await this.store.removePendingAmong(
+    const resolved = await this.store.removePendingAmong(
       tx,
       [...customers].map(([tenantId, customerId]) => ({
         tenantId,
         customerId,
       })),
     );
-    await this.store.recordEvents(
-      tx,
-      plan.involvedTenantIds.map((targetTenantId) =>
+    await this.store.recordEvents(tx, [
+      ...plan.involvedTenantIds.map((targetTenantId) =>
         this.event(call, customers, groupId, targetTenantId, 'LINKED', null),
       ),
-    );
+      // Each PENDING pair the link answered: «es el mismo» (doc 76 §7).
+      ...resolved.map((d) => this.resolvedSame(call, groupId, d)),
+    ]);
     return { status: 'LINKED', groupId, merged: plan.merged };
   }
 
@@ -279,6 +283,30 @@ export class CustomerLinker {
       op: 'LINK',
       status,
       reason,
+      code: null,
+    };
+  }
+
+  /**
+   * DECISION / RESOLVED_SAME row of a PENDING pair removed by a link: the
+   * session branch's customer as source when it is in the pair, else side A.
+   */
+  private resolvedSame(
+    call: CustomerLinkCall,
+    groupId: string,
+    d: RemovedPairDecision,
+  ): CustomerLinkEventRow {
+    const aIsSource = d.tenantBId !== call.sessionTenantId;
+    return {
+      groupId,
+      actorId: call.actorId,
+      sourceTenantId: aIsSource ? d.tenantAId : d.tenantBId,
+      sourceCustomerId: aIsSource ? d.customerAId : d.customerBId,
+      targetTenantId: aIsSource ? d.tenantBId : d.tenantAId,
+      targetCustomerId: aIsSource ? d.customerBId : d.customerAId,
+      op: 'DECISION',
+      status: 'RESOLVED_SAME',
+      reason: null,
       code: null,
     };
   }

@@ -420,3 +420,81 @@ describe('CustomerLinker — POST /customer-links (doc 76 §5.5)', () => {
     ]);
   });
 });
+
+describe('CustomerLinker — DECISION audit of PENDING pairs a link removes (doc 76 §7)', () => {
+  it('each removed PENDING pair → DECISION RESOLVED_SAME in the link tx, the session side as source (else side A)', async () => {
+    const { link, store } = setup({
+      groups: [
+        {
+          id: 'g1',
+          createdAt: new Date(0),
+          members: [ref('norte', 'n1'), ref('sur', 's1')],
+        },
+      ],
+    });
+    store.removePendingAmong.mockImplementation(() =>
+      Promise.resolve([
+        {
+          id: 'd1',
+          status: 'PENDING',
+          tenantAId: 'norte',
+          customerAId: 'n1',
+          tenantBId: 'centro',
+          customerBId: 'c1',
+        },
+        {
+          id: 'd2',
+          status: 'PENDING',
+          tenantAId: 'norte',
+          customerAId: 'n1',
+          tenantBId: 'sur',
+          customerBId: 's1',
+        },
+      ] as never),
+    );
+    await link([pair]);
+    const rows = store.recordEvents.mock.calls.flatMap(
+      (c) => (c as unknown[])[1] as Array<Record<string, unknown>>,
+    );
+    const decisions = rows.filter((e) => e.op === 'DECISION');
+    expect(decisions).toEqual([
+      {
+        groupId: 'g1',
+        actorId: 'ana',
+        op: 'DECISION',
+        status: 'RESOLVED_SAME',
+        reason: null,
+        code: null,
+        sourceTenantId: 'centro',
+        sourceCustomerId: 'c1',
+        targetTenantId: 'norte',
+        targetCustomerId: 'n1',
+      },
+      {
+        groupId: 'g1',
+        actorId: 'ana',
+        op: 'DECISION',
+        status: 'RESOLVED_SAME',
+        reason: null,
+        code: null,
+        sourceTenantId: 'norte',
+        sourceCustomerId: 'n1',
+        targetTenantId: 'sur',
+        targetCustomerId: 's1',
+      },
+    ]);
+    // Written in the same transaction as the link.
+    for (const c of store.recordEvents.mock.calls) {
+      expect((c as unknown[])[0]).toBe(TX);
+    }
+  });
+
+  it('no PENDING removed → only LINK rows', async () => {
+    const { link, store } = setup();
+    await link([pair]);
+    const rows = store.recordEvents.mock.calls.flatMap(
+      (c) => (c as unknown[])[1] as Array<Record<string, unknown>>,
+    );
+    expect(rows.every((e) => e.op === 'LINK')).toBe(true);
+  });
+});

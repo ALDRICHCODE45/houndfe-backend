@@ -1,6 +1,6 @@
 # 76 — Clientes vinculados entre sucursales
 
-Estado: **fases 1-3 implementadas** en la rama `feat/linked-customers` (fases 4-5 pendientes). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+Estado: **fases 1-4 implementadas** en la rama `feat/linked-customers` (fase 5 pendiente). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
 
 Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
 
@@ -191,7 +191,65 @@ Igual que doc 75 §5: `POST /customers/:id/linked/preview` y `POST /customers/:i
 
 ## 7. Historial
 
-`GET /customers/:id/link-history` igual que doc 75 §8.1. `op`: `COPY`, `APPLY`, `LINK`, `UNLINK`, `DECISION` (`status` `DISTINCT` / `PENDING` / `RESOLVED_SAME` / `UNDONE`). Nunca guarda valores, solo nombres de claves. Del otro lado, `customerId` con `read:Customer` allí; con `NONE`, nombre del cliente y sucursal.
+Cada copia, aplicación, vínculo, desvínculo y decisión escribe un evento (`CustomerLinkEvent`) con quién, cuándo, sucursal y cliente de origen y destino, claves, resultado y motivo. Nunca guarda valores: solo nombres de claves (ni datos del cliente, ni crédito, ni saldo).
+
+### 7.1 `GET /customers/:id/link-history`
+
+Fase 4. El historial de vínculos de un cliente de la sucursal actual, del más nuevo al más viejo (mismo contrato que doc 75 §8.1).
+
+Parámetros: `?cursor=&limit=50` (`limit` 1–50; fuera de rango o cursor inválido → 400 `INVALID_ARGUMENT`). El cliente tiene que existir en la sucursal actual (mismo 404 que `GET /customers/:id`; un cliente archivado sí tiene historial). Permiso: `read:Customer` en la sucursal actual.
+
+```json
+{
+  "items": [
+    {
+      "id": "…",
+      "at": "2026-12-12T14:20:22.000Z",
+      "op": "APPLY",
+      "status": "APPLIED",
+      "reason": null,
+      "code": null,
+      "by": { "userId": "…", "name": "Ana" },
+      "source": { "tenantId": "centro", "name": "Centro", "customerId": "…", "customerName": "Roberto Pérez" },
+      "target": { "tenantId": "sur", "name": "Sur", "customerId": null, "customerName": "Roberto P." },
+      "keys": { "applied": ["businessName", "addAddress:…"], "excluded": ["comments"] },
+      "warnings": []
+    }
+  ],
+  "nextCursor": "…"
+}
+```
+
+- Qué entra: todo evento cuyo cliente de origen o de destino es este cliente. Los eventos de otros clientes del grupo (por ejemplo, Norte aplicando a Sur) no aparecen aquí; se ven en el historial de esos clientes.
+- `op` y sus `status`:
+
+| `op` | Cuándo | `status` |
+|---|---|---|
+| `COPY` | «Copiar a» (§4.1) | `CREATED`, `LINKED` (con `onDuplicate: LINK`), `SKIPPED`, `FAILED` |
+| `APPLY` | «Aplicar también en…» (§6) | `APPLIED`, `UNCHANGED`, `SKIPPED`, `FAILED` |
+| `LINK` | vincular existentes (§5.5) y `SAME` (§5.2) | `LINKED`, `SKIPPED`, `FAILED` |
+| `UNLINK` | desvincular (§5.5) | `UNLINKED` |
+| `DECISION` | respuestas «¿es el mismo?» (§5.2, §5.4) | `DISTINCT`, `PENDING`, `RESOLVED_SAME`, `UNDONE` |
+
+- `DECISION`:
+  - `DISTINCT`: «Es otro cliente» (también al resolverlo desde la bandeja, y cada candidato de una copia con `onDuplicate: CREATE`);
+  - `PENDING`: «Decidir después» (`LATER`);
+  - `RESOLVED_SAME`: el par quedó vinculado. Lo escribe `SAME` (sobre un `PENDING` o un `DISTINCT`) y también cualquier vínculo que borra un `PENDING` entre clientes del grupo resultante (`POST /customer-links`, una unión o fusión, o una copia con `onDuplicate: LINK`). Un evento por par;
+  - `UNDONE`: se deshizo un `DISTINCT` o se descartó un `PENDING` (`DELETE /customer-links/decisions/:id`).
+  - Origen = el cliente de la sucursal desde la que se decidió; destino = el otro cliente del par. Si el par no incluye a la sucursal actual (pares que quedan resueltos por una fusión), origen = cualquiera de los dos.
+- `reason` y `code`: los mismos motivos y códigos que devolvió la operación (p. ej. `SKIPPED` + `NO_PERMISSION`, `SKIPPED` + `POSSIBLE_DUPLICATE`, o `VALIDATION` + `code: "GROUP_CONFLICT"`).
+- `keys`:
+  - `APPLY`: claves de §6.1 pedidas para esa sucursal y excluidas (`excludeChanges`); si el `status` es `APPLIED`, `applied` son las aplicadas; si es `SKIPPED`, `UNCHANGED` o `FAILED`, son las que se intentaron.
+  - `COPY`: `applied` = las claves que se copiaron en `CREATED`, o las que se intentaron copiar en `SKIPPED` `VALIDATION` / `FAILED` (puede venir vacío si falló antes de armar la copia o al vincular), con los nombres de §6.1 (`firstName`, `email`, `addAddress:<id origen>`, `addPet:<id origen>`, …); vacío en `LINKED` y en los demás `SKIPPED`. `excluded` siempre vacío.
+  - En las demás operaciones, `{ "applied": [], "excluded": [] }`.
+- `warnings`: los avisos de la operación (`POSSIBLE_DUPLICATE_THERE` en `APPLY`).
+- `by`: quién lo hizo. En la práctica siempre viene (una persona con eventos no se puede borrar); el FE igual debe tolerar `null`.
+- `source` / `target` (regla del dueño para clientes, S5: «Nombre y sucursal, nada más»):
+  - `name` (la sucursal) siempre;
+  - `customerName` (nombre actual del cliente) siempre, igual que `GET /customers/:id/linked` con `NONE` y la bandeja, aunque no seas miembro de esa sucursal; `null` si ese lado no tiene cliente (una copia no creada) o el cliente se borró;
+  - `customerId` solo si sos miembro de esa sucursal (activa) con `read:Customer` allí (en la actual, siempre); si no, `null`. Nunca otro dato del cliente.
+- `target` es `null` en eventos sin sucursal destino. En `UNLINK`, origen y destino son el mismo cliente (el que sale del grupo). En `LINK` hay un evento por sucursal del grupo resultante, incluida la actual (origen y destino = este cliente).
+- El historial sobrevive al borrado del otro cliente (su `customerId` queda; `customerName` viene `null`).
 
 ## 8. Permisos
 
@@ -272,6 +330,7 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 
 Decidido por el backend (cambiable si el FE o el dueño prefiere otra cosa):
 - Con `NONE` se ve el nombre del cliente (regla del dueño para clientes), a diferencia de productos.
+- El historial (§7.1) sigue la misma regla: nombre de la sucursal y del cliente siempre, `customerId` solo con `read:Customer` allí. `COPY` muestra las claves copiadas (en productos no).
 - Vincular solo pide `update:Customer` en la sucursal actual y membresía en la otra, porque no escribe datos allá (S5).
 - `onDuplicate: ASK` por defecto en copias, para no crear duplicados sin preguntar.
 - Direcciones y mascotas se agregan, no se editan ni se borran a través del vínculo (v1).

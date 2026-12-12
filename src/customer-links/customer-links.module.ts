@@ -25,6 +25,9 @@ import { DuplicateCheckController } from './duplicates/duplicate-check.controlle
 import { DuplicateCheck } from './duplicates/duplicate-check.service';
 import { DuplicateCheckStore } from './duplicates/duplicate-check.store';
 import { MatchTokenSealer } from './duplicates/match-token';
+import { CustomerLinkHistoryController } from './history/customer-link-history.controller';
+import { CustomerLinkHistory } from './history/customer-link-history.service';
+import { CustomerLinkHistoryStore } from './history/customer-link-history.store';
 import { CustomerLinkController } from './link/customer-link.controller';
 import { CustomerLinkStore } from './link/customer-link.store';
 import { CustomerLinker } from './link/customer-linker';
@@ -40,6 +43,7 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
   // T2: `GET /customers/:id/linked` (§3.3, linked-read/).
   // T5: duplicate check (§5.1, duplicates/), pair decisions and inbox
   // (§5.2, §5.4, decisions/), `POST /customer-links` (§5.5, link/).
+  // T10: `GET /customers/:id/link-history` (§7, history/).
   controllers: [
     CustomerLinksController,
     LinkedCustomersPreferenceController,
@@ -47,6 +51,7 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
     DuplicateCheckController,
     CustomerDecisionsController,
     CustomerLinkController,
+    CustomerLinkHistoryController,
   ],
   providers: [
     ActiveUserGuard,
@@ -60,6 +65,8 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
     DuplicateCheck,
     CustomerDecisionStore,
     CustomerDecisions,
+    CustomerLinkHistoryStore,
+    CustomerLinkHistory,
     {
       // Keyed from the existing JWT_SECRET (HKDF, domain-separated).
       provide: MatchTokenSealer,

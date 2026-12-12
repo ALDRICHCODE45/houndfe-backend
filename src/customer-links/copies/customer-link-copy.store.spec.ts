@@ -154,3 +154,130 @@ describe('CustomerLinkCopyStore.linkExistingInTx — PENDING decisions', () => {
     expect(removes[0].values).toEqual([...set, ...set]);
   });
 });
+
+/**
+ * linked-customers / T10 (S3, doc 76 §7) — the history sees every decision a
+ * copy takes: onDuplicate CREATE stores DISTINCT pairs (DECISION / DISTINCT
+ * rows) and onDuplicate LINK resolves the removed PENDING pairs (DECISION /
+ * RESOLVED_SAME rows), source = the copied (session) customer when it is in
+ * the pair.
+ */
+describe('CustomerLinkCopyStore — DECISION audit rows (doc 76 §7)', () => {
+  it('finishCopyInTx with onDuplicate CREATE: one DECISION DISTINCT row per candidate (source → candidate), plus the CREATED row', async () => {
+    const { store, tx } = fakeTx({ groups: {}, members: [] });
+    const upsert = jest.fn(() => Promise.resolve({}));
+    Object.assign(tx.customerPairDecision, { upsert });
+    Object.assign(tx, {
+      customer: { updateMany: jest.fn(() => Promise.resolve({ count: 1 })) },
+    });
+
+    await store.finishCopyInTx({
+      actorId: 'actor',
+      source: { tenantId: 'centro', id: 'c1' },
+      targetTenantId: 'norte',
+      targetCustomerId: 'copy',
+      preferredPaymentMethod: null,
+      distinctFrom: [{ customerId: 'n9', matchedBy: ['PHONE'] }],
+      fields: ['firstName'],
+    } as never);
+
+    const rows = (tx.customerLinkEvent.create.mock.calls as unknown[][]).map(
+      (c) => (c[0] as { data: Record<string, unknown> }).data,
+    );
+    expect(rows).toEqual([
+      expect.objectContaining({
+        op: 'DECISION',
+        status: 'DISTINCT',
+        groupId: null,
+        actorId: 'actor',
+        sourceTenantId: 'centro',
+        sourceCustomerId: 'c1',
+        targetTenantId: 'norte',
+        targetCustomerId: 'n9',
+        fields: [],
+        excludedKeys: [],
+        warnings: [],
+        reason: null,
+        code: null,
+      }),
+      expect.objectContaining({
+        op: 'COPY',
+        status: 'CREATED',
+        sourceCustomerId: 'c1',
+        targetCustomerId: 'copy',
+        fields: ['firstName'],
+      }),
+    ]);
+  });
+
+  it('linkExistingInTx: each removed PENDING pair → DECISION RESOLVED_SAME (session side as source), then the LINKED row', async () => {
+    const { store, tx, queryRaw } = fakeTx({
+      groups: { 'centro:c1': null, 'norte:n1': 'g1' },
+      members: [
+        { tenantId: 'norte', customerId: 'n1' },
+        { tenantId: 'sur', customerId: 's1' },
+        { tenantId: 'centro', customerId: 'c1' },
+      ],
+    });
+    queryRaw.mockImplementation((sql: Prisma.Sql) =>
+      Promise.resolve(
+        /DELETE FROM "customer_pair_decisions"/.test(sql.sql)
+          ? [
+              {
+                id: 'd1',
+                tenantAId: 'norte',
+                customerAId: 'n1',
+                tenantBId: 'centro',
+                customerBId: 'c1',
+              },
+              {
+                id: 'd2',
+                tenantAId: 'norte',
+                customerAId: 'n1',
+                tenantBId: 'sur',
+                customerBId: 's1',
+              },
+            ]
+          : [],
+      ),
+    );
+
+    await store.linkExistingInTx({
+      actorId: 'actor',
+      source: { tenantId: 'centro', id: 'c1' },
+      targetTenantId: 'norte',
+      targetCustomerId: 'n1',
+    });
+
+    const sql = queryRaw.mock.calls
+      .map(([s]) => s)
+      .find((s) => /DELETE FROM "customer_pair_decisions"/.test(s.sql));
+    expect(sql?.sql).toMatch(
+      /RETURNING "id", "tenantAId", "customerAId", "tenantBId", "customerBId"/,
+    );
+    const rows = (tx.customerLinkEvent.create.mock.calls as unknown[][]).map(
+      (c) => (c[0] as { data: Record<string, unknown> }).data,
+    );
+    expect(rows).toEqual([
+      expect.objectContaining({
+        op: 'DECISION',
+        status: 'RESOLVED_SAME',
+        groupId: 'g1',
+        sourceTenantId: 'centro',
+        sourceCustomerId: 'c1',
+        targetTenantId: 'norte',
+        targetCustomerId: 'n1',
+      }),
+      expect.objectContaining({
+        op: 'DECISION',
+        status: 'RESOLVED_SAME',
+        groupId: 'g1',
+        sourceTenantId: 'norte',
+        sourceCustomerId: 'n1',
+        targetTenantId: 'sur',
+        targetCustomerId: 's1',
+      }),
+      expect.objectContaining({ op: 'COPY', status: 'LINKED' }),
+    ]);
+  });
+});

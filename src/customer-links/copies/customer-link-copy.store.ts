@@ -82,6 +82,40 @@ export interface LinkTxResult {
 const lockKey = (tenantId: string, customerId: string) =>
   `customer-link-source:${tenantId}:${customerId}`;
 
+/** A PENDING decision removed by onDuplicate LINK, with its pair. */
+interface RemovedPair {
+  id: string;
+  tenantAId: string;
+  customerAId: string;
+  tenantBId: string;
+  customerBId: string;
+}
+
+type PairSide = { tenantId: string; customerId: string };
+
+/** DECISION audit row (doc 76 §7): only ids and the status, never values. */
+const decisionEvent = (
+  actorId: string,
+  groupId: string | null,
+  status: 'DISTINCT' | 'RESOLVED_SAME',
+  source: PairSide,
+  target: PairSide,
+) => ({
+  op: 'DECISION',
+  groupId,
+  actorId,
+  sourceTenantId: source.tenantId,
+  sourceCustomerId: source.customerId,
+  targetTenantId: target.tenantId,
+  targetCustomerId: target.customerId,
+  fields: [],
+  excludedKeys: [],
+  warnings: [],
+  status,
+  reason: null,
+  code: null,
+});
+
 const ymd = (d: Date | null) => (d ? d.toISOString().slice(0, 10) : null);
 
 const fullName = (c: { firstName: string; lastName: string | null }) =>
@@ -291,7 +325,8 @@ export class CustomerLinkCopyStore {
    *   3. the copy as member (origin COPY);
    *   4. `preferredPaymentMethod` (commercial) on the copy;
    *   5. onDuplicate CREATE: one DISTINCT decision per candidate pair
-   *      (source × candidate, canonical order; a PENDING one is resolved);
+   *      (source × candidate, canonical order; a PENDING one is resolved),
+   *      each audited DECISION / DISTINCT (source → candidate);
    *   6. the CREATED audit row.
    */
   async finishCopyInTx(input: FinishCopyInput): Promise<LinkTxResult> {
@@ -349,6 +384,16 @@ export class CustomerLinkCopyStore {
           resolvedAt: now,
         },
       });
+      // «Es otro cliente» is visible in both histories (doc 76 §7).
+      await tx.customerLinkEvent.create({
+        data: decisionEvent(
+          actorId,
+          null,
+          'DISTINCT',
+          { tenantId: source.tenantId, customerId: source.id },
+          { tenantId: targetTenantId, customerId: d.customerId },
+        ),
+      });
     }
 
     const event = await tx.customerLinkEvent.create({
@@ -379,7 +424,8 @@ export class CustomerLinkCopyStore {
    * otherwise GroupConflictError. The source's group already having a
    * member in the target → AlreadyLinkedError. Every PENDING decision among
    * the customers of the resulting group is removed (SAME, doc 76 §5.2);
-   * DISTINCT ones stay. Writes the LINKED audit row.
+   * DISTINCT ones stay; each removed one is audited DECISION /
+   * RESOLVED_SAME. Writes the LINKED audit row.
    */
   async linkExistingInTx(input: LinkExistingInput): Promise<LinkTxResult> {
     const tx = this.txClient();
@@ -463,7 +509,24 @@ export class CustomerLinkCopyStore {
       where: { groupId },
       select: { tenantId: true, customerId: true },
     });
-    await this.removePendingAmong(tx, members);
+    const resolved = await this.removePendingAmong(tx, members);
+    // Each PENDING pair the link answered: «es el mismo» (doc 76 §7), the
+    // copied (session) customer as source when it is in the pair.
+    for (const d of resolved) {
+      const sourceIsB =
+        d.tenantBId === source.tenantId && d.customerBId === source.id;
+      const a = { tenantId: d.tenantAId, customerId: d.customerAId };
+      const b = { tenantId: d.tenantBId, customerId: d.customerBId };
+      await tx.customerLinkEvent.create({
+        data: decisionEvent(
+          actorId,
+          groupId,
+          'RESOLVED_SAME',
+          sourceIsB ? b : a,
+          sourceIsB ? a : b,
+        ),
+      });
+    }
 
     const event = await tx.customerLinkEvent.create({
       data: {
@@ -516,22 +579,22 @@ export class CustomerLinkCopyStore {
   private async removePendingAmong(
     tx: Prisma.TransactionClient,
     refs: ReadonlyArray<{ tenantId: string; customerId: string }>,
-  ): Promise<void> {
+  ): Promise<RemovedPair[]> {
     const unique = [
       ...new Map(
         refs.map((r) => [`${r.tenantId}:${r.customerId}`, r]),
       ).values(),
     ];
-    if (unique.length < 2) return;
+    if (unique.length < 2) return [];
     const set = Prisma.join(
       unique.map((r) => Prisma.sql`(${r.tenantId}, ${r.customerId})`),
     );
-    await tx.$queryRaw(
+    return tx.$queryRaw<RemovedPair[]>(
       Prisma.sql`DELETE FROM "customer_pair_decisions"
         WHERE "status" = 'PENDING'
           AND ("tenantAId", "customerAId") IN (${set})
           AND ("tenantBId", "customerBId") IN (${set})
-        RETURNING "id"`,
+        RETURNING "id", "tenantAId", "customerAId", "tenantBId", "customerBId"`,
     );
   }
 

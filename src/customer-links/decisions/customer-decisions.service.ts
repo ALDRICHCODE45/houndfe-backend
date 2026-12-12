@@ -12,7 +12,9 @@
  *     DUPLICATE_CHECK): new group / join / merge, 409 GROUP_CONFLICT, 404
  *     CUSTOMER_NOT_FOUND, an already linked pair answers LINKED. The pair's
  *     decision (PENDING, or a DISTINCT resolved from the inbox) is removed
- *     and audited `DECISION` / `RESOLVED_SAME`; LINK rows audit the link.
+ *     and audited `DECISION` / `RESOLVED_SAME` once (a PENDING one by the
+ *     core, which audits every PENDING pair a link removes); LINK rows
+ *     audit the link.
  *   - DISTINCT: stores the canonical pair as DISTINCT (or converts the
  *     PENDING); visible on both customers, never asked again.
  *   - LATER: stores PENDING; an existing PENDING stays; a DISTINCT is never
@@ -315,8 +317,10 @@ export class CustomerDecisions {
     const members = [mine, other];
     const result = await this.inTx(async (tx) => {
       await this.links.lockCustomers(tx, members);
-      // Read before linking: linkInTx itself drops a PENDING decision.
-      const before = await this.store.pairState(tx, mine, other);
+      // A LINKED answer already removed (and audited RESOLVED_SAME) the
+      // pair's PENDING decision in linkInTx; what is left here (a DISTINCT,
+      // or any decision of an already linked pair) is removed and audited
+      // now, so each removed decision has exactly one RESOLVED_SAME row.
       const r = await this.linker.linkInTx(tx, call, members);
       const groupId =
         r.status === 'LINKED' ||
@@ -324,8 +328,11 @@ export class CustomerDecisions {
           ? r.groupId
           : null;
       if (groupId) {
-        await this.links.removeDecisions(tx, members, ['PENDING', 'DISTINCT']);
-        if (before.decision) {
+        const removed = await this.links.removeDecisions(tx, members, [
+          'PENDING',
+          'DISTINCT',
+        ]);
+        if (removed.length) {
           await this.links.recordEvents(tx, [
             this.decisionEvent(call, groupId, mine, other, 'RESOLVED_SAME'),
           ]);

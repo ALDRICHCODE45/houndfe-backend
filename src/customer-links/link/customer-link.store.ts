@@ -46,6 +46,16 @@ export interface CustomerLinkEventRow {
   code: string | null;
 }
 
+/** A decision row removed by a link, with its pair (canonical order). */
+export interface RemovedPairDecision {
+  id: string;
+  status: string;
+  tenantAId: string;
+  customerAId: string;
+  tenantBId: string;
+  customerBId: string;
+}
+
 /** Longest a group's transaction may wait for / hold its locks. */
 const TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const;
 const MAX_LOCK_ROUNDS = 5;
@@ -213,12 +223,13 @@ export class CustomerLinkStore {
    * are both in `refs` (the final member set of a group after a link, join
    * or merge): each side is matched against the explicit tenant/customer
    * pairs, so the canonical order does not matter. DISTINCT decisions stay
-   * as a record. Returns the removed rows.
+   * as a record. Returns the removed rows with their pair (each one is
+   * audited DECISION / RESOLVED_SAME by the linker, doc 76 §7).
    */
   async removePendingAmong(
     tx: Tx,
     refs: readonly CustomerRef[],
-  ): Promise<Array<{ id: string; status: string }>> {
+  ): Promise<RemovedPairDecision[]> {
     const unique = [
       ...new Map(
         refs.map((r) => [`${r.tenantId}:${r.customerId}`, r]),
@@ -228,12 +239,12 @@ export class CustomerLinkStore {
     const set = Prisma.join(
       unique.map((r) => Prisma.sql`(${r.tenantId}, ${r.customerId})`),
     );
-    return tx.$queryRaw<Array<{ id: string; status: string }>>(
+    return tx.$queryRaw<RemovedPairDecision[]>(
       Prisma.sql`DELETE FROM "customer_pair_decisions"
         WHERE "status" = 'PENDING'
           AND ("tenantAId", "customerAId") IN (${set})
           AND ("tenantBId", "customerBId") IN (${set})
-        RETURNING "id", "status"::text AS "status"`,
+        RETURNING "id", "status"::text AS "status", "tenantAId", "customerAId", "tenantBId", "customerBId"`,
     );
   }
 
