@@ -544,8 +544,8 @@ Parámetros: `?cursor=&limit=50` (`limit` 1–50; fuera de rango o cursor invál
 | `PAIR_VARIANTS` | emparejar variantes a mano (§6.3) | `PAIRED` |
 | `DISMISS` / `UNDISMISS` | «No son el mismo» y deshacer (§6.5) | `DISMISSED` / `UNDISMISSED` |
 
-- `reason` y `code`: los mismos motivos y códigos que devolvió la operación (p. ej. `SKIPPED` + `CONFLICT`, `VALIDATION` + `SKU_TAKEN`).
-- `keys`: solo en `APPLY` (claves de §5.1 aplicadas y excluidas en esa sucursal) y en `PAIR_VARIANTS` (`applied` = `variantLinkKey` afectadas). En las demás operaciones, `{ "applied": [], "excluded": [] }`.
+- `reason` y `code`: los mismos motivos y códigos que devolvió la operación (p. ej. `SKIPPED` + `CONFLICT`, o `VALIDATION` + `code: "LINKED_VARIANT_HAS_STOCK"`; `SKU_TAKEN` es un `reason` y viene con `code: null`).
+- `keys`: solo en `APPLY` (claves de §5.1 pedidas para esa sucursal y excluidas; si el `status` es `APPLIED`, `applied` son las aplicadas; si es `SKIPPED`, `UNCHANGED` o `FAILED`, son las que se intentaron) y en `PAIR_VARIANTS` (`applied` = `variantLinkKey` afectadas). En las demás operaciones, `{ "applied": [], "excluded": [] }`.
 - `warnings`: los avisos de la operación (`COST_NOT_COPIED`, `IMAGES_NOT_COPIED`).
 - `by`: quién lo hizo. En la práctica siempre viene (una persona con eventos no se puede borrar); el FE igual debe tolerar `null`.
 - `source` / `target`: el nombre de la sucursal siempre se muestra. `productId` y `productName` solo si tenés `read:Product` en esa sucursal (en la actual, siempre); si no, `null`. `target` es `null` en eventos sin sucursal destino. En `LINK`, `source.productId` es `null` cuando la sucursal actual no forma parte de ese vínculo. En `UNLINK`, origen y destino son el mismo producto.
