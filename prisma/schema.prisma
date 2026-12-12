@@ -733,6 +733,12 @@ model Tenant {
   productVariantLinks             ProductVariantLink[]
   productLinkEventsSource         ProductLinkEvent[] @relation("ProductLinkEventSource")
   productLinkEventsTarget         ProductLinkEvent[] @relation("ProductLinkEventTarget")
+  // linked-customers / T1 (doc 76 §2) — cross-branch customer link rows
+  // naming this sucursal (NOT tenant-scoped: see
+  // src/customer-links/customer-link-groups.repository.ts).
+  customerLinkMembers             CustomerLinkMember[]
+  customerLinkEventsSource        CustomerLinkEvent[] @relation("CustomerLinkEventSource")
+  customerLinkEventsTarget        CustomerLinkEvent[] @relation("CustomerLinkEventTarget")
 
   @@index([isActive, catalogPublished, name])
       @@map("tenants")
@@ -3036,6 +3042,13 @@ model User {
   preferences                 UserPreference[]
   // linked-products / T9 — who dismissed a pair (SetNull, attribution only).
   productLinkDismissals       ProductLinkDismissal[]
+  // linked-customers / T1 (doc 76 §2) — link attribution and pair decision
+  // authors / resolvers (SetNull), link audit actor (Restrict).
+  customerLinkGroupsCreated     CustomerLinkGroup[]
+  customerLinkMembersLinked     CustomerLinkMember[]
+  customerLinkEvents            CustomerLinkEvent[]
+  customerPairDecisionsMade     CustomerPairDecision[] @relation("CustomerPairDecisionCreatedBy")
+  customerPairDecisionsResolved CustomerPairDecision[] @relation("CustomerPairDecisionResolvedBy")
 
   @@map("users")
 }
@@ -3230,9 +3243,19 @@ model Customer {
   // bot-sale-cancel / T4 (doc 74 §8.3) — store credit payouts (refunds).
   storeCreditPayouts      SaleRefund[]
 
+  // linked-customers / T1 (doc 76 §1, §2) — its cross-branch link group
+  // membership (0..1) and its «¿es el mismo?» pair decisions, as side A or
+  // side B of the canonical order (deleting the customer deletes them).
+  linkMember     CustomerLinkMember?
+  pairDecisionsA CustomerPairDecision[] @relation("CustomerPairDecisionA")
+  pairDecisionsB CustomerPairDecision[] @relation("CustomerPairDecisionB")
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  // linked-customers / T1 — target of the composite (tenantId, customerId)
+  // FKs of the link tables: the customer must live in that sucursal.
+  @@unique([tenantId, id])
   @@index([tenantId])
   @@index([tenantId, phoneCountryCode, phone])
   @@map("customers")
@@ -7059,4 +7082,134 @@ model ProductLinkDismissal {
   @@unique([tenantAId, productAId, tenantBId, productBId], map: "product_link_dismissals_pair_key")
   @@index([tenantBId, productBId])
   @@map("product_link_dismissals")
+}
+
+// ============================================================================
+// LINKED CUSTOMERS (linked-customers / T1 — doc 76 §1, §2, §7)
+// ============================================================================
+// A link group joins "the same customer" across sucursales of one client.
+// Each customer stays its own per-sucursal record: sales, debt, credit, store
+// credit, isTrusted, addresses and pets are never shared nor propagated by the
+// link (S8). These rows name several tenants, so the models are deliberately
+// NOT in TENANT_SCOPED_MODELS: every query filters the tenants explicitly
+// (src/customer-links/). Invariants:
+//   - at most one customer per sucursal in a group  → unique (groupId, tenantId)
+//   - a customer belongs to zero or one group       → unique (tenantId, customerId)
+//   - a group left with ≤ 1 member is dissolved     → dissolveIfSingleton()
+
+enum CustomerLinkOrigin {
+  COPY
+  LINK
+  DUPLICATE_CHECK
+}
+
+model CustomerLinkGroup {
+  id          String   @id @default(uuid())
+  createdAt   DateTime @default(now())
+  // Attribution only (SetNull): deleting a person never deletes nor blocks a
+  // group that other sucursales still share.
+  createdById String?
+
+  createdBy User?                @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  members   CustomerLinkMember[]
+  events    CustomerLinkEvent[]
+
+  @@map("customer_link_groups")
+}
+
+model CustomerLinkMember {
+  id         String             @id @default(uuid())
+  groupId    String
+  tenantId   String
+  customerId String
+  origin     CustomerLinkOrigin
+  linkedAt   DateTime           @default(now())
+  linkedById String?
+
+  group    CustomerLinkGroup @relation(fields: [groupId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  // Composite FK: the customer must live in `tenantId`. Deleting the
+  // customer deletes its membership (doc 76 §2).
+  customer Customer          @relation(fields: [tenantId, customerId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  linkedBy User?             @relation(fields: [linkedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([tenantId, customerId])
+  // Also serves every groupId lookup (leading column): no separate index.
+  @@unique([groupId, tenantId])
+  @@map("customer_link_members")
+}
+
+// «¿Es el mismo cliente?» (doc 76 §1, §5): PENDING = «Decidir después» (the
+// possible-duplicates inbox), DISTINCT = «Es otro cliente» (visible on both
+// customers, never asked again). SAME is not stored: it links the pair.
+enum CustomerPairDecisionStatus {
+  PENDING
+  DISTINCT
+}
+
+// One row per unordered pair of customers of DIFFERENT sucursales, stored in
+// canonical order: side A has the smaller tenant id (byte order; see
+// canonicalCustomerPair()). Migration-only CHECKs: "tenantAId" < "tenantBId"
+// (COLLATE "C") enforces the order and the different sucursales;
+// "matchedBy" is a non-empty subset of {PHONE, EMAIL}. Names two tenants, so
+// NOT in TENANT_SCOPED_MODELS: every query names its tenants.
+model CustomerPairDecision {
+  id           String                     @id @default(uuid())
+  tenantAId    String
+  customerAId  String
+  tenantBId    String
+  customerBId  String
+  status       CustomerPairDecisionStatus
+  matchedBy    String[]
+  createdById  String?
+  createdAt    DateTime                   @default(now())
+  resolvedById String?
+  resolvedAt   DateTime?
+
+  // Composite FKs: each customer lives in its sucursal; deleting either one
+  // deletes the decision.
+  customerA  Customer @relation("CustomerPairDecisionA", fields: [tenantAId, customerAId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  customerB  Customer @relation("CustomerPairDecisionB", fields: [tenantBId, customerBId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  // Attribution only (SetNull).
+  createdBy  User?    @relation("CustomerPairDecisionCreatedBy", fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  resolvedBy User?    @relation("CustomerPairDecisionResolvedBy", fields: [resolvedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([tenantAId, customerAId, tenantBId, customerBId], map: "customer_pair_decisions_pair_key")
+  @@index([tenantBId, customerBId])
+  @@map("customer_pair_decisions")
+}
+
+// One row per target sucursal per copy / apply / link / unlink / decision
+// (doc 76 §7), same shape as ProductLinkEvent after its phase 4. `op` and
+// `status` are text (validated in code). Never stores values, only key
+// names. Audit evidence: the actor and the tenants are Restrict; the group
+// is SetNull so the history survives a dissolve; the customer ids are plain
+// ids with NO foreign key, so the history survives deleting either customer.
+model CustomerLinkEvent {
+  id               String   @id @default(uuid())
+  groupId          String?
+  actorId          String
+  sourceTenantId   String
+  targetTenantId   String?
+  sourceCustomerId String?
+  targetCustomerId String?
+  op               String
+  fields           String[] @default([])
+  excludedKeys     String[] @default([])
+  warnings         String[] @default([])
+  status           String
+  reason           String?
+  code             String?
+  createdAt        DateTime @default(now())
+
+  group        CustomerLinkGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  actor        User               @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  sourceTenant Tenant             @relation("CustomerLinkEventSource", fields: [sourceTenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  targetTenant Tenant?            @relation("CustomerLinkEventTarget", fields: [targetTenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([groupId, createdAt])
+  // GET /customers/:id/link-history (doc 76 §7), newest first per side.
+  @@index([sourceTenantId, sourceCustomerId, createdAt(sort: Desc), id(sort: Desc)], map: "customer_link_events_source_history_idx")
+  @@index([targetTenantId, targetCustomerId, createdAt(sort: Desc), id(sort: Desc)], map: "customer_link_events_target_history_idx")
+  @@map("customer_link_events")
 }

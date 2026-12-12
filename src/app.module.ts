@@ -119,6 +119,7 @@ import { SearchRecentsModule } from './search-recents/search-recents.module';
 import { ProductLinksModule } from './product-links/product-links.module';
 import { ProductLinkCopiesModule } from './product-links/copies/product-link-copies.module';
 import { ProductLinkSuggestionsModule } from './product-links/suggestions/suggestions.module';
+import { CustomerLinksModule } from './customer-links/customer-links.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -287,6 +288,9 @@ import { TransfersModule } from './transfers/transfers.module';
     ProductLinkCopiesModule,
     // linked-products / T9 — /product-links/suggestions and /dismissals.
     ProductLinkSuggestionsModule,
+    // linked-customers (doc 76) — /customer-links/*,
+    // /me/preferences/linked-customers.
+    CustomerLinksModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +
