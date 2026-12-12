@@ -248,7 +248,7 @@ Parámetros: `?cursor=&limit=50` (`limit` 1–50; fuera de rango o cursor invál
   - `name` (la sucursal) siempre;
   - `customerName` (nombre actual del cliente) siempre, igual que `GET /customers/:id/linked` con `NONE` y la bandeja, aunque no seas miembro de esa sucursal; `null` si ese lado no tiene cliente (una copia no creada) o el cliente se borró;
   - `customerId` solo si sos miembro de esa sucursal (activa) con `read:Customer` allí (en la actual, siempre); si no, `null`. Nunca otro dato del cliente.
-- `target` es `null` en eventos sin sucursal destino. En `UNLINK`, origen y destino son el mismo cliente (el que sale del grupo). En `LINK` hay un evento por sucursal del grupo resultante, incluida la actual (origen y destino = este cliente).
+- `target` es `null` en eventos sin sucursal destino. En `UNLINK`, origen y destino son el mismo cliente (el que sale del grupo). En `LINK` hay un evento por sucursal involucrada: las del pedido (incluida la actual, con origen y destino = este cliente) y las de los grupos que se fusionaron en otro. Los demás miembros de un grupo al que alguien se suma no reciben evento: su historial no cambia.
 - El historial sobrevive al borrado del otro cliente (su `customerId` queda; `customerName` viene `null`).
 
 ## 8. Permisos
