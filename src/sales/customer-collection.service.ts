@@ -94,6 +94,7 @@ import {
   sharedStoreCreditDisabled,
   type LockedStoreCreditSource,
 } from '../customer-links/shared-money/shared-store-credit';
+import { LinkedStoreCreditReader } from '../customer-links/shared-money/linked-store-credit.reader';
 import {
   assertSourcesCover,
   sourceOf,
@@ -251,6 +252,10 @@ export class CustomerCollectionService {
     // SHARED_STORE_CREDIT_DISABLED.
     @Optional()
     private readonly sharedStoreCredit?: SharedStoreCredit,
+    // linked-customers / T13b (doc 76 §9.7 «Lectura») — the preview's
+    // `customer.linkedStoreCredit`; absent = no key.
+    @Optional()
+    private readonly linkedStoreCredit?: LinkedStoreCreditReader,
   ) {}
 
   // ─────────────────────────────── preview ───────────────────────────────
@@ -284,7 +289,23 @@ export class CustomerCollectionService {
       );
     }
     const resolved = await this.resolveTenders(tenders);
-    return this.buildPreview(customer, allocation, resolved, dto.saleIds);
+    const preview = await this.buildPreview(
+      customer,
+      allocation,
+      resolved,
+      dto.saleIds,
+    );
+    // T13b (§9.7) — the balances of the linked customers in the other
+    // sucursales (sucursal name + amount), only with the switch on and a
+    // real group. Only this preview reads it (not the 409 body of apply).
+    const linkedStoreCredit = await this.linkedStoreCredit?.read(
+      this.tenantPrisma.getTenantId(),
+      customerId,
+      this.tenantPrisma.getClient(),
+    );
+    if (!linkedStoreCredit) return preview;
+    const extra = { linkedStoreCredit };
+    return { ...preview, customer: { ...preview.customer, ...extra } };
   }
 
   // ──────────────────────────────── apply ────────────────────────────────

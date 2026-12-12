@@ -331,14 +331,20 @@ Cuando está prendido y el cliente está en un grupo real:
 
 ### 9.7 Saldo a favor compartido (`sharedStoreCredit: true`), fase 5b
 
-**Lectura.** En el cliente (detalle, borrador/venta, cobro) se suma:
+**Lectura.** En el cliente se suma:
 
 ```json
 "linkedStoreCredit": { "totalAvailableCents": 30000,
   "branches": [ { "tenantId": "norte", "name": "Norte", "balanceCents": 10000, "current": true },
                 { "tenantId": "centro", "name": "Centro", "balanceCents": 20000, "current": false } ] }
 ```
-Con el ajuste prendido, el negocio decidió que el saldo es usable en cualquier sucursal vinculada: los saldos por sucursal se muestran a quien puede cobrar en la actual, aunque no tenga acceso a la otra sucursal (solo nombre de sucursal y monto; ningún otro dato del cliente de allá).
+- Dónde: `GET /customers/:id` y las respuestas de detalle de alta, edición, archivar y restaurar (al lado de `storeCreditBalanceCents`); el bloque `customer` de los borradores (`GET /sales/drafts/:id`, `GET /sales/drafts` y toda respuesta de borrador) y del detalle de venta (`GET /sales/:id`); y `customer` de la vista previa de «Cobrar todo» (`POST /customers/:id/collections/preview`; el 409 del cobro no lo trae).
+- No cambian: las filas de `GET /customers`, `GET /customers/listing` y `GET /sales` (no traen la clave).
+- Solo existe con el ajuste prendido y un grupo real (al menos dos clientes vinculados que existan, este incluido); si no, la clave no viene (no es `null`).
+- `branches` trae **todas** las sucursales del grupo con su saldo (también la actual, `current: true`, primera; las demás por nombre). `totalAvailableCents` = suma de todas. El saldo de la actual es el mismo que `storeCreditBalanceCents`.
+- Con el ajuste prendido, el negocio decidió que el saldo es usable en cualquier sucursal vinculada: los saldos por sucursal se muestran a quien puede leer el cliente o la venta en la sesión, aunque no tenga acceso a la otra sucursal (solo nombre de sucursal y monto; ningún otro dato del cliente de allá, ni su id).
+
+**Libro del saldo a favor de la otra sucursal.** En `GET /customers/:id/store-credit/movements` (doc 74 §8.1) de Centro, el `SALE_PAYMENT` de un uso desde Norte y el `SALE_PAYMENT_RETURN` de su cancelación traen la venta de Norte con su folio y la sucursal: `"sale": { "id", "folio": "N-…", "branch": { "tenantId": "norte", "name": "Norte" } }`. Los movimientos de ventas propias siguen como siempre (`{ id, folio }`, sin `branch`).
 
 **Uso.** El pago `{ "method": "store_credit", "amountCents", "sourceTenantId"? }` en el cobro del POS y en abonos (`POST /sales/:id/payments`, `POST /customers/:id/collections`):
 - sin `sourceTenantId` (o igual a la sucursal actual): como hoy;
@@ -360,10 +366,26 @@ Con el ajuste prendido, el negocio decidió que el saldo es usable en cualquier 
 
 Cada uso cruzado escribe un movimiento: `USE` (Norte usó $X del saldo de Centro → Norte debe $X a Centro), `REVERSAL` (cancelación) y `SETTLEMENT` (se saldó entre sucursales).
 
-- `GET /inter-branch/store-credit/balances` → saldo neto por par de sucursales: `{ items: [ { "debtor": { tenantId, name }, "creditor": { tenantId, name }, "netCents": 20000 } ] }` (solo pares que tocan sucursales donde tenés la clave de lectura).
-- `GET /inter-branch/store-credit/movements?tenantId=&cursor=&limit=` → movimientos con venta (folio), cliente, monto, quién y cuándo.
-- `POST /inter-branch/store-credit/settlements` `{ debtorTenantId, creditorTenantId, amountCents, note }` → registra que se saldó (no mueve caja; es el registro de la conciliación).
-- Claves nuevas: `read:InterBranchBalance` y `create:InterBranchSettlement` (en la sucursal deudora o acreedora del par).
+Saldo de un par: lo que Norte debe a Centro = Σ `USE` − Σ `REVERSAL` − Σ `SETTLEMENT` de Norte→Centro, menos lo mismo de Centro→Norte (si Centro también usó saldo de Norte, se compensa). El que queda positivo es el deudor; puede invertirse (una cancelación después de saldar devuelve el saldo al cliente en Centro, y entonces Centro le debe a Norte).
+
+Visibilidad: «sucursales que puedo ver» = sucursales activas donde sos miembro con `read:InterBranchBalance` (la de la sesión no hace falta ni alcanza sola). Sin ninguna → 403 `INSUFFICIENT_PERMISSIONS`. Todas las rutas responden `Cache-Control: no-store`.
+
+- `GET /inter-branch/store-credit/balances` → `{ items: [ { "debtor": { tenantId, name }, "creditor": { tenantId, name }, "netCents": 20000 } ] }`: un renglón por par que debe algo (`netCents > 0`), solo pares que tocan alguna sucursal que podés ver; los pares en 0 no vienen. Orden: mayor deuda primero.
+- `GET /inter-branch/store-credit/movements?tenantId=&cursor=&limit=` → `{ items, nextCursor }`, del más nuevo al más viejo (`createdAt`, `id`), cursor opaco como doc 75 §8.1; `limit` 1–50 (50); cursor o `limit` inválido → 400 `INVALID_ARGUMENT`. Sin `tenantId`: movimientos de pares que tocan sucursales que podés ver; con `tenantId`: solo los de esa sucursal (como deudora o acreedora), que tenés que poder ver (si no, 403). Cada fila:
+
+```json
+{ "id": "…", "kind": "USE", "amountCents": 2000,
+  "debtor": { "tenantId": "norte", "name": "Norte" }, "creditor": { "tenantId": "centro", "name": "Centro" },
+  "sale": { "id": "…", "folio": "N-…" }, "customer": { "name": "Ana López" },
+  "note": null, "by": { "id": "…", "name": "Cajera Norte" }, "at": "2026-12-12T16:00:00.000Z" }
+```
+  `kind`: `USE` | `REVERSAL` | `SETTLEMENT`. `sale` es la venta de la sucursal deudora (solo id y folio); `customer` solo el nombre (el de la venta; si ya no existe, el de la sucursal acreedora). En `SETTLEMENT`, `sale` y `customer` son `null` y `note` trae la nota. `by` es `null` si el usuario se borró.
+- `POST /inter-branch/store-credit/settlements` `{ "debtorTenantId", "creditorTenantId", "amountCents", "note"? }` → **201** `{ "movement": { …fila SETTLEMENT como arriba… }, "netCents": 1500 }` (`netCents` = lo que sigue debiendo el deudor después). Registra que se saldó: **no mueve caja ni saldo a favor**, es el registro de la conciliación.
+  - Exige `create:InterBranchSettlement` en la sucursal deudora **o** en la acreedora (ser miembro, sucursal activa); si no, 403. La sucursal de la sesión no importa.
+  - `amountCents` entero 1–2147483647; `note` opcional hasta 500 (vacía → `null`); ids 1–100 caracteres; otro campo → 400. Deudora = acreedora → 400 `INVALID_ARGUMENT`.
+  - `amountCents` mayor a lo que el deudor debe hoy (o el par no debe nada en esa dirección) → 422 `SETTLEMENT_EXCEEDS_BALANCE` con `netCents` (lo que debe hoy, 0 si nada; también en `details`). No se escribe nada.
+  - Dos registros del mismo par a la vez se hacen uno después del otro (bloqueo por par), así nunca se salda más de lo que se debe.
+- Claves nuevas: `read:InterBranchBalance` y `create:InterBranchSettlement` (por sucursal; las tiene el rol Gerente de fábrica, script `grant-linked-customer-money-permissions.cjs` para bases existentes).
 
 ### 9.9 Lo que no cambia
 - Pagos de saldo a favor a transferencia (`payouts`), ajustes manuales y el bloqueo de borrar un cliente con saldo: siguen siendo por sucursal.
@@ -385,6 +407,7 @@ Cada uso cruzado escribe un movimiento: `USE` (Norte usó $X del saldo de Centro
 | 422 | `STORE_CREDIT_SOURCE_NOT_LINKED` | `sourceTenantId` sin cliente vinculado allí |
 | 422 | `SHARED_STORE_CREDIT_DISABLED` | `sourceTenantId` de otra sucursal con el ajuste apagado |
 | 400 | `STORE_CREDIT_SOURCE_INVALID` / `STORE_CREDIT_SOURCE_DUPLICATE` | origen inválido o repetido (§9.7) |
+| 422 | `SETTLEMENT_EXCEEDS_BALANCE` | registro de saldo entre sucursales mayor a lo que se debe hoy (`netCents`) (§9.8) |
 
 ## 11. Fases
 

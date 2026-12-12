@@ -3,7 +3,11 @@
  *
  * Implements persistence operations for Sales using Prisma ORM.
  */
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import {
+  LinkedStoreCreditReader,
+  type LinkedStoreCreditBlock,
+} from '../../customer-links/shared-money/linked-store-credit.reader';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import type {
   DraftSaleResponse,
@@ -91,6 +95,23 @@ const DRAFT_CUSTOMER_SUMMARY_INCLUDE = {
     storeCreditBalanceCents: true,
   },
 } as const;
+
+/**
+ * linked-customers / T13b (S6, doc 76 §9.7 «Lectura») — the `customer`
+ * block plus `linkedStoreCredit` when the reader answered one for it
+ * (sharedStoreCredit on + real group); otherwise the block unchanged (key
+ * absent). Spread from a variable so the port types stay as they are.
+ */
+export function withLinkedStoreCredit<T extends { id: string } | null>(
+  customer: T,
+  blocks: ReadonlyMap<string, LinkedStoreCreditBlock>,
+): T {
+  if (!customer) return customer;
+  const linkedStoreCredit = blocks.get(customer.id);
+  if (!linkedStoreCredit) return customer;
+  const extra = { linkedStoreCredit };
+  return { ...customer, ...extra };
+}
 
 /**
  * `customer` / `shippingAddress` summaries of a draft response, from a sale
@@ -556,7 +577,33 @@ function rowHasStockShortage(row: { stockShortages?: unknown[] }): boolean {
 
 @Injectable()
 export class PrismaSaleRepository implements ISaleRepository {
-  constructor(private readonly tenantPrisma: TenantPrismaService) {}
+  constructor(
+    private readonly tenantPrisma: TenantPrismaService,
+    // linked-customers / T13b (doc 76 §9.7) — `customer.linkedStoreCredit`
+    // of the draft reads and the sale detail. Global SharedMoneyModule;
+    // absent (direct constructors) = no key.
+    @Optional()
+    private readonly linkedStoreCredit?: LinkedStoreCreditReader,
+  ) {}
+
+  /**
+   * linked-customers / T13b — `linkedStoreCredit` of the given customers of
+   * the session sucursal, ONE batched read through the session client (a
+   * transaction sees its own writes). Empty without customers or reader.
+   */
+  private async linkedStoreCreditOf(
+    customerIds: ReadonlyArray<string | null | undefined>,
+  ): Promise<Map<string, LinkedStoreCreditBlock>> {
+    const ids = [
+      ...new Set(customerIds.filter((id): id is string => Boolean(id))),
+    ];
+    if (!this.linkedStoreCredit || ids.length === 0) return new Map();
+    return this.linkedStoreCredit.readMany(
+      this.requireTenantId(),
+      ids,
+      this.tenantPrisma.getClient(),
+    );
+  }
 
   private requireTenantId(): string {
     const tenantId = this.tenantPrisma.getTenantId();
@@ -1286,7 +1333,7 @@ export class PrismaSaleRepository implements ISaleRepository {
       // charge path uses (Unit 5) — single source of truth, no math
       // duplication.
       ...sale.previewTotals(),
-      ...toDraftSummaries(saleData),
+      ...(await this.withDraftLinkedStoreCredit(toDraftSummaries(saleData))),
       // pos-orders-shipping / T3 — order totals + block (after the preview
       // totals: `totalCents` includes the order's shipping charge).
       ...(await this.draftOrderFields(saleData, sale)),
@@ -1362,13 +1409,30 @@ export class PrismaSaleRepository implements ISaleRepository {
     userId: string,
   ): Promise<DraftSaleResponse[]> {
     const drafts = await this.loadDraftsByUserId(userId);
+    // T13b — one batched `linkedStoreCredit` read for every draft customer.
+    const linked = await this.linkedStoreCreditOf(
+      drafts.map(({ summaries }) => summaries.customer?.id),
+    );
     return Promise.all(
       drafts.map(async ({ sale, summaries, row }) => ({
         ...sale.toResponse(),
         ...summaries,
+        customer: withLinkedStoreCredit(summaries.customer, linked),
         ...(await this.draftOrderFields(row, sale)),
       })),
     );
+  }
+
+  /** T13b — the draft `customer` summary plus its `linkedStoreCredit`. */
+  private async withDraftLinkedStoreCredit(
+    summaries: ReturnType<typeof toDraftSummaries>,
+  ): Promise<ReturnType<typeof toDraftSummaries>> {
+    if (!summaries.customer) return summaries;
+    const linked = await this.linkedStoreCreditOf([summaries.customer.id]);
+    return {
+      ...summaries,
+      customer: withLinkedStoreCredit(summaries.customer, linked),
+    };
   }
 
   private async loadDraftsByUserId(userId: string): Promise<
@@ -3287,6 +3351,11 @@ export class PrismaSaleRepository implements ISaleRepository {
       })),
     );
 
+    // linked-customers / T13b (§9.7) — `customer.linkedStoreCredit`.
+    const linkedStoreCredit = await this.linkedStoreCreditOf([
+      sale.customer?.id,
+    ]);
+
     return {
       id: sale.id,
       folio: sale.folio,
@@ -3315,6 +3384,9 @@ export class PrismaSaleRepository implements ISaleRepository {
               ? `${sale.customer.firstName} ${sale.customer.lastName}`
               : sale.customer.firstName,
             storeCreditBalanceCents: sale.customer.storeCreditBalanceCents,
+            ...(linkedStoreCredit.has(sale.customer.id)
+              ? { linkedStoreCredit: linkedStoreCredit.get(sale.customer.id) }
+              : {}),
           }
         : null,
       cashier: sale.user,

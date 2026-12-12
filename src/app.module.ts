@@ -125,6 +125,7 @@ import { CustomerLinkPrefillModule } from './customer-links/prefill/customer-lin
 import { CustomerLinkUnlinkModule } from './customer-links/unlink/customer-link-unlink.module';
 import { SharedMoneyModule } from './customer-links/shared-money/shared-money.module';
 import { BusinessSettingsModule } from './business-settings/business-settings.module';
+import { InterBranchModule } from './inter-branch/inter-branch.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -307,6 +308,8 @@ import { TransfersModule } from './transfers/transfers.module';
     // optionally) and GET|PUT /business-settings/linked-customers.
     SharedMoneyModule,
     BusinessSettingsModule,
+    // linked-customers / T13b (doc 76 §9.8) — «Norte le debe a Centro».
+    InterBranchModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +

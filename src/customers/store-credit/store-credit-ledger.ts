@@ -171,10 +171,56 @@ export interface StoreCreditMovementView {
   amountCents: number;
   balanceAfterCents: number;
   reason: string | null;
-  sale: { id: string; folio: string | null } | null;
+  /**
+   * linked-customers / T13b (doc 76 §9.7) — `branch` only on a movement of
+   * this ledger written by ANOTHER sucursal's sale (cross-branch use or its
+   * cancellation): that sucursal; `folio` is then that sale's folio.
+   */
+  sale: {
+    id: string;
+    folio: string | null;
+    branch?: { tenantId: string; name: string };
+  } | null;
   refundId: string | null;
   byUser: { id: string; name: string } | null;
   at: string;
+}
+
+interface CrossSaleRow {
+  movementId: string;
+  tenantId: string;
+  name: string;
+  folio: string | null;
+}
+
+/**
+ * linked-customers / T13b — the other sucursal's sale (folio + sucursal
+ * name) of movements of THIS ledger written by a cross-branch use / its
+ * cancellation, joined through the inter-branch row that names this
+ * sucursal as the creditor and the movement as `creditorMovementId`. Raw SQL
+ * with explicit tenants (the sale is in another sucursal); `saleId` narrows
+ * it through its index.
+ */
+async function readCrossSales(
+  tx: TenantClient,
+  tenantId: string,
+  rows: readonly StoreCreditMovementRow[],
+): Promise<Map<string, CrossSaleRow>> {
+  if (rows.length === 0) return new Map();
+  const saleIds = [...new Set(rows.map((row) => row.saleId!))];
+  const movementIds = rows.map((row) => row.id);
+  const found = await tx.$queryRaw<CrossSaleRow[]>(Prisma.sql`
+    SELECT ib."creditorMovementId" AS "movementId",
+           ib."debtorTenantId" AS "tenantId", t."name", s."folio"
+    FROM "inter_branch_store_credit_movements" ib
+    JOIN "tenants" t ON t."id" = ib."debtorTenantId"
+    LEFT JOIN "sales" s
+      ON s."id" = ib."saleId" AND s."tenantId" = ib."debtorTenantId"
+    WHERE ib."creditorTenantId" = ${tenantId}
+      AND ib."saleId" = ANY(${saleIds})
+      AND ib."creditorMovementId" = ANY(${movementIds})
+      AND ib."kind" IN ('USE', 'REVERSAL')`);
+  return new Map(found.map((row) => [row.movementId, row]));
 }
 
 /** Movement rows → the doc 74 §8.1 view (sale folio and actor name joined). */
@@ -207,15 +253,38 @@ export async function toMovementViews(
     sales.map((sale) => [sale.id, sale.folio]),
   );
   const nameOf = new Map<string, string>(users.map((u) => [u.id, u.name]));
+  // T13b — sales not of this sucursal on sale movements: maybe cross-branch.
+  const cross = await readCrossSales(
+    tx,
+    tenantId,
+    rows.filter(
+      (row) =>
+        row.saleId !== null &&
+        !folioOf.has(row.saleId) &&
+        (row.type === 'SALE_DEBIT' || row.type === 'SALE_CANCEL_RESTORE'),
+    ),
+  );
+  const saleView = (
+    row: StoreCreditMovementRow,
+  ): StoreCreditMovementView['sale'] => {
+    if (!row.saleId) return null;
+    const other = cross.get(row.id);
+    if (other) {
+      return {
+        id: row.saleId,
+        folio: other.folio ?? null,
+        branch: { tenantId: other.tenantId, name: other.name },
+      };
+    }
+    return { id: row.saleId, folio: folioOf.get(row.saleId) ?? null };
+  };
   return rows.map((row) => ({
     id: row.id,
     kind: movementKind(row.type, row.amountCents),
     amountCents: row.amountCents,
     balanceAfterCents: row.balanceAfterCents,
     reason: row.reason,
-    sale: row.saleId
-      ? { id: row.saleId, folio: folioOf.get(row.saleId) ?? null }
-      : null,
+    sale: saleView(row),
     refundId: row.refundId,
     byUser: row.byUserId
       ? { id: row.byUserId, name: nameOf.get(row.byUserId) ?? '' }

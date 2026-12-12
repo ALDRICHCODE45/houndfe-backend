@@ -9,6 +9,9 @@
  *   - SharedStoreCredit (T13a, §9.7): switch / group checks and the locks of
  *     a cross-branch store credit use or restore (SalesService,
  *     CustomerCollectionService).
+ *   - LinkedStoreCreditReader (T13b, §9.7 «Lectura»): `linkedStoreCredit`
+ *     of the customer detail, the draft / sale `customer` block and the
+ *     collection preview.
  *
  * Global so SalesModule / CustomersModule get them without importing the
  * linked-customers modules (their consumers inject them `@Optional()`: a
@@ -21,6 +24,7 @@ import { SharedMoneySettings } from '../../business-settings/shared-money-settin
 import { ProductLinksModule } from '../../product-links/product-links.module';
 import { SharedCredit } from './shared-credit';
 import { SharedCreditBlockReader } from './shared-credit-block.reader';
+import { LinkedStoreCreditReader } from './linked-store-credit.reader';
 import { SharedStoreCredit } from './shared-store-credit';
 
 @Global()
@@ -31,12 +35,14 @@ import { SharedStoreCredit } from './shared-store-credit';
     SharedCredit,
     SharedCreditBlockReader,
     SharedStoreCredit,
+    LinkedStoreCreditReader,
   ],
   exports: [
     SharedMoneySettings,
     SharedCredit,
     SharedCreditBlockReader,
     SharedStoreCredit,
+    LinkedStoreCreditReader,
   ],
 })
 export class SharedMoneyModule {}

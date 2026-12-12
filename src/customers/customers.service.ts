@@ -22,6 +22,7 @@ import {
 import { safeTimeZone } from './credit/customer-credit';
 import { readCustomerCreditBlocks } from './credit/customer-credit.reader';
 import { SharedCreditBlockReader } from '../customer-links/shared-money/shared-credit-block.reader';
+import { LinkedStoreCreditReader } from '../customer-links/shared-money/linked-store-credit.reader';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   overdueCutoff,
@@ -112,6 +113,10 @@ export class CustomersService {
     // constructors, modules booted without it) = no `shared` key.
     @Optional()
     private readonly sharedCreditBlocks?: SharedCreditBlockReader,
+    // linked-customers / T13b (doc 76 §9.7 «Lectura») — `linkedStoreCredit`
+    // of every detail response. Global SharedMoneyModule; absent = no key.
+    @Optional()
+    private readonly linkedStoreCredit?: LinkedStoreCreditReader,
   ) {}
 
   // ==================== Customer CRUD ====================
@@ -535,6 +540,15 @@ export class CustomersService {
 
     if (!data) throw new EntityNotFoundError('Customer', customerId);
 
+    // linked-customers / T13b (§9.7) — balances of the linked customers in
+    // the other sucursales (sucursal name + amount only), only with
+    // `sharedStoreCredit` on and a real group; the list rows never read it.
+    const linkedStoreCredit = await this.linkedStoreCredit?.read(
+      this.tenantPrisma.getTenantId(),
+      customerId,
+      prisma,
+    );
+
     const customer = Customer.fromPersistence({
       id: data.id,
       firstName: data.firstName,
@@ -572,6 +586,7 @@ export class CustomersService {
       // bot-sale-cancel / T4 (S11, doc 74 §7) — «saldo a favor», with the
       // permission to read the customer (no extra grant).
       storeCreditBalanceCents: data.storeCreditBalanceCents,
+      ...(linkedStoreCredit ? { linkedStoreCredit } : {}),
       // customer-pets / T1: only the detail read (`GET /customers/:id`) adds it.
       ...(options.withPetCount
         ? { activePetsCount: data._count?.pets ?? 0 }
