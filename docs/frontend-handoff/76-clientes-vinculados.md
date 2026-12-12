@@ -118,6 +118,7 @@ Se llama al crear o editar un cliente, antes de guardar.
 - Teléfono normalizado como el bot (E.164: `52`/`521` México, NANP); correo en minúsculas y sin espacios.
 - Busca solo en **otras** sucursales activas donde sos miembro. `customerId` y el nombre completo: con `read:Customer` allí; con `NONE`, solo `customerName` y la sucursal (S5).
 - `customerId` (opcional): el cliente que estás editando; excluye a sus vinculados.
+- Pensado para llamarse mientras se escribe (con espera de ~400 ms): una sola consulta indexada por sucursal legible, sin efectos. Cada coincidencia trae `matchToken`, estable para la misma entrada (mismo cliente, mismo par). Si falla, el FE no debe bloquear el alta.
 - No aparecen: clientes archivados, clientes ya vinculados con este, pares con decisión `DISTINCT`. Un par `PENDING` aparece con `decision: "PENDING"`.
 - Permiso: `create:Customer` o `update:Customer` en la sucursal actual. Máximo 20 coincidencias.
 
@@ -137,7 +138,7 @@ Se llama al crear o editar un cliente, antes de guardar.
 
 ### 5.3 «Traer sus datos»: `GET /customers/:id/linked/:tenantId/prefill`
 
-Con `SAME`, el FE puede ofrecer completar este cliente con los datos del otro. Devuelve los valores de §6.1 del cliente vinculado en esa sucursal, **solo con `read:Customer` allí** (si no, 403). Teléfono solo con `read:CustomerPhone` allí. No escribe nada: el FE los pone en el formulario y la persona guarda.
+Con `SAME`, el FE puede ofrecer completar este cliente con los datos del otro. Devuelve los valores de §6.1 del cliente vinculado en esa sucursal **campo por campo** (`fields: { firstName: {value}, phone: {value} | {redacted:true}, … }`), más sus direcciones (`addresses: [{ id, …campos }]`) y mascotas activas (`pets: [{ id, name, … }]`) para que la persona elija qué traer, **solo con `read:Customer` allí** (si no, 403). Teléfono solo con `read:CustomerPhone` allí. No escribe nada: el FE los pone en el formulario y la persona guarda.
 
 ### 5.4 Bandeja de posibles duplicados
 
@@ -195,7 +196,7 @@ Fase 5 (dinero) agrega una clave: ver §9.4.
 
 ## 9. Crédito y saldo a favor compartidos (fase 5, la última)
 
-**Decisión pendiente del dueño** sobre qué significa «compartido» (§9.5). Hasta entonces todo sigue por sucursal, que es el valor por defecto que el dueño ya eligió.
+**Decidido por el dueño (2026-12-12), las tres opciones recomendadas:** saldo a favor compartido = usar el saldo de otra sucursal con cuenta entre sucursales; crédito compartido = deuda total contra el límite de cada sucursal; reporte «Norte le debe a Centro» desde el inicio de la fase 5. Por defecto todo sigue por sucursal.
 
 ### 9.1 Cómo funciona hoy (por sucursal)
 - **Crédito:** no hay saldo guardado; la deuda es la suma de lo pendiente de las ventas confirmadas del cliente en esa sucursal. Disponible = límite (del cliente o de la sucursal) − deuda. El POS bloquea o pide PIN según la política de la sucursal.
@@ -228,10 +229,10 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 - El bot sigue sin rechazar ventas a crédito; con crédito compartido usa la deuda total para el aviso al personal.
 - Riesgo alto (dinero): bloqueos de varias sucursales en orden fijo, pruebas de concurrencia, verificación independiente y revisión.
 
-### 9.5 Preguntas para el dueño
-1. Saldo a favor compartido: ¿«usar el saldo de otra sucursal con cuenta entre sucursales» (recomendado) o un saldo único del grupo?
-2. Crédito compartido: ¿«deuda total contra el límite de cada sucursal» (recomendado) o un límite único del grupo?
-3. ¿El reporte «Norte le debe a Centro» es necesario desde el inicio o basta con el registro de movimientos?
+### 9.5 Decisiones del dueño (2026-12-12)
+1. Saldo a favor compartido: «Usar el saldo de otra sucursal (Recomendado)».
+2. Crédito compartido: «Deuda total vs límite de cada sucursal (Recomendado)».
+3. Reporte «Norte le debe a Centro»: «Desde el inicio (Recomendado)».
 
 ## 10. Errores nuevos
 
@@ -262,6 +263,5 @@ Decidido por el backend (cambiable si el FE o el dueño prefiere otra cosa):
 - `isTrusted` no se copia ni se propaga (es una decisión de confianza de cada sucursal).
 
 Abiertos:
-- §9.5 (dueño).
 - Barrido automático de duplicados existentes para llenar la bandeja (después; útil tras la importación de Pulpos).
 - Reportes que cuentan a los vinculados como una persona: fuera de este alcance.
