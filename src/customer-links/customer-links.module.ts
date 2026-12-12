@@ -18,11 +18,29 @@ import { CustomerLinkBranches } from './customer-link-branches';
 import { CustomerLinksController } from './customer-links.controller';
 import { LinkedCustomersPreference } from './linked-customers-preference';
 import { LinkedCustomersPreferenceController } from './linked-customers-preference.controller';
+import { LinkedCustomersController } from './linked-read/linked-customers.controller';
+import { LinkedCustomersReader } from './linked-read/linked-customers.reader';
+import { LinkedCustomersRepository } from './linked-read/linked-customers.repository';
 
 @Module({
   imports: [AuthModule, ProductLinksModule],
-  controllers: [CustomerLinksController, LinkedCustomersPreferenceController],
-  providers: [ActiveUserGuard, CustomerLinkBranches, LinkedCustomersPreference],
-  exports: [LinkedCustomersPreference],
+  // T2: `GET /customers/:id/linked` (§3.3, linked-read/).
+  controllers: [
+    CustomerLinksController,
+    LinkedCustomersPreferenceController,
+    LinkedCustomersController,
+  ],
+  providers: [
+    ActiveUserGuard,
+    CustomerLinkBranches,
+    LinkedCustomersPreference,
+    LinkedCustomersRepository,
+    LinkedCustomersReader,
+  ],
+  exports: [
+    LinkedCustomersPreference,
+    LinkedCustomersRepository,
+    LinkedCustomersReader,
+  ],
 })
 export class CustomerLinksModule {}

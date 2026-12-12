@@ -562,6 +562,10 @@ export function buildListingPageSql(
       ) ma ON true`
     : Prisma.empty;
 
+  // linked-customers / T2 (doc 76 §3.2) — `lk`: OTHER branches of the
+  // customer's link group (0 unlinked or a group left with one member). The
+  // own member row names this branch; the group's rows span branches by
+  // design (one per branch, unique (groupId, tenantId)).
   const customerSelect = Prisma.raw(
     CUSTOMER_COLUMNS.map((column) => `pg."${column}"`).join(', '),
   );
@@ -579,6 +583,7 @@ export function buildListingPageSql(
       pa."zipCode" AS "addressZipCode",
       pt."activePetsCount",
       pt."petSpecies",
+      lk."linkedBranchCount",
       ${matchedPetName} AS "matchedPetName"
       ${matchedAddressSelect}
       ${metricsSelect}
@@ -597,6 +602,12 @@ export function buildListingPageSql(
       FROM "customer_pets" p
       WHERE p."tenantId" = ${tenantId} AND p."customerId" = pg."id" AND p."status" = 'ACTIVE'
     ) pt ON true
+    LEFT JOIN LATERAL (
+      SELECT GREATEST(COUNT(gm."id") - 1, 0)::int AS "linkedBranchCount"
+      FROM "customer_link_members" lm
+      JOIN "customer_link_members" gm ON gm."groupId" = lm."groupId"
+      WHERE lm."tenantId" = ${tenantId} AND lm."customerId" = pg."id"
+    ) lk ON true
     LEFT JOIN "global_price_lists" gpl ON gpl."id" = pg."globalPriceListId"
     ${matchedAddressJoin}
     ${orderBy(input, 'pg')}`;

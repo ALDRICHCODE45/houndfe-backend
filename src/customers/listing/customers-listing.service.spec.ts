@@ -29,6 +29,7 @@ const row = (id: string, withMetrics: boolean): CustomerListingRow => ({
   activePetsCount: 0,
   petSpecies: [],
   matchedPetName: null,
+  linkedBranchCount: 0,
   ...(withMetrics
     ? {
         metrics: {

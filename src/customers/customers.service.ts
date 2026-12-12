@@ -76,6 +76,18 @@ export const escapeLike = (term: string) => term.replace(/[\\%_]/g, '\\$&');
 /** Trimmed text, `null` when absent, null or blank. */
 const textOrNull = (value: string | null | undefined) => value?.trim() || null;
 
+/**
+ * linked-customers / T2 (S3, doc 76 §3.2) — the group's member count for
+ * `linkedBranchCount` of the `GET /customers` items, loaded with the list
+ * query (no per-row query). The relation goes through the composite
+ * (tenantId, customerId) FK, so only this branch's own member rows are read.
+ */
+const LINK_COUNT_INCLUDE = {
+  linkMember: {
+    select: { group: { select: { _count: { select: { members: true } } } } },
+  },
+} as const satisfies Prisma.CustomerInclude;
+
 /** audit-fixes D26 — the three delivery fields of a new address. */
 const addressExtras = (dto: CreateAddressDto) => ({
   visualReferences: textOrNull(dto.visualReferences),
@@ -174,6 +186,7 @@ export class CustomersService {
     const include = {
       globalPriceList: { select: { id: true, name: true } },
       addresses: { orderBy: { createdAt: 'asc' } },
+      ...LINK_COUNT_INCLUDE,
     } satisfies Prisma.CustomerInclude;
     const active = { archivedAt: null } satisfies Prisma.CustomerWhereInput;
 
@@ -456,10 +469,13 @@ export class CustomersService {
       include: {
         globalPriceList: { select: { id: true; name: true } };
         addresses: true;
-      };
+      } & typeof LINK_COUNT_INCLUDE;
     }>,
     matchedPetName: string | null,
   ) {
+    // linked-customers / T2 — OTHER branches of the group; a group left
+    // with one member reads as unlinked.
+    const groupMembers = c.linkMember?.group._count.members ?? 0;
     return {
       ...Customer.fromPersistence({
         id: c.id,
@@ -491,6 +507,7 @@ export class CustomersService {
       globalPriceList: c.globalPriceList ?? null,
       addresses: c.addresses,
       matchedPetName,
+      linkedBranchCount: groupMembers > 1 ? groupMembers - 1 : 0,
     };
   }
 

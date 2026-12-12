@@ -54,6 +54,11 @@ export interface CustomerListingRow {
   petSpecies: string[];
   matchedPetName: string | null;
   /**
+   * linked-customers / T2 (S3, doc 76 §3.2) — OTHER branches in the
+   * customer's link group; 0 without a real group (≤ 1 member).
+   */
+  linkedBranchCount: number;
+  /**
    * Present only when a §4.4 location filter is active: the customer's
    * oldest address that matches every active location filter.
    */
