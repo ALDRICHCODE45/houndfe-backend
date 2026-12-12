@@ -16,6 +16,7 @@
  */
 import { Prisma } from '@prisma/client';
 import { enqueueCreditBotOverLimitNotice as enqueueNotice } from '../../notifications/infrastructure/credit-notice.writer';
+import { ConcurrentLockConflictError } from '../../customers/domain/concurrent-lock-conflict.error';
 import { SharedMoneySettings } from '../../business-settings/shared-money-settings';
 import type { BranchCreditSettings } from '../../customers/credit/customer-credit';
 import { customerLockKey } from '../../customer-links/link/customer-link.store';
@@ -39,6 +40,12 @@ interface World {
   sharedCredit: boolean;
   members: Array<{ tenantId: string; customerId: string }>;
   saleStatus?: string;
+  /** the draft's customer at the UNLOCKED read (default 'c-n') */
+  draftCustomerId?: string | null;
+  /** the draft's CURRENT customer (what a re-read under the lock sees) */
+  currentCustomerId?: string | null;
+  /** a lock statement that fails */
+  failOn?: { match: string; error: Error };
   /** debt per `${tenant}:${customer}` */
   debts: Record<string, { open: number; overdue: number }>;
   branch?: Partial<BranchCreditSettings>;
@@ -50,6 +57,10 @@ function fakeTenantPrisma(world: World) {
     $queryRaw: jest.fn((sql: Prisma.Sql) => {
       const text = sql.sql;
       const push = (kind: string) => log.push({ kind, sql });
+      if (world.failOn && text.includes(world.failOn.match)) {
+        push('failed');
+        return Promise.reject(world.failOn.error);
+      }
       if (text.includes('"business_settings"')) {
         push('settings');
         return Promise.resolve([
@@ -66,12 +77,25 @@ function fakeTenantPrisma(world: World) {
       }
       if (text.includes('FOR NO KEY UPDATE OF c')) {
         push('lock:draft-customer');
-        return Promise.resolve([{ id: 'c-n' }]);
+        // legacy statement: re-reads the CURRENT customer of the sale;
+        // shared path: names the id it computed the group locks for.
+        const id = text.includes('"sales"')
+          ? world.currentCustomerId === undefined
+            ? (world.draftCustomerId ?? 'c-n')
+            : world.currentCustomerId
+          : (sql.values[1] as string);
+        return Promise.resolve(id ? [{ id }] : []);
       }
       if (text.includes('SELECT s."customerId", s."status"')) {
         push('read:draft');
         return Promise.resolve([
-          { customerId: 'c-n', status: world.saleStatus ?? 'DRAFT' },
+          {
+            customerId:
+              world.draftCustomerId === undefined
+                ? 'c-n'
+                : world.draftCustomerId,
+            status: world.saleStatus ?? 'DRAFT',
+          },
         ]);
       }
       if (text.includes('FOR NO KEY UPDATE')) {
@@ -161,24 +185,29 @@ const sortedLocks = [
   .map((k) => `advisory:${k}`);
 
 describe('unchanged path (switch off, or no real group)', () => {
-  it.each([
-    ['switch off, linked customer', { sharedCredit: false, members: LINKED }],
-    ['switch on, customer in no group', { sharedCredit: true, members: [] }],
-  ])('%s: lockDraftCustomer runs the same lock statement', async (_l, w) => {
-    const world: World = { ...w, debts: {} };
+  it('switch off, linked customer: lockDraftCustomer runs the same lock statement', async () => {
+    const world: World = { sharedCredit: false, members: LINKED, debts: {} };
     const s = services(world);
     await s.withShared.lockDraftCustomer(SALE_ID);
     await s.without.lockDraftCustomer(SALE_ID);
     const expected = nonSettings(s.legacy.log);
     expect(expected.map((e) => e.kind)).toEqual(['lock:draft-customer']);
-    const actual = nonSettings(s.shared.log).filter(
-      (e) => e.kind !== 'read:draft' && e.kind !== 'members',
-    );
-    expect(actual).toEqual(expected);
-    expect(s.shared.kinds().some((k) => k.startsWith('advisory:'))).toBe(false);
-    if (!world.sharedCredit) {
-      expect(s.shared.kinds()).toEqual(['settings', 'lock:draft-customer']);
-    }
+    expect(nonSettings(s.shared.log)).toEqual(expected);
+    expect(s.shared.kinds()).toEqual(['settings', 'lock:draft-customer']);
+  });
+
+  it('switch on, customer in no group: no advisory lock; the row lock names the customer read from the draft', async () => {
+    const s = services({ sharedCredit: true, members: [], debts: {} });
+    await expect(s.withShared.lockDraftCustomer(SALE_ID)).resolves.toBe('c-n');
+    expect(s.shared.kinds()).toEqual([
+      'settings',
+      'read:draft',
+      'members',
+      'lock:draft-customer',
+    ]);
+    const lock = s.shared.log.find((e) => e.kind === 'lock:draft-customer')!;
+    expect(lock.sql.values).toEqual([NORTE, 'c-n']);
+    expect(lock.sql.sql).not.toContain('"sales"');
   });
 
   it.each([
@@ -253,11 +282,100 @@ describe('shared credit on + real group', () => {
       'members',
       'lock:draft-customer',
     ]);
-    // the customer lock itself is the legacy statement
+    // the row lock names the SAME customer the group locks were computed
+    // for (never a re-read of the sale's customer)
     const lock = s.shared.log.find((e) => e.kind === 'lock:draft-customer')!;
-    await s.without.lockDraftCustomer(SALE_ID);
-    expect(lock.sql.sql).toBe(s.legacy.log[0].sql.sql);
-    expect(lock.sql.values).toEqual(s.legacy.log[0].sql.values);
+    expect(lock.sql.sql).toContain('FOR NO KEY UPDATE OF c');
+    expect(lock.sql.sql).not.toContain('"sales"');
+    expect(lock.sql.values).toEqual([NORTE, 'c-n']);
+  });
+
+  it('the draft customer changed after the group locks: the row lock still names the first customer, so the charge mismatch check (retryable 409) fires before any other group lock', async () => {
+    const s = services({
+      sharedCredit: true,
+      members: LINKED,
+      currentCustomerId: 'c-y',
+      debts: {},
+    });
+    // c-n is returned (not c-y): SalesService compares it with the sale's
+    // customer under the sale lock and aborts (see
+    // charge-customer-lock-order.spec.ts) — c-y's row and group are never
+    // locked under c-n's group locks.
+    await expect(s.withShared.lockDraftCustomer(SALE_ID)).resolves.toBe('c-n');
+    const lock = s.shared.log.find((e) => e.kind === 'lock:draft-customer')!;
+    expect(lock.sql.values).toEqual([NORTE, 'c-n']);
+    expect(s.shared.log.some((e) => e.sql.values.includes('c-y'))).toBe(false);
+  });
+
+  it('the draft had no customer at the unlocked read: no row lock, null (a customer assigned meanwhile is the mismatch 409)', async () => {
+    const s = services({
+      sharedCredit: true,
+      members: LINKED,
+      draftCustomerId: null,
+      currentCustomerId: 'c-y',
+      debts: {},
+    });
+    await expect(s.withShared.lockDraftCustomer(SALE_ID)).resolves.toBeNull();
+    expect(s.shared.kinds()).toEqual(['settings', 'read:draft']);
+  });
+
+  it.each([
+    [
+      'deadlock (P2010 40P01) on the customer row lock',
+      'FOR NO KEY UPDATE OF c',
+      new Prisma.PrismaClientKnownRequestError('deadlock detected', {
+        code: 'P2010',
+        clientVersion: 'test',
+        meta: { code: '40P01' },
+      }),
+    ],
+    [
+      'serialization failure (40001) on the customer row lock',
+      'FOR NO KEY UPDATE OF c',
+      new Prisma.PrismaClientKnownRequestError(
+        'could not serialize access due to concurrent update',
+        { code: 'P2010', clientVersion: 'test', meta: { code: '40001' } },
+      ),
+    ],
+    [
+      'deadlock on a group advisory lock',
+      'pg_advisory_xact_lock',
+      new Prisma.PrismaClientUnknownRequestError(
+        'ERROR: deadlock detected (SQLSTATE 40P01)',
+        { clientVersion: 'test' },
+      ),
+    ],
+  ])(
+    'lockDraftCustomer: a %s is the retryable 409',
+    async (_l, match, error) => {
+      const s = services({
+        sharedCredit: true,
+        members: LINKED,
+        debts: {},
+        failOn: { match, error },
+      });
+      await expect(
+        s.withShared.lockDraftCustomer(SALE_ID),
+      ).rejects.toBeInstanceOf(ConcurrentLockConflictError);
+    },
+  );
+
+  it('lockForCharge: a serialization failure (40001) on the customer row lock is the retryable 409', async () => {
+    const s = services({
+      sharedCredit: true,
+      members: LINKED,
+      debts: {},
+      failOn: {
+        match: 'SELECT "creditEnabled"',
+        error: new Prisma.PrismaClientKnownRequestError(
+          'could not serialize access',
+          { code: 'P2010', clientVersion: 'test', meta: { code: '40001' } },
+        ),
+      },
+    });
+    await expect(
+      s.withShared.lockForCharge('c-n', CUTOFF),
+    ).rejects.toBeInstanceOf(ConcurrentLockConflictError);
   });
 
   it('lockDraftCustomer of a CONFIRMED sale (cancel paths): no group lock', async () => {

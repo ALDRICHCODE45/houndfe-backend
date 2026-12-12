@@ -99,26 +99,101 @@ describe('SharedCredit.lockGroupFor (charge locks)', () => {
     expect(f.log[0].sql.values).toEqual([NORTE.tenantId, NORTE.customerId]);
   });
 
-  it('a member that joined between the read and the locks is locked too, then the group is re-read until stable', async () => {
+  it('a member that joined between the read and the locks aborts with the retryable 409: no lock is ever taken out of sorted order', async () => {
+    // SUR's key may sort BEFORE keys already held: locking it now could
+    // deadlock with a writer that takes the group keys in order.
     const f = fakeClient([
       [CENTRO, NORTE],
       [CENTRO, NORTE, SUR],
-      [CENTRO, NORTE, SUR],
     ]);
     const shared = new SharedCredit(settings(true));
-    const members = await shared.lockGroupFor(
-      f.client,
-      NORTE.tenantId,
-      NORTE.customerId,
-    );
-    expect(members).toEqual([CENTRO, NORTE, SUR]);
+    await expect(
+      shared.lockGroupFor(f.client, NORTE.tenantId, NORTE.customerId),
+    ).rejects.toBeInstanceOf(ConcurrentLockConflictError);
     expect(f.kinds()).toEqual([
       'members',
       ...sorted([NORTE, CENTRO]).map((k) => `lock:${k}`),
       'members',
-      `lock:${customerLockKey(SUR.tenantId, SUR.customerId)}`,
+    ]);
+  });
+
+  it('a member that left meanwhile: the re-read (subset of the locked keys) is the group, no further lock', async () => {
+    const f = fakeClient([
+      [CENTRO, NORTE, SUR],
+      [CENTRO, NORTE],
+    ]);
+    const shared = new SharedCredit(settings(true));
+    await expect(
+      shared.lockGroupFor(f.client, NORTE.tenantId, NORTE.customerId),
+    ).resolves.toEqual([CENTRO, NORTE]);
+    expect(f.kinds()).toEqual([
+      'members',
+      ...sorted([NORTE, CENTRO, SUR]).map((k) => `lock:${k}`),
       'members',
     ]);
+  });
+
+  it.each([
+    [
+      'raw-query deadlock (P2010 40P01)',
+      new Prisma.PrismaClientKnownRequestError('deadlock detected', {
+        code: 'P2010',
+        clientVersion: 'test',
+        meta: { code: '40P01' },
+      }),
+    ],
+    [
+      'serialization failure (P2010 40001)',
+      new Prisma.PrismaClientKnownRequestError(
+        'could not serialize access due to concurrent update',
+        { code: 'P2010', clientVersion: 'test', meta: { code: '40001' } },
+      ),
+    ],
+    [
+      'write conflict (P2034)',
+      new Prisma.PrismaClientKnownRequestError('write conflict', {
+        code: 'P2034',
+        clientVersion: 'test',
+      }),
+    ],
+    [
+      'unknown request error (deadlock)',
+      new Prisma.PrismaClientUnknownRequestError(
+        'ERROR: deadlock detected (SQLSTATE 40P01)',
+        { clientVersion: 'test' },
+      ),
+    ],
+  ])(
+    'a %s while taking the group locks is the retryable 409',
+    async (_l, err) => {
+      const f = fakeClient([[CENTRO, NORTE]]);
+      f.client.$queryRaw.mockImplementation((sql: Prisma.Sql) =>
+        sql.sql.includes('pg_advisory_xact_lock')
+          ? Promise.reject(err)
+          : Promise.resolve([CENTRO, NORTE]),
+      );
+      const shared = new SharedCredit(settings(true));
+      await expect(
+        shared.lockGroupFor(f.client, NORTE.tenantId, NORTE.customerId),
+      ).rejects.toBeInstanceOf(ConcurrentLockConflictError);
+    },
+  );
+
+  it('other errors while taking the group locks pass through unchanged', async () => {
+    const other = new Prisma.PrismaClientKnownRequestError('timeout', {
+      code: 'P2028',
+      clientVersion: 'test',
+    });
+    const f = fakeClient([[CENTRO, NORTE]]);
+    f.client.$queryRaw.mockImplementation((sql: Prisma.Sql) =>
+      sql.sql.includes('pg_advisory_xact_lock')
+        ? Promise.reject(other)
+        : Promise.resolve([CENTRO, NORTE]),
+    );
+    const shared = new SharedCredit(settings(true));
+    await expect(
+      shared.lockGroupFor(f.client, NORTE.tenantId, NORTE.customerId),
+    ).rejects.toBe(other);
   });
 
   it('a group dissolved meanwhile falls back to the per-branch path (null)', async () => {

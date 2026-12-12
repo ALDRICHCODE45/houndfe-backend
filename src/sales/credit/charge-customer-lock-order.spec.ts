@@ -41,6 +41,10 @@ function harness(
       events.push(`customer:lock:${saleId}`);
       return Promise.resolve(options.preLocked ?? null);
     }),
+    lockForCharge: jest.fn(() => {
+      events.push('credit:lockForCharge');
+      return Promise.reject(new Error('must not be reached'));
+    }),
   };
   const tenantPrisma = {
     getTenantId: jest.fn(() => 'tenant-1'),
@@ -99,6 +103,10 @@ describe('POS charge lock order (customer → sale)', () => {
     const error = await h.charge().catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ConcurrentLockConflictError);
     expect(error).toMatchObject({ code: CONCURRENT_UPDATE_CONFLICT });
+    // linked-customers / T12 (S6): no later (out-of-order) group / row lock
+    // of the new customer in lockForCharge
+    expect(h.saleCredit.lockForCharge).not.toHaveBeenCalled();
+    expect(h.events).toEqual([`customer:lock:${SALE_ID}`, 'sale:lock']);
   });
 
   it('a customer assigned after the unlocked read (none was locked) is a retryable 409', async () => {

@@ -16,8 +16,13 @@
  * CustomerLinkStore.lockCustomers uses, so charges of different sucursales
  * and link changes of the group serialize without deadlocks. While they are
  * held no member can join or leave the group (every link / unlink names and
- * locks a current member first). A member that joined between the read and
- * the locks is locked in the next round and the group re-read until stable.
+ * locks a current member first). The keys are taken in ONE sorted round: a
+ * member that joined between the read and the locks is never locked late
+ * (its key may sort before a key already held — out of global order, a
+ * deadlock with a writer that locks in order); the attempt aborts with the
+ * retryable 409 CONCURRENT_UPDATE_CONFLICT instead (the client re-sends the
+ * charge, which then reads the grown group first). A deadlock or a
+ * serialization failure while locking is that same retryable 409.
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -25,7 +30,10 @@ import {
   SharedMoneySettings,
   type RawSqlClient,
 } from '../../business-settings/shared-money-settings';
-import { ConcurrentLockConflictError } from '../../customers/domain/concurrent-lock-conflict.error';
+import {
+  ConcurrentLockConflictError,
+  isDeadlockError,
+} from '../../customers/domain/concurrent-lock-conflict.error';
 import { customerSalesMetricsSql } from '../../customers/listing/customer-sales-metrics.sql';
 import { customerLockKey } from '../link/customer-link.store';
 
@@ -46,7 +54,6 @@ export interface GroupDebt {
   members: MemberDebt[];
 }
 
-const MAX_LOCK_ROUNDS = 5;
 const refKey = (r: MemberRef) => customerLockKey(r.tenantId, r.customerId);
 
 @Injectable()
@@ -89,25 +96,28 @@ export class SharedCredit {
 
   /**
    * `lockGroupFor` without the switch check (the caller already read it):
-   * the advisory locks of every member, sorted, re-read until stable; null
-   * when the customer is in no real group.
+   * the advisory locks of every member, in ONE sorted round, then the group
+   * re-read under them; null when the customer is in no real group. A member
+   * that joined meanwhile (not locked) aborts with the retryable 409 — never
+   * a late, out-of-order lock; one that left meanwhile is simply dropped
+   * (its held key is harmless, released at the end of the transaction).
    */
   async lockMembersOf(
     client: RawSqlClient,
     tenantId: string,
     customerId: string,
   ): Promise<MemberRef[] | null> {
-    const locked = new Set<string>();
-    let members = await readMembers(client, tenantId, customerId);
-    for (let round = 0; round < MAX_LOCK_ROUNDS; round += 1) {
-      if (members.length < 2) return null;
-      const fresh = members.filter((m) => !locked.has(refKey(m)));
-      if (fresh.length === 0) return members;
-      await lockKeys(client, fresh.map(refKey));
-      for (const m of fresh) locked.add(refKey(m));
-      members = await readMembers(client, tenantId, customerId);
-    }
-    throw new ConcurrentLockConflictError();
+    return mapLockRaceToConflict(async () => {
+      const first = await readMembers(client, tenantId, customerId);
+      if (first.length < 2) return null;
+      const locked = new Set(first.map(refKey));
+      await lockKeys(client, [...locked]);
+      const members = await readMembers(client, tenantId, customerId);
+      if (members.some((m) => !locked.has(refKey(m)))) {
+        throw new ConcurrentLockConflictError();
+      }
+      return members.length >= 2 ? members : null;
+    });
   }
 
   /** Open / overdue debt of each member and the totals, one statement. */
@@ -142,6 +152,43 @@ export class SharedCredit {
       overdueDebtCents: out.reduce((sum, m) => sum + m.overdueDebtCents, 0),
       members: out,
     };
+  }
+}
+
+/**
+ * A lost lock race in any Prisma error shape: a deadlock (`isDeadlockError`:
+ * P2034, 40P01) or a serialization failure (SQLSTATE `40001`, e.g. a raw
+ * query's `P2010` with `meta.code`). Nothing of the transaction commits; the
+ * client can simply retry. Only Prisma errors are inspected.
+ */
+export function isLockRaceError(error: unknown): boolean {
+  if (isDeadlockError(error)) return true;
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    const metaCode = (error.meta as { code?: unknown } | undefined)?.code;
+    return metaCode === '40001' || error.message.includes('40001');
+  }
+  if (error instanceof Prisma.PrismaClientUnknownRequestError) {
+    return (
+      error.message.includes('40001') ||
+      /could not serialize access/i.test(error.message)
+    );
+  }
+  return false;
+}
+
+/**
+ * Runs `work`; a lost lock race becomes the retryable 409
+ * CONCURRENT_UPDATE_CONFLICT (the POS charge's concurrency answer, see
+ * SalesService.chargeDraft), anything else passes through unchanged.
+ */
+export async function mapLockRaceToConflict<T>(
+  work: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (isLockRaceError(error)) throw new ConcurrentLockConflictError();
+    throw error;
   }
 }
 

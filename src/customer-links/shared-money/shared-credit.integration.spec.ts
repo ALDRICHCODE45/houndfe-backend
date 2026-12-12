@@ -8,6 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { SharedMoneySettings } from '../../business-settings/shared-money-settings';
+import { ConcurrentLockConflictError } from '../../customers/domain/concurrent-lock-conflict.error';
 import { customerSalesMetricsSql } from '../../customers/listing/customer-sales-metrics.sql';
 import {
   disconnectWorldPrisma,
@@ -110,6 +111,50 @@ describeIfDb('SharedCredit (PostgreSQL)', () => {
     expect(
       await tryLock(customerLockKey(centro.tenantId, centro.customerId)),
     ).toBe(true);
+  });
+
+  it('a real PostgreSQL deadlock while taking the group locks is the retryable 409 (not a 500)', async () => {
+    const [norte, centro] = await linkedPair();
+    const memberKey = [norte, centro]
+      .map((r) => customerLockKey(r.tenantId, r.customerId))
+      .sort()[0];
+    const otherKey = `shared-credit-deadlock-test:${randomUUID()}`;
+    const lock = (tx: Prisma.TransactionClient, key: string) =>
+      tx.$queryRaw(
+        Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`,
+      );
+    let bHolds!: () => void;
+    const bHolding = new Promise<void>((r) => (bHolds = r));
+    let aHolds!: () => void;
+    const aHolding = new Promise<void>((r) => (aHolds = r));
+    // B: holds the first member key, then waits for A's key (second waiter).
+    const b = prisma.$transaction(
+      async (tx) => {
+        await lock(tx, memberKey);
+        bHolds();
+        await aHolding;
+        await new Promise((r) => setTimeout(r, 300));
+        await lock(tx, otherKey);
+      },
+      { timeout: 20_000 },
+    );
+    // A: holds an unrelated key, then the group locks wait for B (first
+    // waiter → its deadlock check runs first → A is the victim).
+    const a = prisma.$transaction(
+      async (tx) => {
+        await bHolding;
+        await lock(tx, otherKey);
+        aHolds();
+        return shared.lockMembersOf(tx, norte.tenantId, norte.customerId);
+      },
+      { timeout: 20_000 },
+    );
+    const [aResult, bResult] = await Promise.allSettled([a, b]);
+    expect(aResult.status).toBe('rejected');
+    expect((aResult as PromiseRejectedResult).reason).toBeInstanceOf(
+      ConcurrentLockConflictError,
+    );
+    expect(bResult.status).toBe('fulfilled');
   });
 
   it('switch off: takes no lock and answers null', async () => {

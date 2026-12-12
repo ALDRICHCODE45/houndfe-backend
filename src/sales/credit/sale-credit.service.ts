@@ -22,7 +22,10 @@ import {
 } from '../../customers/credit/customer-credit';
 import { readBranchCredit } from '../../customers/credit/customer-credit.reader';
 import { customerSalesMetricsSql } from '../../customers/listing/customer-sales-metrics.sql';
-import { SharedCredit } from '../../customer-links/shared-money/shared-credit';
+import {
+  mapLockRaceToConflict,
+  SharedCredit,
+} from '../../customer-links/shared-money/shared-credit';
 import { enqueueCreditBotOverLimitNotice } from '../../notifications/infrastructure/credit-notice.writer';
 import { botSaleCreditReasons } from './sale-credit-check';
 
@@ -61,6 +64,12 @@ export class SaleCreditService {
    * 409). Must run inside the charge transaction.
    */
   async lockDraftCustomer(saleId: string): Promise<string | null> {
+    // linked-customers / T12 (S6) — a lost lock race (deadlock /
+    // serialization failure) is the charge's retryable 409.
+    return mapLockRaceToConflict(() => this.lockDraftCustomerInTx(saleId));
+  }
+
+  private async lockDraftCustomerInTx(saleId: string): Promise<string | null> {
     const tenantId = this.tenantPrisma.getTenantId();
     const prisma = this.tenantPrisma.getClient();
     // linked-customers / T12 (S6, §9.6) — with shared credit on, a charge
@@ -76,12 +85,26 @@ export class SaleCreditService {
       >(Prisma.sql`
         SELECT s."customerId", s."status" FROM "sales" s
         WHERE s."id" = ${saleId} AND s."tenantId" = ${tenantId}`);
-      if (draft?.customerId && draft.status === 'DRAFT') {
+      if (draft?.status === 'DRAFT') {
+        // The row lock names the customer the group locks were computed for
+        // (never a re-read of the sale's customer): if the draft's customer
+        // changed meanwhile, the caller's re-check under the sale lock sees a
+        // different id and aborts with the retryable 409 — the new
+        // customer's row (and, in lockForCharge, its group) is never locked
+        // under the first customer's group locks. No customer at the read =
+        // nothing to lock (one assigned meanwhile is that same 409).
+        if (!draft.customerId) return null;
         await this.sharedCredit.lockMembersOf(
           prisma,
           tenantId,
           draft.customerId,
         );
+        const own = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+          SELECT c."id"
+          FROM "customers" c
+          WHERE c."tenantId" = ${tenantId} AND c."id" = ${draft.customerId}
+          FOR NO KEY UPDATE OF c`);
+        return own[0]?.id ?? null;
       }
     }
     const rows = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
@@ -106,6 +129,17 @@ export class SaleCreditService {
    * customer → sale row → donor sales → products …
    */
   async lockForCharge(
+    customerId: string,
+    overdueBefore: Date,
+  ): Promise<ChargeCreditSnapshot> {
+    // linked-customers / T12 (S6) — a lost lock race (deadlock /
+    // serialization failure) is the charge's retryable 409.
+    return mapLockRaceToConflict(() =>
+      this.lockForChargeInTx(customerId, overdueBefore),
+    );
+  }
+
+  private async lockForChargeInTx(
     customerId: string,
     overdueBefore: Date,
   ): Promise<ChargeCreditSnapshot> {
