@@ -1,6 +1,6 @@
 # 76 — Clientes vinculados entre sucursales
 
-Estado: **fases 1-4 implementadas** en la rama `feat/linked-customers` (fase 5 pendiente). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+Estado: **fases 1-4 y 5a implementadas; 5b en curso** en la rama `feat/linked-customers`. Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
 
 Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
 
@@ -345,9 +345,16 @@ Con el ajuste prendido, el negocio decidió que el saldo es usable en cualquier 
 - con otra sucursal del grupo: descuenta el saldo del cliente vinculado **en esa sucursal** (su movimiento `SALE_DEBIT` queda en el libro de esa sucursal, con la venta y la sucursal que lo usaron) y registra la cuenta entre sucursales. Se pueden mandar varias partes de distintas sucursales.
 - Errores: 422 `STORE_CREDIT_INSUFFICIENT` (`{ tenantId, availableCents }`), 422 `STORE_CREDIT_SOURCE_NOT_LINKED` (esa sucursal no tiene cliente vinculado), 422 `SHARED_STORE_CREDIT_DISABLED` (ajuste apagado).
 - El bot usa solo el saldo de su sucursal en esta versión.
+- En el cobro del POS, `sourceTenantId` va dentro de `payments[]` (la forma corta de un solo pago no lo acepta).
+- `sourceTenantId: null`, vacío o en un pago que no es `store_credit` → 400 `STORE_CREDIT_SOURCE_INVALID`. La misma sucursal de origen dos veces en un pedido → 400 `STORE_CREDIT_SOURCE_DUPLICATE` (repetir la sucursal actual sigue permitido, como hoy).
+- Respuesta del abono: `storeCreditAppliedCents` incluye las partes de otras sucursales; `storeCreditBalanceCents` sigue siendo el saldo de esta sucursal; aparece `storeCreditSources: [{ tenantId, appliedCents, balanceAfterCents }]` solo si se usó saldo de otra sucursal. En «Cobrar todo», cada pago devuelve su `sourceTenantId`.
+- En rutas de reparto, `store_credit` sigue sin aceptarse (422 `PAYMENT_METHOD_NOT_SUPPORTED`).
 - Todo en una transacción: el saldo de la otra sucursal, la venta y la cuenta entre sucursales se escriben juntos o nada.
 
 **Cancelar / devolver.** Cada parte de saldo a favor vuelve **a la sucursal y al cliente de donde salió** (`SALE_CANCEL_RESTORE` en su libro) y la cuenta entre sucursales se revierte. Devolver a saldo a favor por un reembolso sigue acreditando al cliente de la sucursal de la venta.
+- Si hay deducciones al cancelar (doc 74), salen primero de la parte en dinero, después del saldo a favor de esta sucursal y al final de las partes de otras sucursales (ordenadas por sucursal). Lo que se deduce de una parte de otra sucursal queda en la cuenta entre sucursales (Norte se queda ese dinero); la reversión es solo por lo que se devolvió.
+- La cancelación devuelve el saldo aunque el ajuste esté apagado o el cliente ya no esté vinculado: devolver dinero nunca depende del ajuste.
+- En el historial de reembolsos, la fila `STORE_CREDITED` trae `after.sourceTenantId` para las partes de otra sucursal.
 
 ### 9.8 Cuenta entre sucursales («Norte le debe a Centro»), fase 5b
 
@@ -377,6 +384,7 @@ Cada uso cruzado escribe un movimiento: `USE` (Norte usó $X del saldo de Centro
 | 403 | `NO_PERMISSION_IN_ALL_BRANCHES` | cambiar el ajuste del negocio sin la clave en todas las sucursales activas |
 | 422 | `STORE_CREDIT_SOURCE_NOT_LINKED` | `sourceTenantId` sin cliente vinculado allí |
 | 422 | `SHARED_STORE_CREDIT_DISABLED` | `sourceTenantId` de otra sucursal con el ajuste apagado |
+| 400 | `STORE_CREDIT_SOURCE_INVALID` / `STORE_CREDIT_SOURCE_DUPLICATE` | origen inválido o repetido (§9.7) |
 
 ## 11. Fases
 
