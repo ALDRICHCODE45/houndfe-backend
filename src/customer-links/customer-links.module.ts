@@ -11,11 +11,22 @@
  * `DatabaseModule`.
  */
 import { Module } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { AuthModule } from '../auth/auth.module';
 import { ActiveUserGuard } from '../auth/guards/active-user.guard';
 import { ProductLinksModule } from '../product-links/product-links.module';
 import { CustomerLinkBranches } from './customer-link-branches';
 import { CustomerLinksController } from './customer-links.controller';
+import { CustomerDecisionsController } from './decisions/customer-decisions.controller';
+import { CustomerDecisions } from './decisions/customer-decisions.service';
+import { CustomerDecisionStore } from './decisions/customer-decisions.store';
+import { DuplicateCheckController } from './duplicates/duplicate-check.controller';
+import { DuplicateCheck } from './duplicates/duplicate-check.service';
+import { DuplicateCheckStore } from './duplicates/duplicate-check.store';
+import { MatchTokenSealer } from './duplicates/match-token';
+import { CustomerLinkController } from './link/customer-link.controller';
+import { CustomerLinkStore } from './link/customer-link.store';
+import { CustomerLinker } from './link/customer-linker';
 import { LinkedCustomersPreference } from './linked-customers-preference';
 import { LinkedCustomersPreferenceController } from './linked-customers-preference.controller';
 import { LinkedCustomersController } from './linked-read/linked-customers.controller';
@@ -25,10 +36,15 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
 @Module({
   imports: [AuthModule, ProductLinksModule],
   // T2: `GET /customers/:id/linked` (§3.3, linked-read/).
+  // T5: duplicate check (§5.1, duplicates/), pair decisions and inbox
+  // (§5.2, §5.4, decisions/), `POST /customer-links` (§5.5, link/).
   controllers: [
     CustomerLinksController,
     LinkedCustomersPreferenceController,
     LinkedCustomersController,
+    DuplicateCheckController,
+    CustomerDecisionsController,
+    CustomerLinkController,
   ],
   providers: [
     ActiveUserGuard,
@@ -36,6 +52,19 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
     LinkedCustomersPreference,
     LinkedCustomersRepository,
     LinkedCustomersReader,
+    CustomerLinkStore,
+    CustomerLinker,
+    DuplicateCheckStore,
+    DuplicateCheck,
+    CustomerDecisionStore,
+    CustomerDecisions,
+    {
+      // Keyed from the existing JWT_SECRET (HKDF, domain-separated).
+      provide: MatchTokenSealer,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) =>
+        new MatchTokenSealer(config.getOrThrow<string>('JWT_SECRET')),
+    },
   ],
   exports: [
     LinkedCustomersPreference,
