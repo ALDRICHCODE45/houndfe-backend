@@ -599,6 +599,68 @@ describeIfDb('Copy a customer to other branches (PostgreSQL)', () => {
     expect(await db().customer.count({ where: { tenantId: norte } })).toBe(1);
   });
 
+  it('LINK joining a group removes the PENDING decisions among all its future members, not only the pair; DISTINCT stays', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    const sur = await tenant('Sur');
+    const este = await tenant('Este');
+    const oeste = await tenant('Oeste');
+    await member(actor, centro, FULL);
+    await member(actor, norte, FULL);
+    const src = await sourceCustomer(centro, '5512340004');
+    const twin = await plain(norte, 'Roberto', src.email!);
+    const surOne = await plain(sur, 'Roberto Sur');
+    const esteOne = await plain(este, 'Roberto Este');
+    const oesteOne = await plain(oeste, 'Roberto Oeste');
+    const theirs = await group(actor, [
+      [norte, twin.id],
+      [sur, surOne.id],
+      [este, esteOne.id],
+    ]);
+    // Centro ↔ Sur only become the same customer through the join.
+    await db().customerPairDecision.create({
+      data: { ...pairOf(src, surOne), status: 'PENDING', matchedBy: ['PHONE'] },
+    });
+    // Centro ↔ Oeste: Oeste is not in the group, its PENDING stays.
+    await db().customerPairDecision.create({
+      data: {
+        ...pairOf(src, oesteOne),
+        status: 'PENDING',
+        matchedBy: ['PHONE'],
+      },
+    });
+    // A DISTINCT between two future members is an answer: it stays.
+    await db().customerPairDecision.create({
+      data: {
+        ...pairOf(esteOne, src),
+        status: 'DISTINCT',
+        matchedBy: ['EMAIL'],
+      },
+    });
+
+    const out = await copy(actor, centro, src.id, [
+      { tenantId: norte, onDuplicate: 'LINK' },
+    ]);
+    expect(out!.results).toEqual([
+      { tenantId: norte, status: 'LINKED', customerId: twin.id },
+    ]);
+    expect(out!.groupId).toBe(theirs);
+    expect(
+      await db().customerPairDecision.count({ where: pairOf(src, surOne) }),
+    ).toBe(0);
+    expect(
+      await db().customerPairDecision.findFirstOrThrow({
+        where: pairOf(src, oesteOne),
+      }),
+    ).toMatchObject({ status: 'PENDING' });
+    expect(
+      await db().customerPairDecision.findFirstOrThrow({
+        where: pairOf(src, esteOne),
+      }),
+    ).toMatchObject({ status: 'DISTINCT' });
+  });
+
   it('LINK between two disjoint groups merges them: members and events re-pointed, one group left', async () => {
     const actor = await user();
     const centro = await tenant('Centro');

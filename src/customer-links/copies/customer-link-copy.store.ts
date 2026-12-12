@@ -377,8 +377,9 @@ export class CustomerLinkCopyStore {
    * (sorted keys). The pair ends in one group: a new one, the group of the
    * side that has one, or both groups merged when no branch would repeat;
    * otherwise GroupConflictError. The source's group already having a
-   * member in the target → AlreadyLinkedError. A PENDING decision of the
-   * pair is removed (SAME, doc 76 §5.2). Writes the LINKED audit row.
+   * member in the target → AlreadyLinkedError. Every PENDING decision among
+   * the customers of the resulting group is removed (SAME, doc 76 §5.2);
+   * DISTINCT ones stay. Writes the LINKED audit row.
    */
   async linkExistingInTx(input: LinkExistingInput): Promise<LinkTxResult> {
     const tx = this.txClient();
@@ -455,13 +456,14 @@ export class CustomerLinkCopyStore {
       await tx.customerLinkGroup.delete({ where: { id: other } });
     }
 
-    const pair = canonicalCustomerPair(
-      { tenantId: source.tenantId, customerId: source.id },
-      { tenantId: targetTenantId, customerId: targetCustomerId },
-    );
-    await tx.customerPairDecision.deleteMany({
-      where: { ...pair, status: 'PENDING' },
+    // Every customer of the resulting group is now the same: remove the
+    // PENDING decisions among all of them (not only the copied pair's), as
+    // CustomerLinkStore.removePendingAmong does for POST /customer-links.
+    const members = await tx.customerLinkMember.findMany({
+      where: { groupId },
+      select: { tenantId: true, customerId: true },
     });
+    await this.removePendingAmong(tx, members);
 
     const event = await tx.customerLinkEvent.create({
       data: {
@@ -503,6 +505,34 @@ export class CustomerLinkCopyStore {
         Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`,
       );
     }
+  }
+
+  /**
+   * ONE statement deleting the PENDING decisions whose both sides are in
+   * `refs` (DISTINCT stays). Same SQL as CustomerLinkStore.removePendingAmong
+   * (link/customer-link.store.ts), replicated so this module does not need
+   * the CustomerLinksModule providers.
+   */
+  private async removePendingAmong(
+    tx: Prisma.TransactionClient,
+    refs: ReadonlyArray<{ tenantId: string; customerId: string }>,
+  ): Promise<void> {
+    const unique = [
+      ...new Map(
+        refs.map((r) => [`${r.tenantId}:${r.customerId}`, r]),
+      ).values(),
+    ];
+    if (unique.length < 2) return;
+    const set = Prisma.join(
+      unique.map((r) => Prisma.sql`(${r.tenantId}, ${r.customerId})`),
+    );
+    await tx.$queryRaw(
+      Prisma.sql`DELETE FROM "customer_pair_decisions"
+        WHERE "status" = 'PENDING'
+          AND ("tenantAId", "customerAId") IN (${set})
+          AND ("tenantBId", "customerBId") IN (${set})
+        RETURNING "id"`,
+    );
   }
 
   private async groupOf(
