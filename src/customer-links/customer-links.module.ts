@@ -15,6 +15,7 @@ import { ConfigService } from '@nestjs/config';
 import { AuthModule } from '../auth/auth.module';
 import { ActiveUserGuard } from '../auth/guards/active-user.guard';
 import { ProductLinksModule } from '../product-links/product-links.module';
+import { CustomerLinkApplyModule } from './apply/customer-link-apply.module';
 import { CustomerLinkBranches } from './customer-link-branches';
 import { CustomerLinksController } from './customer-links.controller';
 import { CustomerDecisionsController } from './decisions/customer-decisions.controller';
@@ -34,7 +35,8 @@ import { LinkedCustomersReader } from './linked-read/linked-customers.reader';
 import { LinkedCustomersRepository } from './linked-read/linked-customers.repository';
 
 @Module({
-  imports: [AuthModule, ProductLinksModule],
+  // T8: preview / apply of linked edits (§6, apply/), in its own module.
+  imports: [AuthModule, ProductLinksModule, CustomerLinkApplyModule],
   // T2: `GET /customers/:id/linked` (§3.3, linked-read/).
   // T5: duplicate check (§5.1, duplicates/), pair decisions and inbox
   // (§5.2, §5.4, decisions/), `POST /customer-links` (§5.5, link/).

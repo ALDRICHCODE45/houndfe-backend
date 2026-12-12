@@ -1,6 +1,6 @@
 # 76 — Clientes vinculados entre sucursales
 
-Estado: **fases 1-2 implementadas** en la rama `feat/linked-customers` (fases 3-5 pendientes). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+Estado: **fases 1-3 implementadas** en la rama `feat/linked-customers` (fases 4-5 pendientes). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
 
 Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
 
@@ -181,7 +181,12 @@ Igual que doc 75 §5: `POST /customers/:id/linked/preview` y `POST /customers/:i
 - **Nunca:** crédito (`creditEnabled`, límite, días, nota), saldo a favor, `isTrusted`, ventas → 400 `LINKED_MONEY_NOT_PROPAGATED`. Clave desconocida → 400 `LINKED_CHANGE_KEY_INVALID`.
 - Editar o borrar direcciones y mascotas ya existentes en la otra sucursal no se propaga en esta versión (las ventas apuntan a direcciones; borrarlas tiene reglas propias).
 - Permisos en el destino: `update:Customer` (y el permiso de mascotas para `addPet`). `phone` necesita además `read:CustomerPhone` en la sucursal actual (para no copiar un teléfono que no podés ver); su valor en preview solo con `read:CustomerPhone` allí, si no `{ "redacted": true }`.
-- Si el teléfono o correo nuevo coincide con otro cliente no vinculado de esa sucursal, el apply igual escribe (los duplicados dentro de una sucursal ya se permiten hoy) y avisa `warnings: ["POSSIBLE_DUPLICATE_THERE"]`.
+- Si el teléfono o correo nuevo coincide con otro cliente no archivado de esa sucursal (mismas reglas que §5.1), el apply igual escribe (los duplicados dentro de una sucursal ya se permiten hoy) y avisa `warnings: ["POSSIBLE_DUPLICATE_THERE"]`. Solo se revisa cuando se escribió teléfono o correo.
+- `phone` sin `read:CustomerPhone` en la sucursal actual → 403 `LINKED_PHONE_NOT_READABLE`. Si el teléfono no se puede leer en una sucursal destino, allí no se compara: se escribe siempre (`APPLIED`) y un cambio de ese teléfono no se detecta como `CONFLICT`.
+- `addAddress`: «ya existe» = misma dirección con todos los textos iguales sin distinguir mayúsculas ni espacios extra, y mismas coordenadas → `UNCHANGED`. `addPet` tiene que nombrar una mascota **activa** del cliente de origen (si no, 400 `LINKED_CHANGE_KEY_INVALID`); si allá hay una activa con el mismo nombre → `UNCHANGED`.
+- Preview: una sucursal `NONE` trae `{ tenantId, name, access, customerId: null, customerName, skipReason? }` (`skipReason` falta si apply igual escribiría allí). Sin grupo real, preview devuelve `groupId: null, branches: []`; apply, 404 `CUSTOMER_NOT_LINKED`.
+- Errores de validación de la ruta equivalente: `SKIPPED` `VALIDATION` con `code: "VALIDATION_ERROR"`.
+- Todo lo de una sucursal se escribe en una sola transacción (si falla una clave, no queda nada escrito allí).
 
 ## 7. Historial
 
@@ -247,7 +252,8 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 | HTTP | Código | Cuándo |
 |---|---|---|
 | 400 | `LINKED_MONEY_NOT_PROPAGATED` | clave de crédito, saldo a favor, `isTrusted` o ventas en preview/apply |
-| 400 | `LINKED_CHANGE_KEY_INVALID` | clave desconocida |
+| 400 | `LINKED_CHANGE_KEY_INVALID` | clave desconocida, `addPet` de una mascota no activa, `archiveCustomer` + `restoreCustomer` juntos |
+| 403 | `LINKED_PHONE_NOT_READABLE` | `phone` en apply sin `read:CustomerPhone` en la sucursal actual |
 | 400 | `LINKED_TARGET_IS_SOURCE` / `LINKED_TARGET_DUPLICATE` | como doc 75 |
 | 404 | `CUSTOMER_NOT_LINKED` | apply, prefill o desvincular sin grupo real |
 | 409 | `GROUP_CONFLICT` | `SAME` dejaría dos clientes de una sucursal en el grupo |

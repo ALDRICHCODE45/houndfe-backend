@@ -4,7 +4,9 @@
  * value of each. Reused by the phase-3 preview.
  */
 import {
+  LINKED_BILLING_PARTS,
   LINKED_CUSTOMER_FIELDS,
+  customerFieldPatch,
   customerSnapshot,
   differingCustomerFields,
   differingCustomerValues,
@@ -233,5 +235,46 @@ describe('differingCustomerValues', () => {
     expect(
       differingCustomerValues(target, ['comments', 'creditLimitCents']),
     ).toEqual({ comments: 'x' });
+  });
+});
+
+describe('customerFieldPatch (T8, doc 76 §6.1 → PATCH /customers/:id body)', () => {
+  it('maps a scalar key to its UpdateCustomerDto field (null clears)', () => {
+    expect(customerFieldPatch('firstName', 'Beto')).toEqual({
+      firstName: 'Beto',
+    });
+    expect(customerFieldPatch('comments', null)).toEqual({ comments: null });
+    expect(customerFieldPatch('rfc', 'PERR800101AB1')).toEqual({
+      rfc: 'PERR800101AB1',
+    });
+  });
+
+  it('writes the country code and the number of phone together', () => {
+    expect(
+      customerFieldPatch('phone', {
+        phoneCountryCode: '52',
+        phone: '5512345678',
+      }),
+    ).toEqual({ phoneCountryCode: '52', phone: '5512345678' });
+    expect(customerFieldPatch('phone', null)).toEqual({
+      phoneCountryCode: null,
+      phone: null,
+    });
+  });
+
+  it('writes the 8 billing* fields of billingAddress together', () => {
+    const value = Object.fromEntries(
+      LINKED_BILLING_PARTS.map((p) => [p, null]),
+    ) as Record<string, string | null>;
+    value.billingStreet = 'Reforma';
+    expect(customerFieldPatch('billingAddress', value)).toEqual(value);
+    expect(Object.keys(customerFieldPatch('billingAddress', null))).toEqual([
+      ...LINKED_BILLING_PARTS,
+    ]);
+    expect(LINKED_BILLING_PARTS).toHaveLength(8);
+  });
+
+  it('has no PATCH field for preferredPaymentMethod (written by the apply store)', () => {
+    expect(customerFieldPatch('preferredPaymentMethod', 'CARD')).toEqual({});
   });
 });

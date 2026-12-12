@@ -35,7 +35,8 @@ export type LinkedCustomerField = (typeof LINKED_CUSTOMER_FIELDS)[number];
 /** Keys only compared / shown with read:CustomerPhone in BOTH branches. */
 export const LINKED_PHONE_FIELDS: ReadonlySet<string> = new Set(['phone']);
 
-const BILLING_PARTS = [
+/** T8 — the 8 `billing*` columns of `billingAddress`, in DTO order. */
+export const LINKED_BILLING_PARTS = [
   'billingStreet',
   'billingExteriorNumber',
   'billingInteriorNumber',
@@ -45,6 +46,8 @@ const BILLING_PARTS = [
   'billingCity',
   'billingState',
 ] as const;
+
+const BILLING_PARTS = LINKED_BILLING_PARTS;
 
 type BillingPart = (typeof BILLING_PARTS)[number];
 
@@ -223,4 +226,36 @@ export function differingCustomerValues(
     if (isField(key)) values[key] = target.fields[key];
   }
   return values;
+}
+
+/**
+ * T8 (doc 76 §6) — the PATCH /customers/:id (UpdateCustomerDto) body that
+ * writes `value` (a value in the snapshot shape) for a §6.1 scalar key:
+ * `phone` sends the country code and the number together, `billingAddress`
+ * the 8 `billing*` fields together; `null` clears. `preferredPaymentMethod`
+ * has no PATCH field (`{}`): linked apply writes it on its own.
+ */
+export function customerFieldPatch(
+  key: LinkedCustomerField,
+  value: unknown,
+): Record<string, string | null> {
+  switch (key) {
+    case 'phone': {
+      const p = value as LinkedPhone | null;
+      return {
+        phoneCountryCode: p?.phoneCountryCode ?? null,
+        phone: p?.phone ?? null,
+      };
+    }
+    case 'billingAddress': {
+      const b = value as LinkedBillingAddress | null;
+      return Object.fromEntries(
+        BILLING_PARTS.map((part) => [part, b?.[part] ?? null]),
+      );
+    }
+    case 'preferredPaymentMethod':
+      return {};
+    default:
+      return { [key]: (value as string | null) ?? null };
+  }
 }
