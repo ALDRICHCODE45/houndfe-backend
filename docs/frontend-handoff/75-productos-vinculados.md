@@ -73,7 +73,7 @@ Con `access` `READ` o `EDIT`, cada sucursal trae además:
 "stock": {
   "stockOnHand": 12, "availableToSell": 10,
   "stockOnHandDisplay": "12", "availableToSellDisplay": "10", "displayUnit": null,
-  "variants": [ { "variantLinkKey": "…", "variantId": "…", "stockOnHand": 4, "availableToSell": 4, "stockOnHandDisplay": "4", "availableToSellDisplay": "4" } ]
+  "variants": [ { "variantLinkKey": "…", "variantId": "…", "name": "Rojo / M", "sku": "CR-2-R", "barcode": null, "stockOnHand": 4, "availableToSell": 4, "stockOnHandDisplay": "4", "availableToSellDisplay": "4" } ]
 },
 "differingFields": ["priceCents", "priceList:…", "variant:k1:priceCents"],
 "differingValues": {
@@ -84,7 +84,7 @@ Con `access` `READ` o `EDIT`, cada sucursal trae además:
 ```
 
 - `access`: `EDIT` (miembro + `update:Product`), `READ` (miembro + `read:Product`), `NONE` (no es miembro o no puede leer). Con `NONE` solo se ve el nombre de la sucursal (sin `stock` ni `differingFields`), el mismo criterio que el dueño eligió para clientes.
-- `stock`: mismos significados que el doc 70 (`stockOnHand` = físico, `availableToSell` = disponible) y textos `*Display` / `displayUnit` del doc 73. En productos con variantes los totales suman las variantes y `variants[]` las detalla (solo las vinculadas traen `variantLinkKey`; las demás, `null`). Sirve para el popover «Norte · 12 en stock · Abrir en Norte».
+- `stock`: mismos significados que el doc 70 (`stockOnHand` = físico, `availableToSell` = disponible) y textos `*Display` / `displayUnit` del doc 73. En productos con variantes los totales suman las variantes y `variants[]` las detalla (solo las vinculadas traen `variantLinkKey`; las demás, `null`). Cada variante trae también `name`, `sku` y `barcode` de esa sucursal (`null` si no tiene), para «Emparejar variantes». Sirve para el popover «Norte · 12 en stock · Abrir en Norte».
 - `differingFields`: claves de §5.1 cuyo valor en esa sucursal difiere del de la sucursal actual (marca «Varía por sucursal»). Cubre campos del producto, `priceList:*` y `variant:*` de variantes vinculadas. No incluye `images` (su comparación está en preview, §5.2) ni stock. Las claves de costo solo se comparan si el usuario tiene `read:ProductCost` en las dos sucursales; si no, se omiten.
 - `differingValues`: el valor **actual en esa sucursal** de exactamente cada clave de `differingFields` (ni más ni menos), con la misma forma que `fields[clave].value` del preview (§5.2): escalares tal cual (`"location": "Pasillo 3"`), `purchaseCost` como `{ mode, netCents, grossCents }` y `variant:<k>:purchaseCost` en centavos, `priceList:*` y `variant:<k>:price:*` como `{ priceCents, tiers: [{ minQuantity, priceCents }] }` (o `null` si esa sucursal no tiene precio en esa lista). Sirve para «Norte tiene precio propio ($720)» sin llamar al preview. Las claves de costo solo aparecen cuando aparecen en `differingFields` (`read:ProductCost` en las dos sucursales). Con `access: NONE` no viene.
 - Para ubicar `variant:<variantLinkKey>:<campo>` en una fila: cada variante de `GET /products/:id` trae `variantLinkKey` (su clave en la sucursal actual; `null` si no está vinculada o si su grupo quedó con una sola sucursal).

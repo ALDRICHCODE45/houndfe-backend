@@ -46,7 +46,11 @@ const variant = (variantId: string, quantity: number, key: string | null) => ({
   variantId,
   variantLinkKey: key,
   quantity,
-  fields: {} as never,
+  fields: {
+    name: `Var ${variantId}`,
+    sku: `SKU-${variantId}`,
+    barcode: variantId === 'v1' ? '7501234567890' : null,
+  } as never,
   prices: {},
 });
 
@@ -87,6 +91,9 @@ describe('linkedStock (linked-products T2, S7)', () => {
         {
           variantLinkKey: 'k1',
           variantId: 'v1',
+          name: 'Var v1',
+          sku: 'SKU-v1',
+          barcode: '7501234567890',
           stockOnHand: 4,
           availableToSell: 4,
           stockOnHandDisplay: '4',
@@ -95,6 +102,9 @@ describe('linkedStock (linked-products T2, S7)', () => {
         {
           variantLinkKey: null,
           variantId: 'v2',
+          name: 'Var v2',
+          sku: 'SKU-v2',
+          barcode: null,
           stockOnHand: 8,
           availableToSell: 6,
           stockOnHandDisplay: '8',

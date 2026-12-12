@@ -20,6 +20,10 @@ import type { LinkedProductSnapshot } from './linked-snapshot';
 export interface LinkedVariantStock {
   variantLinkKey: string | null;
   variantId: string;
+  /** FE «Emparejar variantes»: how this branch names and codes the variant. */
+  name: string | null;
+  sku: string | null;
+  barcode: string | null;
   stockOnHand: number;
   availableToSell: number;
   stockOnHandDisplay: string;
@@ -77,6 +81,9 @@ export function linkedStock(
     return {
       variantLinkKey: v.variantLinkKey,
       variantId: v.variantId,
+      name: textField(v.fields.name),
+      sku: textField(v.fields.sku),
+      barcode: textField(v.fields.barcode),
       stockOnHand,
       availableToSell,
       ...displays(stockOnHand, availableToSell, scale),
@@ -91,4 +98,9 @@ export function linkedStock(
     displayUnit: bulk.displayUnit,
     variants,
   };
+}
+
+/** A variant text field from the snapshot, or null when absent or empty. */
+function textField(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
 }
