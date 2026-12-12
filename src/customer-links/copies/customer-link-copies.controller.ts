@@ -5,7 +5,9 @@
  * `read:Customer` in the session branch (the source is only read); every
  * target branch is authorized on its own (membership + `create:Customer`
  * there, and the pet create permission when pets are copied; see
- * CustomerLinkCopies). Request-level LINKED_* errors are 400 before anything
+ * CustomerLinkCopies); `onDuplicate: LINK` also needs `update:Customer` in
+ * the session branch (linking, doc 76 §5.2), else that branch is SKIPPED
+ * NO_PERMISSION. Request-level LINKED_* errors are 400 before anything
  * is written; per-branch outcomes travel in `results`, never as an HTTP
  * error. Idempotent per branch (ALREADY_LINKED). The person and the session
  * branch come only from the JWT.

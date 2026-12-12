@@ -489,6 +489,369 @@ describeIfDb('Copy a customer to other branches (PostgreSQL)', () => {
     expect(again!.results[0]).toMatchObject({ reason: 'ALREADY_LINKED' });
   });
 
+  /** A link group made of existing customers (as an earlier link left it). */
+  async function group(actorId: string, members: Array<[string, string]>) {
+    const g = await db().customerLinkGroup.create({
+      data: {
+        createdById: actorId,
+        members: {
+          create: members.map(([tenantId, customerId]) => ({
+            tenantId,
+            customerId,
+            origin: 'LINK' as const,
+            linkedById: actorId,
+          })),
+        },
+      },
+    });
+    return g.id;
+  }
+
+  async function plain(tenantId: string, firstName: string, email?: string) {
+    return db().customer.create({
+      data: { tenantId, firstName, email: email ?? null },
+    });
+  }
+
+  const pairOf = (
+    x: { tenantId: string; id: string },
+    y: { tenantId: string; id: string },
+  ) => {
+    const [a, b] = [x, y].sort((p, q) =>
+      p.tenantId === q.tenantId
+        ? p.id.localeCompare(q.id)
+        : p.tenantId < q.tenantId
+          ? -1
+          : 1,
+    );
+    return {
+      tenantAId: a.tenantId,
+      customerAId: a.id,
+      tenantBId: b.tenantId,
+      customerBId: b.id,
+    };
+  };
+
+  async function membersOf(groupId: string) {
+    const rows = await db().customerLinkMember.findMany({
+      where: { groupId },
+      select: { tenantId: true, customerId: true },
+    });
+    return rows.map((m) => `${m.tenantId}|${m.customerId}`).sort();
+  }
+
+  it('LINK to a candidate already in another group: the source joins that group; a PENDING decision of the pair is removed', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    const sur = await tenant('Sur');
+    await member(actor, centro, FULL);
+    await member(actor, norte, FULL);
+    const src = await sourceCustomer(centro, '5512340001');
+    const twin = await plain(norte, 'Roberto', src.email!);
+    const surOne = await plain(sur, 'Roberto Sur');
+    const theirs = await group(actor, [
+      [norte, twin.id],
+      [sur, surOne.id],
+    ]);
+    await db().customerPairDecision.create({
+      data: {
+        ...pairOf(src, twin),
+        status: 'PENDING',
+        matchedBy: ['EMAIL'],
+      },
+    });
+
+    const out = await copy(actor, centro, src.id, [
+      { tenantId: norte, onDuplicate: 'LINK' },
+    ]);
+    expect(out!.results).toEqual([
+      { tenantId: norte, status: 'LINKED', customerId: twin.id },
+    ]);
+    expect(out!.groupId).toBe(theirs);
+    expect(await membersOf(theirs)).toEqual(
+      [
+        `${centro}|${src.id}`,
+        `${norte}|${twin.id}`,
+        `${sur}|${surOne.id}`,
+      ].sort(),
+    );
+    expect(
+      await db().customerLinkMember.findUniqueOrThrow({
+        where: {
+          tenantId_customerId: { tenantId: centro, customerId: src.id },
+        },
+      }),
+    ).toMatchObject({ origin: 'LINK', linkedById: actor });
+    expect(
+      await db().customerPairDecision.count({ where: pairOf(src, twin) }),
+    ).toBe(0);
+    expect(
+      await db().customerLinkEvent.findFirstOrThrow({
+        where: { actorId: actor, status: 'LINKED' },
+      }),
+    ).toMatchObject({
+      op: 'COPY',
+      groupId: theirs,
+      sourceCustomerId: src.id,
+      targetCustomerId: twin.id,
+    });
+    expect(await db().customer.count({ where: { tenantId: norte } })).toBe(1);
+  });
+
+  it('LINK between two disjoint groups merges them: members and events re-pointed, one group left', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    const sur = await tenant('Sur');
+    const oeste = await tenant('Oeste');
+    await member(actor, centro, FULL);
+    await member(actor, norte, FULL);
+    const src = await sourceCustomer(centro, '5512340002');
+    const surOne = await plain(sur, 'Roberto Sur');
+    const twin = await plain(norte, 'Roberto', src.email!);
+    const oesteOne = await plain(oeste, 'Roberto Oeste');
+    const mine = await group(actor, [
+      [centro, src.id],
+      [sur, surOne.id],
+    ]);
+    const theirs = await group(actor, [
+      [norte, twin.id],
+      [oeste, oesteOne.id],
+    ]);
+    const oldEvent = await db().customerLinkEvent.create({
+      data: {
+        op: 'COPY',
+        groupId: theirs,
+        actorId: actor,
+        sourceTenantId: norte,
+        targetTenantId: oeste,
+        sourceCustomerId: twin.id,
+        targetCustomerId: oesteOne.id,
+        status: 'CREATED',
+      },
+    });
+
+    const out = await copy(actor, centro, src.id, [
+      { tenantId: norte, onDuplicate: 'LINK' },
+    ]);
+    expect(out!.results).toEqual([
+      { tenantId: norte, status: 'LINKED', customerId: twin.id },
+    ]);
+    expect(out!.groupId).toBe(mine);
+    expect(await membersOf(mine)).toEqual(
+      [
+        `${centro}|${src.id}`,
+        `${sur}|${surOne.id}`,
+        `${norte}|${twin.id}`,
+        `${oeste}|${oesteOne.id}`,
+      ].sort(),
+    );
+    expect(await db().customerLinkGroup.count({ where: { id: theirs } })).toBe(
+      0,
+    );
+    expect(
+      await db().customerLinkEvent.findUniqueOrThrow({
+        where: { id: oldEvent.id },
+      }),
+    ).toMatchObject({ groupId: mine });
+    expect(
+      await db().customerLinkEvent.count({ where: { groupId: theirs } }),
+    ).toBe(0);
+    expect(
+      await db().customerLinkEvent.count({
+        where: { actorId: actor, status: 'LINKED', groupId: mine },
+      }),
+    ).toBe(1);
+  });
+
+  it('LINK that would leave two customers of one branch: SKIPPED VALIDATION GROUP_CONFLICT, nothing linked, merged nor resolved', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    const sur = await tenant('Sur');
+    await member(actor, centro, FULL);
+    await member(actor, norte, FULL);
+
+    // Both have a group, and both groups have a customer in Sur.
+    const src = await sourceCustomer(centro, '5512340003');
+    const surA = await plain(sur, 'Roberto Sur A');
+    const twin = await plain(norte, 'Roberto', src.email!);
+    const surB = await plain(sur, 'Roberto Sur B');
+    const mine = await group(actor, [
+      [centro, src.id],
+      [sur, surA.id],
+    ]);
+    const theirs = await group(actor, [
+      [norte, twin.id],
+      [sur, surB.id],
+    ]);
+    await db().customerPairDecision.create({
+      data: { ...pairOf(src, twin), status: 'PENDING', matchedBy: ['EMAIL'] },
+    });
+
+    const out = await copy(actor, centro, src.id, [
+      { tenantId: norte, onDuplicate: 'LINK' },
+    ]);
+    expect(out!.results[0]).toMatchObject({
+      tenantId: norte,
+      status: 'SKIPPED',
+      reason: 'VALIDATION',
+      code: 'GROUP_CONFLICT',
+    });
+    expect(out!.groupId).toBe(mine);
+    expect(await membersOf(mine)).toEqual(
+      [`${centro}|${src.id}`, `${sur}|${surA.id}`].sort(),
+    );
+    expect(await membersOf(theirs)).toEqual(
+      [`${norte}|${twin.id}`, `${sur}|${surB.id}`].sort(),
+    );
+    expect(
+      await db().customerPairDecision.findFirstOrThrow({
+        where: pairOf(src, twin),
+      }),
+    ).toMatchObject({ status: 'PENDING' });
+    expect(
+      await db().customerLinkEvent.count({
+        where: { actorId: actor, status: 'LINKED' },
+      }),
+    ).toBe(0);
+    expect(
+      await db().customerLinkEvent.count({
+        where: { actorId: actor, status: 'SKIPPED', code: 'GROUP_CONFLICT' },
+      }),
+    ).toBe(1);
+
+    // Source unlinked, the candidate's group already has a Centro customer.
+    const lone = await sourceCustomer(centro, '5512340004');
+    const twin2 = await plain(norte, 'Roberto 2', lone.email!);
+    const centroOther = await plain(centro, 'Otro Centro');
+    const theirs2 = await group(actor, [
+      [norte, twin2.id],
+      [centro, centroOther.id],
+    ]);
+    const out2 = await copy(actor, centro, lone.id, [
+      { tenantId: norte, onDuplicate: 'LINK' },
+    ]);
+    expect(out2!.results[0]).toMatchObject({
+      status: 'SKIPPED',
+      reason: 'VALIDATION',
+      code: 'GROUP_CONFLICT',
+    });
+    expect(out2!.groupId).toBeNull();
+    expect(await membersOf(theirs2)).toEqual(
+      [`${norte}|${twin2.id}`, `${centro}|${centroOther.id}`].sort(),
+    );
+    expect(
+      await db().customerLinkMember.count({
+        where: { tenantId: centro, customerId: lone.id },
+      }),
+    ).toBe(0);
+  });
+
+  it('LINK needs update:Customer in the session branch: without it SKIPPED NO_PERMISSION and nothing linked', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    await member(actor, centro, [
+      ['create', 'Customer'],
+      ['read', 'Customer'],
+    ]);
+    await member(actor, norte, FULL);
+    const src = await sourceCustomer(centro, '5512340005');
+    const twin = await plain(norte, 'Roberto', src.email!);
+
+    const out = await copy(actor, centro, src.id, [
+      { tenantId: norte, onDuplicate: 'LINK' },
+    ]);
+    expect(out!.results).toEqual([
+      { tenantId: norte, status: 'SKIPPED', reason: 'NO_PERMISSION' },
+    ]);
+    expect(
+      await db().customerLinkMember.count({
+        where: { customerId: { in: [src.id, twin.id] } },
+      }),
+    ).toBe(0);
+    expect(await db().customer.count({ where: { tenantId: norte } })).toBe(1);
+  });
+
+  it('e-mail duplicates match exactly on lower(btrim(email)): "_" and "%" are not wildcards', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    await member(actor, centro, FULL);
+    await member(actor, norte, FULL);
+    const src = await sourceCustomer(centro, '5512340006');
+    await db().customer.update({
+      where: { id: src.id },
+      data: { email: 'ana_x%1@mail.mx' },
+    });
+    // ILIKE would take these as matches of `ana_x%1@mail.mx`.
+    await plain(norte, 'Comodín guion', 'anaZx%1@mail.mx');
+    await plain(norte, 'Comodín porcentaje', 'ana_xyz1@mail.mx');
+    const real = await plain(norte, 'Ana Real', '  ANA_X%1@Mail.MX ');
+
+    const out = await copy(actor, centro, src.id, [{ tenantId: norte }]);
+    expect(out!.results).toEqual([
+      {
+        tenantId: norte,
+        status: 'SKIPPED',
+        reason: 'POSSIBLE_DUPLICATE',
+        candidates: [
+          {
+            customerId: real.id,
+            customerName: 'Ana Real',
+            matchedBy: ['EMAIL'],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('DISTINCT pairs and archived customers are excluded before the 20-row cap: a real candidate is never cut', async () => {
+    const actor = await user();
+    const centro = await tenant('Centro');
+    const norte = await tenant('Norte');
+    await member(actor, centro, FULL);
+    await member(actor, norte, FULL);
+    const src = await sourceCustomer(centro, '5512340007');
+    const base = Date.now() - 3_600_000;
+    for (let i = 0; i < 21; i += 1) {
+      const c = await db().customer.create({
+        data: {
+          tenantId: norte,
+          firstName: `Distinto ${i}`,
+          email: src.email,
+          createdAt: new Date(base + i * 1000),
+        },
+      });
+      await db().customerPairDecision.create({
+        data: { ...pairOf(src, c), status: 'DISTINCT', matchedBy: ['EMAIL'] },
+      });
+    }
+    for (let i = 0; i < 21; i += 1) {
+      await db().customer.create({
+        data: {
+          tenantId: norte,
+          firstName: `Archivado ${i}`,
+          email: src.email,
+          archivedAt: new Date(),
+          createdAt: new Date(base + 30_000 + i * 1000),
+        },
+      });
+    }
+    const real = await plain(norte, 'El Real', src.email!);
+
+    const out = await copy(actor, centro, src.id, [{ tenantId: norte }]);
+    expect(out!.results[0]).toMatchObject({
+      status: 'SKIPPED',
+      reason: 'POSSIBLE_DUPLICATE',
+      candidates: [
+        { customerId: real.id, customerName: 'El Real', matchedBy: ['EMAIL'] },
+      ],
+    });
+  });
+
   it('two concurrent copies of one source to one branch: one CREATED, the other ALREADY_LINKED and its copy deleted', async () => {
     const actor = await user();
     const centro = await tenant('Centro');

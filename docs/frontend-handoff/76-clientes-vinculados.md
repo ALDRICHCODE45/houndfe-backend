@@ -1,13 +1,13 @@
 # 76 — Clientes vinculados entre sucursales
 
-Estado: **contrato propuesto (diseño)**, sin implementar. Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
+Estado: **fase 1 implementada** en la rama `feat/linked-customers` (fases 2-5 pendientes). Origen: `frontend-houndfe-linked-customers/odd/tasks/linked-customers.md` (S1-S8) y `odd/backlog/multi-branch-experience.md` (citas del dueño, 2026-12-11).
 
 Mismas reglas que el doc 75: cada sucursal opera aislada y esto agrega acciones entre sucursales encima; «personalización antes que bipolaridad»; permisos por sucursal, nunca roles. Este doc reusa los patrones del doc 75 (grupo con un miembro por sucursal, resultados por sucursal, preview/apply, descartes, historial) y solo explica lo que cambia para clientes.
 
 ## 1. Conceptos
 
 - **Cliente** = un `Customer` de una sucursal. Sigue siendo por sucursal: sus ventas, deuda, crédito, saldo a favor, direcciones y mascotas son de esa sucursal (S3).
-- **Grupo de clientes vinculados** (`CustomerLinkGroup`): «es el mismo cliente» en varias sucursales. Máximo **un cliente por sucursal** en un grupo; un cliente está en cero o un grupo; un grupo con un solo miembro se disuelve. La UI lo muestra como «Mismo cliente que en Centro».
+- **Grupo de clientes vinculados** (`CustomerLinkGroup`): «es el mismo cliente» en varias sucursales. Máximo **un cliente por sucursal** en un grupo; un cliente está en cero o un grupo. Un grupo con un solo miembro cuenta como «sin vincular» (si se borra un cliente, su grupo puede quedar con uno; la API lo muestra sin vincular). La UI lo muestra como «Mismo cliente que en Centro».
 - **Decisión de par** (`CustomerPairDecision`): para dos clientes de sucursales distintas que coinciden por teléfono o correo, la persona decide:
   - `SAME` («Es el mismo») → se vinculan (y la decisión no se guarda como pendiente);
   - `DISTINCT` («Es otro cliente») → queda guardado, visible en los dos clientes, y ese par **nunca se vuelve a preguntar**;
@@ -81,7 +81,7 @@ Igual que `GET /product-links/branches` (doc 75 §3.1) con permisos de cliente: 
 ```
 
 - Qué copia cada grupo de `include` (todo opcional; por defecto todo `true` salvo `commercial`):
-  - `data`: nombre, apellido, teléfono, correo;
+  - `data`: nombre, apellido, teléfono, correo (el nombre se copia siempre, aun con `data: false`, porque es obligatorio);
   - `fiscal`: razón social, RFC, régimen, CP fiscal, domicilio fiscal;
   - `commercial`: lista de precios asignada (`globalPriceListId`) y forma de pago preferida;
   - `notes`: comentarios del cliente;
@@ -96,6 +96,8 @@ Igual que `GET /product-links/branches` (doc 75 §3.1) con permisos de cliente: 
 - `POSSIBLE_DUPLICATE` y `AMBIGUOUS_DUPLICATE` traen `candidates: [{ customerId|null, customerName, matchedBy[] }]` (`customerId` solo con `read:Customer` allí). Un candidato ya marcado `DISTINCT` con el origen no cuenta como duplicado (nunca se vuelve a preguntar).
 - `onDuplicate: LINK` con un candidato que ya está en otro grupo: se une o fusiona; si eso dejaría dos clientes de una sucursal, `SKIPPED` `VALIDATION` con `code: "GROUP_CONFLICT"`.
 - Un teléfono sin código de país no se compara (misma regla que el bot); el correo sí.
+- `onDuplicate: LINK` además exige `update:Customer` en la sucursal actual (vincular, §5.2); sin él, esa sucursal sale `SKIPPED` `NO_PERMISSION`.
+- Respuesta: `{ "items": [ { "sourceCustomerId", "groupId", "results": [...] } ] }`; si el cliente de origen no existe en la sucursal actual, ese item trae `error: "NOT_FOUND"`.
 - Permisos en el destino: `create:Customer`, más `update:Customer` (lo que pide crear mascotas allí) solo si se copian mascotas y el origen tiene mascotas activas. Respuesta `200`; `groupId` solo con un grupo real (2+ miembros).
 
 ## 5. Duplicados por teléfono o correo

@@ -17,7 +17,11 @@
  *      phone (canonical E.164) or e-mail, not in the source's group and not
  *      already decided DISTINCT with it.
  *        ASK (default) → SKIPPED POSSIBLE_DUPLICATE with the candidates;
- *        LINK → one candidate: link to it (LINKED, origin LINK); several →
+ *        LINK → one candidate: link to it (LINKED, origin LINK) — only
+ *               with `update:Customer` in the SESSION branch (linking,
+ *               doc 76 §4.1 / §5.2 / §8), read once per request and only
+ *               when a target resolves to LINK; without it SKIPPED
+ *               NO_PERMISSION and nothing is linked; several →
  *               SKIPPED AMBIGUOUS_DUPLICATE; none → create;
  *        CREATE → create, and store DISTINCT for each candidate pair.
  *   4. The copy, in a fresh CLS scope of the TARGET branch as the real
@@ -79,6 +83,14 @@ export interface CustomerCopyInput {
 
 type SkippedResult = Extract<CustomerCopyResult, { status: 'SKIPPED' }>;
 
+/**
+ * Per-request state: `update:Customer` in the session branch (what linking
+ * needs, doc 76 §5.2), resolved lazily and at most once per request.
+ */
+interface CopyRequest {
+  canLinkInSession: () => Promise<boolean>;
+}
+
 interface Ctx {
   actorId: string;
   source: SourceCustomer;
@@ -122,14 +134,18 @@ export class CustomerLinkCopies {
     items: readonly CustomerCopyItem[],
   ): Promise<{ items: CustomerCopyItemResult[] }> {
     this.assertItems(sourceTenantId, items);
+    const request = this.newRequest(actorId, sourceTenantId);
     const out: CustomerCopyItemResult[] = [];
     for (const item of items) {
-      const outcome = await this.copy({
-        actorId,
-        sourceTenantId,
-        sourceCustomerId: item.sourceCustomerId,
-        targets: item.targets,
-      });
+      const outcome = await this.copy(
+        {
+          actorId,
+          sourceTenantId,
+          sourceCustomerId: item.sourceCustomerId,
+          targets: item.targets,
+        },
+        request,
+      );
       out.push(
         outcome
           ? { sourceCustomerId: item.sourceCustomerId, ...outcome }
@@ -149,7 +165,10 @@ export class CustomerLinkCopies {
    * Returns null when the customer is not in `sourceTenantId`. The targets
    * must have passed `assertItems`.
    */
-  async copy(input: CustomerCopyInput): Promise<CustomerCopyOutcome | null> {
+  async copy(
+    input: CustomerCopyInput,
+    request: CopyRequest = this.newRequest(input.actorId, input.sourceTenantId),
+  ): Promise<CustomerCopyOutcome | null> {
     const source = await this.store.loadSource(
       input.sourceTenantId,
       input.sourceCustomerId,
@@ -157,7 +176,7 @@ export class CustomerLinkCopies {
     if (!source) return null;
     const results: CustomerCopyResult[] = [];
     for (const target of input.targets) {
-      results.push(await this.copyOne(input.actorId, source, target));
+      results.push(await this.copyOne(input.actorId, source, target, request));
     }
     const group = await this.store.findGroup(source.tenantId, source.id);
     return { groupId: linkedGroupId(group), results };
@@ -167,6 +186,7 @@ export class CustomerLinkCopies {
     actorId: string,
     source: SourceCustomer,
     target: CustomerCopyTarget,
+    request: CopyRequest,
   ): Promise<CustomerCopyResult> {
     const tenantId = target.tenantId;
     const include = resolveInclude(target.include);
@@ -230,6 +250,10 @@ export class CustomerLinkCopies {
             linkedGroupId(group),
           );
         }
+        // Linking needs update:Customer in the session branch (§5.2).
+        if (!(await request.canLinkInSession())) {
+          return this.skip(ctx, 'NO_PERMISSION', {}, linkedGroupId(group), []);
+        }
         return this.linkExisting(ctx, candidates[0].customerId);
       }
     }
@@ -248,6 +272,17 @@ export class CustomerLinkCopies {
           }))
         : [];
     return this.createCopy(ctx, plan, distinctFrom);
+  }
+
+  /** The session-branch ability, built on first need and then reused. */
+  private newRequest(actorId: string, sessionTenantId: string): CopyRequest {
+    let canLink: Promise<boolean> | null = null;
+    return {
+      canLinkInSession: () =>
+        (canLink ??= this.authority
+          .abilityIn(actorId, sessionTenantId)
+          .then((ability) => ability.can('update', 'Customer'))),
+    };
   }
 
   /** Steps 4 and 5: create (as the person, in the target), then link. */

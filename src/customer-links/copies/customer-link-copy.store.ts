@@ -196,10 +196,12 @@ export class CustomerLinkCopyStore {
 
   /**
    * Unarchived customers of `targetTenantId` whose phone (exact stored
-   * forms of the canonical number) or e-mail (case-insensitive) matches,
-   * that are not in `excludeGroupId` (the source's group) and whose pair
-   * with the source is not already decided DISTINCT («nunca se vuelve a
-   * preguntar», doc 76 §1). Oldest first, at most `limit`.
+   * forms of the canonical number) or e-mail (exact on lower(btrim(email)),
+   * so `_` / `%` are plain characters) matches, that are not in
+   * `excludeGroupId` (the source's group) and whose pair with the source is
+   * not already decided DISTINCT («nunca se vuelve a preguntar», doc 76 §1).
+   * Every exclusion runs in the query, before the cap, so a real candidate
+   * is never cut by excluded rows. Oldest first, at most `limit`.
    */
   async findDuplicates(
     targetTenantId: string,
@@ -208,77 +210,72 @@ export class CustomerLinkCopyStore {
     excludeGroupId: string | null,
     limit = 20,
   ): Promise<DuplicateCandidate[]> {
-    const or: Prisma.CustomerWhereInput[] = [];
-    if (keys.phonePairs.length) {
-      or.push(
-        ...keys.phonePairs.map((p) => ({
-          phoneCountryCode: p.phoneCountryCode,
-          phone: p.phone,
-        })),
-      );
-    }
+    const or: Prisma.Sql[] = keys.phonePairs.map(
+      (p) =>
+        Prisma.sql`(c."phoneCountryCode" = ${p.phoneCountryCode} AND c."phone" = ${p.phone})`,
+    );
     if (keys.email) {
-      or.push({ email: { equals: keys.email, mode: 'insensitive' } });
+      or.push(Prisma.sql`lower(btrim(c."email")) = ${keys.email}`);
     }
     if (!or.length) return [];
-    const rows = await this.prisma.customer.findMany({
-      where: {
-        tenantId: targetTenantId,
-        archivedAt: null,
-        OR: or,
-        ...(excludeGroupId
-          ? { NOT: { linkMember: { is: { groupId: excludeGroupId } } } }
-          : {}),
-      },
-      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      take: limit,
-      select: {
-        id: true,
-        firstName: true,
-        lastName: true,
-        phoneCountryCode: true,
-        phone: true,
-        email: true,
-        linkMember: { select: { groupId: true } },
-      },
-    });
-    if (!rows.length) return [];
-
-    const pairs = rows.map((r) =>
-      canonicalCustomerPair(
-        { tenantId: source.tenantId, customerId: source.id },
-        { tenantId: targetTenantId, customerId: r.id },
-      ),
-    );
-    const distinct = await this.prisma.customerPairDecision.findMany({
-      where: { status: 'DISTINCT', OR: pairs },
-      select: { customerAId: true, customerBId: true },
-    });
-    const decided = new Set(
-      distinct.flatMap((d) => [d.customerAId, d.customerBId]),
-    );
+    const rows = await this.prisma.$queryRaw<
+      Array<{
+        id: string;
+        firstName: string;
+        lastName: string | null;
+        phoneCountryCode: string | null;
+        phone: string | null;
+        email: string | null;
+        groupId: string | null;
+      }>
+    >(Prisma.sql`
+      SELECT c."id", c."firstName", c."lastName", c."phoneCountryCode",
+             c."phone", c."email", m."groupId"
+        FROM "customers" c
+        LEFT JOIN "customer_link_members" m
+          ON m."tenantId" = c."tenantId" AND m."customerId" = c."id"
+       WHERE c."tenantId" = ${targetTenantId}
+         AND c."archivedAt" IS NULL
+         AND (${Prisma.join(or, ' OR ')})
+         ${
+           excludeGroupId
+             ? Prisma.sql`AND (m."groupId" IS NULL OR m."groupId" <> ${excludeGroupId})`
+             : Prisma.empty
+         }
+         AND NOT EXISTS (
+           SELECT 1 FROM "customer_pair_decisions" d
+            WHERE d."status" = 'DISTINCT'
+              AND ((d."tenantAId" = ${source.tenantId}
+                    AND d."customerAId" = ${source.id}
+                    AND d."tenantBId" = c."tenantId"
+                    AND d."customerBId" = c."id")
+                OR (d."tenantBId" = ${source.tenantId}
+                    AND d."customerBId" = ${source.id}
+                    AND d."tenantAId" = c."tenantId"
+                    AND d."customerAId" = c."id"))
+         )
+       ORDER BY c."createdAt" ASC, c."id" ASC
+       LIMIT ${limit}
+    `);
 
     const phoneKeys = new Set(
       keys.phonePairs.map((p) => `${p.phoneCountryCode}|${p.phone}`),
     );
-    return rows
-      .filter((r) => !decided.has(r.id))
-      .map((r) => {
-        const matchedBy: MatchedBy[] = [];
-        if (phoneKeys.has(`${r.phoneCountryCode}|${r.phone}`)) {
-          matchedBy.push('PHONE');
-        }
-        if (keys.email && r.email?.trim().toLowerCase() === keys.email) {
-          matchedBy.push('EMAIL');
-        }
-        return {
-          customerId: r.id,
-          customerName: fullName(r),
-          matchedBy,
-          groupId: r.linkMember?.groupId ?? null,
-        };
-      })
-      .filter((c) => c.matchedBy.length > 0);
+    return rows.map((r) => {
+      const matchedBy: MatchedBy[] = [];
+      if (phoneKeys.has(`${r.phoneCountryCode}|${r.phone}`)) {
+        matchedBy.push('PHONE');
+      }
+      if (keys.email && r.email?.trim().toLowerCase() === keys.email) {
+        matchedBy.push('EMAIL');
+      }
+      return {
+        customerId: r.id,
+        customerName: fullName(r),
+        matchedBy,
+        groupId: r.groupId,
+      };
+    });
   }
 
   /**

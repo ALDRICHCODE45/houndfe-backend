@@ -104,8 +104,12 @@ function setup() {
   const grantsBy: Record<
     string,
     string[] | 'NOT_A_MEMBER' | 'TENANT_INACTIVE'
-  > = { norte: FULL, sur: FULL };
+  > = { centro: FULL, norte: FULL, sur: FULL };
   const authority = {
+    abilityIn: jest.fn((_user: string, tenantId: string) => {
+      const g = grantsBy[tenantId];
+      return Promise.resolve(ability(typeof g === 'string' || !g ? [] : g));
+    }),
     accessIn: jest.fn((_user: string, tenantId: string) => {
       const g = grantsBy[tenantId] ?? 'NOT_A_MEMBER';
       return Promise.resolve(
@@ -621,6 +625,78 @@ describe('CustomerLinkCopies — onDuplicate', () => {
       ACTOR,
       expect.any(Function),
     );
+  });
+
+  it('LINK without update:Customer in the session branch: SKIPPED NO_PERMISSION, nothing linked nor created (doc 76 §4.1, §5.2)', async () => {
+    const t = setup();
+    t.grantsBy.centro = ['create:Customer', 'read:Customer'];
+    t.store.findDuplicates.mockResolvedValue([candidate('d-1')]);
+    const out = await t.copy([{ tenantId: 'norte', onDuplicate: 'LINK' }]);
+    expect(out!.results).toEqual([
+      { tenantId: 'norte', status: 'SKIPPED', reason: 'NO_PERMISSION' },
+    ]);
+    expect(t.authority.abilityIn).toHaveBeenCalledWith(ACTOR, 'centro');
+    expect(t.store.linkExistingInTx).not.toHaveBeenCalled();
+    expect(t.customers.create).not.toHaveBeenCalled();
+    expect(t.store.finishCopyInTx).not.toHaveBeenCalled();
+    expect(t.store.recordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'SKIPPED',
+        reason: 'NO_PERMISSION',
+        targetTenantId: 'norte',
+      }),
+    );
+  });
+
+  it('LINK with update:Customer in the session branch links; the session ability is read once per request', async () => {
+    const t = setup();
+    t.store.findDuplicates.mockResolvedValue([candidate('d-1')]);
+    const out = await t.service.copyItems(ACTOR, 'centro', [
+      {
+        sourceCustomerId: 'c-src',
+        targets: [
+          { tenantId: 'norte', onDuplicate: 'LINK' },
+          { tenantId: 'sur', onDuplicate: 'LINK' },
+        ],
+      },
+      {
+        sourceCustomerId: 'c-src',
+        targets: [{ tenantId: 'norte', onDuplicate: 'LINK' }],
+      },
+    ]);
+    expect(out.items.flatMap((i) => i.results.map((r) => r.status))).toEqual([
+      'LINKED',
+      'LINKED',
+      'LINKED',
+    ]);
+    expect(t.store.linkExistingInTx).toHaveBeenCalledTimes(3);
+    expect(t.authority.abilityIn).toHaveBeenCalledTimes(1);
+    expect(t.authority.abilityIn).toHaveBeenCalledWith(ACTOR, 'centro');
+  });
+
+  it('ASK, CREATE, LINK without candidates and LINK ambiguity never need update:Customer in the session branch', async () => {
+    const t = setup();
+    t.grantsBy.centro = ['read:Customer'];
+    t.store.findDuplicates.mockResolvedValueOnce([candidate('d-1')]);
+    const ask = await t.copy([{ tenantId: 'norte' }]);
+    expect(ask!.results[0]).toMatchObject({ reason: 'POSSIBLE_DUPLICATE' });
+
+    t.store.findDuplicates.mockResolvedValueOnce([candidate('d-1')]);
+    const create = await t.copy([{ tenantId: 'norte', onDuplicate: 'CREATE' }]);
+    expect(create!.results[0]).toMatchObject({ status: 'CREATED' });
+
+    t.store.findDuplicates.mockResolvedValueOnce([]);
+    const none = await t.copy([{ tenantId: 'sur', onDuplicate: 'LINK' }]);
+    expect(none!.results[0]).toMatchObject({ status: 'CREATED' });
+
+    t.store.findDuplicates.mockResolvedValueOnce([
+      candidate('d-1'),
+      candidate('d-2'),
+    ]);
+    const many = await t.copy([{ tenantId: 'norte', onDuplicate: 'LINK' }]);
+    expect(many!.results[0]).toMatchObject({ reason: 'AMBIGUOUS_DUPLICATE' });
+
+    expect(t.authority.abilityIn).not.toHaveBeenCalled();
   });
 
   it('LINK hides the linked id without read:Customer there', async () => {
