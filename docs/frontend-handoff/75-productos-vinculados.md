@@ -501,9 +501,55 @@ Por defecto es `ASK`. Modos (decisión del dueño, 2026-12-11):
 
 Con `ALL` y `ALL_EXCEPT_OWN` igual se reportan las sucursales saltadas (sin permiso, conflicto…). Un valor guardado desconocido se lee como `ASK`.
 
-## 8. Auditoría
+## 8. Auditoría e historial
 
-Cada copia, aplicación, vínculo y desvínculo escribe un `ProductLinkEvent` por sucursal destino, con actor, claves, resultado y motivo. Una lectura `GET /products/:id/linked/history` queda para la fase 4.
+Cada copia, aplicación, vínculo, desvínculo, emparejamiento de variantes y descarte escribe un evento por sucursal destino (`ProductLinkEvent`), con quién, cuándo, sucursal y producto de origen y destino, claves, resultado y motivo. Nunca guarda valores: solo nombres de claves, así que no hay costos en el historial.
+
+### 8.1 `GET /products/:id/link-history`
+
+Fase 4. El historial de vínculos de un producto de la sucursal actual, del más nuevo al más viejo.
+
+Parámetros: `?cursor=&limit=50` (`limit` 1–50; fuera de rango o cursor inválido → 400 `INVALID_ARGUMENT`). El producto tiene que existir en la sucursal actual (mismo 404 que `GET /products/:id`). Permiso: `read:Product` en la sucursal actual.
+
+```json
+{
+  "items": [
+    {
+      "id": "…",
+      "at": "2026-12-12T14:20:22.000Z",
+      "op": "APPLY",
+      "status": "APPLIED",
+      "reason": null,
+      "code": null,
+      "by": { "userId": "…", "name": "Ana" },
+      "source": { "tenantId": "centro", "name": "Centro", "productId": "…", "productName": "Croquetas 2kg" },
+      "target": { "tenantId": "norte", "name": "Norte", "productId": "…", "productName": "Croquetas 2 kg" },
+      "keys": { "applied": ["name", "priceList:…"], "excluded": ["location"] },
+      "warnings": []
+    }
+  ],
+  "nextCursor": "…"
+}
+```
+
+- Qué entra: todo evento cuyo producto de origen o de destino es este producto. Los eventos de otros productos del grupo (por ejemplo, Norte aplicando a Sur) no aparecen aquí; se ven en el historial de esos productos.
+- `op` y sus `status`:
+
+| `op` | Cuándo | `status` |
+|---|---|---|
+| `COPY` | crear en varias sucursales / «Copiar a» (§4) | `CREATED`, `SKIPPED`, `FAILED` |
+| `APPLY` | «Aplicar también en…» (§5.3) | `APPLIED`, `UNCHANGED`, `SKIPPED`, `FAILED` |
+| `LINK` | vincular existentes (§6.2) | `LINKED`, `SKIPPED`, `FAILED` |
+| `UNLINK` | desvincular (§6.4) | `UNLINKED` |
+| `PAIR_VARIANTS` | emparejar variantes a mano (§6.3) | `PAIRED` |
+| `DISMISS` / `UNDISMISS` | «No son el mismo» y deshacer (§6.5) | `DISMISSED` / `UNDISMISSED` |
+
+- `reason` y `code`: los mismos motivos y códigos que devolvió la operación (p. ej. `SKIPPED` + `CONFLICT`, `VALIDATION` + `SKU_TAKEN`).
+- `keys`: solo en `APPLY` (claves de §5.1 aplicadas y excluidas en esa sucursal) y en `PAIR_VARIANTS` (`applied` = `variantLinkKey` afectadas). En las demás operaciones, `{ "applied": [], "excluded": [] }`.
+- `warnings`: los avisos de la operación (`COST_NOT_COPIED`, `IMAGES_NOT_COPIED`).
+- `by`: `null` si la persona fue borrada.
+- `source` / `target`: el nombre de la sucursal siempre se muestra. `productId` y `productName` solo si tenés `read:Product` en esa sucursal (en la actual, siempre); si no, `null`. `target` es `null` en eventos sin sucursal destino.
+- Eventos anteriores a la fase 4 (solo en dev) no guardaban el producto: aparecen si son del grupo actual del producto y tocan a la sucursal actual, con `productId: null` en el otro lado.
 
 ## 9. Permisos
 
@@ -549,7 +595,7 @@ Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca com
 1. Modelo, `GET /product-links/branches`, `linkedBranchCount`, `GET /products/:id/linked` (con `stock` y `differingFields`), `alsoCreateIn` + `POST /product-links/copies`, preferencia.
 2. Preview y apply: campos, listas de precios, variantes, imágenes, `addVariant` / `removeVariant` / `archiveProduct` / `restoreProduct`.
 3. Sugerencias agrupadas con motivos y confianza (`includePossible` por nombre), vincular existentes (masivo, con `dryRun`), emparejar variantes, desvincular, descartes «No son el mismo» (§6). Cambios pedidos por el FE el 2026-12-12.
-4. Historial de auditoría.
+4. Historial: `GET /products/:id/link-history` (§8.1), eventos con producto de origen y destino, claves excluidas, avisos y emparejamiento de variantes.
 
 ## 12. Decisiones y puntos abiertos
 
