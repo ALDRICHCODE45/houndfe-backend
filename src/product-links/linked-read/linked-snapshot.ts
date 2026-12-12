@@ -77,6 +77,22 @@ export interface LinkedVariantSnapshot {
   prices: Record<string, LinkedPrice>;
 }
 
+/**
+ * T6 — one product or variant image as stored in a branch, in display order
+ * (sortOrder, createdAt, id). `file` is the stored file behind it (null = an
+ * image by external URL only); its storage key is internal (copying), never
+ * shown or compared.
+ */
+export interface LinkedImageSnapshot {
+  /** The variant it belongs to; null = product image. */
+  variantId: string | null;
+  /** That variant's key in the group; null when product image or unlinked. */
+  variantLinkKey: string | null;
+  url: string;
+  isMain: boolean;
+  file: { storageKey: string; mimeType: string; sizeBytes: number } | null;
+}
+
 export interface LinkedProductSnapshot {
   tenantId: string;
   productId: string;
@@ -99,4 +115,12 @@ export interface LinkedProductSnapshot {
   /** T5 — the globalPriceListId of the default list (variant `priceCents`). */
   defaultPriceListId?: string | null;
   variants: LinkedVariantSnapshot[];
+  /** T6 — product and variant images in display order. */
+  images?: LinkedImageSnapshot[];
+  /**
+   * T6 — every variantLinkKey that still has a variant in the group (any
+   * branch). Tells «not linked in this branch» (the key lives elsewhere)
+   * from «already gone everywhere» for `removeVariant:<key>`.
+   */
+  groupVariantLinkKeys?: string[];
 }

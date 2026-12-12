@@ -120,12 +120,13 @@ describe('parseChangeKeys (linked-products T5, S10, S12)', () => {
     ['variants'],
     ['priceLists'],
     ['axes'],
-    // T6 keys are not available yet.
-    ['images'],
-    ['archiveProduct'],
-    ['restoreProduct'],
-    [`addVariant:${K1}`],
-    [`removeVariant:${K1}`],
+    // T6 keys need their exact shape.
+    ['images:x'],
+    ['archiveProduct:x'],
+    ['addVariant:'],
+    [`addVariant:${K1}:x`],
+    ['removeVariant:'],
+    [`removeVariant:${K1}:x`],
   ])('rejects %p with 400 LINKED_CHANGE_KEY_INVALID', (key) => {
     expect(codeOf([key])).toBe(LINKED_CHANGE_KEY_INVALID);
   });

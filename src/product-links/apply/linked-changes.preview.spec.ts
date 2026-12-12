@@ -212,4 +212,39 @@ describe('LinkedChangesPreview (linked-products T5, S9, S11, S12)', () => {
       ]),
     ).rejects.toMatchObject({ code: 'LINKED_CHANGE_KEY_INVALID' });
   });
+
+  describe('T6 structural keys', () => {
+    it('shows the wanted value of operations as source and flags branches where a key needs more than update:Product', async () => {
+      const { preview } = service();
+      const keys = [`removeVariant:${KEY_1}`, 'archiveProduct'];
+      const out = await preview.preview('u1', 't-centro', 'p-centro', keys);
+      expect(out.source).toEqual({
+        values: { [`removeVariant:${KEY_1}`]: null, archiveProduct: true },
+        redacted: [],
+      });
+      const norte = out.branches.find((b) => b.tenantId === 't-norte');
+      expect(norte).toMatchObject({
+        access: 'EDIT',
+        fields: {
+          [`removeVariant:${KEY_1}`]: {
+            value: {
+              variantId: 'v-t-norte',
+              name: 'Res',
+              sku: 'RES-t-norte',
+              barcode: null,
+            },
+            sameAsSource: false,
+          },
+          archiveProduct: { value: false, sameAsSource: false },
+        },
+      });
+      expect(norte).not.toHaveProperty('skipReason');
+      // Este edits but cannot delete: apply would skip it.
+      const este = out.branches.find((b) => b.tenantId === 't-este');
+      expect(este).toMatchObject({
+        access: 'EDIT',
+        skipReason: 'NO_PERMISSION',
+      });
+    });
+  });
 });

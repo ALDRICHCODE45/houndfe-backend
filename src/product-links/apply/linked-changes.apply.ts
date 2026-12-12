@@ -19,8 +19,13 @@
  * never written):
  *   1. BranchAuthority.accessIn → SKIPPED NOT_A_MEMBER / TENANT_INACTIVE;
  *   2. the branch has no member in the group → NOT_LINKED;
- *   3. the permissions of the equivalent edit routes there (every T5 key:
- *      `update:Product`) → NO_PERMISSION;
+ *   3. the permissions of the equivalent edit routes there (every T5 key
+ *      and T6 images / addVariant / archive / restore: `update:Product`;
+ *      T6 removeVariant: `delete:Product`) → NO_PERMISSION;
+ *   3b. T6 `images`: the source image files copied in storage as NEW files
+ *      of the target, as the person, BEFORE the transaction
+ *      (LinkedApplyImages.prepare); a storage failure → SKIPPED VALIDATION
+ *      IMAGES_NOT_COPIED with nothing touched there;
  *   4. as the person in that branch (TenantRunnerService.runAsUser, a fresh
  *      CLS scope) in ONE transaction of that branch:
  *        a. the PATCH /products/:id locks (LinkedApplyStore.lockTargetInTx);
@@ -36,9 +41,14 @@
  *           update paths (LinkedApplyExecutor) and the APPLIED audit row, in
  *           that same transaction: all or nothing for the branch;
  *   5. errors → SKU_TAKEN / BARCODE_TAKEN / VALIDATION (code, message), or
- *      FAILED UNEXPECTED (logged).
- * One ProductLinkEvent (op APPLY) per target. Stock is never written: no T5
- * key maps to a stock field (stock keys are rejected at parse time).
+ *      FAILED UNEXPECTED (logged);
+ *   6. T6 images, after the transaction: prepared copies it did not keep
+ *      (rolled back, UNCHANGED, CONFLICT…) are deleted, and after a commit
+ *      the files of the replaced images too (like DELETE …/images/:id).
+ * One ProductLinkEvent (op APPLY) per target. Stock is never written: no key
+ * maps to a stock field (stock keys are rejected at parse time; addVariant
+ * creates the variant with stock 0 and refuses a target without variants,
+ * whose first variant would zero the product's own stock).
  */
 import {
   ForbiddenException,
@@ -62,13 +72,19 @@ import {
 } from '../linked-read/linked-products.repository';
 import type { LinkedProductSnapshot } from '../linked-read/linked-snapshot';
 import { LinkedApplyExecutor } from './linked-apply.executor';
+import { LinkedApplyImages } from './linked-apply-images';
 import { LinkedApplyStore, type ApplyEvent } from './linked-apply.store';
 import {
   LINKED_CHANGE_KEY_INVALID,
   parseChangeKeys,
 } from './linked-change-keys';
-import { fieldViews, linkedToken } from './linked-change-view';
-import type { LinkedChange } from './linked-change.types';
+import { fieldViews, linkedToken, readSource } from './linked-change-view';
+import type {
+  LinkedChange,
+  LinkedRunResult,
+  LinkedWriteContext,
+  PreparedImages,
+} from './linked-change.types';
 import { loadLinkedSource } from './linked-changes.source';
 import type {
   ApplyInput,
@@ -160,6 +176,7 @@ export class LinkedChangesApply {
     private readonly tenantPrisma: TenantPrismaService,
     private readonly executor: LinkedApplyExecutor,
     private readonly store: LinkedApplyStore,
+    private readonly images: LinkedApplyImages,
   ) {}
 
   async apply(
@@ -254,14 +271,45 @@ export class LinkedChangesApply {
     if (!allowed) return skip('NO_PERMISSION');
     const canReadCost = access.ability.can('read', 'ProductCost');
 
+    // T6 — `images`: the files are copied in storage BEFORE the transaction
+    // (it cannot be rolled back); the rows are swapped inside it. A failed
+    // copy leaves the branch untouched (SKIPPED VALIDATION
+    // IMAGES_NOT_COPIED); copies the transaction did not keep are deleted.
+    let prepared: PreparedImages | null = null;
+    const deletePrepared = async (keep: ReadonlySet<string>) => {
+      const unused = (prepared?.fileIds ?? []).filter((id) => !keep.has(id));
+      if (unused.length)
+        await this.images.deleteFiles(tenantId, run.actorId, unused);
+    };
     try {
-      const outcome = await this.runner.runAsUser(tenantId, run.actorId, () =>
-        this.tenantPrisma.runInTransaction(() =>
-          this.applyInTx(run, plan, productId, canReadCost, event),
-        ),
+      if (plan.effective.some((c) => c.kind === 'images')) {
+        prepared = await this.images.prepare(
+          tenantId,
+          run.actorId,
+          productId,
+          run.source.images ?? [],
+        );
+      }
+      const { outcome, written } = await this.runner.runAsUser(
+        tenantId,
+        run.actorId,
+        () =>
+          this.tenantPrisma.runInTransaction(() =>
+            this.applyInTx(run, plan, productId, canReadCost, event, prepared),
+          ),
       );
+      await deletePrepared(new Set(written?.usedFileIds ?? []));
+      // Like DELETE …/images/:id: the replaced files go, after commit.
+      if (written?.obsoleteFileIds.length) {
+        await this.images.deleteFiles(
+          tenantId,
+          run.actorId,
+          written.obsoleteFileIds,
+        );
+      }
       return finish(outcome);
     } catch (error) {
+      await deletePrepared(new Set());
       const kind = classifyCopyError(error);
       switch (kind.kind) {
         case 'SKU_TAKEN':
@@ -292,7 +340,8 @@ export class LinkedChangesApply {
     productId: string,
     canReadCost: boolean,
     event: (status: ApplyEvent['status'], reason: string | null) => ApplyEvent,
-  ): Promise<TxOutcome> {
+    prepared: PreparedImages | null,
+  ): Promise<{ outcome: TxOutcome; written: LinkedRunResult | null }> {
     const { tenantId } = plan;
     await this.store.lockTargetInTx(tenantId, productId);
     const target = await this.repo.snapshot(
@@ -301,25 +350,31 @@ export class LinkedChangesApply {
       run.groupId,
       this.tenantPrisma.getClient() as unknown as SnapshotClient,
     );
-    if (!target) return { tenantId, status: 'SKIPPED', reason: 'NOT_LINKED' };
+    const done = (outcome: TxOutcome) => ({ outcome, written: null });
+    if (!target)
+      return done({ tenantId, status: 'SKIPPED', reason: 'NOT_LINKED' });
 
     if (plan.token !== undefined) {
       const views = fieldViews(run.changes, target, canReadCost);
       if (plan.token !== linkedToken(tenantId, productId, views)) {
-        return {
+        return done({
           tenantId,
           status: 'SKIPPED',
           reason: 'CONFLICT',
           fields: views,
-        };
+        });
       }
     }
     if (plan.effective.some((c) => !c.handler.read(target, c).found)) {
-      return { tenantId, status: 'SKIPPED', reason: 'VARIANT_NOT_LINKED' };
+      return done({
+        tenantId,
+        status: 'SKIPPED',
+        reason: 'VARIANT_NOT_LINKED',
+      });
     }
 
     const sourceValue = (c: LinkedChange) => {
-      const read = c.handler.read(run.source, c);
+      const read = readSource(c, run.source);
       return read.found ? (read.value ?? null) : null;
     };
     const differing = plan.effective.filter((c) => {
@@ -331,19 +386,29 @@ export class LinkedChangesApply {
       );
     });
     if (!differing.length) {
-      return { tenantId, status: 'UNCHANGED', excluded: plan.excluded };
+      return done({ tenantId, status: 'UNCHANGED', excluded: plan.excluded });
     }
 
+    const context: LinkedWriteContext = {
+      groupId: run.groupId,
+      actorId: run.actorId,
+      source: run.source,
+      prepared,
+    };
     const ops = differing.flatMap((c) =>
-      c.handler.write(c, sourceValue(c), target),
+      c.handler.write(c, sourceValue(c), target, context),
     );
-    await this.executor.run(productId, ops);
+    const written = await this.executor.run(productId, ops);
     await this.store.recordEventInTx(event('APPLIED', null));
     return {
-      tenantId,
-      status: 'APPLIED',
-      applied: plan.effective.map((c) => c.key),
-      excluded: plan.excluded,
+      outcome: {
+        tenantId,
+        status: 'APPLIED',
+        applied: plan.effective.map((c) => c.key),
+        excluded: plan.excluded,
+      },
+      // The offline specs' executor may answer nothing.
+      written: written ?? null,
     };
   }
 }

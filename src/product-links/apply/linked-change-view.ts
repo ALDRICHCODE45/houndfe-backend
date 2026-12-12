@@ -16,7 +16,7 @@
 import { createHash } from 'node:crypto';
 import type { LinkedProductSnapshot } from '../linked-read/linked-snapshot';
 import { canonical } from '../linked-read/linked-differing-fields';
-import type { FieldView, LinkedChange } from './linked-change.types';
+import type { FieldView, KeyRead, LinkedChange } from './linked-change.types';
 
 export function fieldView(
   change: LinkedChange,
@@ -24,6 +24,30 @@ export function fieldView(
   canReadCost: boolean,
 ): FieldView {
   const read = change.handler.read(snapshot, change);
+  if (!read.found) return { missing: true };
+  if (change.handler.isCost(change) && !canReadCost) return { redacted: true };
+  return { value: read.value ?? null };
+}
+
+/**
+ * T6 — the SOURCE's read of a key: the value apply copies. Operations read
+ * the wanted state (`readSource`: `removeVariant` = gone, `archiveProduct`
+ * = archived…); every other key its saved value (`read`).
+ */
+export function readSource(
+  change: LinkedChange,
+  source: LinkedProductSnapshot,
+): KeyRead {
+  return (change.handler.readSource ?? change.handler.read)(source, change);
+}
+
+/** What `source.values` shows of a key (preview). */
+export function sourceView(
+  change: LinkedChange,
+  source: LinkedProductSnapshot,
+  canReadCost: boolean,
+): FieldView {
+  const read = readSource(change, source);
   if (!read.found) return { missing: true };
   if (change.handler.isCost(change) && !canReadCost) return { redacted: true };
   return { value: read.value ?? null };

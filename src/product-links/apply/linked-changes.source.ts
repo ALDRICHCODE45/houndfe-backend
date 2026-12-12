@@ -7,8 +7,9 @@
  *   2. its group — a REAL group (2+ members) or none (a group of one is not a
  *      link, same rule as /linked and linkedBranchCount);
  *   3. the saved source snapshot, and every key must be one the source can
- *      supply (its price list, its linked variant) → 400
- *      LINKED_CHANGE_KEY_INVALID.
+ *      supply (its price list, its linked variant, the variant of
+ *      `addVariant`) → 400 LINKED_CHANGE_KEY_INVALID; then each key is bound
+ *      to the source (T6, `LinkedChangeHandler.bind`, in place).
  */
 import {
   EntityNotFoundError,
@@ -53,6 +54,10 @@ export async function loadLinkedSource(
     const problem = change.handler.sourceProblem(snapshot, change);
     if (problem)
       throw new InvalidArgumentError(problem, LINKED_CHANGE_KEY_INVALID);
+    // T6 — what the key takes from the source (e.g. the variantLinkKey of
+    // the source variant of `addVariant`), merged into the change itself.
+    if (change.handler.bind)
+      Object.assign(change, change.handler.bind(snapshot, change));
   }
   return {
     groupId: real ? anyGroupId : null,

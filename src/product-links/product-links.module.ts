@@ -7,14 +7,17 @@
  * `PrismaService` / `TenantPrismaService` come from the global
  * `DatabaseModule`; `ProductsModule` the ProductsService edit paths apply
  * writes through (ProductsModule never imports this module: no cycle);
- * `TenantModule` the TenantRunnerService (act as the person in a target).
+ * `TenantModule` the TenantRunnerService (act as the person in a target);
+ * `FilesModule` the FilesService T6 copies image files with.
  */
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { ActiveUserGuard } from '../auth/guards/active-user.guard';
+import { FilesModule } from '../files/files.module';
 import { ProductsModule } from '../products/products.module';
 import { TenantModule } from '../shared/tenant/tenant.module';
 import { LinkedApplyExecutor } from './apply/linked-apply.executor';
+import { LinkedApplyImages } from './apply/linked-apply-images';
 import { LinkedApplyStore } from './apply/linked-apply.store';
 import { LinkedChangesApply } from './apply/linked-changes.apply';
 import { LinkedChangesController } from './apply/linked-changes.controller';
@@ -29,7 +32,7 @@ import { ProductLinkBranches } from './product-link-branches';
 import { ProductLinksController } from './product-links.controller';
 
 @Module({
-  imports: [AuthModule, ProductsModule, TenantModule],
+  imports: [AuthModule, ProductsModule, TenantModule, FilesModule],
   controllers: [
     ProductLinksController,
     LinkedProductsPreferenceController,
@@ -49,6 +52,8 @@ import { ProductLinksController } from './product-links.controller';
     LinkedChangesApply,
     LinkedApplyExecutor,
     LinkedApplyStore,
+    // T6 — images of apply (storage copies before the target transaction).
+    LinkedApplyImages,
   ],
   exports: [BranchAuthority, LinkedProductsPreference],
 })

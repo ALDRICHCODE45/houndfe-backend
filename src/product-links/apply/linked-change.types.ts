@@ -29,6 +29,8 @@ export interface LinkedChange {
   linkKey?: string;
   /** globalPriceListId of `priceList:<id>` / `variant:<key>:price:<id>`. */
   globalPriceListId?: string;
+  /** T6 — the SOURCE variant id of `addVariant:<variantId>`. */
+  variantId?: string;
 }
 
 export type ParsedChange = Omit<LinkedChange, 'handler'>;
@@ -43,6 +45,45 @@ export type FieldView =
   | { redacted: true };
 
 export type LinkedPermission = readonly [AppActions, AppSubjects];
+
+/**
+ * T6 — an image ready to be written in the target: its file already copied
+ * in storage as a NEW file of the target (or the same external URL), in
+ * source order. `variantLinkKey` names the target variant (resolved inside
+ * the target transaction); `variant: false` = product image.
+ */
+export interface PreparedImageRow {
+  variant: boolean;
+  variantLinkKey: string | null;
+  fileId: string | null;
+  url: string;
+  isMain: boolean;
+  sortOrder: number;
+}
+
+/** T6 — the images copied to a target before its transaction. */
+export interface PreparedImages {
+  rows: PreparedImageRow[];
+  /** The new File rows (deleted again when not used). */
+  fileIds: string[];
+}
+
+/** T6 — what `write` may need beyond the key and the two snapshots. */
+export interface LinkedWriteContext {
+  groupId: string;
+  actorId: string;
+  source: LinkedProductSnapshot;
+  /** `images`: the copies prepared before the transaction. */
+  prepared?: PreparedImages | null;
+}
+
+/** T6 — side results of one target's writes (used after commit). */
+export interface LinkedRunResult {
+  /** Files of replaced images (deleted after commit, like DELETE …/images/:id). */
+  obsoleteFileIds: string[];
+  /** Prepared files now referenced by image rows. */
+  usedFileIds: string[];
+}
 
 /** Writes of one target branch, through the normal ProductsService paths. */
 export type LinkedWriteOp =
@@ -71,6 +112,25 @@ export type LinkedWriteOp =
     }
   /** DELETE /products/:id/variants/:variantId/prices/:priceListId */
   | { op: 'removeVariantPrice'; variantId: string; priceListRowId: string }
+  /** T6 — DELETE /products/:id/variants/:variantId */
+  | { op: 'removeVariant'; variantId: string }
+  /**
+   * T6 — POST /products/:id/variants with the source variant (stock 0),
+   * then its prices, catalog fields and packaging, and the variant link.
+   */
+  | {
+      op: 'addVariant';
+      groupId: string;
+      sourceTenantId: string;
+      sourceProductId: string;
+      sourceVariantId: string;
+    }
+  /** T6 — replaces the product and variant images (prepared copies). */
+  | { op: 'replaceImages'; groupId: string; rows: PreparedImageRow[] }
+  /** T6 — POST /products/:id/archive */
+  | { op: 'archiveProduct'; actorId: string }
+  /** T6 — POST /products/:id/restore */
+  | { op: 'restoreProduct' }
   /**
    * T6 escape hatch: any other write, run inside the same target
    * transaction and CLS scope (as the person, in the target branch).
@@ -84,6 +144,20 @@ export interface LinkedChangeHandler {
   /** Cost keys: redacted without `read:ProductCost` in that branch. */
   isCost(change: LinkedChange): boolean;
   read(snapshot: LinkedProductSnapshot, change: LinkedChange): KeyRead;
+  /**
+   * T6 — the value to copy, when it is not the source's `read` (operations:
+   * `removeVariant` = gone, `archiveProduct` = archived…). Default `read`.
+   */
+  readSource?(source: LinkedProductSnapshot, change: LinkedChange): KeyRead;
+  /**
+   * T6 — what the key takes from the source before reading targets (e.g.
+   * the variantLinkKey of the source variant of `addVariant`). Merged into
+   * the change.
+   */
+  bind?(
+    source: LinkedProductSnapshot,
+    change: LinkedChange,
+  ): Partial<ParsedChange>;
   /** Why the source cannot supply the key (→ 400), or null. */
   sourceProblem(
     source: LinkedProductSnapshot,
@@ -102,5 +176,7 @@ export interface LinkedChangeHandler {
     change: LinkedChange,
     value: unknown,
     target: LinkedProductSnapshot,
+    /** Always given by apply; the T5 keys do not need it. */
+    context?: LinkedWriteContext,
   ): LinkedWriteOp[];
 }

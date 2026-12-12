@@ -1,6 +1,6 @@
 # 75 — Productos vinculados entre sucursales
 
-Estado: **fase 1 implementada** en la rama `feat/linked-products` (§11, punto 1). Fase 2: preview y apply implementados para campos del producto, `priceList:*` y `variant:*` (§5); imágenes y operaciones (`addVariant`, `removeVariant`, `archiveProduct`, `restoreProduct`) pendientes. Fases 3-4 pendientes. Origen: `frontend-houndfe/odd/backlog/multi-branch-experience.md` (citas del dueño 2026-12-07 y 2026-12-11).
+Estado: **fase 1 implementada** en la rama `feat/linked-products` (§11, punto 1). Fase 2: preview y apply implementados para campos del producto, `priceList:*`, `variant:*`, `images` y las operaciones `addVariant`, `removeVariant`, `archiveProduct` y `restoreProduct` (§5). Fases 3-4 pendientes. Origen: `frontend-houndfe/odd/backlog/multi-branch-experience.md` (citas del dueño 2026-12-07 y 2026-12-11).
 
 Regla del dueño: cada sucursal opera aislada (como hoy). Esto agrega acciones entre sucursales de baja fricción **encima** de ese aislamiento. La sucursal no es un campo ni un filtro. Y «personalización antes que bipolaridad»: cuando el cliente puede elegir libremente, esa es la opción.
 
@@ -80,7 +80,7 @@ Con `access` `READ` o `EDIT`, cada sucursal trae además:
 
 - `access`: `EDIT` (miembro + `update:Product`), `READ` (miembro + `read:Product`), `NONE` (no es miembro o no puede leer). Con `NONE` solo se ve el nombre de la sucursal (sin `stock` ni `differingFields`), el mismo criterio que el dueño eligió para clientes.
 - `stock`: mismos significados que el doc 70 (`stockOnHand` = físico, `availableToSell` = disponible) y textos `*Display` / `displayUnit` del doc 73. En productos con variantes los totales suman las variantes y `variants[]` las detalla (solo las vinculadas traen `variantLinkKey`; las demás, `null`). Sirve para el popover «Norte · 12 en stock · Abrir en Norte».
-- `differingFields`: claves de §5.1 cuyo valor en esa sucursal difiere del de la sucursal actual (marca «Varía por sucursal»). Cubre campos del producto, `priceList:*` y `variant:*` de variantes vinculadas. No incluye `images` (se compara por archivo, no aplica) ni stock. Las claves de costo solo se comparan si el usuario tiene `read:ProductCost` en las dos sucursales; si no, se omiten.
+- `differingFields`: claves de §5.1 cuyo valor en esa sucursal difiere del de la sucursal actual (marca «Varía por sucursal»). Cubre campos del producto, `priceList:*` y `variant:*` de variantes vinculadas. No incluye `images` (su comparación está en preview, §5.2) ni stock. Las claves de costo solo se comparan si el usuario tiene `read:ProductCost` en las dos sucursales; si no, se omiten.
 - Sin grupo devuelve `groupId: null, branches: []`.
 - El salto «abrir en Norte» es `POST /auth/switch-tenant` + `GET /products/:productId`, como hoy.
 
@@ -216,18 +216,22 @@ Una lista de claves. Las claves son:
 - **Stock, nunca:** `quantity`, `lots`, `initialStock`, `stockOnHand`, `availableToSell` (también como `variant:<k>:…`) y `hasVariants` (activar variantes deja en 0 el stock propio del producto en esa sucursal) responden `400 LINKED_STOCK_NOT_PROPAGATED`.
 - **Lista de precios:** `priceList:<globalPriceListId>` (precio y escalonados de esa lista).
 - **Variante:** `variant:<variantLinkKey>:<campo>` (`name`, `sku`, `barcode`, `priceCents`, `purchaseCost`, `minQuantity`, `price:<globalPriceListId>`).
-- **Imágenes:** `images` (reemplaza el conjunto). *Pendiente.*
-- **Operaciones** (*pendientes*; hoy responden `400 LINKED_CHANGE_KEY_INVALID`):
-  - `addVariant:<variantId origen>`: la crea en destino con stock 0 y la vincula.
-  - `removeVariant:<variantLinkKey>`.
-  - `archiveProduct`.
-  - `restoreProduct`.
+- **Imágenes:** `images` reemplaza **todo** el conjunto de imágenes de destino (las del producto y las de cada variante) por copias de las del origen, con el mismo orden y la misma principal (§5.3.1).
+- **Operaciones:**
+  - `addVariant:<variantId origen>`: crea esa variante en destino con **stock 0** y la vincula (§5.3.2).
+  - `removeVariant:<variantLinkKey>`: borra en destino la variante vinculada con esa clave (§5.3.3).
+  - `archiveProduct`: archiva el producto en destino.
+  - `restoreProduct`: lo reactiva en destino.
 
 Reglas de las claves:
 - Una clave desconocida, o una que el origen no puede aportar (`priceList:<id>` que el producto origen no tiene, `variant:<k>:…` sin variante vinculada con esa clave en el origen), responde `400 LINKED_CHANGE_KEY_INVALID`.
 - Las claves repetidas cuentan una vez.
 - `variant:<k>:priceCents` es el precio de la variante en la lista predeterminada; `variant:<k>:price:<id>` es precio + escalonados en esa lista. Si en el origen la variante no tiene precio en esa lista, en destino se quita el suyo.
 - `variant:<k>:name` en un producto con ejes no cambia nada: allí el nombre se compone de las opciones, igual que al editarla en esa sucursal.
+- `addVariant:<id>` con un id que no es variante del producto origen responde `400 LINKED_CHANGE_KEY_INVALID`.
+- `removeVariant:<k>` acepta cualquier clave: normalmente el origen ya borró su variante, así que no se valida contra el origen.
+- `archiveProduct` y `restoreProduct` juntas responden `400 LINKED_CHANGE_KEY_INVALID`.
+- `addVariant` ya copia todo lo de la variante. No conviene mandar en el mismo apply claves `variant:<k>:…` de esa variante: en destino todavía no está vinculada y la sucursal sale `VARIANT_NOT_LINKED`.
 
 ### 5.2 `POST /products/:id/linked/preview`
 
@@ -259,6 +263,12 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 
 - `sameAsSource` compara con el valor **actual guardado** del origen, es decir, el de antes de la edición si se llama antes de guardar. Con `false` el FE avisa «Norte tiene precio propio ($120)».
 - `missing: true` significa que la variante no está vinculada en esa sucursal; apply la reporta como `VARIANT_NOT_LINKED`.
+- Valores de las claves de §5.1 que no son campos:
+  - `images`: lista ordenada de huellas, una por imagen: `{ "variant": false, "variantLinkKey": null, "isMain": true, "file": { "mimeType": "image/jpeg", "sizeBytes": 48211 }, "url": null }`. Una copia es un archivo **nuevo** (otra ruta y otra URL), así que se compara el alcance (producto o variante por `variantLinkKey`), la principal, y el tipo y tamaño del archivo; no se guarda ni nombre original ni checksum. Una imagen sin archivo (solo URL externa) trae `file: null` y su `url`. Mismo orden y mismas huellas = `sameAsSource: true`.
+  - `addVariant:<id>`: en `source.values`, la variante del origen `{ variantId, name, sku, barcode }`; en cada sucursal, su variante vinculada a esa (`{ variantId, name, sku, barcode }`, con el id de esa sucursal) o `null`. `sameAsSource: true` = ya está vinculada allí (apply responde `UNCHANGED`).
+  - `removeVariant:<k>`: en `source.values` siempre `null` (lo que se copia es «ya no está»). En cada sucursal, su variante vinculada con esa clave (`{ variantId, name, sku, barcode }`); `{ "missing": true }` si allí no hay variante con esa clave pero sigue viva en otra sucursal del grupo (apply: `VARIANT_NOT_LINKED`), o `null` si ya no existe en ninguna (apply: `UNCHANGED`).
+  - `archiveProduct` / `restoreProduct`: en `source.values`, el estado que se pide (`true` / `false`); en cada sucursal, si su producto está archivado.
+- Con `access: EDIT` puede venir `skipReason: "NO_PERMISSION"` cuando una clave pide más que `update:Product` allí (hoy solo `removeVariant`, que pide `delete:Product`, §9); apply saltaría esa sucursal.
 - Los campos de costo solo traen valor si el usuario tiene `read:ProductCost` en esa sucursal. Si no, traen `{ "redacted": true }`.
 - En `source`, sin `read:ProductCost` en la sucursal actual las claves de costo no van en `values` sino en `source.redacted`, y en las sucursales su `sameAsSource` es `null` (no se compara con un costo que el usuario no ve).
 - Las sucursales con `access: NONE` aparecen solo con nombre y `skipReason`.
@@ -281,7 +291,7 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 - Antes de tocar ningún destino: errores de §10 (`400`), el 404 de `GET /products/:id` si el producto no es de la sucursal actual, `404 PRODUCT_NOT_LINKED` si no tiene grupo real, `400 LINKED_CHANGE_KEY_INVALID` si una clave de `excludeChanges` no está en `changes`, y `403 LINKED_COST_NOT_READABLE` si `changes` trae una clave de costo y el usuario no tiene `read:ProductCost` en la sucursal actual (copiar un costo que no ve a una sucursal donde sí lo ve lo revelaría).
 - Copia a cada destino el valor **actual** del origen (ya guardado) de cada clave, salvo las de `excludeChanges` de esa sucursal. Solo se reescriben las claves que difieren; `applied` lista todas las no excluidas (las iguales ya tenían el valor del origen).
 - Se escribe con las mismas operaciones que la edición en esa sucursal (`PATCH /products/:id`, `PATCH …/price-lists/:id`, `PATCH …/variants/:id`, `PUT` / `DELETE …/variants/:id/prices/:id`), como el usuario y dentro de la sucursal destino, así que aplican todas sus validaciones.
-- Orden por destino: miembro / sucursal activa → la sucursal tiene producto en el grupo (si no, `NOT_LINKED`) → permisos → `CONFLICT` → `VARIANT_NOT_LINKED` (una clave de variante no excluida cuya variante no está vinculada allí salta toda la sucursal) → `UNCHANGED` → escritura.
+- Orden por destino: miembro / sucursal activa → la sucursal tiene producto en el grupo (si no, `NOT_LINKED`) → permisos → copia de los archivos (solo con `images`, §5.3.1) → `CONFLICT` → `VARIANT_NOT_LINKED` (una clave de variante no excluida cuya variante no está vinculada allí salta toda la sucursal) → `UNCHANGED` → escritura.
 - `token` es opcional y sale del preview. Si viene y alguna de las claves cambió en destino después del preview, esa sucursal se reporta como `CONFLICT` con los valores actuales (`{ value }`, `{ missing: true }` o `{ redacted: true }`), y no se escribe nada en ella. Un costo que el usuario no ve allí nunca produce `CONFLICT` ni `UNCHANGED`: se escribe siempre.
 - Respuesta:
 
@@ -301,9 +311,40 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
   - `FAILED`.
 - Reintento de un `FAILED`: volver a llamar a apply solo con esa sucursal en `targets`; el `token` no hace falta.
 - Cada sucursal es **todo o nada** para sus claves: si una clave falla validación, no se escribe ninguna en esa sucursal. Se garantiza con **una sola transacción por sucursal**: se toman los mismos bloqueos que `PATCH /products/:id` (producto `FOR UPDATE`), se relee el destino, se revisa el `token` y todas las escrituras más la fila de auditoría `APPLIED` se confirman o se deshacen juntas.
-- Los permisos son los de la edición equivalente en esa sucursal: `update:Product` para todas las claves de esta fase (producto, código de barras, costo, listas de precios, variantes y sus precios). `PATCH /products/:id` escribe el código de barras y el costo con `update:Product`; el costo solo se **oculta** en respuestas sin `read:ProductCost`.
+- Los permisos son los de la ruta equivalente en esa sucursal (tabla por clave en §9): `update:Product` para todas las claves salvo `removeVariant`, que pide `delete:Product` como `DELETE /products/:id/variants/:variantId`. `PATCH /products/:id` escribe el código de barras y el costo con `update:Product`; el costo solo se **oculta** en respuestas sin `read:ProductCost`. Si falta un permiso para alguna de las claves pedidas, la sucursal entera sale `NO_PERMISSION`.
 - `VALIDATION` trae `code` y `message` del error que daría esa edición allí. `FAILED` (`reason: "UNEXPECTED"`) es un error no previsto (queda en el log).
 - Cada sucursal destino deja un `ProductLinkEvent` (`op: "APPLY"`, claves no excluidas, `status`, `reason`).
+- El stock nunca se escribe: ninguna clave es de stock, `addVariant` crea la variante con stock 0, y `removeVariant` se comporta igual que borrarla allí.
+
+#### 5.3.1 `images`
+
+El almacenamiento de archivos no puede entrar en la transacción de la base de datos, así que se hace en tres pasos:
+
+1. **Antes** de la transacción de esa sucursal, como el usuario y en esa sucursal, cada imagen del origen con archivo se copia en el almacenamiento como un **archivo nuevo** de destino, con su propia fila de archivo (la misma copia de la fase 1, §4.1.2). Una imagen que solo es una URL externa conserva la URL. Todavía no se toca nada de las imágenes de destino.
+2. **Dentro** de la transacción, las filas de imagen de destino se reemplazan por las copias: mismo orden y misma principal. La imagen de una variante va a la variante de destino vinculada con la misma `variantLinkKey` (también una creada por `addVariant` en el mismo apply).
+3. **Después**: si la transacción se confirmó, se borran los archivos de las imágenes reemplazadas (igual que `DELETE /products/:id/images/:imageId`). Si no se confirmó (error, `CONFLICT`, `UNCHANGED`…), se borran las copias del paso 1. Ese borrado es «mejor esfuerzo»: si falla, queda en el log y no cambia el resultado.
+
+Si falla la copia en el almacenamiento, esa sucursal sale `SKIPPED` / `VALIDATION` con `code: "IMAGES_NOT_COPIED"` y **nada** cambia allí (ni imágenes ni las demás claves del apply: todo o nada por sucursal). No se usa un aviso como en la copia de la fase 1, porque aquí las imágenes son justo lo que se pidió. Se puede reintentar.
+
+Una imagen de una variante del origen que no está vinculada, o cuya variante no está vinculada en destino, deja esa sucursal en `SKIPPED` / `VALIDATION` (`INVALID_ARGUMENT`).
+
+#### 5.3.2 `addVariant:<variantId origen>`
+
+- Crea la variante con la misma operación que `POST /products/:id/variants` en esa sucursal: mismos valores de los ejes (por nombre de eje) o el mismo nombre si no hay ejes, SKU, código de barras, mínimo y costo. Nunca `quantity`: **stock 0**.
+- Luego, con las rutas de edición de allí: sus precios y escalonados por lista (`PUT …/prices/:id`; las listas que el producto no tiene allí se saltan); sus campos de catálogo (`PATCH …/variants/:id`), y su empaque (como `PUT …/variants/:id/packaging`, que también pide `update:Product`). Las imágenes de la variante no: van con `images`.
+- Por último crea el par de vínculo de variante con la `variantLinkKey` que la variante ya tiene en el grupo, o con una nueva (y entonces también la fila del origen). El `tenantId` de cada fila sale de la fila de su variante.
+- Si ya está vinculada allí: `UNCHANGED`.
+- Valen las mismas validaciones del alta allí: ejes incompatibles, combinación repetida, etc. salen `SKIPPED` / `VALIDATION` con el `code` de esa ruta. Un SKU o código de barras tomado sale `SKU_TAKEN` / `BARCODE_TAKEN`.
+- Si el producto de destino **no tiene variantes**, sale `SKIPPED` / `VALIDATION` con `code: "LINKED_STOCK_NOT_PROPAGATED"`: agregar la primera variante pondría en 0 el stock propio del producto allí, igual que `hasVariants` (§5.1).
+
+#### 5.3.3 `removeVariant:<variantLinkKey>`
+
+- Borra la variante vinculada con esa clave usando `DELETE /products/:id/variants/:variantId` en esa sucursal, con todos sus bloqueos (p. ej. apartados de esa variante). Un bloqueo sale `SKIPPED` / `VALIDATION` con el `code` de esa ruta (§12, punto 3). Su fila de vínculo se borra con ella.
+- Sin variante con esa clave allí pero viva en otra sucursal del grupo: `VARIANT_NOT_LINKED`. Si ya no existe en ninguna (p. ej. al reintentar): `UNCHANGED`.
+
+#### 5.3.4 `archiveProduct` / `restoreProduct`
+
+Usan `POST /products/:id/archive` y `POST /products/:id/restore` en esa sucursal. Si ya está en ese estado: `UNCHANGED`.
 
 ## 6. Vincular existentes y desvincular
 
@@ -377,7 +418,11 @@ Cada copia, aplicación, vínculo y desvínculo escribe un `ProductLinkEvent` po
 |---|---|
 | Ver chips, badge y vinculados | `read:Product` |
 | Crear o copiar en otra sucursal | `create:Product`, lo mismo que el alta allí. El alta no pide `update:ProductBarcode` aunque lleve código de barras, así que la copia tampoco. Granel, presentaciones, empaque e imágenes de la copia van incluidos en el alta: no piden `update:Product` |
-| Aplicar edición | `update:Product` en cada destino (también para código de barras y costo, como `PATCH /products/:id`); `read:Product` en la actual, y `read:ProductCost` en la actual si se aplica un costo |
+| Aplicar edición (campos, `priceList:*`, `variant:*`) | `update:Product` en cada destino (también para código de barras y costo, como `PATCH /products/:id`); `read:Product` en la actual, y `read:ProductCost` en la actual si se aplica un costo |
+| Aplicar `images` | `update:Product` en cada destino (las rutas de imágenes) |
+| Aplicar `addVariant` | `update:Product` en cada destino (`POST /products/:id/variants`, sus precios y su empaque) |
+| Aplicar `removeVariant` | `delete:Product` en cada destino (`DELETE /products/:id/variants/:variantId`) |
+| Aplicar `archiveProduct` / `restoreProduct` | `update:Product` en cada destino (`POST /products/:id/archive` / `restore`) |
 | Ver costo en preview | `read:ProductCost` (en la actual para `source`, en cada sucursal para la suya) |
 | Vincular, emparejar variantes, desvincular | `update:Product` |
 
@@ -388,13 +433,13 @@ Además, siempre se exige ser miembro de la sucursal. Si el dueño quiere poder 
 | HTTP | Código | Cuándo |
 |---|---|---|
 | 400 | `LINKED_STOCK_NOT_PROPAGATED` | `changes` o `overrides` con `quantity` o `lots` como edición; en `changes` también `initialStock`, `stockOnHand`, `availableToSell`, sus `variant:<k>:…` y `hasVariants` |
-| 400 | `LINKED_CHANGE_KEY_INVALID` | clave de cambio desconocida o que el origen no puede aportar; clave de `excludeChanges` que no está en `changes` |
+| 400 | `LINKED_CHANGE_KEY_INVALID` | clave de cambio desconocida o que el origen no puede aportar (también `addVariant:<id>` que no es variante del origen); `archiveProduct` junto con `restoreProduct`; clave de `excludeChanges` que no está en `changes` |
 | 403 | `LINKED_COST_NOT_READABLE` | `apply` con una clave de costo sin `read:ProductCost` en la sucursal actual |
 | 400 | `LINKED_TARGET_IS_SOURCE` | la sucursal actual aparece como destino |
 | 400 | `LINKED_TARGET_DUPLICATE` | la misma sucursal dos veces |
 | 404 | `PRODUCT_NOT_LINKED` | `DELETE /link` o `apply` sobre un producto sin grupo (preview responde `branches: []`) |
 
-Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca como error HTTP.
+Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca como error HTTP. Entre ellos, `VALIDATION` con `code: "IMAGES_NOT_COPIED"` (§5.3.1) y con `code: "LINKED_STOCK_NOT_PROPAGATED"` (`addVariant` en un producto sin variantes, §5.3.2).
 
 ## 11. Fases
 

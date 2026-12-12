@@ -32,6 +32,11 @@ export type PreviewBranch =
       name: string;
       productId: string;
       access: 'EDIT';
+      /**
+       * T6 — a key needs more than `update:Product` there (e.g.
+       * `removeVariant` needs `delete:Product`): apply would skip it.
+       */
+      skipReason?: 'NO_PERMISSION';
       token: string;
       fields: Record<string, PreviewField>;
     };

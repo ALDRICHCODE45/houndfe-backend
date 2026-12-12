@@ -42,9 +42,10 @@ export const FIXTURE: Fixture = {
     {
       userId: 'u1',
       tenantId: 't-norte',
-      grants: [...EDIT, ['read', 'ProductCost']],
+      // T6 — delete:Product (removeVariant, like DELETE …/variants/:id).
+      grants: [...EDIT, ['read', 'ProductCost'], ['delete', 'Product']],
     },
-    // Edit without reading cost there.
+    // Edit without reading cost (nor delete) there.
     { userId: 'u1', tenantId: 't-este', grants: EDIT },
     // Read only.
     { userId: 'u1', tenantId: 't-sur', grants: [['read', 'Product']] },

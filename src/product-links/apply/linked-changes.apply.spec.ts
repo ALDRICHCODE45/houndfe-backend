@@ -10,6 +10,7 @@
 import { ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
+  BusinessRuleViolationError,
   EntityAlreadyExistsError,
   EntityNotFoundError,
   InvalidArgumentError,
@@ -19,6 +20,7 @@ import type { TenantRunnerService } from '../../shared/tenant/tenant-runner.serv
 import { parseChangeKeys } from './linked-change-keys';
 import { fieldView, linkedToken } from './linked-change-view';
 import type { LinkedApplyExecutor } from './linked-apply.executor';
+import type { LinkedApplyImages } from './linked-apply-images';
 import type { LinkedApplyStore } from './linked-apply.store';
 import { LinkedChangesApply } from './linked-changes.apply';
 import type { ApplyTargetInput } from './linked-changes.types';
@@ -28,7 +30,12 @@ import {
   fakeRepo,
   type RepoOptions,
 } from './test-support/apply-fixture';
-import { KEY_1, LIST_MAYOREO } from './test-support/snapshot-fixture';
+import {
+  KEY_1,
+  KEY_2,
+  LIST_MAYOREO,
+  variant,
+} from './test-support/snapshot-fixture';
 
 function harness(options: RepoOptions = {}) {
   const repo = fakeRepo(options);
@@ -70,7 +77,7 @@ function harness(options: RepoOptions = {}) {
     ops: unknown[];
   }> = [];
   const executor = {
-    run: jest.fn((productId: string, ops: unknown[]) => {
+    run: jest.fn((productId: string, ops: unknown[]): Promise<unknown> => {
       writes.push({
         tenantId: scope.tenantId,
         inTx: scope.inTx,
@@ -95,6 +102,35 @@ function harness(options: RepoOptions = {}) {
       return Promise.resolve();
     }),
   };
+  // T6 — image copies prepared before the target transaction.
+  const files: Array<{
+    call: string;
+    tenantId: string | null;
+    inTx: boolean;
+    ids?: string[];
+  }> = [];
+  const images = {
+    prepare: jest.fn((tenantId: string) => {
+      files.push({ call: 'prepare', tenantId, inTx: scope.inTx });
+      return Promise.resolve({
+        rows: [
+          {
+            variant: false,
+            variantLinkKey: null,
+            fileId: 'f-new',
+            url: 'https://bucket.test/new.jpg',
+            isMain: true,
+            sortOrder: 0,
+          },
+        ],
+        fileIds: ['f-new'],
+      });
+    }),
+    deleteFiles: jest.fn((tenantId: string, _userId: string, ids: string[]) => {
+      files.push({ call: 'deleteFiles', tenantId, inTx: scope.inTx, ids });
+      return Promise.resolve();
+    }),
+  };
   const service = new LinkedChangesApply(
     asRepo(repo),
     authority(),
@@ -102,6 +138,7 @@ function harness(options: RepoOptions = {}) {
     tenantPrisma as unknown as TenantPrismaService,
     executor as unknown as LinkedApplyExecutor,
     store as unknown as LinkedApplyStore,
+    images as unknown as LinkedApplyImages,
   );
   const apply = (
     changes: string[],
@@ -112,6 +149,8 @@ function harness(options: RepoOptions = {}) {
     repo,
     runner,
     tenantPrisma,
+    images,
+    files,
     executor,
     store,
     events,
@@ -541,5 +580,266 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
         dto: { sku: 'RES-t-centro' },
       },
     ]);
+  });
+
+  describe('T6 structural keys (S11, S12)', () => {
+    it('removeVariant needs delete:Product there (update:Product alone → NO_PERMISSION)', async () => {
+      const h = harness();
+      const out = await h.apply(
+        [`removeVariant:${KEY_1}`],
+        [{ tenantId: 't-este' }, { tenantId: 't-norte' }],
+      );
+      expect(out.results).toEqual([
+        { tenantId: 't-este', status: 'SKIPPED', reason: 'NO_PERMISSION' },
+        {
+          tenantId: 't-norte',
+          status: 'APPLIED',
+          applied: [`removeVariant:${KEY_1}`],
+          excluded: [],
+        },
+      ]);
+      expect(h.writes).toEqual([
+        {
+          tenantId: 't-norte',
+          inTx: true,
+          productId: 'p-norte',
+          ops: [{ op: 'removeVariant', variantId: 'v-t-norte' }],
+        },
+      ]);
+    });
+
+    it('removeVariant: already gone → UNCHANGED; the key lives elsewhere but not there → VARIANT_NOT_LINKED', async () => {
+      const gone = harness();
+      gone.repo.snaps['t-norte'].variants = [];
+      gone.repo.snaps['t-norte'].groupVariantLinkKeys = [KEY_2];
+      const a = await gone.apply(
+        [`removeVariant:${KEY_1}`],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(a.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'UNCHANGED',
+        excluded: [],
+      });
+
+      const elsewhere = harness();
+      elsewhere.repo.snaps['t-norte'].variants = [];
+      elsewhere.repo.snaps['t-norte'].groupVariantLinkKeys = [KEY_1];
+      const b = await elsewhere.apply(
+        [`removeVariant:${KEY_1}`],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(b.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'SKIPPED',
+        reason: 'VARIANT_NOT_LINKED',
+      });
+      expect(elsewhere.executor.run).not.toHaveBeenCalled();
+    });
+
+    it('removeVariant blocked there (same guard as deleting it there) → VALIDATION with that code', async () => {
+      const h = harness();
+      h.executor.run.mockImplementationOnce(() =>
+        Promise.reject(
+          new BusinessRuleViolationError(
+            'Variant has backorders',
+            'VARIANT_HAS_BACKORDERS',
+          ),
+        ),
+      );
+      const out = await h.apply(
+        [`removeVariant:${KEY_1}`],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(out.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'SKIPPED',
+        reason: 'VALIDATION',
+        code: 'VARIANT_HAS_BACKORDERS',
+        message: 'Variant has backorders',
+      });
+      expect(h.store.recordEventInTx).not.toHaveBeenCalled();
+    });
+
+    it('addVariant: creates it when not linked there; UNCHANGED when already linked', async () => {
+      const h = harness();
+      h.repo.snaps['t-centro'].variants.push(
+        variant('v-new', null, { name: 'Grande' }),
+      );
+      const out = await h.apply(
+        ['addVariant:v-new'],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(out.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'APPLIED',
+        applied: ['addVariant:v-new'],
+        excluded: [],
+      });
+      expect(h.writes[0].ops).toEqual([
+        {
+          op: 'addVariant',
+          groupId: 'g-1',
+          sourceTenantId: 't-centro',
+          sourceProductId: 'p-centro',
+          sourceVariantId: 'v-new',
+        },
+      ]);
+
+      const linked = harness();
+      const again = await linked.apply(
+        ['addVariant:v-t-centro'],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(again.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'UNCHANGED',
+        excluded: [],
+      });
+      expect(linked.executor.run).not.toHaveBeenCalled();
+    });
+
+    it('addVariant of a variant the source does not have → 400 LINKED_CHANGE_KEY_INVALID', async () => {
+      const h = harness();
+      await expect(
+        h.apply(['addVariant:v-nope'], [{ tenantId: 't-norte' }]),
+      ).rejects.toMatchObject({ code: 'LINKED_CHANGE_KEY_INVALID' });
+    });
+
+    it('archiveProduct / restoreProduct: APPLIED or UNCHANGED by the target state', async () => {
+      const h = harness();
+      const out = await h.apply(['archiveProduct'], [{ tenantId: 't-norte' }]);
+      expect(out.results[0].status).toBe('APPLIED');
+      expect(h.writes[0].ops).toEqual([
+        { op: 'archiveProduct', actorId: 'u1' },
+      ]);
+
+      const archived = harness();
+      archived.repo.snaps['t-norte'].archived = true;
+      const same = await archived.apply(
+        ['archiveProduct'],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(same.results[0].status).toBe('UNCHANGED');
+      const restored = await archived.apply(
+        ['restoreProduct'],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(restored.results[0].status).toBe('APPLIED');
+      expect(archived.writes[0].ops).toEqual([{ op: 'restoreProduct' }]);
+    });
+
+    it('images: copies the files BEFORE the transaction as the person there, swaps rows inside it, deletes the replaced files after commit', async () => {
+      const h = harness();
+      h.repo.snaps['t-centro'].images = [
+        {
+          variantId: null,
+          variantLinkKey: null,
+          url: 'https://bucket.test/a.jpg',
+          isMain: true,
+          file: {
+            storageKey: 'Product/p/a.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 10,
+          },
+        },
+      ];
+      h.executor.run.mockImplementationOnce(
+        (productId: string, ops: unknown[]) => {
+          h.writes.push({ tenantId: 't-norte', inTx: true, productId, ops });
+          return Promise.resolve({
+            obsoleteFileIds: ['f-old'],
+            usedFileIds: ['f-new'],
+          });
+        },
+      );
+      const out = await h.apply(['images'], [{ tenantId: 't-norte' }]);
+      expect(out.results[0]).toMatchObject({
+        status: 'APPLIED',
+        applied: ['images'],
+      });
+      expect(h.images.prepare).toHaveBeenCalledWith(
+        't-norte',
+        'u1',
+        'p-norte',
+        h.repo.snaps['t-centro'].images,
+      );
+      expect(h.writes[0].ops).toEqual([
+        {
+          op: 'replaceImages',
+          groupId: 'g-1',
+          rows: [expect.objectContaining({ fileId: 'f-new' })],
+        },
+      ]);
+      expect(h.files).toEqual([
+        { call: 'prepare', tenantId: 't-norte', inTx: false },
+        {
+          call: 'deleteFiles',
+          tenantId: 't-norte',
+          inTx: false,
+          ids: ['f-old'],
+        },
+      ]);
+    });
+
+    it('images: a storage failure leaves the target untouched → SKIPPED VALIDATION IMAGES_NOT_COPIED', async () => {
+      const h = harness();
+      h.images.prepare.mockImplementationOnce(() =>
+        Promise.reject(
+          new InvalidArgumentError(
+            'images: the image files could not be copied to that branch',
+            'IMAGES_NOT_COPIED',
+          ),
+        ),
+      );
+      const out = await h.apply(['images', 'name'], [{ tenantId: 't-norte' }]);
+      expect(out.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'SKIPPED',
+        reason: 'VALIDATION',
+        code: 'IMAGES_NOT_COPIED',
+        message: 'images: the image files could not be copied to that branch',
+      });
+      expect(h.tenantPrisma.runInTransaction).not.toHaveBeenCalled();
+      expect(h.executor.run).not.toHaveBeenCalled();
+    });
+
+    it('images: the prepared copies are deleted when the transaction fails or nothing differs', async () => {
+      const failed = harness();
+      failed.repo.snaps['t-norte'].fields.location = 'Otra';
+      failed.executor.run.mockImplementationOnce(() =>
+        Promise.reject(new InvalidArgumentError('nope')),
+      );
+      const a = await failed.apply(
+        ['images', 'location'],
+        [{ tenantId: 't-norte' }],
+      );
+      expect(a.results[0]).toMatchObject({ reason: 'VALIDATION' });
+      expect(failed.files.at(-1)).toEqual({
+        call: 'deleteFiles',
+        tenantId: 't-norte',
+        inTx: false,
+        ids: ['f-new'],
+      });
+
+      const same = harness();
+      const b = await same.apply(['images'], [{ tenantId: 't-norte' }]);
+      expect(b.results[0].status).toBe('UNCHANGED');
+      expect(same.files.at(-1)).toEqual({
+        call: 'deleteFiles',
+        tenantId: 't-norte',
+        inTx: false,
+        ids: ['f-new'],
+      });
+    });
+
+    it('images: no copies for branches skipped before the transaction', async () => {
+      const h = harness();
+      await h.apply(
+        ['images'],
+        [{ tenantId: 't-sur' }, { tenantId: 't-ajena' }],
+      );
+      expect(h.images.prepare).not.toHaveBeenCalled();
+    });
   });
 });

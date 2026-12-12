@@ -7,8 +7,8 @@
  *     `initialStock`, `stockOnHand`, `availableToSell`, the same under
  *     `variant:<key>:`, and `hasVariants` (turning variants on zeroes the
  *     product's own stock in that branch);
- *   - a key no LinkedChangeHandler parses → 400 LINKED_CHANGE_KEY_INVALID
- *     (also the T6 keys until T6 adds their handlers);
+ *   - a key no LinkedChangeHandler parses → 400 LINKED_CHANGE_KEY_INVALID;
+ *     also `archiveProduct` together with `restoreProduct` (T6);
  *   - repeated keys keep their first position.
  */
 import { InvalidArgumentError } from '../../shared/domain/domain-error';
@@ -77,6 +77,12 @@ export function parseChangeKeys(keys: readonly string[]): LinkedChange[] {
     }
     seen.add(key);
     out.push(change);
+  }
+  if (seen.has('archiveProduct') && seen.has('restoreProduct')) {
+    throw new InvalidArgumentError(
+      'changes: "archiveProduct" and "restoreProduct" cannot go together',
+      LINKED_CHANGE_KEY_INVALID,
+    );
   }
   return out;
 }

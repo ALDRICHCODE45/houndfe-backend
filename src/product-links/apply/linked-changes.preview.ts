@@ -11,7 +11,11 @@
  *              NO_PERMISSION); nothing is read in that branch;
  *       READ → `skipReason: NO_PERMISSION` (apply needs update:Product
  *              there), but its values and token;
- *       EDIT → its values and token.
+ *       EDIT → its values and token; plus `skipReason: NO_PERMISSION` when
+ *              a key needs more than update:Product there (T6:
+ *              removeVariant needs delete:Product).
+ *   - `source.values` of an operation key is the wanted state it copies
+ *     (`removeVariant` null, `archiveProduct` true, `restoreProduct` false).
  *     Per key: `{ value, sameAsSource }`, `{ missing: true }` (variant not
  *     linked there) or `{ redacted: true }` (cost without `read:ProductCost`
  *     there). `sameAsSource` of a cost key is null when the session cost is
@@ -30,7 +34,12 @@ import {
 import { linkedAccess } from '../linked-read/linked-products.reader';
 import type { LinkedProductSnapshot } from '../linked-read/linked-snapshot';
 import { parseChangeKeys } from './linked-change-keys';
-import { fieldView, fieldViews, linkedToken } from './linked-change-view';
+import {
+  fieldViews,
+  linkedToken,
+  readSource,
+  sourceView,
+} from './linked-change-view';
 import type { LinkedChange } from './linked-change.types';
 import { loadLinkedSource } from './linked-changes.source';
 import type {
@@ -70,7 +79,7 @@ export class LinkedChangesPreview {
     const values: Record<string, unknown> = {};
     const redacted: string[] = [];
     for (const c of changes) {
-      const view = fieldView(c, source, sessionCost);
+      const view = sourceView(c, source, sessionCost);
       if ('redacted' in view) redacted.push(c.key);
       else if ('value' in view) values[c.key] = view.value;
     }
@@ -129,7 +138,7 @@ export class LinkedChangesPreview {
         continue;
       }
       const comparable = !c.handler.isCost(c) || sessionCost;
-      const sourceRead = c.handler.read(source, c);
+      const sourceRead = readSource(c, source);
       fields[c.key] = {
         value: view.value,
         sameAsSource:
@@ -145,8 +154,17 @@ export class LinkedChangesPreview {
       token: linkedToken(member.tenantId, target.productId, views),
       fields,
     };
-    return access.access === 'EDIT'
+    if (access.access !== 'EDIT')
+      return { ...common, access: 'READ', skipReason: 'NO_PERMISSION' };
+    // T6 — a key may need more than update:Product there (removeVariant:
+    // delete:Product); apply would skip the branch.
+    const allowed = changes.every((c) =>
+      c.handler
+        .permissions(c)
+        .every(([action, subject]) => access.ability.can(action, subject)),
+    );
+    return allowed
       ? { ...common, access: 'EDIT' }
-      : { ...common, access: 'READ', skipReason: 'NO_PERMISSION' };
+      : { ...common, access: 'EDIT', skipReason: 'NO_PERMISSION' };
   }
 }

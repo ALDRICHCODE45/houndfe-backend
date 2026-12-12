@@ -2,7 +2,8 @@
  * linked-products / T2 (doc 75 §3.3) — the cross-branch reads of `GET
  * /products/:id/linked`. Uses the ROOT client on purpose: the link tables are
  * not tenant-scoped and the reads are about OTHER branches, so every query
- * names its tenant explicitly (`tenantId` in every `where`, nested lists
+ * names its tenant explicitly (the group's variant-link keys of T6 are the
+ * group's own rows, across its branches, by `groupId`) (`tenantId` in every `where`, nested lists
  * included). The caller (`LinkedProductsReader`) decides which branches may
  * be read at all; this class never checks permissions.
  */
@@ -24,8 +25,11 @@ export interface LinkedMember {
 
 type TierRow = { minQuantity: number; priceCents: number };
 
-/** Any client with the product delegate (root, or a transaction client). */
-export type SnapshotClient = Pick<PrismaService, 'product'>;
+/** Any client with these delegates (root, or a transaction client). */
+export type SnapshotClient = Pick<
+  PrismaService,
+  'product' | 'productVariantLink'
+>;
 
 const tiers = (rows: TierRow[]) =>
   rows.map(({ minQuantity, priceCents }) => ({ minQuantity, priceCents }));
@@ -69,6 +73,23 @@ function snapshotSelect(tenantId: string, groupId: string) {
     soldInBulk: true,
     quantityScale: true,
     serviceDetail: { select: { capacity: true, notes: true } },
+    // T6 — `images` (display order; the storage key is for copying only).
+    images: {
+      where: { tenantId },
+      orderBy: [
+        { sortOrder: 'asc' as const },
+        { createdAt: 'asc' as const },
+        { id: 'asc' as const },
+      ],
+      select: {
+        variantId: true,
+        url: true,
+        isMain: true,
+        file: {
+          select: { storageKey: true, mimeType: true, sizeBytes: true },
+        },
+      },
+    },
     catalogPriceLists: {
       where: { tenantId },
       select: { globalPriceListId: true },
@@ -168,6 +189,17 @@ export class LinkedProductsRepository {
       select: snapshotSelect(tenantId, groupId),
     });
     if (!p) return null;
+    // T6 — the keys still alive in the group (`removeVariant`).
+    const groupKeys = groupId
+      ? await client.productVariantLink.findMany({
+          where: { groupId },
+          distinct: ['variantLinkKey'],
+          select: { variantLinkKey: true },
+        })
+      : [];
+    const keyOf = new Map(
+      p.variants.map((v) => [v.id, v.linkRows[0]?.variantLinkKey ?? null]),
+    );
 
     const priceLists: Record<string, LinkedPrice> = {};
     const priceListRowIds: Record<string, string> = {};
@@ -261,6 +293,14 @@ export class LinkedProductsRepository {
           prices,
         };
       }),
+      images: p.images.map((i) => ({
+        variantId: i.variantId,
+        variantLinkKey: i.variantId ? (keyOf.get(i.variantId) ?? null) : null,
+        url: i.url,
+        isMain: i.isMain,
+        file: i.file,
+      })),
+      groupVariantLinkKeys: groupKeys.map((k) => k.variantLinkKey),
     };
   }
 
