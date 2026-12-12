@@ -3,7 +3,7 @@
  * apply.
  */
 import type { LinkedNoneReason } from '../linked-read/linked-products.reader';
-import type { FieldView } from './linked-change.types';
+import type { FieldView, LinkedApplyWarning } from './linked-change.types';
 
 /** A key in a branch: its value + sameAsSource, missing or redacted. */
 export type PreviewField =
@@ -16,14 +16,24 @@ export type PreviewBranch =
       tenantId: string;
       name: string;
       access: 'NONE';
-      skipReason: LinkedNoneReason;
+      /**
+       * Why apply would skip it. T7 — absent when apply would still write
+       * there (a member with the keys' permissions but no `read:Product`):
+       * nothing is read or shown.
+       */
+      skipReason?: LinkedNoneReason;
     }
   | {
       tenantId: string;
       name: string;
       productId: string;
       access: 'READ';
-      skipReason: 'NO_PERMISSION';
+      /**
+       * T7 — the same per-key check as apply (permittedIn): absent when the
+       * keys need nothing it lacks there (e.g. removeVariant only, with
+       * `delete:Product`).
+       */
+      skipReason?: 'NO_PERMISSION';
       token: string;
       fields: Record<string, PreviewField>;
     }
@@ -81,13 +91,18 @@ export type ApplyResult =
       status: 'APPLIED';
       applied: string[];
       excluded: string[];
+      /** T7 — e.g. COST_NOT_COPIED (addVariant); only when there is one. */
+      warnings?: LinkedApplyWarning[];
     }
   | { tenantId: string; status: 'UNCHANGED'; excluded: string[] }
   | {
       tenantId: string;
       status: 'SKIPPED';
       reason: ApplySkipReason;
-      /** CONFLICT: the target's current values of the keys. */
+      /**
+       * CONFLICT: the target's current values of the keys — only with
+       * `read:Product` there (T7); cost redacted without `read:ProductCost`.
+       */
       fields?: Record<string, FieldView>;
       /** VALIDATION: the error of the edit route there. */
       code?: string;

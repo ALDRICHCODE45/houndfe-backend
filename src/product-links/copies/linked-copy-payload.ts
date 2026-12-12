@@ -293,6 +293,23 @@ export interface CopyPayload {
    * gives the branch its own (create writes those, like an alta).
    */
   copySourceImages: boolean;
+  /**
+   * T7 (S9) — built without `copyCost` and the source had a cost (product
+   * or variant, non-zero) that was left out (not replaced by a CUSTOM
+   * override): the copy reports `warnings: ["COST_NOT_COPIED"]`.
+   */
+  costNotCopied: boolean;
+}
+
+/** T7 — how the copy is built for the person asking. */
+export interface CopyPayloadOptions {
+  /**
+   * The person reads cost (`read:ProductCost`) in the SESSION branch.
+   * Without it no source cost is copied (product or variant): copying a cost
+   * they cannot read to a branch where they can would reveal it. Costs sent
+   * explicitly in CUSTOM overrides are kept. Default true.
+   */
+  copyCost?: boolean;
 }
 
 const BASE_UNITS_MESSAGE =
@@ -327,13 +344,18 @@ const tiersOf = (p: PriceSnapshot) =>
  * after the create, in the same transaction. A bulk source creates the copy
  * without quantities and returns them in `bulk` (BulkCopyPlan); its stock is
  * in base units, integers only. Throws InvalidArgumentError for a target
- * that does not fit the source (reported as VALIDATION).
+ * that does not fit the source (reported as VALIDATION). T7 — without
+ * `options.copyCost` (no `read:ProductCost` in the session branch) neither
+ * the product nor the variant costs of the source are copied.
  */
 export function buildCopyPayload(
   source: SourceSnapshot,
   target: CopyTarget,
   bodyVariantIds?: ReadonlyArray<string | undefined>,
+  options: CopyPayloadOptions = {},
 ): CopyPayload {
+  const copyCost = options.copyCost ?? true;
+  let costNotCopied = false;
   const custom = target.mode === 'CUSTOM';
   const lotTracked = source.useLotsAndExpirations && !source.hasVariants;
   const entries = target.variants ?? [];
@@ -421,13 +443,15 @@ export function buildCopyPayload(
     chargeProductTaxes: source.chargeProductTaxes,
     ivaRate: source.ivaRate,
     iepsRate: source.iepsRate,
-    purchaseCost: {
-      mode: source.purchaseCostMode,
-      valueCents:
-        source.purchaseCostMode === 'GROSS'
-          ? source.purchaseGrossCostCents
-          : source.purchaseNetCostCents,
-    },
+    purchaseCost: copyCost
+      ? {
+          mode: source.purchaseCostMode,
+          valueCents:
+            source.purchaseCostMode === 'GROSS'
+              ? source.purchaseGrossCostCents
+              : source.purchaseNetCostCents,
+        }
+      : undefined,
     useStock: source.useStock,
     useLotsAndExpirations: source.useLotsAndExpirations,
     minQuantity: source.minQuantity,
@@ -441,13 +465,27 @@ export function buildCopyPayload(
 
   const overrides = custom ? (target.overrides ?? {}) : {};
   const dto = { ...base, ...overrides } as Record<string, unknown>;
+  if (
+    !copyCost &&
+    (source.purchaseNetCostCents !== 0 ||
+      source.purchaseGrossCostCents !== 0) &&
+    dto.purchaseCost === undefined
+  ) {
+    costNotCopied = true;
+  }
 
   // Price lists after the overrides: a PUBLICO entry would win over
   // `priceCents` (create applies `priceLists` last), so PUBLICO travels only
   // when it has tiers, with the final PUBLICO price.
+  // T7 — create already writes every non-default list at 0 without tiers
+  // (one row per global list): only the lists that differ travel, so the
+  // copy's create does not update every global list one by one (it held its
+  // transaction past Prisma's 5 s limit on a database with many lists).
   if (overrides.priceLists === undefined) {
     const priceLists = source.priceLists
-      .filter((l) => !l.isDefault || l.tiers.length)
+      .filter((l) =>
+        l.isDefault ? l.tiers.length > 0 : l.priceCents !== 0 || l.tiers.length,
+      )
       .map((l) => ({
         priceListId: l.globalPriceListId,
         priceCents: l.isDefault
@@ -531,7 +569,7 @@ export function buildCopyPayload(
           sku: v.sku,
           barcode: v.barcode,
           minQuantity: v.minQuantity,
-          purchaseNetCostCents: v.purchaseNetCostCents,
+          purchaseNetCostCents: copyCost ? v.purchaseNetCostCents : undefined,
         }),
         ...definedOnly({
           sku: vo.sku,
@@ -541,6 +579,14 @@ export function buildCopyPayload(
         }),
         quantity: initialStock,
       };
+      if (
+        !copyCost &&
+        v.purchaseNetCostCents !== null &&
+        v.purchaseNetCostCents !== 0 &&
+        planned.purchaseNetCostCents === undefined
+      ) {
+        costNotCopied = true;
+      }
       if (bulkSource) {
         // Base units: written after the conversion (BulkCopyPlan).
         if (planned.minQuantity !== undefined) planned.minQuantity = 0;
@@ -586,6 +632,7 @@ export function buildCopyPayload(
     ),
     bulk,
     copySourceImages: overrides.images === undefined,
+    costNotCopied,
   };
 }
 

@@ -247,4 +247,35 @@ describe('LinkedChangesPreview (linked-products T5, S9, S11, S12)', () => {
       });
     });
   });
+
+  describe('T7 — the same per-key permission check as apply', () => {
+    it('removeVariant only: delete:Product without update:Product is not NO_PERMISSION; read only is', async () => {
+      const { preview } = service();
+      const out = await preview.preview('u3', 't-centro', 'p-centro', [
+        `removeVariant:${KEY_1}`,
+      ]);
+      const norte = out.branches.find((b) => b.tenantId === 't-norte');
+      expect(norte).toMatchObject({ access: 'READ' });
+      expect(norte).not.toHaveProperty('skipReason');
+      const sur = out.branches.find((b) => b.tenantId === 't-sur');
+      expect(sur).toMatchObject({
+        access: 'READ',
+        skipReason: 'NO_PERMISSION',
+      });
+    });
+
+    it('a field key needs update:Product: read + delete there → NO_PERMISSION; update without read → NONE without skipReason (apply would write)', async () => {
+      const { preview } = service();
+      const out = await preview.preview('u3', 't-centro', 'p-centro', ['name']);
+      expect(out.branches.find((b) => b.tenantId === 't-norte')).toMatchObject({
+        access: 'READ',
+        skipReason: 'NO_PERMISSION',
+      });
+      expect(out.branches.find((b) => b.tenantId === 't-este')).toEqual({
+        tenantId: 't-este',
+        name: 'Este',
+        access: 'NONE',
+      });
+    });
+  });
 });

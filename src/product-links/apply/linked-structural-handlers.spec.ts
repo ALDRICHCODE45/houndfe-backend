@@ -101,6 +101,7 @@ const ctx = (over: Partial<LinkedWriteContext> = {}): LinkedWriteContext => ({
   groupId: 'g-1',
   actorId: 'u1',
   source: source(),
+  copyCost: true,
   ...over,
 });
 
@@ -303,8 +304,13 @@ describe('linked structural keys (linked-products T6, S11, S12)', () => {
           sourceTenantId: 't-centro',
           sourceProductId: 'p-centro',
           sourceVariantId: 'v-new',
+          copyCost: true,
         },
       ]);
+      // T7 — the session cannot read cost: the op carries it.
+      expect(
+        c.handler.write(c, {}, target(), ctx({ source: s, copyCost: false })),
+      ).toEqual([expect.objectContaining({ copyCost: false })]);
     });
 
     it('refuses a target without variants (adding one would zero its stock)', () => {
@@ -352,9 +358,26 @@ describe('linked structural keys (linked-products T6, S11, S12)', () => {
 
     it('writes the removeVariant op of the target variant', () => {
       const c = one(`removeVariant:${KEY_1}`);
-      expect(c.handler.write(c, null, target(), ctx())).toEqual([
+      const empty = target();
+      empty.variants[0].quantity = 0;
+      expect(c.handler.write(c, null, empty, ctx())).toEqual([
         { op: 'removeVariant', variantId: 'vn-linked' },
       ]);
+    });
+
+    it('refuses a variant with stock there (stock never moves through links)', () => {
+      const c = one(`removeVariant:${KEY_1}`);
+      for (const quantity of [3, -1]) {
+        const t = target();
+        t.variants[0].quantity = quantity;
+        let error: unknown;
+        try {
+          c.handler.write(c, null, t, ctx());
+        } catch (e) {
+          error = e;
+        }
+        expect(error).toMatchObject({ code: 'LINKED_VARIANT_HAS_STOCK' });
+      }
     });
   });
 

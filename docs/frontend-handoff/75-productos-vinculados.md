@@ -110,6 +110,7 @@ El cuerpo es el de siempre, más:
   - el empaque del producto y el de cada variante (doc de envíos);
   - la venta a granel (§4.1.1);
   - las imágenes del producto y de cada variante (§4.1.2).
+- El costo (del producto y de cada variante) se copia solo si el usuario tiene `read:ProductCost` en la sucursal **actual**. Si no, la copia se crea sin costo (como un alta sin costo) y esa sucursal trae `warnings: ["COST_NOT_COPIED"]`, solo si el origen tenía un costo distinto de 0. Copiar un costo que el usuario no ve a una sucursal donde sí lo ve lo revelaría. Con `CUSTOM`, un costo enviado en `overrides` (`purchaseCost`, o `purchaseNetCostCents` de una variante) se respeta siempre: lo escribió el usuario.
 - Qué **no** se copia: el stock (§1); el estado editorial de publicación del catálogo, que arranca como en un alta normal de esa sucursal (§12, punto 1); el archivado (la copia nace activa); el historial (ventas, cotizaciones, apartados, kardex), y las presentaciones archivadas.
 - `overrides` acepta cualquier campo de `CreateProductDto` excepto `quantity`, `lots`, `axes`, `variants` y `hasVariants`, porque la estructura de variantes es la del origen. Si trae `images`, esa sucursal usa esas imágenes en lugar de copiar las del origen.
 - Un `overrides` mal formado (campo desconocido, tipo inválido) responde `400 INVALID_ARGUMENT` para toda la petición, antes de crear nada (también el origen en `POST /products`). `quantity` o `lots` dentro de `overrides` responden `400 LINKED_STOCK_NOT_PROPAGATED` (§10).
@@ -132,7 +133,9 @@ El cuerpo es el de siempre, más:
 }
 ```
 
-- `CREATED` puede traer `warnings: ["IMAGES_NOT_COPIED"]` (§4.1.2). Es el único aviso.
+- `CREATED` puede traer `warnings` (no bloquean; la copia se creó):
+  - `IMAGES_NOT_COPIED`: falló la copia de las imágenes (§4.1.2);
+  - `COST_NOT_COPIED`: el origen tiene costo y el usuario no tiene `read:ProductCost` en la sucursal actual, así que la copia se creó sin él (§4.1). La UI puede avisar «Se creó en Norte sin costo» para que alguien con ese permiso lo capture allí.
 - El origen se crea aunque falle alguna sucursal destino. Para reintentar las fallidas se usa 4.2.
 - Si no hay `alsoCreateIn` o ninguna copia se crea, no se forma grupo (`groupId: null`).
 - `alsoCreateIn: null` responde `400` (validación del cuerpo, como cualquier campo inválido) y no crea nada; para no copiar, se omite el campo.
@@ -194,6 +197,8 @@ Códigos de `VALIDATION` propios de la copia (todos con `code: "INVALID_ARGUMENT
 | — (`code: "BULK_UNIT_NOT_ALLOWED"`) | `CUSTOM` con una unidad que no puede ser granel |
 
 `FAILED` (`reason: "UNEXPECTED"`) indica un error no previsto. Se puede reintentar.
+
+No es una razón de `SKIPPED`: sin `read:ProductCost` en la sucursal actual la copia **sí** se crea, sin costo, con `warnings: ["COST_NOT_COPIED"]` (§4.1).
 
 Si algo falla después de crear la copia (vínculo, conversión a granel o presentaciones), la copia se borra en esa sucursal, así que reintentar empieza limpio.
 
@@ -259,16 +264,21 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 - Pide `read:Product` en la sucursal actual. Responde `200` con `groupId` (el grupo real) y `source.redacted` (claves de costo ocultas, ver abajo).
 - Producto sin grupo real (sin vincular, o solo en su grupo): `200` con `groupId: null` y `branches: []` (no 404, igual que `/linked`), para poder llamarlo en cada guardado. Las claves se validan igual (400).
 - Producto de otra sucursal: el mismo 404 que `GET /products/:id`.
-- `access` como en §3.3. `EDIT`: valores y `token`. `READ`: valores y `token`, con `skipReason: "NO_PERMISSION"` (apply pide `update:Product` allí). `NONE`: solo nombre y `skipReason` (`NOT_A_MEMBER`, `TENANT_INACTIVE` o `NO_PERMISSION`); no se lee nada de esa sucursal.
+- `access` como en §3.3: dice qué se puede **ver**. `EDIT` y `READ`: valores y `token`. `NONE`: solo nombre; no se lee nada de esa sucursal.
+- `skipReason` dice si apply **saltaría** esa sucursal y sale de la **misma** revisión de permisos por clave que usa apply (tabla de §9): `NO_PERMISSION` cuando falta algún permiso de alguna de las claves pedidas. Por eso `access` y `skipReason` son independientes:
+  - `READ` sin `skipReason`: p. ej. solo `removeVariant:<k>` con `delete:Product` y sin `update:Product` (apply la aplica);
+  - `READ` con `skipReason: "NO_PERMISSION"`: p. ej. un campo sin `update:Product`;
+  - `EDIT` con `skipReason: "NO_PERMISSION"`: p. ej. `removeVariant` sin `delete:Product`;
+  - `NONE` con `skipReason`: `NOT_A_MEMBER`, `TENANT_INACTIVE` o `NO_PERMISSION` (sin `read:Product` y además le falta un permiso de las claves);
+  - `NONE` sin `skipReason`: no puede ver productos allí (`read:Product`), pero sí tiene los permisos de las claves, así que apply escribiría. No trae valores ni `token`.
 
 - `sameAsSource` compara con el valor **actual guardado** del origen, es decir, el de antes de la edición si se llama antes de guardar. Con `false` el FE avisa «Norte tiene precio propio ($120)».
 - `missing: true` significa que la variante no está vinculada en esa sucursal; apply la reporta como `VARIANT_NOT_LINKED`.
 - Valores de las claves de §5.1 que no son campos:
   - `images`: lista ordenada de huellas, una por imagen: `{ "variant": false, "variantLinkKey": null, "isMain": true, "file": { "mimeType": "image/jpeg", "sizeBytes": 48211 }, "url": null }`. Una copia es un archivo **nuevo** (otra ruta y otra URL), así que se compara el alcance (producto o variante por `variantLinkKey`), la principal, y el tipo y tamaño del archivo; no se guarda ni nombre original ni checksum. Una imagen sin archivo (solo URL externa) trae `file: null` y su `url`. Mismo orden y mismas huellas = `sameAsSource: true`.
   - `addVariant:<id>`: en `source.values`, la variante del origen `{ variantId, name, sku, barcode }`; en cada sucursal, su variante vinculada a esa (`{ variantId, name, sku, barcode }`, con el id de esa sucursal) o `null`. `sameAsSource: true` = ya está vinculada allí (apply responde `UNCHANGED`).
-  - `removeVariant:<k>`: en `source.values` siempre `null` (lo que se copia es «ya no está»). En cada sucursal, su variante vinculada con esa clave (`{ variantId, name, sku, barcode }`); `{ "missing": true }` si allí no hay variante con esa clave pero sigue viva en otra sucursal del grupo (apply: `VARIANT_NOT_LINKED`), o `null` si ya no existe en ninguna (apply: `UNCHANGED`).
+  - `removeVariant:<k>`: en `source.values` siempre `null` (lo que se copia es «ya no está»). En cada sucursal, su variante vinculada con esa clave (`{ variantId, name, sku, barcode }`); `{ "missing": true }` si allí no hay variante con esa clave pero sigue viva en otra sucursal del grupo (apply: `VARIANT_NOT_LINKED`), o `null` si ya no existe en ninguna (apply: `UNCHANGED`). Ver §5.3.3 sobre lo que esto revela.
   - `archiveProduct` / `restoreProduct`: en `source.values`, el estado que se pide (`true` / `false`); en cada sucursal, si su producto está archivado.
-- Con `access: EDIT` puede venir `skipReason: "NO_PERMISSION"` cuando una clave pide más que `update:Product` allí (hoy solo `removeVariant`, que pide `delete:Product`, §9); apply saltaría esa sucursal.
 - Los campos de costo solo traen valor si el usuario tiene `read:ProductCost` en esa sucursal. Si no, traen `{ "redacted": true }`.
 - En `source`, sin `read:ProductCost` en la sucursal actual las claves de costo no van en `values` sino en `source.redacted`, y en las sucursales su `sameAsSource` es `null` (no se compara con un costo que el usuario no ve).
 - Las sucursales con `access: NONE` aparecen solo con nombre y `skipReason`.
@@ -292,7 +302,8 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 - Copia a cada destino el valor **actual** del origen (ya guardado) de cada clave, salvo las de `excludeChanges` de esa sucursal. Solo se reescriben las claves que difieren; `applied` lista todas las no excluidas (las iguales ya tenían el valor del origen).
 - Se escribe con las mismas operaciones que la edición en esa sucursal (`PATCH /products/:id`, `PATCH …/price-lists/:id`, `PATCH …/variants/:id`, `PUT` / `DELETE …/variants/:id/prices/:id`), como el usuario y dentro de la sucursal destino, así que aplican todas sus validaciones.
 - Orden por destino: miembro / sucursal activa → la sucursal tiene producto en el grupo (si no, `NOT_LINKED`) → permisos → copia de los archivos (solo con `images`, §5.3.1) → `CONFLICT` → `VARIANT_NOT_LINKED` (una clave de variante no excluida cuya variante no está vinculada allí salta toda la sucursal) → `UNCHANGED` → escritura.
-- `token` es opcional y sale del preview. Si viene y alguna de las claves cambió en destino después del preview, esa sucursal se reporta como `CONFLICT` con los valores actuales (`{ value }`, `{ missing: true }` o `{ redacted: true }`), y no se escribe nada en ella. Un costo que el usuario no ve allí nunca produce `CONFLICT` ni `UNCHANGED`: se escribe siempre.
+- `token` es opcional y sale del preview. Si viene y alguna de las claves cambió en destino después del preview, esa sucursal se reporta como `CONFLICT` y no se escribe nada en ella. Un costo que el usuario no ve allí nunca produce `CONFLICT` ni `UNCHANGED`: se escribe siempre.
+- `fields` de un `CONFLICT` (los valores actuales: `{ value }`, `{ missing: true }` o `{ redacted: true }`) viene **solo** si el usuario tiene `read:Product` en esa sucursal. Sin ese permiso, la sucursal sale `SKIPPED` / `CONFLICT` sin `fields` (aplicar allí no da permiso de ver sus productos, igual que §4.3). Los costos siguen ocultos (`{ redacted: true }`) sin `read:ProductCost` allí.
 - Respuesta:
 
 ```json
@@ -305,7 +316,7 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 ```
 
 - `status` puede ser:
-  - `APPLIED`;
+  - `APPLIED`, que puede traer `warnings: ["COST_NOT_COPIED"]` (§5.3.2);
   - `UNCHANGED`: ya tenía los mismos valores;
   - `SKIPPED`, con `reason`: `NOT_A_MEMBER`, `NO_PERMISSION`, `TENANT_INACTIVE`, `NOT_LINKED`, `CONFLICT`, `VARIANT_NOT_LINKED`, `SKU_TAKEN`, `BARCODE_TAKEN` o `VALIDATION` (+ `code`);
   - `FAILED`.
@@ -314,7 +325,7 @@ Cuerpo: `{ "changes": ["priceCents", "name", "variant:k1:priceCents"] }`.
 - Los permisos son los de la ruta equivalente en esa sucursal (tabla por clave en §9): `update:Product` para todas las claves salvo `removeVariant`, que pide `delete:Product` como `DELETE /products/:id/variants/:variantId`. `PATCH /products/:id` escribe el código de barras y el costo con `update:Product`; el costo solo se **oculta** en respuestas sin `read:ProductCost`. Si falta un permiso para alguna de las claves pedidas, la sucursal entera sale `NO_PERMISSION`.
 - `VALIDATION` trae `code` y `message` del error que daría esa edición allí. `FAILED` (`reason: "UNEXPECTED"`) es un error no previsto (queda en el log).
 - Cada sucursal destino deja un `ProductLinkEvent` (`op: "APPLY"`, claves no excluidas, `status`, `reason`).
-- El stock nunca se escribe: ninguna clave es de stock, `addVariant` crea la variante con stock 0, y `removeVariant` se comporta igual que borrarla allí.
+- El stock nunca se escribe: ninguna clave es de stock, `addVariant` crea la variante con stock 0, y `removeVariant` no borra una variante que tiene stock allí (§5.3.3).
 
 #### 5.3.1 `images`
 
@@ -331,6 +342,7 @@ Una imagen de una variante del origen que no está vinculada, o cuya variante no
 #### 5.3.2 `addVariant:<variantId origen>`
 
 - Crea la variante con la misma operación que `POST /products/:id/variants` en esa sucursal: mismos valores de los ejes (por nombre de eje) o el mismo nombre si no hay ejes, SKU, código de barras, mínimo y costo. Nunca `quantity`: **stock 0**.
+- El costo se copia solo si el usuario tiene `read:ProductCost` en la sucursal **actual** (como §4.1). Si no, la variante se crea sin costo y la sucursal sale `APPLIED` con `warnings: ["COST_NOT_COPIED"]`, solo si la variante del origen tenía un costo distinto de 0.
 - Luego, con las rutas de edición de allí: sus precios y escalonados por lista (`PUT …/prices/:id`; las listas que el producto no tiene allí se saltan); sus campos de catálogo (`PATCH …/variants/:id`), y su empaque (como `PUT …/variants/:id/packaging`, que también pide `update:Product`). Las imágenes de la variante no: van con `images`.
 - Por último crea el par de vínculo de variante con la `variantLinkKey` que la variante ya tiene en el grupo, o con una nueva (y entonces también la fila del origen). El `tenantId` de cada fila sale de la fila de su variante.
 - Si ya está vinculada allí: `UNCHANGED`.
@@ -340,7 +352,9 @@ Una imagen de una variante del origen que no está vinculada, o cuya variante no
 #### 5.3.3 `removeVariant:<variantLinkKey>`
 
 - Borra la variante vinculada con esa clave usando `DELETE /products/:id/variants/:variantId` en esa sucursal, con todos sus bloqueos (p. ej. apartados de esa variante). Un bloqueo sale `SKIPPED` / `VALIDATION` con el `code` de esa ruta (§12, punto 3). Su fila de vínculo se borra con ella.
+- Si la variante tiene stock allí (`quantity` distinto de 0, también negativo), la sucursal sale `SKIPPED` / `VALIDATION` con `code: "LINKED_VARIANT_HAS_STOCK"` y no se escribe nada: borrarla dejaría una salida de stock allí, y el stock nunca se mueve por un vínculo. Primero hay que dejarla en 0 allí (ajuste o traspaso, doc 71) y luego reintentar. Las variantes no tienen lotes (los lotes son de productos sin variantes).
 - Sin variante con esa clave allí pero viva en otra sucursal del grupo: `VARIANT_NOT_LINKED`. Si ya no existe en ninguna (p. ej. al reintentar): `UNCHANGED`.
+- Esa diferencia (`VARIANT_NOT_LINKED` / `missing: true` contra `UNCHANGED` / `null`) depende de si la clave existe en **cualquier** sucursal del grupo, también en las que el usuario no puede ver. Revela solo que esa variante vinculada sigue existiendo en alguna sucursal (no cuál, ni ningún dato suyo). Es aceptado.
 
 #### 5.3.4 `archiveProduct` / `restoreProduct`
 
@@ -424,6 +438,8 @@ Cada copia, aplicación, vínculo y desvínculo escribe un `ProductLinkEvent` po
 | Aplicar `removeVariant` | `delete:Product` en cada destino (`DELETE /products/:id/variants/:variantId`) |
 | Aplicar `archiveProduct` / `restoreProduct` | `update:Product` en cada destino (`POST /products/:id/archive` / `restore`) |
 | Ver costo en preview | `read:ProductCost` (en la actual para `source`, en cada sucursal para la suya) |
+| Copiar el costo del origen (copia `SAME` / `CUSTOM`, `addVariant`) | `read:ProductCost` en la actual; sin él se crea sin costo, con `warnings: ["COST_NOT_COPIED"]` (§4.1, §5.3.2) |
+| Ver los valores de un `CONFLICT` | `read:Product` en esa sucursal (§5.3) |
 | Vincular, emparejar variantes, desvincular | `update:Product` |
 
 Además, siempre se exige ser miembro de la sucursal. Si el dueño quiere poder quitar «actuar en otras sucursales» sin quitar `update:Product`, se puede agregar `manage:ProductLink` (punto abierto 4).
@@ -439,7 +455,12 @@ Además, siempre se exige ser miembro de la sucursal. Si el dueño quiere poder 
 | 400 | `LINKED_TARGET_DUPLICATE` | la misma sucursal dos veces |
 | 404 | `PRODUCT_NOT_LINKED` | `DELETE /link` o `apply` sobre un producto sin grupo (preview responde `branches: []`) |
 
-Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca como error HTTP. Entre ellos, `VALIDATION` con `code: "IMAGES_NOT_COPIED"` (§5.3.1) y con `code: "LINKED_STOCK_NOT_PROPAGATED"` (`addVariant` en un producto sin variantes, §5.3.2).
+Los motivos por sucursal (sección 4.3 y 5.3) van dentro de `results`, nunca como error HTTP. Entre ellos, `VALIDATION` con:
+- `code: "IMAGES_NOT_COPIED"` (§5.3.1);
+- `code: "LINKED_STOCK_NOT_PROPAGATED"` (`addVariant` en un producto sin variantes, §5.3.2);
+- `code: "LINKED_VARIANT_HAS_STOCK"` (`removeVariant` de una variante con stock allí, §5.3.3).
+
+`COST_NOT_COPIED` no es un error: es un aviso en `warnings` de una copia `CREATED` (§4.1) o de un apply `APPLIED` (§5.3.2).
 
 ## 11. Fases
 

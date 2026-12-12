@@ -32,7 +32,11 @@
  *   - `archiveProduct` / `restoreProduct` → POST /products/:id/archive |
  *     restore (`update:Product`).
  */
-import { InvalidArgumentError } from '../../shared/domain/domain-error';
+import type { AppAbility } from '../../auth/authorization/domain/permission';
+import {
+  BusinessRuleViolationError,
+  InvalidArgumentError,
+} from '../../shared/domain/domain-error';
 import { LINKED_STOCK_NOT_PROPAGATED } from '../copies/linked-copy-payload';
 import { canonical, sameValue } from '../linked-read/linked-differing-fields';
 import {
@@ -50,6 +54,24 @@ import type {
   LinkedPermission,
   LinkedWriteOp,
 } from './linked-change.types';
+
+/** T7 — `removeVariant` of a variant with stock there (SKIPPED VALIDATION). */
+export const LINKED_VARIANT_HAS_STOCK = 'LINKED_VARIANT_HAS_STOCK';
+
+/**
+ * T7 — the ONE per-key permission check of a target branch, shared by
+ * preview (`skipReason`) and apply (NO_PERMISSION): every permission of
+ * every key's equivalent route there.
+ */
+export const permittedIn = (
+  changes: readonly LinkedChange[],
+  ability: AppAbility,
+): boolean =>
+  changes.every((c) =>
+    c.handler
+      .permissions(c)
+      .every(([action, subject]) => ability.can(action, subject)),
+  );
 
 const UPDATE_PRODUCT: readonly LinkedPermission[] = [['update', 'Product']];
 /** T6 — DELETE /products/:id/variants/:variantId («permanently deletes»). */
@@ -379,6 +401,7 @@ const addVariant: LinkedChangeHandler = {
         sourceTenantId: context.source.tenantId,
         sourceProductId: context.source.productId,
         sourceVariantId: c.variantId!,
+        copyCost: context.copyCost,
       },
     ];
   },
@@ -410,9 +433,21 @@ const removeVariant: LinkedChangeHandler = {
   sourceProblem: () => null,
   same: samePresence,
   permissions: () => DELETE_PRODUCT,
-  write: (c, _value, target) => [
-    { op: 'removeVariant', variantId: variantIn(target, c).variantId },
-  ],
+  write: (c, _value, target) => {
+    const v = variantIn(target, c);
+    // T7 — stock never moves through links: deleting a variant with stock
+    // would write a REMOVAL there. `target` is re-read inside the target
+    // transaction after the product row lock, which every stock write takes
+    // first, so the quantity cannot change before the delete. Variants hold
+    // no lots (lots are for products without variants).
+    if (v.quantity !== 0) {
+      throw new BusinessRuleViolationError(
+        `${c.key}: the variant has stock in that branch (${v.quantity}); stock never moves through links — move or adjust it there first`,
+        LINKED_VARIANT_HAS_STOCK,
+      );
+    }
+    return [{ op: 'removeVariant', variantId: v.variantId }];
+  },
 };
 
 /** `archiveProduct` / `restoreProduct`: the wanted state vs the branch's. */

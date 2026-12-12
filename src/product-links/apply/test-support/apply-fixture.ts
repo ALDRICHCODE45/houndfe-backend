@@ -61,6 +61,20 @@ export const FIXTURE: Fixture = {
       tenantId: 't-norte',
       grants: [...EDIT, ['read', 'ProductCost']],
     },
+    // T7 — u3: per-key permissions that differ from read / update.
+    { userId: 'u3', tenantId: 't-centro', grants: [['read', 'Product']] },
+    // Read + delete, no update: removeVariant only.
+    {
+      userId: 'u3',
+      tenantId: 't-norte',
+      grants: [
+        ['read', 'Product'],
+        ['delete', 'Product'],
+      ],
+    },
+    // Update without read:Product there.
+    { userId: 'u3', tenantId: 't-este', grants: [['update', 'Product']] },
+    { userId: 'u3', tenantId: 't-sur', grants: [['read', 'Product']] },
   ],
 };
 

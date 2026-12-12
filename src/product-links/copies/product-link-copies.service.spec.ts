@@ -116,6 +116,10 @@ function setup() {
       kind: 'OK',
       ability: ability(['create', 'Product'], ['read', 'Product']),
     }),
+    // T7 — the person's ability in the SESSION (source) branch.
+    abilityIn: jest
+      .fn()
+      .mockResolvedValue(ability(['read', 'Product'], ['read', 'ProductCost'])),
   };
   const runner = {
     runAsUser: jest.fn(
@@ -1122,6 +1126,52 @@ describe('ProductLinkCopies.copy', () => {
           conflictProductId: 'owner-barcode',
         }),
       ]);
+    });
+  });
+
+  describe('cost only with read:ProductCost in the session branch (T7, S9)', () => {
+    const withCost = () =>
+      snapshot({
+        purchaseNetCostCents: 5000,
+        purchaseGrossCostCents: 5800,
+      });
+
+    it('copies the cost when the person reads it in the session branch', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(withCost());
+      const outcome = await copyOne(ctx);
+      expect(ctx.authority.abilityIn).toHaveBeenCalledWith(
+        'user-ana',
+        'centro',
+      );
+      expect(ctx.products.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          purchaseCost: { mode: 'NET', valueCents: 5000 },
+        }),
+      );
+      expect(outcome?.results[0]).not.toHaveProperty('warnings');
+    });
+
+    it('never moves a cost the person cannot read: created without it, warning COST_NOT_COPIED', async () => {
+      const ctx = setup();
+      ctx.store.loadSource.mockResolvedValue(withCost());
+      ctx.authority.abilityIn.mockResolvedValue(ability(['read', 'Product']));
+      const outcome = await copyOne(ctx);
+      const dto = ctx.products.create.mock.calls[0] as unknown[];
+      expect(dto[0]).not.toHaveProperty('purchaseCost');
+      expect(outcome?.results[0]).toEqual({
+        tenantId: 'norte',
+        status: 'CREATED',
+        productId: 'new-product',
+        warnings: ['COST_NOT_COPIED'],
+      });
+    });
+
+    it('does not warn when the source has no cost', async () => {
+      const ctx = setup();
+      ctx.authority.abilityIn.mockResolvedValue(ability(['read', 'Product']));
+      const outcome = await copyOne(ctx);
+      expect(outcome?.results[0]).not.toHaveProperty('warnings');
     });
   });
 

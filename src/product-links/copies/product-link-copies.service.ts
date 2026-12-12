@@ -41,6 +41,11 @@
  *   6. Errors → SKU_TAKEN / BARCODE_TAKEN (with the product holding the code
  *      there), VALIDATION (code, message), or FAILED UNEXPECTED (logged).
  *
+ * T7 (S9) — the source cost (product and variants) is copied only when the
+ * person has `read:ProductCost` in the SESSION branch; otherwise the copy is
+ * created without it (costs sent in CUSTOM overrides are kept) and reports
+ * `warnings: ["COST_NOT_COPIED"]` when the source had one.
+ *
  * Ids of the target are shown only to whoever may read them there: the
  * ALREADY_LINKED `productId` and the SKU_TAKEN / BARCODE_TAKEN
  * `conflictProductId` are null without `read:Product` in that branch
@@ -155,9 +160,15 @@ export class ProductLinkCopies {
     const bodyIds = input.bodyVariants
       ? resolveBodyVariantIds(source, input.bodyVariants)
       : undefined;
+    // T7 (S9) — a cost moves only with read:ProductCost in the SESSION branch.
+    const copyCost = (
+      await this.authority.abilityIn(input.actorId, input.sourceTenantId)
+    ).can('read', 'ProductCost');
     const results: CopyResult[] = [];
     for (const target of input.targets) {
-      results.push(await this.copyOne(input.actorId, source, target, bodyIds));
+      results.push(
+        await this.copyOne(input.actorId, source, target, bodyIds, copyCost),
+      );
     }
     const group = await this.store.findGroup(source.tenantId, source.id);
     return { groupId: linkedGroupId(group), results };
@@ -197,6 +208,7 @@ export class ProductLinkCopies {
     source: SourceSnapshot,
     target: CopyTarget,
     bodyIds: ReadonlyArray<string | undefined> | undefined,
+    copyCost: boolean,
   ): Promise<CopyResult> {
     const tenantId = target.tenantId;
     const skip: SkipFn = async (
@@ -236,7 +248,7 @@ export class ProductLinkCopies {
 
     let payload: CopyPayload;
     try {
-      payload = buildCopyPayload(source, target, bodyIds);
+      payload = buildCopyPayload(source, target, bodyIds, { copyCost });
     } catch (error) {
       const kind = classifyCopyError(error);
       if (kind.kind === 'VALIDATION') {
@@ -313,6 +325,7 @@ export class ProductLinkCopies {
 
     // 5. Images: never fail the copy (doc 75 §4.1).
     const warnings: CopyWarning[] = [];
+    if (payload.costNotCopied) warnings.push('COST_NOT_COPIED');
     if (
       payload.copySourceImages &&
       source.images.length &&

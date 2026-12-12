@@ -21,7 +21,8 @@
  *   2. the branch has no member in the group → NOT_LINKED;
  *   3. the permissions of the equivalent edit routes there (every T5 key
  *      and T6 images / addVariant / archive / restore: `update:Product`;
- *      T6 removeVariant: `delete:Product`) → NO_PERMISSION;
+ *      T6 removeVariant: `delete:Product`) → NO_PERMISSION — the same
+ *      check as preview's skipReason (permittedIn);
  *   3b. T6 `images`: the source image files copied in storage as NEW files
  *      of the target, as the person, BEFORE the transaction
  *      (LinkedApplyImages.prepare); a storage failure → SKIPPED VALIDATION
@@ -32,7 +33,8 @@
  *        b. the target re-read on that transaction;
  *        c. `token` given and different from the token of the current values
  *           → SKIPPED CONFLICT with `fields` (current values, cost redacted
- *           without `read:ProductCost` there); nothing written;
+ *           without `read:ProductCost` there; T7: no `fields` at all without
+ *           `read:Product` there); nothing written;
  *        d. a non-excluded variant key whose variant is not linked there →
  *           SKIPPED VARIANT_NOT_LINKED (the whole branch);
  *        e. every non-excluded key already equal → UNCHANGED (a cost key the
@@ -48,7 +50,12 @@
  * One ProductLinkEvent (op APPLY) per target. Stock is never written: no key
  * maps to a stock field (stock keys are rejected at parse time; addVariant
  * creates the variant with stock 0 and refuses a target without variants,
- * whose first variant would zero the product's own stock).
+ * whose first variant would zero the product's own stock; T7: removeVariant
+ * refuses a variant with stock there, SKIPPED VALIDATION
+ * LINKED_VARIANT_HAS_STOCK). T7 — addVariant copies the source variant cost
+ * only with `read:ProductCost` in the session branch; else it is created
+ * without it and the branch reports `warnings: ["COST_NOT_COPIED"]` when the
+ * source had one.
  */
 import {
   ForbiddenException,
@@ -78,6 +85,7 @@ import {
   LINKED_CHANGE_KEY_INVALID,
   parseChangeKeys,
 } from './linked-change-keys';
+import { permittedIn } from './linked-change-handlers';
 import { fieldViews, linkedToken, readSource } from './linked-change-view';
 import type {
   LinkedChange,
@@ -111,6 +119,14 @@ interface Run {
   members: Map<string, string>;
   changes: LinkedChange[];
   source: LinkedProductSnapshot;
+  /** T7 — `read:ProductCost` in the session branch (addVariant cost). */
+  sessionCanReadCost: boolean;
+}
+
+/** What the person may see in one target (T7: CONFLICT values). */
+interface TargetSight {
+  canReadProduct: boolean;
+  canReadCost: boolean;
 }
 
 /** Request-level 400s of the targets (doc 75 §10). */
@@ -201,9 +217,10 @@ export class LinkedChangesApply {
         message: 'The product is not linked to other branches',
       });
     }
+    const session = await this.authority.abilityIn(userId, sessionTenantId);
+    const sessionCanReadCost = session.can('read', 'ProductCost');
     if (changes.some((c) => c.handler.isCost(c))) {
-      const session = await this.authority.abilityIn(userId, sessionTenantId);
-      if (!session.can('read', 'ProductCost')) {
+      if (!sessionCanReadCost) {
         throw new ForbiddenException({
           statusCode: HttpStatus.FORBIDDEN,
           error: LINKED_COST_NOT_READABLE,
@@ -221,6 +238,7 @@ export class LinkedChangesApply {
       members: new Map(members.map((m) => [m.tenantId, m.productId])),
       changes,
       source: snapshot,
+      sessionCanReadCost,
     };
     const results: ApplyResult[] = [];
     for (const plan of plans) results.push(await this.applyOne(run, plan));
@@ -263,13 +281,12 @@ export class LinkedChangesApply {
     if (access.kind !== 'OK') return skip(access.kind);
     const productId = run.members.get(tenantId);
     if (!productId) return skip('NOT_LINKED');
-    const allowed = run.changes.every((c) =>
-      c.handler
-        .permissions(c)
-        .every(([action, subject]) => access.ability.can(action, subject)),
-    );
-    if (!allowed) return skip('NO_PERMISSION');
-    const canReadCost = access.ability.can('read', 'ProductCost');
+    // The same per-key check preview uses for its skipReason (T7).
+    if (!permittedIn(run.changes, access.ability)) return skip('NO_PERMISSION');
+    const sight: TargetSight = {
+      canReadProduct: access.ability.can('read', 'Product'),
+      canReadCost: access.ability.can('read', 'ProductCost'),
+    };
 
     // T6 — `images`: the files are copied in storage BEFORE the transaction
     // (it cannot be rolled back); the rows are swapped inside it. A failed
@@ -295,7 +312,7 @@ export class LinkedChangesApply {
         run.actorId,
         () =>
           this.tenantPrisma.runInTransaction(() =>
-            this.applyInTx(run, plan, productId, canReadCost, event, prepared),
+            this.applyInTx(run, plan, productId, sight, event, prepared),
           ),
       );
       await deletePrepared(new Set(written?.usedFileIds ?? []));
@@ -338,7 +355,7 @@ export class LinkedChangesApply {
     run: Run,
     plan: Plan,
     productId: string,
-    canReadCost: boolean,
+    { canReadProduct, canReadCost }: TargetSight,
     event: (status: ApplyEvent['status'], reason: string | null) => ApplyEvent,
     prepared: PreparedImages | null,
   ): Promise<{ outcome: TxOutcome; written: LinkedRunResult | null }> {
@@ -357,11 +374,12 @@ export class LinkedChangesApply {
     if (plan.token !== undefined) {
       const views = fieldViews(run.changes, target, canReadCost);
       if (plan.token !== linkedToken(tenantId, productId, views)) {
+        // T7 — the values there only for whoever may read products there.
         return done({
           tenantId,
           status: 'SKIPPED',
           reason: 'CONFLICT',
-          fields: views,
+          ...(canReadProduct ? { fields: views } : {}),
         });
       }
     }
@@ -394,6 +412,7 @@ export class LinkedChangesApply {
       actorId: run.actorId,
       source: run.source,
       prepared,
+      copyCost: run.sessionCanReadCost,
     };
     const ops = differing.flatMap((c) =>
       c.handler.write(c, sourceValue(c), target, context),
@@ -406,6 +425,7 @@ export class LinkedChangesApply {
         status: 'APPLIED',
         applied: plan.effective.map((c) => c.key),
         excluded: plan.excluded,
+        ...(written?.warnings?.length ? { warnings: written.warnings } : {}),
       },
       // The offline specs' executor may answer nothing.
       written: written ?? null,

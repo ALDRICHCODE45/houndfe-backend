@@ -12,7 +12,11 @@
  *   - images replaces Norte's images with NEW file rows (copied objects) of
  *     Norte, deletes the replaced file, then reads sameAsSource / UNCHANGED;
  *     a storage failure leaves Norte's images untouched (VALIDATION
- *     IMAGES_NOT_COPIED).
+ *     IMAGES_NOT_COPIED);
+ *   - T7: removeVariant of a variant with stock there is refused (SKIPPED
+ *     VALIDATION LINKED_VARIANT_HAS_STOCK, no movement, nothing deleted);
+ *     addVariant without read:ProductCost in Centro creates the variant
+ *     without its cost (warnings COST_NOT_COPIED).
  */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -436,6 +440,99 @@ describeIfDb(
         'APPLIED',
         'UNCHANGED',
         'APPLIED',
+      ]);
+    });
+
+    it('T7: removeVariant of a variant with stock in Norte is refused (LINKED_VARIANT_HAS_STOCK), nothing written; addVariant without read:ProductCost in Centro leaves the cost out (COST_NOT_COPIED)', async () => {
+      const { centro, norte, pc, pn, group, apply } = await linkedPair(true);
+      const key = randomUUID();
+      const vn = await prisma.variant.create({
+        data: { tenantId: norte, productId: pn.id, name: 'Chica', quantity: 4 },
+      });
+      // Norte keeps a variant after the removal (addVariant needs one).
+      await prisma.variant.create({
+        data: { tenantId: norte, productId: pn.id, name: 'Mediana' },
+      });
+      // The source already deleted its variant; Norte's is still linked.
+      await prisma.productVariantLink.create({
+        data: {
+          groupId: group.id,
+          variantLinkKey: key,
+          tenantId: norte,
+          variantId: vn.id,
+        },
+      });
+
+      const refused = await apply([`removeVariant:${key}`]);
+      expect(refused.status).toBe(200);
+      expect(resultOf(refused)).toMatchObject({
+        tenantId: norte,
+        status: 'SKIPPED',
+        reason: 'VALIDATION',
+        code: 'LINKED_VARIANT_HAS_STOCK',
+      });
+      expect(
+        await prisma.variant.findUnique({
+          where: { id: vn.id },
+          select: { quantity: true },
+        }),
+      ).toEqual({ quantity: 4 });
+      expect(
+        await prisma.productVariantLink.count({
+          where: { groupId: group.id, variantLinkKey: key },
+        }),
+      ).toBe(1);
+      expect(
+        await prisma.stockMovement.count({ where: { productId: pn.id } }),
+      ).toBe(0);
+
+      // Without stock the same key deletes it.
+      await prisma.variant.update({
+        where: { id: vn.id },
+        data: { quantity: 0 },
+      });
+      expect(resultOf(await apply([`removeVariant:${key}`])).status).toBe(
+        'APPLIED',
+      );
+      expect(await prisma.variant.findUnique({ where: { id: vn.id } })).toBe(
+        null,
+      );
+
+      // The person reads products, not cost, in Centro.
+      const vc = await prisma.variant.create({
+        data: {
+          tenantId: centro,
+          productId: pc.id,
+          name: 'Grande',
+          purchaseNetCostCents: 300,
+        },
+      });
+      expect(resultOf(await apply([`addVariant:${vc.id}`]))).toEqual({
+        tenantId: norte,
+        status: 'APPLIED',
+        applied: [`addVariant:${vc.id}`],
+        excluded: [],
+        warnings: ['COST_NOT_COPIED'],
+      });
+      expect(
+        await prisma.variant.findFirstOrThrow({
+          where: { tenantId: norte, productId: pn.id, name: 'Grande' },
+          select: { purchaseNetCostCents: true, quantity: true },
+        }),
+      ).toEqual({ purchaseNetCostCents: null, quantity: 0 });
+
+      expect(
+        (
+          await prisma.productLinkEvent.findMany({
+            where: { sourceTenantId: centro },
+            orderBy: { createdAt: 'asc' },
+            select: { status: true, reason: true },
+          })
+        ).map((e) => [e.status, e.reason]),
+      ).toEqual([
+        ['SKIPPED', 'VALIDATION'],
+        ['APPLIED', null],
+        ['APPLIED', null],
       ]);
     });
 

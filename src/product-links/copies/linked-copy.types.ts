@@ -16,8 +16,10 @@ export type CopySkipReason =
 /**
  * Non-blocking notes on a created copy. `IMAGES_NOT_COPIED`: copying the
  * image files in storage failed; the copy was kept without images.
+ * `COST_NOT_COPIED` (T7): the person cannot read cost in the session branch,
+ * so the source cost (product or variant) was left out of the copy.
  */
-export type CopyWarning = 'IMAGES_NOT_COPIED';
+export type CopyWarning = 'IMAGES_NOT_COPIED' | 'COST_NOT_COPIED';
 
 export type CopyResult =
   | {

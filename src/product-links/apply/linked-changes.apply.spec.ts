@@ -585,6 +585,7 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
   describe('T6 structural keys (S11, S12)', () => {
     it('removeVariant needs delete:Product there (update:Product alone → NO_PERMISSION)', async () => {
       const h = harness();
+      h.repo.snaps['t-norte'].variants[0].quantity = 0;
       const out = await h.apply(
         [`removeVariant:${KEY_1}`],
         [{ tenantId: 't-este' }, { tenantId: 't-norte' }],
@@ -639,6 +640,7 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
 
     it('removeVariant blocked there (same guard as deleting it there) → VALIDATION with that code', async () => {
       const h = harness();
+      h.repo.snaps['t-norte'].variants[0].quantity = 0;
       h.executor.run.mockImplementationOnce(() =>
         Promise.reject(
           new BusinessRuleViolationError(
@@ -683,6 +685,7 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
           sourceTenantId: 't-centro',
           sourceProductId: 'p-centro',
           sourceVariantId: 'v-new',
+          copyCost: true,
         },
       ]);
 
@@ -840,6 +843,85 @@ describe('LinkedChangesApply (linked-products T5, S9, S10, S11, S12)', () => {
         [{ tenantId: 't-sur' }, { tenantId: 't-ajena' }],
       );
       expect(h.images.prepare).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('T7 verify fixes (S9, S10, S12)', () => {
+    it('addVariant copies the cost only with read:ProductCost in the session branch', async () => {
+      const h = harness();
+      h.repo.snaps['t-centro'].variants.push(
+        variant('v-new', null, { name: 'Grande', purchaseCost: 300 }),
+      );
+      await h.apply(['addVariant:v-new'], [{ tenantId: 't-norte' }]);
+      expect(h.writes[0].ops).toEqual([
+        expect.objectContaining({ op: 'addVariant', copyCost: true }),
+      ]);
+
+      // u2 does not read cost in Centro: never moves it to Norte.
+      const blind = harness();
+      blind.repo.snaps['t-centro'].variants.push(
+        variant('v-new', null, { name: 'Grande', purchaseCost: 300 }),
+      );
+      blind.executor.run.mockImplementationOnce(() =>
+        Promise.resolve({
+          obsoleteFileIds: [],
+          usedFileIds: [],
+          warnings: ['COST_NOT_COPIED'],
+        }),
+      );
+      const out = await blind.apply(
+        ['addVariant:v-new'],
+        [{ tenantId: 't-norte' }],
+        'u2',
+      );
+      expect(blind.executor.run.mock.calls[0][1]).toEqual([
+        expect.objectContaining({ op: 'addVariant', copyCost: false }),
+      ]);
+      expect(out.results[0]).toEqual({
+        tenantId: 't-norte',
+        status: 'APPLIED',
+        applied: ['addVariant:v-new'],
+        excluded: [],
+        warnings: ['COST_NOT_COPIED'],
+      });
+    });
+
+    it('removeVariant of a variant with stock there → SKIPPED VALIDATION LINKED_VARIANT_HAS_STOCK, nothing written', async () => {
+      for (const quantity of [4, -2]) {
+        const h = harness();
+        h.repo.snaps['t-norte'].variants[0].quantity = quantity;
+        const out = await h.apply(
+          [`removeVariant:${KEY_1}`],
+          [{ tenantId: 't-norte' }],
+        );
+        expect(out.results[0]).toEqual({
+          tenantId: 't-norte',
+          status: 'SKIPPED',
+          reason: 'VALIDATION',
+          code: 'LINKED_VARIANT_HAS_STOCK',
+          message: expect.stringMatching(/stock/) as unknown as string,
+        });
+        expect(h.executor.run).not.toHaveBeenCalled();
+        expect(h.store.recordEventInTx).not.toHaveBeenCalled();
+        expect(h.events).toEqual([
+          expect.objectContaining({ status: 'SKIPPED', reason: 'VALIDATION' }),
+        ]);
+      }
+    });
+
+    it('CONFLICT shows the current values only with read:Product there', async () => {
+      const h = harness();
+      const out = await h.apply(
+        ['name'],
+        [{ tenantId: 't-este', token: 'v1.stale' }],
+        'u3',
+      );
+      expect(out.results[0]).toEqual({
+        tenantId: 't-este',
+        status: 'SKIPPED',
+        reason: 'CONFLICT',
+      });
+      expect(h.executor.run).not.toHaveBeenCalled();
     });
   });
 });

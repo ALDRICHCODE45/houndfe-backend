@@ -114,7 +114,11 @@ export class LinkedApplyExecutor {
     for (const o of of('removeVariant')) {
       await this.products.removeVariant(productId, o.variantId);
     }
-    for (const o of of('addVariant')) await this.addVariant(productId, o);
+    for (const o of of('addVariant')) {
+      if ((await this.addVariant(productId, o)) === 'COST_NOT_COPIED') {
+        result.warnings = ['COST_NOT_COPIED'];
+      }
+    }
     for (const o of of('replaceImages')) {
       const r = await this.images.replaceInTx(o.groupId, productId, o.rows);
       result.obsoleteFileIds.push(...r.obsoleteFileIds);
@@ -143,11 +147,16 @@ export class LinkedApplyExecutor {
    * the source row too (`tenantId` of each row from its variant row). A
    * per-source-variant advisory lock serializes two applies creating the
    * key; a key already linked there writes nothing.
+   *
+   * T7 (S9) — without `copyCost` (no `read:ProductCost` in the session
+   * branch) the variant is created WITHOUT the source cost: copying a cost
+   * the person cannot read to a branch where they can would reveal it.
+   * Answers 'COST_NOT_COPIED' when the source had one (non-zero).
    */
   private async addVariant(
     productId: string,
     o: Op<'addVariant'>,
-  ): Promise<void> {
+  ): Promise<'COST_NOT_COPIED' | null> {
     const source = await this.store.loadSourceVariant(
       o.sourceTenantId,
       o.sourceProductId,
@@ -166,7 +175,7 @@ export class LinkedApplyExecutor {
       source.id,
     );
     if (key && (await this.store.linkedVariantInTx(o.groupId, tenantId, key)))
-      return;
+      return null;
 
     const dto: CreateVariantDto = source.options.length
       ? { options: source.options }
@@ -178,7 +187,9 @@ export class LinkedApplyExecutor {
     if (source.sku !== null) dto.sku = source.sku;
     if (source.barcode !== null) dto.barcode = source.barcode;
     dto.minQuantity = source.minQuantity;
-    if (source.purchaseNetCostCents !== null)
+    const hasCost =
+      source.purchaseNetCostCents !== null && source.purchaseNetCostCents !== 0;
+    if (o.copyCost && source.purchaseNetCostCents !== null)
       dto.purchaseNetCostCents = source.purchaseNetCostCents;
     const created = (await this.products.addVariant(productId, dto)) as {
       id: string;
@@ -225,5 +236,6 @@ export class LinkedApplyExecutor {
       ...(key ? [] : [{ tenantId: source.tenantId, variantId: source.id }]),
       { tenantId: created.tenantId, variantId: created.id },
     ]);
+    return !o.copyCost && hasCost ? 'COST_NOT_COPIED' : null;
   }
 }

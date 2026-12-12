@@ -7,13 +7,15 @@
  *     there.
  *   - one entry per other member of the group, ordered by branch name, with
  *     the person's access THERE (same rule as GET /products/:id/linked):
- *       NONE → name + `skipReason` (NOT_A_MEMBER / TENANT_INACTIVE /
- *              NO_PERMISSION); nothing is read in that branch;
- *       READ → `skipReason: NO_PERMISSION` (apply needs update:Product
- *              there), but its values and token;
- *       EDIT → its values and token; plus `skipReason: NO_PERMISSION` when
- *              a key needs more than update:Product there (T6:
- *              removeVariant needs delete:Product).
+ *       NONE → name (+ `skipReason`); nothing is read in that branch;
+ *       READ / EDIT → its values and token.
+ *     T7 — `skipReason` comes from the SAME per-key permission check apply
+ *     uses (permittedIn): NO_PERMISSION exactly when apply would skip the
+ *     branch for permissions (e.g. a removeVariant-only change with
+ *     delete:Product and no update:Product is not skipped; update:Product
+ *     without delete:Product is). NONE keeps NOT_A_MEMBER / TENANT_INACTIVE;
+ *     a member without `read:Product` whose keys apply would still write
+ *     shows NONE without `skipReason`.
  *   - `source.values` of an operation key is the wanted state it copies
  *     (`removeVariant` null, `archiveProduct` true, `restoreProduct` false).
  *     Per key: `{ value, sameAsSource }`, `{ missing: true }` (variant not
@@ -34,6 +36,7 @@ import {
 import { linkedAccess } from '../linked-read/linked-products.reader';
 import type { LinkedProductSnapshot } from '../linked-read/linked-snapshot';
 import { parseChangeKeys } from './linked-change-keys';
+import { permittedIn } from './linked-change-handlers';
 import {
   fieldViews,
   linkedToken,
@@ -107,9 +110,8 @@ export class LinkedChangesPreview {
     source: LinkedProductSnapshot,
     sessionCost: boolean,
   ): Promise<PreviewBranch> {
-    const access = linkedAccess(
-      await this.authority.accessIn(userId, member.tenantId),
-    );
+    const outcome = await this.authority.accessIn(userId, member.tenantId);
+    const access = linkedAccess(outcome);
     const none = (
       skipReason: 'NOT_A_MEMBER' | 'TENANT_INACTIVE' | 'NO_PERMISSION',
     ): PreviewBranch => ({
@@ -118,7 +120,17 @@ export class LinkedChangesPreview {
       access: 'NONE',
       skipReason,
     });
-    if (access.access === 'NONE') return none(access.reason);
+    // T7 — the same per-key check as apply (permittedIn) decides whether
+    // apply would skip the branch; `access` only says what may be shown.
+    const allowed =
+      outcome.kind === 'OK' && permittedIn(changes, outcome.ability);
+    if (access.access === 'NONE') {
+      if (access.reason === 'NO_PERMISSION' && allowed) {
+        // Apply would write there, but nothing may be read (no read:Product).
+        return { tenantId: member.tenantId, name: member.name, access: 'NONE' };
+      }
+      return none(access.reason);
+    }
 
     const target = await this.repo.snapshot(
       member.tenantId,
@@ -154,17 +166,9 @@ export class LinkedChangesPreview {
       token: linkedToken(member.tenantId, target.productId, views),
       fields,
     };
-    if (access.access !== 'EDIT')
-      return { ...common, access: 'READ', skipReason: 'NO_PERMISSION' };
-    // T6 — a key may need more than update:Product there (removeVariant:
-    // delete:Product); apply would skip the branch.
-    const allowed = changes.every((c) =>
-      c.handler
-        .permissions(c)
-        .every(([action, subject]) => access.ability.can(action, subject)),
-    );
+    const level = access.access;
     return allowed
-      ? { ...common, access: 'EDIT' }
-      : { ...common, access: 'EDIT', skipReason: 'NO_PERMISSION' };
+      ? { ...common, access: level }
+      : { ...common, access: level, skipReason: 'NO_PERMISSION' };
   }
 }

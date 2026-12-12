@@ -105,6 +105,7 @@ const ADD = {
   sourceTenantId: 't-centro',
   sourceProductId: 'p-centro',
   sourceVariantId: 'v-src',
+  copyCost: true,
 } as const;
 
 describe('LinkedApplyExecutor (linked-products T5, S12)', () => {
@@ -248,6 +249,30 @@ describe('LinkedApplyExecutor (linked-products T5, S12)', () => {
       const none = await r.executor.run('p-norte', [{ op: 'restoreProduct' }]);
       expect(r.calls).toEqual(['restore ["p-norte"]']);
       expect(none).toEqual({ obsoleteFileIds: [], usedFileIds: [] });
+    });
+
+    it('addVariant without read:ProductCost in the session: no cost, warning COST_NOT_COPIED only when the source had one', async () => {
+      const { executor, calls } = harness();
+      const out = await executor.run('p-norte', [{ ...ADD, copyCost: false }]);
+      expect(calls[1]).toBe(
+        'addVariant ["p-norte",{"options":[{"axis":"Talla","value":"G"}],"sku":"RES-GR","minQuantity":2}]',
+      );
+      expect(out).toEqual({
+        obsoleteFileIds: [],
+        usedFileIds: [],
+        warnings: ['COST_NOT_COPIED'],
+      });
+
+      for (const cost of [null, 0]) {
+        const r = harness();
+        r.store.loadSourceVariant.mockResolvedValueOnce(
+          sourceVariant({ purchaseNetCostCents: cost }),
+        );
+        const none = await r.executor.run('p-norte', [
+          { ...ADD, copyCost: false },
+        ]);
+        expect(none).toEqual({ obsoleteFileIds: [], usedFileIds: [] });
+      }
     });
   });
 });

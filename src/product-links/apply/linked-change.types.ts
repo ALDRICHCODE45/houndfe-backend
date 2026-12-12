@@ -73,9 +73,21 @@ export interface LinkedWriteContext {
   groupId: string;
   actorId: string;
   source: LinkedProductSnapshot;
+  /**
+   * T7 — the person reads cost (`read:ProductCost`) in the SESSION branch.
+   * Without it a cost is never copied implicitly (addVariant).
+   */
+  copyCost: boolean;
   /** `images`: the copies prepared before the transaction. */
   prepared?: PreparedImages | null;
 }
+
+/**
+ * T7 — non-blocking notes on an APPLIED branch. `COST_NOT_COPIED`: the
+ * source had a cost the person cannot read in the session branch, so it was
+ * not copied (addVariant).
+ */
+export type LinkedApplyWarning = 'COST_NOT_COPIED';
 
 /** T6 — side results of one target's writes (used after commit). */
 export interface LinkedRunResult {
@@ -83,6 +95,8 @@ export interface LinkedRunResult {
   obsoleteFileIds: string[];
   /** Prepared files now referenced by image rows. */
   usedFileIds: string[];
+  /** T7 — present only when there is one. */
+  warnings?: LinkedApplyWarning[];
 }
 
 /** Writes of one target branch, through the normal ProductsService paths. */
@@ -124,6 +138,8 @@ export type LinkedWriteOp =
       sourceTenantId: string;
       sourceProductId: string;
       sourceVariantId: string;
+      /** T7 — false: created without the source cost (not readable). */
+      copyCost: boolean;
     }
   /** T6 — replaces the product and variant images (prepared copies). */
   | { op: 'replaceImages'; groupId: string; rows: PreparedImageRow[] }

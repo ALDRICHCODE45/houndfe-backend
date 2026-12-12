@@ -336,6 +336,29 @@ describe('buildCopyPayload (S2 SAME / CUSTOM, S3 stock per branch)', () => {
     });
   });
 
+  it('leaves out the price lists create already writes (0 without tiers): one write per list that differs, whatever the number of global lists', () => {
+    const many = source();
+    for (let i = 0; i < 50; i += 1) {
+      many.priceLists.push({
+        globalPriceListId: `idle-${i}`,
+        isDefault: false,
+        priceCents: 0,
+        tiers: [],
+      });
+    }
+    many.priceLists.push({
+      globalPriceListId: 'tiers-only',
+      isDefault: false,
+      priceCents: 0,
+      tiers: [{ minQuantity: 3, priceCents: 0 }],
+    });
+    const { dto } = buildCopyPayload(many, { tenantId: 'norte', mode: 'SAME' });
+    expect(dto.priceLists?.map((l) => l.priceListId)).toEqual([
+      MAYOREO,
+      'tiers-only',
+    ]);
+  });
+
   it('copies a SERVICE without inventory fields and with its service detail', () => {
     const { dto } = buildCopyPayload(
       source({
@@ -517,6 +540,125 @@ describe('buildCopyPayload (S2 SAME / CUSTOM, S3 stock per branch)', () => {
       ).toThrow(InvalidArgumentError);
     },
   );
+});
+
+describe('buildCopyPayload — cost without read:ProductCost in the session (T7, S9)', () => {
+  it('copies the product and variant costs with copyCost (the default); nothing to warn', () => {
+    const plain = buildCopyPayload(source(), {
+      tenantId: 'norte',
+      mode: 'SAME',
+    });
+    expect(plain.dto.purchaseCost).toEqual({ mode: 'NET', valueCents: 5000 });
+    expect(plain.costNotCopied).toBe(false);
+    const withCost = variantSource();
+    withCost.variants[0].purchaseNetCostCents = 300;
+    const v = buildCopyPayload(
+      withCost,
+      { tenantId: 'norte', mode: 'SAME' },
+      undefined,
+      { copyCost: true },
+    );
+    expect(v.dto.variants?.[0]).toMatchObject({ purchaseNetCostCents: 300 });
+    expect(v.costNotCopied).toBe(false);
+  });
+
+  it('SAME without copyCost: no product or variant cost, costNotCopied when the source had one', () => {
+    const withCost = variantSource();
+    withCost.variants[0].purchaseNetCostCents = 300;
+    const v = buildCopyPayload(
+      withCost,
+      { tenantId: 'norte', mode: 'SAME' },
+      undefined,
+      { copyCost: false },
+    );
+    expect(v.dto).not.toHaveProperty('purchaseCost');
+    expect(v.dto.variants?.[0]).not.toHaveProperty('purchaseNetCostCents');
+    expect(v.costNotCopied).toBe(true);
+
+    // Only a variant cost.
+    const variantOnly = variantSource();
+    variantOnly.purchaseNetCostCents = 0;
+    variantOnly.purchaseGrossCostCents = 0;
+    variantOnly.variants[1].purchaseNetCostCents = 120;
+    expect(
+      buildCopyPayload(
+        variantOnly,
+        { tenantId: 'norte', mode: 'SAME' },
+        undefined,
+        { copyCost: false },
+      ).costNotCopied,
+    ).toBe(true);
+
+    // No cost anywhere: nothing dropped, nothing to warn.
+    const none = buildCopyPayload(
+      source({ purchaseNetCostCents: 0, purchaseGrossCostCents: 0 }),
+      { tenantId: 'norte', mode: 'SAME' },
+      undefined,
+      { copyCost: false },
+    );
+    expect(none.dto).not.toHaveProperty('purchaseCost');
+    expect(none.costNotCopied).toBe(false);
+  });
+
+  it('CUSTOM without copyCost keeps the costs the person sent; warns only for what was dropped', () => {
+    const own = buildCopyPayload(
+      source(),
+      {
+        tenantId: 'sur',
+        mode: 'CUSTOM',
+        overrides: { purchaseCost: { mode: 'NET', valueCents: 4200 } },
+      },
+      undefined,
+      { copyCost: false },
+    );
+    expect(own.dto.purchaseCost).toEqual({ mode: 'NET', valueCents: 4200 });
+    expect(own.costNotCopied).toBe(false);
+
+    const withCost = variantSource();
+    withCost.purchaseNetCostCents = 0;
+    withCost.purchaseGrossCostCents = 0;
+    withCost.variants[0].purchaseNetCostCents = 300;
+    withCost.variants[1].purchaseNetCostCents = 310;
+    const mixed = buildCopyPayload(
+      withCost,
+      {
+        tenantId: 'sur',
+        mode: 'CUSTOM',
+        variants: [
+          {
+            ref: { sourceVariantId: 'v-chico' },
+            overrides: { purchaseNetCostCents: 250 },
+          },
+        ],
+      },
+      undefined,
+      { copyCost: false },
+    );
+    expect(mixed.dto.variants?.[0]).toMatchObject({
+      purchaseNetCostCents: 250,
+    });
+    expect(mixed.dto.variants?.[1]).not.toHaveProperty('purchaseNetCostCents');
+    expect(mixed.costNotCopied).toBe(true);
+
+    withCost.variants[1].purchaseNetCostCents = null;
+    expect(
+      buildCopyPayload(
+        withCost,
+        {
+          tenantId: 'sur',
+          mode: 'CUSTOM',
+          variants: [
+            {
+              ref: { sourceVariantId: 'v-chico' },
+              overrides: { purchaseNetCostCents: 250 },
+            },
+          ],
+        },
+        undefined,
+        { copyCost: false },
+      ).costNotCopied,
+    ).toBe(false);
+  });
 });
 
 describe('buildCopyPayload — bulk («granel») sources (T3b, doc 73)', () => {
