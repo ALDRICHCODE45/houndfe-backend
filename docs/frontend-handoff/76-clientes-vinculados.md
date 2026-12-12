@@ -180,12 +180,13 @@ Igual que doc 75 §5: `POST /customers/:id/linked/preview` y `POST /customers/:i
 
 - **Nunca:** crédito (`creditEnabled`, límite, días, nota), saldo a favor, `isTrusted`, ventas → 400 `LINKED_MONEY_NOT_PROPAGATED`. Clave desconocida → 400 `LINKED_CHANGE_KEY_INVALID`.
 - Editar o borrar direcciones y mascotas ya existentes en la otra sucursal no se propaga en esta versión (las ventas apuntan a direcciones; borrarlas tiene reglas propias).
-- Permisos en el destino: `update:Customer` (y el permiso de mascotas para `addPet`). `phone` necesita además `read:CustomerPhone` en la sucursal actual (para no copiar un teléfono que no podés ver); su valor en preview solo con `read:CustomerPhone` allí, si no `{ "redacted": true }`.
+- Permisos: `read:Customer` en la sucursal actual para preview y apply; en el destino, `update:Customer` para todas las claves (es lo que piden PATCH, archivar/restaurar, direcciones y mascotas). `phone` necesita además `read:CustomerPhone` en la sucursal actual (para no copiar un teléfono que no podés ver); su valor en preview solo con `read:CustomerPhone` allí, si no `{ "redacted": true }`.
 - Si el teléfono o correo nuevo coincide con otro cliente no archivado de esa sucursal (mismas reglas que §5.1), el apply igual escribe (los duplicados dentro de una sucursal ya se permiten hoy) y avisa `warnings: ["POSSIBLE_DUPLICATE_THERE"]`. Solo se revisa cuando se escribió teléfono o correo.
 - `phone` sin `read:CustomerPhone` en la sucursal actual → 403 `LINKED_PHONE_NOT_READABLE`. Si el teléfono no se puede leer en una sucursal destino, allí no se compara: se escribe siempre (`APPLIED`) y un cambio de ese teléfono no se detecta como `CONFLICT`.
 - `addAddress`: «ya existe» = misma dirección con todos los textos iguales sin distinguir mayúsculas ni espacios extra, y mismas coordenadas → `UNCHANGED`. `addPet` tiene que nombrar una mascota **activa** del cliente de origen (si no, 400 `LINKED_CHANGE_KEY_INVALID`); si allá hay una activa con el mismo nombre → `UNCHANGED`.
 - Preview: una sucursal `NONE` trae `{ tenantId, name, access, customerId: null, customerName, skipReason? }` (`skipReason` falta si apply igual escribiría allí). Sin grupo real, preview devuelve `groupId: null, branches: []`; apply, 404 `CUSTOMER_NOT_LINKED`.
-- Errores de validación de la ruta equivalente: `SKIPPED` `VALIDATION` con `code: "VALIDATION_ERROR"`.
+- Errores de validación del cuerpo de la ruta equivalente: `SKIPPED` `VALIDATION` con `code: "VALIDATION_ERROR"`; los errores de negocio (cliente, mascotas) conservan su propio `code`.
+- Si la sucursal destino está ocupada por otra operación de vínculo más de unos segundos, el resultado puede ser `FAILED` (no se escribe nada; reintentá).
 - Todo lo de una sucursal se escribe en una sola transacción (si falla una clave, no queda nada escrito allí).
 
 ## 7. Historial
@@ -203,7 +204,7 @@ No hacen falta claves nuevas para las fases 1-4:
 | Duplicate check | `create:Customer` o `update:Customer` (actual) |
 | Decidir SAME / DISTINCT / LATER, vincular, desvincular | `update:Customer` (actual) + ser miembro de la otra sucursal |
 | Traer sus datos | `read:Customer` en la otra (teléfono: `read:CustomerPhone` allí) |
-| Aplicar edición | `update:Customer` en cada destino |
+| Preview / aplicar edición | `read:Customer` (actual) + `update:Customer` en cada destino (`phone`: `read:CustomerPhone` en la actual) |
 
 Fase 5 (dinero) agrega una clave: ver §9.4.
 
@@ -252,7 +253,7 @@ Personalización antes que bipolaridad: crédito y saldo a favor se comparten po
 | HTTP | Código | Cuándo |
 |---|---|---|
 | 400 | `LINKED_MONEY_NOT_PROPAGATED` | clave de crédito, saldo a favor, `isTrusted` o ventas en preview/apply |
-| 400 | `LINKED_CHANGE_KEY_INVALID` | clave desconocida, `addPet` de una mascota no activa, `archiveCustomer` + `restoreCustomer` juntos |
+| 400 | `LINKED_CHANGE_KEY_INVALID` | clave desconocida, `addAddress` de una dirección que no es del cliente de origen, `addPet` de una mascota no activa, `archiveCustomer` + `restoreCustomer` juntos, `excludeChanges` con claves que no están en `changes` |
 | 403 | `LINKED_PHONE_NOT_READABLE` | `phone` en apply sin `read:CustomerPhone` en la sucursal actual |
 | 400 | `LINKED_TARGET_IS_SOURCE` / `LINKED_TARGET_DUPLICATE` | como doc 75 |
 | 404 | `CUSTOMER_NOT_LINKED` | apply, prefill o desvincular sin grupo real |
