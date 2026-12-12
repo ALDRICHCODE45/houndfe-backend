@@ -1,6 +1,6 @@
 # 75 — Productos vinculados entre sucursales
 
-Estado: **fase 1 implementada** en la rama `feat/linked-products` (§11, punto 1). Fase 2: preview y apply implementados para campos del producto, `priceList:*`, `variant:*`, `images` y las operaciones `addVariant`, `removeVariant`, `archiveProduct` y `restoreProduct` (§5). Fases 3-4 pendientes. Origen: `frontend-houndfe/odd/backlog/multi-branch-experience.md` (citas del dueño 2026-12-07 y 2026-12-11).
+Estado: **fases 1-4 implementadas** en la rama `feat/linked-products` (backend), en dev :3003.
 
 Regla del dueño: cada sucursal opera aislada (como hoy). Esto agrega acciones entre sucursales de baja fricción **encima** de ese aislamiento. La sucursal no es un campo ni un filtro. Y «personalización antes que bipolaridad»: cuando el cliente puede elegir libremente, esa es la opción.
 
