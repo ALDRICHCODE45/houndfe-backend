@@ -389,7 +389,11 @@ d('store credit reads T4.1 (PostgreSQL)', () => {
       .set('Idempotency-Key', randomUUID())
       .send({
         method: 'bank_transfer',
-        settledAt: '2026-12-10T22:00:00.000Z',
+        // Settled when recorded (after the cancel): the automatic store credit
+        // settlement is stamped with the real clock at cancel time and
+        // `settlements[]` is ordered by `settledAt`, so a fixed past date here
+        // would flip the order once the calendar passes it.
+        settledAt: new Date().toISOString(),
         ...body,
       });
 

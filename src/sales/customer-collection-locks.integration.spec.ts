@@ -282,7 +282,12 @@ describeIfDb('«Cobrar todo» lock order (PostgreSQL)', () => {
       expect(after.rows.payments.filter((p) => p.collectionId)).toHaveLength(2);
     }, 60_000);
 
-    it('DELETE first (blocked on A), collection second (blocked on the customer): the customer goes, the collection answers 404 and writes nothing', async () => {
+    // Doc 49 §1 (D14, d503da42): a customer who owes money cannot be deleted.
+    // The DELETE reads the debt under its locks (customer → its sales), so
+    // when it goes first it still sees A + B owed, answers 409
+    // CUSTOMER_HAS_OPEN_DEBT and changes nothing; the collection queued on
+    // the customer then runs against the untouched customer and collects.
+    it('DELETE first (blocked on A), collection second (blocked on the customer): the DELETE sees the open debt under the lock (409 CUSTOMER_HAS_OPEN_DEBT, nothing changes), then the collection lands', async () => {
       const b = await branch('BorrarCobro');
 
       const [deleted, collected] = await race(
@@ -291,17 +296,27 @@ describeIfDb('«Cobrar todo» lock order (PostgreSQL)', () => {
         () => collect(b, 'collector', 800, 800),
       );
 
-      expect(deleted.status).toBe(204);
-      expect(collected.status).toBe(404);
-      expect(collected.body.error).toBe('CUSTOMER_NOT_FOUND');
+      expect(deleted.status).toBe(409);
+      expect(deleted.body.error).toBe('CUSTOMER_HAS_OPEN_DEBT');
+      expect(collected.status).toBe(201);
       const after = await balances(b);
       expect([after.A, after.B]).toEqual([
-        [0, 'CREDIT'],
-        [0, 'CREDIT'],
+        [300, 'PAID'],
+        [500, 'PAID'],
       ]);
-      expect(after.collections).toEqual([]);
-      expect(after.rows.idempotency).toEqual([]);
-      expect(after.rows.movements).toEqual([]);
+      expect(await prisma.customer.count({ where: { id: b.customerId } })).toBe(
+        1,
+      );
+      expect(after.rows.sales.every((s) => s.customerId === b.customerId)).toBe(
+        true,
+      );
+      expect(after.collections).toEqual([
+        expect.objectContaining({
+          customerId: b.customerId,
+          appliedCents: 800,
+        }),
+      ]);
+      expect(after.rows.payments.filter((p) => p.collectionId)).toHaveLength(2);
     }, 60_000);
   });
 
