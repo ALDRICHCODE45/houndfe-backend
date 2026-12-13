@@ -40,6 +40,14 @@ export interface DuplicateRow {
   decision: 'PENDING' | null;
 }
 
+/** One member of a link group that holds one of the asked customers. */
+export interface LinkGroupRow {
+  groupId: string;
+  groupCreatedAt: Date;
+  tenantId: string;
+  customerId: string;
+}
+
 @Injectable()
 export class DuplicateCheckStore {
   constructor(private readonly prisma: PrismaService) {}
@@ -86,6 +94,30 @@ export class DuplicateCheckStore {
          ORDER BY c."createdAt" ASC, c."id" ASC
          LIMIT ${search.limitPerTenant}
       ) x
+    `);
+  }
+
+  /**
+   * Every member (any branch) of the link groups holding one of `refs`,
+   * in ONE statement for all the matches (no N+1). Each ref is looked up by
+   * its own (tenantId, customerId) through customer_link_members
+   * (tenantId, customerId) unique; the rest of the group through
+   * (groupId, tenantId) unique. Feeds the `linkable` flag only.
+   */
+  async linkGroupsOf(
+    refs: ReadonlyArray<{ tenantId: string; customerId: string }>,
+  ): Promise<LinkGroupRow[]> {
+    if (!refs.length) return [];
+    return this.prisma.$queryRaw<LinkGroupRow[]>(Prisma.sql`
+      SELECT g."id" AS "groupId", g."createdAt" AS "groupCreatedAt",
+             gm."tenantId", gm."customerId"
+        FROM unnest(${refs.map((r) => r.tenantId)}::text[],
+                    ${refs.map((r) => r.customerId)}::text[]) AS q("tenantId", "customerId")
+        JOIN "customer_link_members" m
+          ON m."tenantId" = q."tenantId" AND m."customerId" = q."customerId"
+        JOIN "customer_link_groups" g ON g."id" = m."groupId"
+        JOIN "customer_link_members" gm ON gm."groupId" = g."id"
+       GROUP BY g."id", g."createdAt", gm."tenantId", gm."customerId"
     `);
   }
 

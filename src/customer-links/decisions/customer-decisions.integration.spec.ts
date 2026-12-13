@@ -196,6 +196,7 @@ describeIfDb('Customer duplicates, decisions and links (PostgreSQL)', () => {
         linked: false,
         decision: null,
         matchToken: expect.any(String) as unknown,
+        linkable: true,
       },
       {
         tenantId: w.sur,
@@ -207,6 +208,7 @@ describeIfDb('Customer duplicates, decisions and links (PostgreSQL)', () => {
         linked: false,
         decision: null,
         matchToken: expect.any(String) as unknown,
+        linkable: true,
       },
     ]);
     expect(JSON.stringify(first.matches[1])).not.toContain(w.s.id);

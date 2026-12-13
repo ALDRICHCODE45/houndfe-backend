@@ -114,7 +114,10 @@ Se llama al crear o editar un cliente, antes de guardar.
 {
   "matches": [
     { "tenantId": "norte", "branchName": "Norte", "customerId": "…", "customerName": "Roberto Pérez",
-      "matchedBy": ["PHONE"], "access": "EDIT", "linked": false, "decision": null }
+      "matchedBy": ["PHONE"], "access": "EDIT", "linked": false, "linkable": true, "decision": null },
+    { "tenantId": "sur", "branchName": "Sur", "customerId": null, "customerName": "Roberto Pérez",
+      "matchedBy": ["EMAIL"], "access": "NONE", "linked": false,
+      "linkable": false, "linkReason": "GROUP_CONFLICT", "decision": null }
   ]
 }
 ```
@@ -126,6 +129,7 @@ Se llama al crear o editar un cliente, antes de guardar.
 - No aparecen: clientes archivados, clientes ya vinculados con este, pares con decisión `DISTINCT`. Un par `PENDING` aparece con `decision: "PENDING"`.
 - Permiso: `create:Customer` o `update:Customer` en la sucursal actual. Máximo 20 coincidencias (ordenadas por sucursal y antigüedad del cliente).
 - `decision` (`PENDING`) y la exclusión de pares `DISTINCT` solo aplican cuando mandás `customerId` (un cliente nuevo todavía no tiene pares).
+- `linkable` (siempre presente): si «Es el mismo» (`SAME`, §5.2) se puede responder. `false` viene con `linkReason: "GROUP_CONFLICT"`: vincular dejaría dos clientes de una misma sucursal en el grupo, y `SAME` respondería 409 `GROUP_CONFLICT`. Pasa cuando el grupo del otro cliente ya tiene un cliente de la sucursal actual (distinto del `customerId` enviado; en un alta, cualquiera), o cuando el `customerId` ya está vinculado y unir los dos grupos repetiría una sucursal. Es la misma regla que aplica `SAME` (mismo planificador), leída en el momento de la consulta: si los grupos cambian antes de responder, manda la respuesta de `SAME`. La coincidencia se sigue mostrando: «Es otro cliente» (`DISTINCT`) y «Decidir después» (`LATER`) siguen valiendo; el FE puede deshabilitar o explicar «Es el mismo» antes de que la persona conteste. No se revela quién ni qué grupo genera el conflicto. Con `linkable: true` no viene `linkReason`.
 
 ### 5.2 Responder: `POST /customer-links/decisions`
 

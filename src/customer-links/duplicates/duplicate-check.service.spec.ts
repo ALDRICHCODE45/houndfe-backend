@@ -9,6 +9,7 @@ import type {
   DuplicateCheckStore,
   DuplicateRow,
   DuplicateSearch,
+  LinkGroupRow,
 } from './duplicate-check.store';
 import { MatchTokenSealer } from './match-token';
 
@@ -31,7 +32,11 @@ const row = (over: Partial<DuplicateRow>): DuplicateRow => ({
   ...over,
 });
 
-function setup(rows: DuplicateRow[] = [], linked: string[] = []) {
+function setup(
+  rows: DuplicateRow[] = [],
+  linked: string[] = [],
+  groups: LinkGroupRow[] = [],
+) {
   const abilities: Record<string, AppAbility> = {
     norte: ability(['update', 'Customer'], ['read', 'Customer']),
     sur: ability(['read', 'Customer']),
@@ -42,6 +47,10 @@ function setup(rows: DuplicateRow[] = [], linked: string[] = []) {
       Promise.resolve(rows),
     ),
     linkedCustomerIds: jest.fn(() => Promise.resolve(linked)),
+    linkGroupsOf: jest.fn<
+      Promise<LinkGroupRow[]>,
+      [Array<{ tenantId: string; customerId: string }>]
+    >(() => Promise.resolve(groups)),
   };
   const authority = {
     memberBranches: jest.fn(() =>
@@ -66,6 +75,18 @@ function setup(rows: DuplicateRow[] = [], linked: string[] = []) {
   );
   return { service, store, authority, tokens };
 }
+
+/** Every member row of one link group (what linkGroupsOf returns). */
+const group = (
+  groupId: string,
+  members: Array<[string, string]>,
+): LinkGroupRow[] =>
+  members.map(([tenantId, customerId]) => ({
+    groupId,
+    groupCreatedAt: new Date('2026-02-01T00:00:00Z'),
+    tenantId,
+    customerId,
+  }));
 
 const PHONE = { phoneCountryCode: '52', phone: '5512345678' };
 
@@ -126,6 +147,7 @@ describe('DuplicateCheck — POST /customers/duplicate-check (doc 76 §5.1)', ()
         matchedBy: ['PHONE'],
         access: 'EDIT',
         linked: false,
+        linkable: true,
         decision: 'PENDING',
         matchToken: expect.any(String) as unknown,
       },
@@ -137,6 +159,7 @@ describe('DuplicateCheck — POST /customers/duplicate-check (doc 76 §5.1)', ()
         matchedBy: [],
         access: 'NONE',
         linked: false,
+        linkable: true,
         decision: null,
         matchToken: expect.any(String) as unknown,
       },
@@ -148,6 +171,7 @@ describe('DuplicateCheck — POST /customers/duplicate-check (doc 76 §5.1)', ()
         matchedBy: ['PHONE', 'EMAIL'],
         access: 'READ',
         linked: false,
+        linkable: true,
         decision: null,
         matchToken: expect.any(String) as unknown,
       },
@@ -197,5 +221,98 @@ describe('DuplicateCheck — POST /customers/duplicate-check (doc 76 §5.1)', ()
       matches: [],
     });
     expect(store.find).not.toHaveBeenCalled();
+  });
+  describe('linkable (the SAME rule of the linking planner, doc 76 §5.1)', () => {
+    it('new customer: the candidate group already holds a session-branch customer → linkable false, GROUP_CONFLICT, nothing else revealed', async () => {
+      const { service, store } = setup(
+        [row({ tenantId: 'norte', id: 'n1' })],
+        [],
+        group('g1', [
+          ['norte', 'n1'],
+          ['centro', 'c9'],
+        ]),
+      );
+      const out = await service.check('ana', 'centro', PHONE);
+      expect(store.linkGroupsOf).toHaveBeenCalledTimes(1);
+      expect(store.linkGroupsOf).toHaveBeenCalledWith([
+        { tenantId: 'norte', customerId: 'n1' },
+      ]);
+      expect(out.matches[0]).toMatchObject({
+        customerId: 'n1',
+        linkable: false,
+        linkReason: 'GROUP_CONFLICT',
+      });
+      expect(JSON.stringify(out.matches[0])).not.toContain('c9');
+      expect(JSON.stringify(out.matches[0])).not.toContain('g1');
+    });
+
+    it('the session-branch member of the candidate group IS customerId → linkable true', async () => {
+      const { service, store } = setup(
+        [row({ tenantId: 'norte', id: 'n1' })],
+        [],
+        group('g1', [
+          ['norte', 'n1'],
+          ['centro', 'c1'],
+        ]),
+      );
+      const out = await service.check('ana', 'centro', {
+        ...PHONE,
+        customerId: 'c1',
+      });
+      expect(store.linkGroupsOf).toHaveBeenCalledWith([
+        { tenantId: 'centro', customerId: 'c1' },
+        { tenantId: 'norte', customerId: 'n1' },
+      ]);
+      expect(out.matches[0].linkable).toBe(true);
+      expect(out.matches[0]).not.toHaveProperty('linkReason');
+    });
+
+    it('customerId in a group whose branches overlap the candidate group → linkable false', async () => {
+      const { service } = setup(
+        [
+          row({ tenantId: 'norte', id: 'n1' }),
+          row({ tenantId: 'oeste', id: 'o1' }),
+        ],
+        [],
+        [
+          // c1's group already has a Sur customer…
+          ...group('gA', [
+            ['centro', 'c1'],
+            ['sur', 's1'],
+          ]),
+          // …and so does n1's: merging would put two Sur customers together.
+          ...group('gB', [
+            ['norte', 'n1'],
+            ['sur', 's2'],
+          ]),
+        ],
+      );
+      const out = await service.check('ana', 'centro', {
+        ...PHONE,
+        customerId: 'c1',
+      });
+      expect(out.matches.map((m) => [m.tenantId, m.linkable])).toEqual([
+        ['norte', false],
+        ['oeste', true],
+      ]);
+      expect(out.matches[0].linkReason).toBe('GROUP_CONFLICT');
+    });
+
+    it('plain candidate (no group) → linkable true, one batched group read for all matches', async () => {
+      const { service, store } = setup([
+        row({ tenantId: 'norte', id: 'n1' }),
+        row({ tenantId: 'sur', id: 's1' }),
+      ]);
+      const out = await service.check('ana', 'centro', PHONE);
+      expect(out.matches.map((m) => m.linkable)).toEqual([true, true]);
+      expect(out.matches.some((m) => 'linkReason' in m)).toBe(false);
+      expect(store.linkGroupsOf).toHaveBeenCalledTimes(1);
+    });
+
+    it('no matches → no group read', async () => {
+      const { service, store } = setup();
+      await service.check('ana', 'centro', PHONE);
+      expect(store.linkGroupsOf).not.toHaveBeenCalled();
+    });
   });
 });

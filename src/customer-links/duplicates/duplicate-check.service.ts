@@ -13,8 +13,14 @@
  *   branch only (S5). Every match carries `matchToken` (match-token.ts),
  *   stable for the same input within the hour, for `POST
  *   /customer-links/decisions`.
- * - Cheap (S7): one SQL statement for all the branches, then one ability
- *   read per branch WITH matches; no writes. At most 20 matches, ordered by
+ * - `linkable` (match-linkability.ts): false, with `linkReason:
+ *   "GROUP_CONFLICT"`, when «Es el mismo» would be refused because the
+ *   resulting group would hold two customers of one branch (the linking
+ *   planner's own rule). The match stays: «Es otro cliente» / «Decidir
+ *   después» still apply. Nothing about the conflicting member goes out.
+ * - Cheap (S7): one SQL statement for all the branches, one batched read of
+ *   the link groups of the matches, then one ability read per branch WITH
+ *   matches; no writes. At most 20 matches, ordered by
  *   branch (name, id) then oldest customer.
  */
 import { Injectable } from '@nestjs/common';
@@ -28,6 +34,7 @@ import {
   type MatchedBy,
 } from './customer-match';
 import { DuplicateCheckStore } from './duplicate-check.store';
+import { isLinkable, linkGroupsFrom } from './match-linkability';
 import { MatchTokenSealer } from './match-token';
 
 export const MAX_DUPLICATE_MATCHES = 20;
@@ -47,6 +54,10 @@ export interface DuplicateMatch {
   matchedBy: MatchedBy[];
   access: MatchAccess;
   linked: false;
+  /** false: SAME would answer 409 GROUP_CONFLICT (see linkReason). */
+  linkable: boolean;
+  /** Only when `linkable` is false. */
+  linkReason?: 'GROUP_CONFLICT';
   decision: 'PENDING' | null;
   matchToken: string;
 }
@@ -94,6 +105,14 @@ export class DuplicateCheck {
           (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
       )
       .slice(0, MAX_DUPLICATE_MATCHES);
+    if (!picked.length) return { matches: [] };
+
+    const groups = linkGroupsFrom(
+      await this.store.linkGroupsOf([
+        ...(customerId ? [{ tenantId: sessionTenantId, customerId }] : []),
+        ...picked.map((r) => ({ tenantId: r.tenantId, customerId: r.id })),
+      ]),
+    );
 
     const access = new Map<string, Promise<MatchAccess>>();
     const accessIn = (tenantId: string) => {
@@ -116,6 +135,12 @@ export class DuplicateCheck {
     const matches: DuplicateMatch[] = [];
     for (const r of picked) {
       const level = await accessIn(r.tenantId);
+      const linkable = isLinkable(
+        sessionTenantId,
+        customerId,
+        { tenantId: r.tenantId, customerId: r.id },
+        groups,
+      );
       matches.push({
         tenantId: r.tenantId,
         branchName: names.get(r.tenantId)!,
@@ -124,6 +149,8 @@ export class DuplicateCheck {
         matchedBy: matchedByOf(keys, r),
         access: level,
         linked: false,
+        linkable,
+        ...(linkable ? {} : { linkReason: 'GROUP_CONFLICT' as const }),
         decision: r.decision,
         matchToken: this.tokens.seal(
           { userId, sessionTenantId, otherTenantId: r.tenantId },
