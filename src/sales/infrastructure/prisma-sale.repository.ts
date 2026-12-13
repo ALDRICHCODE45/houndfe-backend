@@ -605,6 +605,47 @@ export class PrismaSaleRepository implements ISaleRepository {
     );
   }
 
+  /**
+   * linked-customers §9.7 — resolves `{ tenantId, branchName }` for the
+   * payments whose store credit came from ANOTHER sucursal (the column is
+   * only set on cross-branch parts; a row marked with the sale's own tenant
+   * is treated as own-branch). One `tenant.findMany` by explicit ids, none
+   * when there is no cross-branch part. Only the branch name is exposed.
+   */
+  private async storeCreditSourcesOf(
+    saleTenantId: string,
+    payments: ReadonlyArray<{ storeCreditSourceTenantId: string | null }>,
+  ): Promise<
+    (
+      sourceTenantId: string | null,
+    ) => { tenantId: string; branchName: string } | null
+  > {
+    const isCross = (id: string | null): id is string =>
+      Boolean(id) && id !== saleTenantId;
+    const ids = [
+      ...new Set(
+        payments
+          .map((payment) => payment.storeCreditSourceTenantId)
+          .filter(isCross),
+      ),
+    ];
+    const names = new Map<string, string>();
+    if (ids.length > 0) {
+      const tenants = await this.tenantPrisma.getClient().tenant.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, name: true },
+      });
+      for (const tenant of tenants) names.set(tenant.id, tenant.name);
+    }
+    return (sourceTenantId) =>
+      isCross(sourceTenantId)
+        ? {
+            tenantId: sourceTenantId,
+            branchName: names.get(sourceTenantId) ?? '',
+          }
+        : null;
+  }
+
   private requireTenantId(): string {
     const tenantId = this.tenantPrisma.getTenantId();
     if (!tenantId) {
@@ -3301,6 +3342,8 @@ export class PrismaSaleRepository implements ISaleRepository {
             createdAt: true,
             userId: true,
             user: { select: { id: true, name: true } },
+            // linked-customers §9.7 — set only on cross-branch store credit.
+            storeCreditSourceTenantId: true,
           },
           orderBy: { createdAt: 'asc' },
         },
@@ -3355,6 +3398,12 @@ export class PrismaSaleRepository implements ISaleRepository {
     const linkedStoreCredit = await this.linkedStoreCreditOf([
       sale.customer?.id,
     ]);
+    // linked-customers §9.7 — source sucursal of each cross-branch store
+    // credit part: one batched name lookup by explicit tenant id.
+    const storeCreditSourceOf = await this.storeCreditSourcesOf(
+      tenantId,
+      sale.payments,
+    );
 
     return {
       id: sale.id,
@@ -3556,6 +3605,9 @@ export class PrismaSaleRepository implements ISaleRepository {
           paymentMethodId: catalogSnapshot?.paymentMethodId ?? null,
           paymentMethodName: catalogSnapshot?.name ?? null,
           paymentMethodSubtitle: catalogSnapshot?.subtitle ?? null,
+          storeCreditSource: storeCreditSourceOf(
+            payment.storeCreditSourceTenantId,
+          ),
         };
       }),
       canceledAt: sale.canceledAt,

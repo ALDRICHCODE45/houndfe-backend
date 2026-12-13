@@ -382,6 +382,36 @@ describeIfDb('shared store credit across linked customers (PostgreSQL)', () => {
     // the cash cut: only the cash (store credit never enters it)
     const cash = await prisma.cashMovement.findMany({ where: { sessionId } });
     expect(cash.map((m) => [m.method, m.deltaCents])).toEqual([['CASH', 700]]);
+
+    // §9.7 — GET /sales/:id names the source sucursal per part.
+    const centroName = (
+      await prisma.tenant.findUniqueOrThrow({
+        where: { id: centro.tenantId },
+        select: { name: true },
+      })
+    ).name;
+    const detail = await request(server())
+      .get(`/sales/${saleId}`)
+      .set('Authorization', auth(norte));
+    expect(detail.status).toBe(200);
+    const sources = (
+      detail.body.payments as Array<{
+        method: string;
+        amountCents: number;
+        storeCreditSource: unknown;
+      }>
+    )
+      .map((p) => [p.method, p.amountCents, p.storeCreditSource])
+      .sort((a, b) => (a[1] as number) - (b[1] as number));
+    expect(sources).toEqual([
+      ['STORE_CREDIT', 300, null],
+      ['CASH', 700, null],
+      [
+        'STORE_CREDIT',
+        2000,
+        { tenantId: centro.tenantId, branchName: centroName },
+      ],
+    ]);
   });
 
   it('refusals write nothing: insufficient {tenantId, availableCents}, switch off, not linked', async () => {

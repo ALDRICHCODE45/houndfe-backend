@@ -4479,6 +4479,9 @@ export class SalesService {
         paymentMethodId: payment.paymentMethodId ?? undefined,
         paymentMethodName: payment.paymentMethodName ?? undefined,
         paymentMethodSubtitle: payment.paymentMethodSubtitle ?? undefined,
+        // linked-customers §9.7 — `{ tenantId, branchName }` on a
+        // cross-branch store credit part, else null (stable key).
+        storeCreditSource: payment.storeCreditSource ?? null,
       })),
       timeline: buildSaleTimeline({
         createdAt: sale.createdAt,

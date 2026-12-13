@@ -170,6 +170,14 @@ export interface SaleDetailPaymentDto {
   paymentMethodId?: string;
   paymentMethodName?: string;
   paymentMethodSubtitle?: string;
+  /**
+   * linked-customers §9.7 — the sucursal a cross-branch store credit part
+   * came from («Saldo a favor · Sucursal Centro»). `null` on own-branch
+   * store credit and on every other method; always present on
+   * GET /sales/:id (optional only so older fixtures type-check). Only the
+   * branch name is exposed, never the source customer.
+   */
+  storeCreditSource?: { tenantId: string; branchName: string } | null;
 }
 
 /** Refund obligation recorded when a paid sale was canceled. */
