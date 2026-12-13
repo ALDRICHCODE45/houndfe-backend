@@ -17,12 +17,18 @@
  *                cash, no store credit moves. Concurrent settlements of a
  *                pair serialize on the lock, so they never exceed the net.
  *
+ *   access       the menu signal: the same two rules, evaluated over the
+ *                active member sucursales, as booleans / ids; never 403.
+ *
  * Only sucursal names, amounts, the creditor (selling) sucursal's sale
  * folio, the customer's name and the actor are shown — never other data of
  * another sucursal.
  */
 import { Injectable } from '@nestjs/common';
-import { BranchAuthority } from '../product-links/branch-authority';
+import {
+  BranchAuthority,
+  type MemberBranch,
+} from '../product-links/branch-authority';
 import {
   decodeHistoryCursor,
   encodeHistoryCursor,
@@ -69,6 +75,13 @@ export interface InterBranchMovementView {
   note: string | null;
   by: { id: string; name: string } | null;
   at: string;
+}
+
+/** GET /inter-branch/store-credit/access (doc 76 §9.8). */
+export interface InterBranchAccessView {
+  canRead: boolean;
+  readableTenantIds: string[];
+  canSettleIn: string[];
 }
 
 export interface InterBranchSettlementInput {
@@ -128,15 +141,51 @@ export class InterBranchStoreCreditService {
     private readonly authority: BranchAuthority,
   ) {}
 
-  /** Active member sucursales where the person has read:InterBranchBalance. */
-  private async readableTenants(userId: string): Promise<string[]> {
+  /**
+   * THE read rule: active member sucursales where the person has
+   * read:InterBranchBalance (possibly none). Shared by the endpoints
+   * (`readableTenants`) and the menu signal (`access`).
+   */
+  private async readableTenantIds(
+    userId: string,
+    branches?: readonly MemberBranch[],
+  ): Promise<string[]> {
     const out: string[] = [];
-    for (const branch of await this.authority.memberBranches(userId)) {
+    for (const branch of branches ??
+      (await this.authority.memberBranches(userId))) {
       const ability = await this.authority.abilityIn(userId, branch.tenantId);
       if (ability.can('read', 'InterBranchBalance')) out.push(branch.tenantId);
     }
+    return out;
+  }
+
+  /** `readableTenantIds`, 403 when there is none (balances / movements). */
+  private async readableTenants(userId: string): Promise<string[]> {
+    const out = await this.readableTenantIds(userId);
     if (out.length === 0) throw new InsufficientPermissionsError();
     return out;
+  }
+
+  /**
+   * doc 76 §9.8 — what the person may do here, whatever the session
+   * sucursal: `readableTenantIds` is exactly what balances / movements use
+   * (`canRead` ⇔ they do not 403), `canSettleIn` the active member
+   * sucursales passing the settlement check (`canSettleIn`). Never 403.
+   */
+  async access(userId: string): Promise<InterBranchAccessView> {
+    const branches = await this.authority.memberBranches(userId);
+    const readableTenantIds = await this.readableTenantIds(userId, branches);
+    const canSettleIn: string[] = [];
+    for (const branch of branches) {
+      if (await this.canSettleIn(userId, branch.tenantId)) {
+        canSettleIn.push(branch.tenantId);
+      }
+    }
+    return {
+      canRead: readableTenantIds.length > 0,
+      readableTenantIds,
+      canSettleIn,
+    };
   }
 
   async balances(userId: string): Promise<{ items: InterBranchBalanceView[] }> {
@@ -185,6 +234,7 @@ export class InterBranchStoreCreditService {
     };
   }
 
+  /** THE settlement rule for one sucursal: member + active + the key. */
   private async canSettleIn(userId: string, tenantId: string) {
     const access = await this.authority.accessIn(userId, tenantId);
     return (

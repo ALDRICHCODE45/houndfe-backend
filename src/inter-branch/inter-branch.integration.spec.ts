@@ -13,6 +13,8 @@
  *  - settlements need create:InterBranchSettlement in the debtor or the
  *    creditor, are capped at the net (422) and concurrent ones never exceed
  *    it; visibility needs read:InterBranchBalance (membership);
+ *  - `GET access` (menu signal) answers exactly what those routes do
+ *    (200 / 403), whatever the session sucursal; inactive ones excluded;
  *  - `linkedStoreCredit` on the customer detail, the draft, the draft list,
  *    the sale detail and the collection preview; absent with the switch off;
  *    the customer list rows unchanged.
@@ -490,6 +492,89 @@ describeIfDb('inter-branch store credit account (PostgreSQL)', () => {
         where: { tenantId: { in: [norte.tenantId, centro.tenantId] } },
       }),
     ).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Access signal (doc 76 §9.8 menu)
+  // ---------------------------------------------------------------------------
+
+  it('GET access agrees with the real endpoints: read only in another sucursal, nothing, settle per sucursal, inactive sucursal excluded', async () => {
+    const { norte, centro } = await linkedPair(0, 5000);
+    const sur = await branch('Sur');
+    const oeste = await branch('Oeste');
+    await crossSale(norte, centro, 2); // Centro owes Norte 2000
+    const access = (m: SeededMember) =>
+      request(server())
+        .get('/inter-branch/store-credit/access')
+        .set('Authorization', bearer(m));
+    const movements = (m: SeededMember, tenantId?: string) =>
+      request(server())
+        .get(
+          `/inter-branch/store-credit/movements${tenantId ? `?tenantId=${tenantId}` : ''}`,
+        )
+        .set('Authorization', bearer(m));
+    const body = (amountCents: number) => ({
+      debtorTenantId: centro.tenantId,
+      creditorTenantId: norte.tenantId,
+      amountCents,
+    });
+
+    // session in Sur WITHOUT the key; read:InterBranchBalance in Norte only
+    const remoteReader = await manager(sur, ['Customer:read']);
+    await grantIn(remoteReader, norte.tenantId, [READ]);
+    const r1 = await access(remoteReader);
+    expect(r1.status).toBe(200);
+    expect(r1.headers['cache-control']).toBe('no-store');
+    expect(r1.body).toEqual({
+      canRead: true,
+      readableTenantIds: [norte.tenantId],
+      canSettleIn: [],
+    });
+    expect((await balances(remoteReader)).status).toBe(200);
+    expect((await movements(remoteReader, norte.tenantId)).status).toBe(200);
+    expect((await movements(remoteReader, sur.tenantId)).status).toBe(403);
+    expect((await settle(remoteReader, body(1))).status).toBe(403);
+
+    // no key anywhere: 200 canRead false, and the endpoints 403
+    const nobody = await manager(centro, ['Customer:read']);
+    const r2 = await access(nobody);
+    expect(r2.status).toBe(200);
+    expect(r2.body).toEqual({
+      canRead: false,
+      readableTenantIds: [],
+      canSettleIn: [],
+    });
+    expect((await balances(nobody)).status).toBe(403);
+    expect((await movements(nobody)).status).toBe(403);
+    expect((await settle(nobody, body(1))).status).toBe(403);
+
+    // settle key per sucursal: in Centro (debtor) via a 2nd membership, not
+    // in the session (Sur); an inactive Oeste with both keys is excluded
+    const settler = await manager(sur, []);
+    await grantIn(settler, centro.tenantId, [SETTLE]);
+    await grantIn(settler, oeste.tenantId, [READ, SETTLE]);
+    await prisma.tenant.update({
+      where: { id: oeste.tenantId },
+      data: { isActive: false },
+    });
+    const r3 = await access(settler);
+    expect(r3.body).toEqual({
+      canRead: false,
+      readableTenantIds: [],
+      canSettleIn: [centro.tenantId],
+    });
+    expect((await balances(settler)).status).toBe(403);
+    expect((await settle(settler, body(100))).status).toBe(201);
+    // a pair touching only the inactive Oeste / the session Sur → 403
+    expect(
+      (
+        await settle(settler, {
+          debtorTenantId: oeste.tenantId,
+          creditorTenantId: sur.tenantId,
+          amountCents: 1,
+        })
+      ).status,
+    ).toBe(403);
   });
 
   // ---------------------------------------------------------------------------

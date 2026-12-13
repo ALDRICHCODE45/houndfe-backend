@@ -2,6 +2,8 @@
  * linked-customers / T13b (S6, doc 76 §9.8) — the inter-branch store credit
  * account (Norte's sale used Centro's balance → «Centro le debe a Norte»):
  *
+ *   GET  /inter-branch/store-credit/access
+ *        → { canRead, readableTenantIds, canSettleIn } (menu signal; no key)
  *   GET  /inter-branch/store-credit/balances
  *   GET  /inter-branch/store-credit/movements?tenantId=&cursor=&limit=
  *   POST /inter-branch/store-credit/settlements
@@ -39,6 +41,7 @@ import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface
 import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
 import {
   InterBranchStoreCreditService,
+  type InterBranchAccessView,
   type InterBranchBalanceView,
   type InterBranchMovementView,
 } from './inter-branch.service';
@@ -88,6 +91,19 @@ export class InterBranchSettlementDto {
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
 export class InterBranchController {
   constructor(private readonly service: InterBranchStoreCreditService) {}
+
+  /**
+   * doc 76 §9.8 — the FE only knows the session sucursal's keys; this says
+   * whether the person can read / settle ANYWHERE, with the same rules as
+   * the routes below. No route key: any authenticated tenant session.
+   */
+  @Get('access')
+  @Header('Cache-Control', 'no-store')
+  access(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<InterBranchAccessView> {
+    return this.service.access(user.userId);
+  }
 
   @Get('balances')
   @Header('Cache-Control', 'no-store')

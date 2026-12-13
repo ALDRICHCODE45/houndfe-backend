@@ -13,6 +13,8 @@ import type {
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { ANY_PERMISSIONS_KEY } from '../auth/authorization/decorators/require-any-permission.decorator';
+import { PERMISSIONS_KEY } from '../auth/authorization/decorators/require-permissions.decorator';
 import { PermissionsGuard } from '../auth/authorization/guards/permissions.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { DomainExceptionFilter } from '../shared/filters/domain-exception.filter';
@@ -42,6 +44,13 @@ describe('InterBranchController (linked-customers T13b)', () => {
   let app: INestApplication;
   const service = {
     balances: jest.fn(() => Promise.resolve({ items: [] })),
+    access: jest.fn(() =>
+      Promise.resolve({
+        canRead: true,
+        readableTenantIds: ['t-norte'],
+        canSettleIn: [],
+      }),
+    ),
     movements: jest.fn(() => Promise.resolve({ items: [], nextCursor: null })),
     settle: jest.fn(() =>
       Promise.resolve({ movement: { id: 'ib-1' }, netCents: 0 }),
@@ -79,6 +88,30 @@ describe('InterBranchController (linked-customers T13b)', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, InterBranchController)).toEqual(
       [JwtAuthGuard, TenantContextGuard, PermissionsGuard],
     );
+  });
+
+  it('GET access: the token user, no route permission metadata, no-store', async () => {
+    const res = await request(server()).get(
+      '/inter-branch/store-credit/access',
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toEqual({
+      canRead: true,
+      readableTenantIds: ['t-norte'],
+      canSettleIn: [],
+    });
+    expect(service.access).toHaveBeenCalledWith('u1');
+    // PermissionsGuard stays on the class but the handler declares no key:
+    // only an authenticated tenant session is required.
+    const handler = Object.getOwnPropertyDescriptor(
+      InterBranchController.prototype,
+      'access',
+    )?.value as object;
+    for (const key of [PERMISSIONS_KEY, ANY_PERMISSIONS_KEY]) {
+      expect(Reflect.getMetadata(key, handler)).toBeUndefined();
+      expect(Reflect.getMetadata(key, InterBranchController)).toBeUndefined();
+    }
   });
 
   it('GET balances: the token user, no-store', async () => {

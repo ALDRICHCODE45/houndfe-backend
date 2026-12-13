@@ -56,11 +56,14 @@ function harness(options: {
   const sums: DirectedSum[] = [...(options.sums ?? [])];
   let locked = Promise.resolve();
   const authority = {
+    // like BranchAuthority: ACTIVE member sucursales only
     memberBranches: jest.fn(async () =>
-      Object.keys(branches).map((tenantId) => ({
-        tenantId,
-        name: NAMES[tenantId],
-      })),
+      Object.keys(branches)
+        .filter((tenantId) => options.access?.[tenantId] !== 'TENANT_INACTIVE')
+        .map((tenantId) => ({
+          tenantId,
+          name: NAMES[tenantId],
+        })),
     ),
     abilityIn: jest.fn(async (_u: string, tenantId: string) =>
       ability(branches[tenantId] ?? []),
@@ -258,6 +261,90 @@ describe('InterBranchStoreCreditService.movements', () => {
       h.service.movements('u-1', { cursor: '!!' }),
     ).rejects.toBeInstanceOf(InvalidArgumentError);
     expect(h.store.page).not.toHaveBeenCalled();
+  });
+});
+
+describe('InterBranchStoreCreditService.access (doc 76 §9.8 menu signal)', () => {
+  it('read only in a sucursal other than the session one → canRead, that sucursal readable; nothing settleable', async () => {
+    const h = harness({
+      branches: { centro: [['read', 'Customer']], norte: [READ] },
+    });
+    await expect(h.service.access('u-1')).resolves.toEqual({
+      canRead: true,
+      readableTenantIds: ['norte'],
+      canSettleIn: [],
+    });
+    expect(h.store.directedSums).not.toHaveBeenCalled();
+    expect(h.store.page).not.toHaveBeenCalled();
+  });
+
+  it('the key nowhere (or no membership at all) → canRead false, never 403', async () => {
+    const none = harness({ branches: { norte: [['read', 'Customer']] } });
+    await expect(none.service.access('u-1')).resolves.toEqual({
+      canRead: false,
+      readableTenantIds: [],
+      canSettleIn: [],
+    });
+    const orphan = harness({});
+    await expect(orphan.service.access('u-1')).resolves.toEqual({
+      canRead: false,
+      readableTenantIds: [],
+      canSettleIn: [],
+    });
+  });
+
+  it('canSettleIn: per sucursal, only where create:InterBranchSettlement is held (settle alone does not grant read)', async () => {
+    const h = harness({
+      branches: { norte: [SETTLE], centro: [READ, SETTLE], sur: [READ] },
+    });
+    await expect(h.service.access('u-1')).resolves.toEqual({
+      canRead: true,
+      readableTenantIds: ['centro', 'sur'],
+      canSettleIn: ['norte', 'centro'],
+    });
+    expect(h.authority.accessIn).toHaveBeenCalledWith('u-1', 'norte');
+  });
+
+  it('an inactive sucursal is excluded from both lists (same as the endpoints)', async () => {
+    const h = harness({
+      branches: { norte: [READ, SETTLE], centro: [READ, SETTLE] },
+      access: { centro: 'TENANT_INACTIVE' },
+    });
+    await expect(h.service.access('u-1')).resolves.toEqual({
+      canRead: true,
+      readableTenantIds: ['norte'],
+      canSettleIn: ['norte'],
+    });
+  });
+
+  it('agrees with the endpoints: canRead false ⇔ balances 403; a settle in a listed sucursal passes the permission check', async () => {
+    const reader = harness({
+      branches: { sur: [READ] },
+      sums: [
+        { debtorTenantId: 'sur', creditorTenantId: 'norte', netCents: 10 },
+      ],
+    });
+    expect((await reader.service.access('u-1')).canRead).toBe(true);
+    await expect(reader.service.balances('u-1')).resolves.toBeDefined();
+    const blind = harness({ branches: { sur: [SETTLE] } });
+    expect((await blind.service.access('u-1')).canRead).toBe(false);
+    await expect(blind.service.balances('u-1')).rejects.toBeInstanceOf(
+      InsufficientPermissionsError,
+    );
+    const settler = harness({
+      branches: { sur: [SETTLE] },
+      sums: [
+        { debtorTenantId: 'sur', creditorTenantId: 'norte', netCents: 10 },
+      ],
+    });
+    expect((await settler.service.access('u-1')).canSettleIn).toEqual(['sur']);
+    await expect(
+      settler.service.settle('u-1', {
+        debtorTenantId: 'sur',
+        creditorTenantId: 'norte',
+        amountCents: 5,
+      }),
+    ).resolves.toMatchObject({ netCents: 5 });
   });
 });
 
