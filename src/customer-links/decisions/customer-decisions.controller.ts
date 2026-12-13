@@ -6,6 +6,7 @@
  *   GET    /customer-links/decisions               read:Customer (session)
  *   POST   /customer-links/decisions/:id/resolve   update:Customer (session)
  *   DELETE /customer-links/decisions/:id           update:Customer (session)
+ *   GET    /customer-links/decisions/:id/compare   read:Customer (session; T15)
  *
  * Writes also need membership in the other branch (CustomerDecisions).
  * `Cache-Control: no-store` everywhere. The person and the session branch
@@ -39,6 +40,7 @@ import {
 } from './customer-decisions.dto';
 import {
   CustomerDecisions,
+  type DecisionCompareView,
   type DecisionResult,
   type InboxItem,
 } from './customer-decisions.service';
@@ -85,6 +87,16 @@ export class CustomerDecisionsController {
       cursor: query.cursor,
       limit: query.limit,
     });
+  }
+
+  @Get(':id/compare')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'Customer'])
+  compare(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<DecisionCompareView> {
+    return this.decisions.compare(user.userId, sessionOf(user), id);
   }
 
   @Post(':id/resolve')

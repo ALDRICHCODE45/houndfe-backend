@@ -59,6 +59,8 @@ import type { CustomerRef } from '../link/customer-link.types';
 import { decodeInboxCursor, encodeInboxCursor } from './inbox-cursor';
 import {
   CustomerDecisionStore,
+  type CompareAddress,
+  type CompareSideRow,
   type DecisionStatus,
 } from './customer-decisions.store';
 
@@ -89,7 +91,40 @@ export interface InboxItem {
   at: string;
 }
 
+/** T15 — the key fields of one side of a compare (doc 76 §5.4). */
+export interface CompareFields {
+  phone:
+    | { phoneCountryCode: string | null; phone: string | null }
+    | { redacted: true }
+    | null;
+  email: string | null;
+  rfc: string | null;
+  firstAddress: CompareAddress | null;
+  petsCount: number;
+  createdAt: string;
+  lastPurchaseAt: string | null;
+}
+
+export interface CompareSide {
+  tenantId: string;
+  branchName: string;
+  access: 'READ' | 'NONE';
+  customerId: string | null;
+  customerName: string;
+  fields?: CompareFields;
+}
+
+export interface DecisionCompareView {
+  decisionId: string;
+  status: DecisionStatus;
+  matchedBy: string[];
+  /** [session branch side, other side]. */
+  sides: [CompareSide, CompareSide];
+}
+
 export const DEFAULT_INBOX_LIMIT = 50;
+
+const blankText = (v: string | null) => v === null || v.trim() === '';
 
 function httpError(
   Ctor: new (body: object) => HttpException,
@@ -191,6 +226,96 @@ export class CustomerDecisions {
       return true;
     });
     if (!removed) throw decisionNotFound();
+  }
+
+  /**
+   * T15 (S3, S5, doc 76 §5.4) — read-only compare of a PENDING or
+   * DISTINCT pair of the session branch (404 DECISION_NOT_FOUND otherwise,
+   * same rule as DELETE). The session side is always READ (the route
+   * requires read:Customer there); the other side is READ only with an
+   * active membership and read:Customer there (BranchAuthority.accessIn),
+   * else NONE = customer name + branch, without its id or any field (its
+   * details are not even read). The phone needs read:CustomerPhone in that
+   * side's branch, else `{ redacted: true }`. Archived customers are
+   * compared too. Never money, isTrusted or sale amounts.
+   */
+  async compare(
+    actorId: string,
+    sessionTenantId: string,
+    decisionId: string,
+  ): Promise<DecisionCompareView> {
+    const found = await this.store.findForBranch(decisionId, sessionTenantId);
+    if (!found) throw decisionNotFound();
+    const [session, otherAccess] = await Promise.all([
+      this.authority.abilityIn(actorId, sessionTenantId),
+      this.authority.accessIn(actorId, found.other.tenantId),
+    ]);
+    const otherAbility =
+      otherAccess.kind === 'OK' && otherAccess.ability.can('read', 'Customer')
+        ? otherAccess.ability
+        : null;
+    const [mine, other] = await Promise.all([
+      this.store.compareSide(found.mine, true),
+      this.store.compareSide(found.other, otherAbility !== null),
+    ]);
+    // A customer deleted meanwhile takes its decision with it (cascade).
+    if (!mine || !other) throw decisionNotFound();
+    return {
+      decisionId: found.id,
+      status: found.status,
+      matchedBy: found.matchedBy,
+      sides: [
+        this.compareSide(
+          found.mine,
+          mine,
+          session.can('read', 'CustomerPhone'),
+        ),
+        otherAbility
+          ? this.compareSide(
+              found.other,
+              other,
+              otherAbility.can('read', 'CustomerPhone'),
+            )
+          : {
+              tenantId: found.other.tenantId,
+              branchName: other.branchName,
+              access: 'NONE',
+              customerId: null,
+              customerName: other.customerName,
+            },
+      ],
+    };
+  }
+
+  private compareSide(
+    ref: CustomerRef,
+    row: CompareSideRow,
+    readsPhone: boolean,
+  ): CompareSide {
+    const d = row.detail;
+    const side: CompareSide = {
+      tenantId: ref.tenantId,
+      branchName: row.branchName,
+      access: 'READ',
+      customerId: ref.customerId,
+      customerName: row.customerName,
+    };
+    if (!d) return side;
+    const hasPhone = !blankText(d.phone) || !blankText(d.phoneCountryCode);
+    side.fields = {
+      phone: !readsPhone
+        ? { redacted: true }
+        : hasPhone
+          ? { phoneCountryCode: d.phoneCountryCode, phone: d.phone }
+          : null,
+      email: d.email,
+      rfc: d.rfc,
+      firstAddress: d.firstAddress,
+      petsCount: d.petsCount,
+      createdAt: d.createdAt.toISOString(),
+      lastPurchaseAt: d.lastPurchaseAt ? d.lastPurchaseAt.toISOString() : null,
+    };
+    return side;
   }
 
   async list(

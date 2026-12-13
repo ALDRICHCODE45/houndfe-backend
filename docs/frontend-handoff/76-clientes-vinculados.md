@@ -156,6 +156,25 @@ Con `SAME`, el FE puede ofrecer completar este cliente con los datos del otro. P
 - `GET /customer-links/decisions?status=PENDING|DISTINCT&cursor=&limit=50` (`status` por defecto `PENDING`; `limit` 1–50) → pares de la sucursal actual, ordenados por fecha de creación (más nuevos primero); `at` es la fecha de resolución si existe, si no la de creación (en `DISTINCT` puede no coincidir con el orden): `{ items: [{ id, status, matchedBy, customer: {customerId, customerName}, other: {tenantId, name, customerId|null, customerName}, by, at }], nextCursor }`. Más nuevos primero.
 - `POST /customer-links/decisions/:id/resolve` `{ "answer": "SAME" | "DISTINCT" }`.
 - `DELETE /customer-links/decisions/:id` → deshace un `DISTINCT` o descarta un `PENDING` (el par puede volver a preguntarse). `204`; 404 `DECISION_NOT_FOUND` si no existe o no involucra a la sucursal actual.
+- `GET /customer-links/decisions/:id/compare` → comparar los dos clientes de un par `PENDING` o `DISTINCT` antes de decidir (solo lectura, no escribe nada). Permiso: `read:Customer` en la sucursal actual; 404 `DECISION_NOT_FOUND` con la misma regla que `DELETE`. `Cache-Control: no-store`.
+
+```json
+{
+  "decisionId": "…", "status": "PENDING", "matchedBy": ["PHONE"],
+  "sides": [
+    { "tenantId": "centro", "branchName": "Centro", "access": "READ", "customerId": "…", "customerName": "Roberto Pérez",
+      "fields": { "phone": { "phoneCountryCode": "52", "phone": "5512345678" }, "email": "roberto@mail.mx", "rfc": "PERR800101AB1",
+        "firstAddress": { "street": "Juárez", "exteriorNumber": "10", "neighborhood": "Centro", "city": "Puebla", "state": "Puebla", "zipCode": "72000" },
+        "petsCount": 2, "createdAt": "2026-03-04T05:06:07.000Z", "lastPurchaseAt": "2026-11-20T12:00:00.000Z" } },
+    { "tenantId": "norte", "branchName": "Norte", "access": "NONE", "customerId": null, "customerName": "Beto Pérez" }
+  ]
+}
+```
+
+  - `sides`: siempre dos, primero el cliente de la sucursal actual y después el de la otra.
+  - `access`: `READ` = sos miembro de esa sucursal (activa) con `read:Customer` allí (la actual, siempre); `NONE` = no miembro, sucursal inactiva o sin lectura: solo `customerName` y la sucursal, `customerId: null` y **sin** `fields` (S5).
+  - `fields` (solo con `READ`): `phone` solo con `read:CustomerPhone` en **esa** sucursal (si no, `{ "redacted": true }`; sin teléfono guardado, `null`); `email`, `rfc`; `firstAddress` = la dirección de envío más vieja (calle, número exterior, colonia, ciudad, estado, CP) o `null`; `petsCount` = mascotas activas; `createdAt` = alta del cliente; `lastPurchaseAt` = la venta confirmada más reciente **en esa sucursal** (fecha de confirmación) o `null`.
+  - Los clientes archivados también se comparan. Nunca trae crédito, saldo a favor, `isTrusted` ni montos de ventas.
 - Permisos: leer con `read:Customer`, resolver o deshacer con `update:Customer` en la sucursal actual (y ser miembro de la otra).
 - La bandeja solo se llena con `LATER` (y con `POSSIBLE_DUPLICATE` no respondidos si el FE elige `LATER`). Un barrido automático de duplicados existentes queda para después.
 

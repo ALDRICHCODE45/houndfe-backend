@@ -49,6 +49,36 @@ export interface InboxRow {
 
 export type Pair = ReturnType<typeof canonicalCustomerPair>;
 
+/** The oldest address of a customer in the compare view (T15). */
+export interface CompareAddress {
+  street: string;
+  exteriorNumber: string | null;
+  neighborhood: string | null;
+  city: string | null;
+  state: string | null;
+  zipCode: string | null;
+}
+
+/**
+ * One side of a decision compare (T15): the customer's name and branch,
+ * plus its key fields when the caller asked for them (read access there).
+ * Never money, isTrusted or sale amounts.
+ */
+export interface CompareSideRow {
+  customerName: string;
+  branchName: string;
+  detail: {
+    phoneCountryCode: string | null;
+    phone: string | null;
+    email: string | null;
+    rfc: string | null;
+    createdAt: Date;
+    firstAddress: CompareAddress | null;
+    petsCount: number;
+    lastPurchaseAt: Date | null;
+  } | null;
+}
+
 const contactSelect = {
   phoneCountryCode: true,
   phone: true,
@@ -161,6 +191,88 @@ export class CustomerDecisionStore {
       matchedBy: d.matchedBy,
       mine: mineIsA ? a : b,
       other: mineIsA ? b : a,
+    };
+  }
+
+  /**
+   * T15 — one side of a decision compare, archived customers included;
+   * null when the customer no longer exists in `ref.tenantId`. Without
+   * `detail`: name + branch only (one query). With `detail`: one customer
+   * query (oldest address, ACTIVE pets count) + one aggregate of the
+   * latest CONFIRMED sale. Every query and nested relation names the
+   * tenant explicitly (root client).
+   */
+  async compareSide(
+    ref: CustomerRef,
+    detail: boolean,
+  ): Promise<CompareSideRow | null> {
+    const where = { id: ref.customerId, tenantId: ref.tenantId };
+    const base = {
+      firstName: true,
+      lastName: true,
+      tenant: { select: { name: true } },
+    } as const;
+    if (!detail) {
+      const c = await this.prisma.customer.findFirst({ where, select: base });
+      return c
+        ? { customerName: fullName(c), branchName: c.tenant.name, detail: null }
+        : null;
+    }
+    const [c, sales] = await Promise.all([
+      this.prisma.customer.findFirst({
+        where,
+        select: {
+          ...base,
+          phoneCountryCode: true,
+          phone: true,
+          email: true,
+          rfc: true,
+          createdAt: true,
+          addresses: {
+            where: { tenantId: ref.tenantId },
+            orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }],
+            take: 1,
+            select: {
+              street: true,
+              exteriorNumber: true,
+              neighborhood: true,
+              city: true,
+              state: true,
+              zipCode: true,
+            },
+          },
+          _count: {
+            select: {
+              pets: {
+                where: { tenantId: ref.tenantId, status: 'ACTIVE' as const },
+              },
+            },
+          },
+        },
+      }),
+      this.prisma.sale.aggregate({
+        where: {
+          tenantId: ref.tenantId,
+          customerId: ref.customerId,
+          status: 'CONFIRMED',
+        },
+        _max: { confirmedAt: true },
+      }),
+    ]);
+    if (!c) return null;
+    return {
+      customerName: fullName(c),
+      branchName: c.tenant.name,
+      detail: {
+        phoneCountryCode: c.phoneCountryCode,
+        phone: c.phone,
+        email: c.email,
+        rfc: c.rfc,
+        createdAt: c.createdAt,
+        firstAddress: c.addresses[0] ?? null,
+        petsCount: c._count.pets,
+        lastPurchaseAt: sales._max.confirmedAt ?? null,
+      },
     };
   }
 
