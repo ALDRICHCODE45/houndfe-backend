@@ -63,7 +63,7 @@ export interface InterBranchMovementView {
   amountCents: number;
   debtor: BranchRef;
   creditor: BranchRef;
-  /** The debtor sucursal's sale (USE / REVERSAL); null on SETTLEMENT. */
+  /** The selling (creditor) sucursal's sale (USE / REVERSAL); null on SETTLEMENT. */
   sale: { id: string; folio: string | null } | null;
   customer: { name: string } | null;
   note: string | null;
