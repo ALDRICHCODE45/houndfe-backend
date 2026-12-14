@@ -13,7 +13,7 @@
 import { expectedCashCents } from '../domain';
 import { recordSaleMove } from './cash-adapter-ledger';
 import { planSaleMoveMovements } from './cash-adapter-ledger-movements';
-import { toDomainMovement } from './cash-adapter-mappers';
+import { movementDocument, toDomainMovement } from './cash-adapter-mappers';
 import { resolveMovementSales } from './cash-adapter-sale-refs';
 import {
   makeTenantHarness,
@@ -324,6 +324,46 @@ describe('expected cash with moved money (doc 79 §6)', () => {
       toDomainMovement({ ...legacy, kind: 'SALE_MOVED_OUT', deltaCents: -5 })
         .sourceType,
     ).toBe('SALE_MOVE_OUT');
+  });
+
+  it('L14 — the movement JSON presents the former shared SALE_MOVE by its direction', () => {
+    const legacy = {
+      id: 'm',
+      tenantId: 't',
+      sessionId: 's-1',
+      deltaCents: 5,
+      method: 'CASH',
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      sourceType: 'SALE_MOVE',
+      sourceId: 'p',
+      actorUserId: 'u1',
+      reason: 'x',
+      afterClose: false,
+      occurredAt: new Date(),
+      createdAt: new Date(),
+    } as const;
+    const sourceOf = (row: Parameters<typeof movementDocument>[0]) =>
+      (movementDocument(row) as { sourceType?: unknown }).sourceType;
+    expect(sourceOf({ ...legacy, kind: 'SALE_MOVED_IN' })).toBe('SALE_MOVE_IN');
+    expect(
+      sourceOf({ ...legacy, kind: 'SALE_MOVED_OUT', deltaCents: -5 }),
+    ).toBe('SALE_MOVE_OUT');
+    // Every other source type is presented as stored.
+    expect(
+      sourceOf({
+        ...legacy,
+        kind: 'SALE_MOVED_IN',
+        sourceType: 'SALE_MOVE_IN',
+      }),
+    ).toBe('SALE_MOVE_IN');
+    expect(
+      sourceOf({
+        ...legacy,
+        kind: 'SALE_PAYMENT',
+        sourceType: 'PAYMENT',
+      }),
+    ).toBe('PAYMENT');
   });
 });
 

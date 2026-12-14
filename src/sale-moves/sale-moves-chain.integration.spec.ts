@@ -11,6 +11,11 @@
  *     H2: the moved-in sale is MOVED AGAIN to Sur (move 2) → its units back
  *         at Norte, the money out of Norte's till from its SALE_MOVED_IN rows
  *         (per payment) and into Sur's, each kardex row with ITS move.
+ *     L14: the cancelled moved-in sale's refund is settled in cash from
+ *         Norte's till → Norte's expected cash = moved-in cash (net of the
+ *         change) − the settlement; Centro's till unchanged. The payment
+ *         reference guard (status-only row lock) answers 422 on the MOVED
+ *         origin, 200 on the cancelled moved-in sale, 404 elsewhere.
  *
  *   Every branch: Croquetas (one link group), an OPEN till of the person, a
  *   card method in Norte and Sur. The sale: Croquetas ×2, card 50000 +
@@ -50,6 +55,10 @@ const GRANTS = [
   'Sale:read',
   'Sale:move',
   'Sale:delete',
+  // L14 — the payment reference guard and the refund settlement.
+  'Sale:update',
+  'SaleRefund:read',
+  'SaleRefund:update',
   'Product:read',
   'Product:update',
   'Customer:read',
@@ -235,7 +244,8 @@ describeIfDb(
           folio: 'A-202612-000010',
           subtotalCents: 89000,
           totalCents: 89000,
-          paidCents: 90000,
+          // As a real charge stores it: min(tendered, total) (L14).
+          paidCents: 89000,
           changeDueCents: 1000,
           debtCents: 0,
           paymentStatus: 'PAID',
@@ -460,6 +470,150 @@ describeIfDb(
       expect(res.status).toBe(200);
       expect(await qty(s.croq.norte.id)).toBe(5);
       expect(await rowsOf(s.norte, moved.targetSaleId)).toHaveLength(0);
+    });
+
+    it("L14 — cancelling the moved-in sale and settling its refund in cash: the obligation, Norte's expected cash (+IN net of change − settlement), Centro unchanged", async () => {
+      const s = await seed();
+      const moved = await toNorte(s);
+      const centroRowsBefore = await prisma.cashMovement.count({
+        where: { tenantId: s.centro },
+      });
+      expect(await expected(s.centro, s.tills.centro.id)).toBe(0);
+      expect(await expected(s.norte, s.tills.norte.id)).toBe(39000);
+
+      const res = await cancel(s.tokens.norte, moved.targetSaleId);
+      expect(res.status).toBe(200);
+      // The cancel itself moves no cash.
+      expect(await expected(s.norte, s.tills.norte.id)).toBe(39000);
+
+      // One obligation at Norte for what was kept (paid − change); none at
+      // Centro (the MOVED origin is untouched).
+      const refunds = await prisma.saleRefund.findMany({
+        where: { saleId: moved.targetSaleId },
+      });
+      expect(
+        refunds.map((r) => ({
+          tenantId: r.tenantId,
+          amountCents: r.amountCents,
+          grossCents: r.grossCents,
+          settledCents: r.settledCents,
+          status: r.status,
+        })),
+      ).toEqual([
+        {
+          tenantId: s.norte,
+          amountCents: 89000,
+          grossCents: 89000,
+          settledCents: 0,
+          status: 'PENDING',
+        },
+      ]);
+      expect(
+        await prisma.saleRefund.count({ where: { saleId: s.sale.id } }),
+      ).toBe(0);
+
+      // Settle the cash part from Norte's till.
+      const settled = await request(server())
+        .post(`/sales/refunds/${refunds[0].id}/settlements`)
+        .set(auth(s.tokens.norte))
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          amountCents: 39000,
+          method: 'cash',
+          settledAt: new Date().toISOString(),
+          cashSessionId: s.tills.norte.id,
+        });
+      expect([settled.status, settled.body]).toEqual([200, expect.anything()]);
+      const after = await prisma.saleRefund.findUniqueOrThrow({
+        where: { id: refunds[0].id },
+      });
+      expect([after.amountCents, after.settledCents]).toEqual([89000, 39000]);
+      expect(after.status).not.toBe('SETTLED');
+
+      // Norte: +39000 (SALE_MOVED_IN cash, net of the change) − 39000.
+      expect(await expected(s.norte, s.tills.norte.id)).toBe(0);
+      const norteCash = await prisma.cashMovement.findMany({
+        where: {
+          tenantId: s.norte,
+          sessionId: s.tills.norte.id,
+          method: 'CASH',
+        },
+        orderBy: { deltaCents: 'asc' },
+      });
+      expect(norteCash.map((m) => [m.kind, m.deltaCents])).toEqual([
+        ['REFUND_SETTLEMENT', -39000],
+        ['SALE_MOVED_IN', 39000],
+      ]);
+      // Centro: nothing new, expected cash unchanged.
+      expect(
+        await prisma.cashMovement.count({ where: { tenantId: s.centro } }),
+      ).toBe(centroRowsBefore);
+      expect(await expected(s.centro, s.tills.centro.id)).toBe(0);
+      expect(
+        (await prisma.sale.findUniqueOrThrow({ where: { id: s.sale.id } }))
+          .status,
+      ).toBe('MOVED');
+    });
+
+    it('L14 — the payment reference guard (status-only lock): 422 on the MOVED origin, 200 on the cancelled moved-in sale, 404 outside the branch', async () => {
+      const s = await seed();
+      const moved = await toNorte(s);
+      const originPayment = await prisma.salePayment.findFirstOrThrow({
+        where: { tenantId: s.centro, saleId: s.sale.id, method: 'CARD_DEBIT' },
+      });
+      const patch = (token: string, saleId: string, paymentId: string) =>
+        request(server())
+          .patch(`/sales/${saleId}/payments/${paymentId}/reference`)
+          .set(auth(token))
+          .send({ reference: 'AUTH-1' });
+
+      const refused = await patch(s.tokens.centro, s.sale.id, originPayment.id);
+      expect([
+        refused.status,
+        (refused.body as { error?: string }).error,
+      ]).toEqual([422, 'SALE_MOVED']);
+      expect(
+        (
+          await prisma.salePayment.findUniqueOrThrow({
+            where: { id: originPayment.id },
+          })
+        ).reference,
+      ).toBeNull();
+
+      expect((await cancel(s.tokens.norte, moved.targetSaleId)).status).toBe(
+        200,
+      );
+      const movedInPayment = await prisma.salePayment.findFirstOrThrow({
+        where: {
+          tenantId: s.norte,
+          saleId: moved.targetSaleId,
+          method: 'CARD_DEBIT',
+        },
+      });
+      const ok = await patch(
+        s.tokens.norte,
+        moved.targetSaleId,
+        movedInPayment.id,
+      );
+      expect([
+        ok.status,
+        (ok.body as { reference?: string }).reference,
+      ]).toEqual([200, 'AUTH-1']);
+
+      // Centro's sale through Norte's session: not in this branch → 404.
+      const elsewhere = await patch(
+        s.tokens.norte,
+        s.sale.id,
+        originPayment.id,
+      );
+      expect(elsewhere.status).toBe(404);
+      expect(
+        (
+          await prisma.salePayment.findUniqueOrThrow({
+            where: { id: originPayment.id },
+          })
+        ).reference,
+      ).toBeNull();
     });
 
     it('H2 — moving the moved-in sale again: stock back at Norte, money out of Norte from its SALE_MOVED_IN rows and into Sur, each kardex row with its own move', async () => {

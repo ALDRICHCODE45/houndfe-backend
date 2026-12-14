@@ -28,6 +28,7 @@ import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
 import { SaleMoveCommand } from './application/sale-move-command.service';
 import { SaleMoveEligibility } from './application/sale-move-eligibility.service';
 import { SaleMovePreview } from './application/sale-move-preview.service';
+import { SaleMoveTargetProducts } from './application/sale-move-target-products.service';
 import { MoveTokenSigner } from './domain/move-token';
 import { MoveCustomerCandidates } from './infrastructure/move-customer-candidates';
 import { MoveResolutions } from './infrastructure/move-resolutions';
@@ -53,6 +54,8 @@ import { SaleMovesController } from './presentation/sale-moves.controller';
     SaleMoveReader,
     SaleMoveEligibility,
     SaleMovePreview,
+    // L14 — «Vincular con uno existente» search in the target.
+    SaleMoveTargetProducts,
     // T2 — the move.
     SaleMoveCommand,
     SaleMoveStore,

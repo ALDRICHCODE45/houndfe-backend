@@ -25,7 +25,9 @@ import { createHash } from 'node:crypto';
 import type { PaymentMethodCategory, SalePaymentMethod } from '@prisma/client';
 import { canonicalJson } from './move-token';
 
-export type MoveErrorStatus = 400 | 404 | 409 | 422;
+// 403: the target-products search refuses a target the person cannot read
+// (L14, doc 79 §3.1).
+export type MoveErrorStatus = 400 | 403 | 404 | 409 | 422;
 
 /** Every refusal of a move, with its HTTP status (mapped by the service). */
 export class MoveRuleError extends Error {

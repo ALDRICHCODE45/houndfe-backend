@@ -10,6 +10,10 @@ import type {
   CatalogMethod,
   MoveCustomerCandidate,
 } from '../../domain/move-preview';
+import type {
+  TargetProductItem,
+  TargetSearchQuery,
+} from '../../domain/move-target-search';
 import type { MoveCustomerCandidates } from '../../infrastructure/move-customer-candidates';
 import type {
   LineCandidate,
@@ -168,6 +172,8 @@ export interface FakeWorld {
   folioLastNumber?: number | null;
   /** Duplicate-check candidates per target tenant. */
   customerCandidates?: Record<string, MoveCustomerCandidate[]>;
+  /** L14 — target-products search rows per target tenant (in order). */
+  targetProducts?: Record<string, TargetProductItem[]>;
 }
 
 export function fakeReader(world: FakeWorld) {
@@ -212,6 +218,19 @@ export function fakeReader(world: FakeWorld) {
     folioLastNumber: (tenantId: string, period: string) => {
       calls.push(`folio:${tenantId}:${period}`);
       return Promise.resolve(world.folioLastNumber ?? null);
+    },
+    // L14 — the reader returns up to limit + 1 rows after the cursor.
+    targetProducts: (tenantId: string, query: TargetSearchQuery) => {
+      calls.push(
+        `targetProducts:${tenantId}:${query.folded}:${query.limit}:${query.after?.rowId ?? ''}`,
+      );
+      const rows = world.targetProducts?.[tenantId] ?? [];
+      const start = query.after
+        ? rows.findIndex(
+            (r) => (r.variantId ?? r.productId) === query.after!.rowId,
+          ) + 1
+        : 0;
+      return Promise.resolve(rows.slice(start, start + query.limit + 1));
     },
   };
   return reader as typeof reader & SaleMoveReader;

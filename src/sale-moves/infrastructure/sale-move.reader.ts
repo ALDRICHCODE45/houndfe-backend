@@ -40,6 +40,11 @@ import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import type { TenantClsStore } from '../../shared/tenant/tenant-cls-store.interface';
 import { isWritableTillFor, type SaleMoveFacts } from '../domain/move-blockers';
 import type { CatalogMethod } from '../domain/move-preview';
+import type {
+  TargetProductItem,
+  TargetSearchQuery,
+} from '../domain/move-target-search';
+import { escapeLike, foldCol } from '../../search/domain/search-text';
 
 /** How many candidates a not-linked line lists (per line). */
 export const MAX_LINE_CANDIDATES = 10;
@@ -655,6 +660,74 @@ export class SaleMoveReader {
       orderBy: [{ name: 'asc' }, { id: 'asc' }],
       select: { id: true, name: true, category: true },
     });
+  }
+
+  /**
+   * move-sale / L14 (doc 79 §3.1) — the target products a LINK_EXISTING
+   * resolution accepts, matching `query.folded` as a substring (accent- and
+   * case-folded like the global search) on the product name, the variant
+   * name, the SKU and the barcode. Not archived, not lot-tracked, not bulk
+   * (verify M3). A product without variants is one row; a product with
+   * variants lists each variant (its own SKU / barcode / stock). Up to
+   * `limit + 1` rows after `query.after` in the order (name, variant name,
+   * row id). Both branches name the target tenant on every table.
+   */
+  async targetProducts(
+    targetTenantId: string,
+    query: TargetSearchQuery,
+  ): Promise<TargetProductItem[]> {
+    const pattern = `%${escapeLike(query.folded)}%`;
+    const hit = (column: string) =>
+      Prisma.sql`${foldCol(column)} LIKE ${pattern}`;
+    const after = query.after
+      ? Prisma.sql`WHERE (r."name", r."sortVariant", r."rowId") > (${query.after.name}, ${query.after.variantName}, ${query.after.rowId})`
+      : Prisma.empty;
+    const rows = await this.db().$queryRaw<
+      Array<TargetProductItem & { sortVariant: string; rowId: string }>
+    >`
+      SELECT r.* FROM (
+        SELECT p."id" AS "productId", p."name" AS "name",
+               NULL::text AS "variantId", NULL::text AS "variantName",
+               ''::text AS "sortVariant", p."id" AS "rowId",
+               p."sku" AS "sku", p."barcode" AS "barcode",
+               EXISTS (SELECT 1 FROM "product_link_members" m
+                       WHERE m."tenantId" = p."tenantId" AND m."productId" = p."id") AS "linked",
+               CASE WHEN p."useStock" AND p."type" = 'PRODUCT' THEN p."quantity" END AS "stock"
+        FROM "products" p
+        WHERE p."tenantId" = ${targetTenantId}
+          AND p."archivedAt" IS NULL
+          AND p."useLotsAndExpirations" = false
+          AND p."soldInBulk" = false
+          AND p."hasVariants" = false
+          AND (${hit('p."name"')} OR ${hit('p."sku"')} OR ${hit('p."barcode"')})
+        UNION ALL
+        SELECT p."id", p."name", v."id", v."name", v."name", v."id",
+               v."sku", v."barcode",
+               EXISTS (SELECT 1 FROM "product_variant_links" l
+                       WHERE l."tenantId" = v."tenantId" AND l."variantId" = v."id"),
+               CASE WHEN p."useStock" AND p."type" = 'PRODUCT' THEN v."quantity" END
+        FROM "variants" v
+        JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = ${targetTenantId}
+        WHERE v."tenantId" = ${targetTenantId}
+          AND p."archivedAt" IS NULL
+          AND p."useLotsAndExpirations" = false
+          AND p."soldInBulk" = false
+          AND p."hasVariants" = true
+          AND (${hit('p."name"')} OR ${hit('v."name"')} OR ${hit('v."sku"')} OR ${hit('v."barcode"')})
+      ) r
+      ${after}
+      ORDER BY r."name", r."sortVariant", r."rowId"
+      LIMIT ${query.limit + 1}`;
+    return rows.map((r) => ({
+      productId: r.productId,
+      name: r.name,
+      variantId: r.variantId,
+      variantName: r.variantName,
+      sku: r.sku,
+      barcode: r.barcode,
+      linked: r.linked,
+      stock: r.stock,
+    }));
   }
 
   /** The folio counter of the period (peek only: never upserted). */

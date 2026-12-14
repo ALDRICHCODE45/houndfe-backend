@@ -1,6 +1,6 @@
 # 79 — Mover una venta a otra sucursal
 
-Estado: **fases 1 y 2 implementadas** (elegibilidad, vista previa y mover con la caja de origen abierta; detalle de la fase 2 en §11, con cancelar o volver a mover una venta que llegó movida). Fases 3 y 4 pendientes. Origen: `frontend-houndfe-move-sale/odd/tasks/move-sale.md` (S1-S8, decisiones del dueño del 2026-12-11 y 2026-12-14).
+Estado: **fases 1 y 2 implementadas** (elegibilidad, vista previa, búsqueda de productos del destino para «Vincular con uno existente» (§3.1) y mover con la caja de origen abierta; detalle de la fase 2 en §11, con cancelar o volver a mover una venta que llegó movida). Fases 3 y 4 pendientes. Origen: `frontend-houndfe-move-sale/odd/tasks/move-sale.md` (S1-S8, decisiones del dueño del 2026-12-11 y 2026-12-14).
 
 Para corregir una venta registrada en la sucursal equivocada. Decisiones del dueño: **se corrige todo** (stock, dinero, folio, cliente) en una sola operación de todo o nada; el dinero entra a una **caja abierta del destino** que elige la persona; **folio nuevo** en el destino y la venta original queda como «Movida a…»; un producto no vinculado se **copia o se vincula** ahí mismo; el stock del destino **puede quedar negativo con aviso**; las ventas complejas se **bloquean con el motivo en palabras**; motivo obligatorio y rastro visible en las dos sucursales.
 
@@ -83,9 +83,50 @@ Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `
 - Cliente: el vinculado allá (doc 76), o `COPY` (copia vinculada, doc 76 §4) o `NO_CUSTOMER`.
 - Pagos: el efectivo va al efectivo de la caja destino; cada pago con tarjeta o transferencia necesita un método del catálogo del destino. `targetMethodOptions` trae **todos** los métodos activos del destino que se pueden elegir para ese pago (id, nombre, tipo) y marca uno `suggested` (mismo nombre, si no, mismo tipo), para mostrar el selector sin otra llamada.
 - Cliente: `candidates` usa la misma regla que la revisión de duplicados (doc 76 §5.1: teléfono o correo, con `linkable` y `matchToken`; sin acceso allá, nombre y sucursal). Con `LINK_EXISTING` se vincula a uno de ellos.
-- `LINK_EXISTING` de productos acepta **cualquier** producto del destino que la persona pueda leer (no solo `candidates`); se valida con las reglas de vínculo del doc 75 §6.2 (si no se puede, 400 `RESOLUTION_INVALID` con el motivo).
+- `LINK_EXISTING` de productos acepta **cualquier** producto del destino que la persona pueda leer (no solo `candidates`); se valida con las reglas de vínculo del doc 75 §6.2 (si no se puede, 400 `RESOLUTION_INVALID` con el motivo). Para buscarlo: §3.1.
 - Tarjeta y transferencia (**decidido por el dueño, 2026-12-14:** «Pasa a un método de Norte, elegible (Recomendado)»): el pago queda registrado con el método del destino que elija la persona (viene preseleccionado el equivalente sugerido). El FE agrega una nota de que el depósito llegó donde se cobró.
 - `token`: cambia si cambia algo de lo mostrado (venta, stock, vínculos, cliente, cajas, métodos). Válido 15 minutos; `expiresAt` dice hasta cuándo, para mostrar «Revisar de nuevo» antes de mover.
+
+## 3.1 Buscar un producto del destino («Vincular con uno existente»)
+
+`GET /sales/:id/move/target-products?targetTenantId=norte&q=croq&cursor=&limit=20` → sin efectos, `Cache-Control: no-store`.
+
+- **Permisos**: `move:Sale` en la sucursal de la sesión (origen, ruta) y, en el destino, ser miembro activo con `read:Product`. La venta debe ser de la sucursal de la sesión.
+- **`q`** (obligatorio): se recorta; de 1 a 100 caracteres. Busca como «contiene», sin distinguir mayúsculas ni acentos (`champu` encuentra «Champú»), en el **nombre del producto**, el **nombre de la variante**, el **SKU** y el **código de barras**. `%` y `_` son literales.
+- **`limit`**: entero de 1 a 50 (por omisión 20). **`cursor`**: el `nextCursor` de la página anterior (opaco; mandar el mismo `q`, `targetTenantId` y `limit`).
+- **Qué filas salen**: solo productos del destino que una resolución `LINK_EXISTING` acepta: no archivados, sin lotes y que no se venden a granel (los mismos que bloquearían con `TARGET_ARCHIVED` / `TARGET_LOTS` / `TARGET_BULK`). Un producto **sin variantes** es una fila (`variantId: null`); un producto **con variantes** sale como una fila **por variante** (nunca como fila propia), con el SKU, código y stock de la variante. Nunca salen productos de la sucursal de origen ni de otra sucursal.
+- **Orden estable**: nombre del producto, luego nombre de la variante (la fila sin variante primero), luego id.
+
+```json
+{
+  "items": [
+    { "productId": "…", "name": "Croquetas 2kg", "variantId": null, "variantName": null,
+      "sku": "CRO-2", "barcode": "7501000000001", "linked": true, "stock": 3 },
+    { "productId": "…", "name": "Collar", "variantId": "…", "variantName": "M",
+      "sku": "COL-M", "barcode": null, "linked": false, "stock": 5 }
+  ],
+  "nextCursor": "WyJDb2xsYXIiLCJNIiwi4oCmIl0" | null
+}
+```
+
+- **`linked`** (misma regla que `candidates[].linked` de la vista previa): `true` si ese producto (fila sin variante) ya pertenece a un grupo de productos vinculados del doc 75, o si esa variante (fila de variante) ya tiene vínculo de variante — con cualquier sucursal, no solo con el origen. Es un aviso: elegirlo puede terminar en 400 `RESOLUTION_INVALID` con `GROUP_CONFLICT` / `ALREADY_LINKED` al mover (reglas del doc 75 §6.2) si su grupo ya tiene otro producto de la sucursal de origen. Si es el mismo grupo del producto de la línea, la línea ya habría salido `LINKED` en la vista previa.
+- **`stock`**: existencia actual en el destino (con signo: puede ser negativa); `null` si el producto no lleva stock (servicio o «no usar stock»).
+- `nextCursor: null` = última página.
+
+**Errores** (misma forma que el resto: `{ statusCode, error, code, message }`, con `error` = `code`):
+
+| HTTP | `code` | Cuándo |
+|---|---|---|
+| 400 | `INVALID_ARGUMENT` | `q` vacío (tras recortar) o de más de 100, `limit` fuera de 1–50 o no entero, `cursor` inválido |
+| 400 | (validación) | falta `targetTenantId` |
+| 400 | `SAME_BRANCH` | `targetTenantId` es la sucursal de la sesión |
+| 403 | — | falta `move:Sale` en la sucursal de la sesión (guard) |
+| 403 | `NOT_A_MEMBER` | la persona no es miembro del destino (o no existe; no se revela) |
+| 403 | `TARGET_INACTIVE` | la sucursal destino está inactiva |
+| 403 | `NO_PERMISSION` | falta `read:Product` en el destino |
+| 404 | `SALE_NOT_FOUND` | la venta no es de la sucursal de la sesión |
+
+Orden de las comprobaciones: `q`/`limit`/`cursor` → venta → misma sucursal → acceso al destino; no se lee nada del destino antes de pasar todas.
 
 ## 4. Mover
 
@@ -191,6 +232,8 @@ Permiso de la ruta: `move:Sale` en la sucursal de la sesión (origen). Dentro de
 
 **Venta que llegó movida** (la venta nueva del destino; verificación de la fase 2):
 - **Cancelarla** en el destino funciona como cualquier venta: su stock vuelve a esa sucursal (se revierten sus filas `SALE_MOVE_SALE` con filas `SALE_CANCELLATION`, una sola vez aunque se repita la cancelación), corren las reglas de siempre (pedidos por reposición pendientes, alerta de stock bajo) y el reembolso sigue la política de la sucursal. Su `confirmedAt` es el de la venta original, pero nunca se trata como venta anterior al kardex: lo que el movimiento no descontó (p. ej. un producto que no llevaba stock entonces) no se devuelve. La venta original sigue `MOVED`.
+- **Venta en línea entregada**: una venta que llegó movida conserva su canal (`ONLINE` / `POS`) y queda entregada (`deliveryStatus: "DELIVERED"`; las que tienen entrega pendiente no se mueven, `IN_FULFILLMENT`), así que al cancelarla en el destino sigue las reglas de cancelación de **su canal**: una venta `ONLINE` (del bot) entregada **no se puede cancelar** (`SALE_DELIVERED_CANNOT_CANCEL`, doc 52), igual que si se hubiera registrado ahí; una venta de mostrador (`POS`) entregada sí. El movimiento no cambia esa regla.
+- **Reembolso al cancelarla** (verificado): la obligación de reembolso queda **en el destino** por lo cobrado (`paidCents`, ya sin el cambio) menos las deducciones de la política del destino; el origen no recibe reembolso ni movimientos de caja. Si se paga en efectivo desde la caja del destino, el efectivo esperado de esa caja queda en: lo que entró con `SALE_MOVED_IN` (neto del cambio) menos lo pagado (`REFUND_SETTLEMENT`); la caja del origen no cambia.
 - **Volver a moverla** (p. ej. Centro → Norte → Sur) está permitido con las mismas reglas: el stock vuelve a Norte (`SALE_MOVE_RETURN`), el dinero sale de la caja de Norte en la que entró (por pago, lo que entró con `SALE_MOVED_IN`, ya sin el cambio) con `SALE_MOVED_OUT` y entra a la caja elegida de Sur; Norte queda `MOVED` y cada fila del kardex muestra su propio movimiento (ver «Stock» arriba). La caja de Norte debe seguir abierta (si no, 409 `ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED`, fase 3).
 
 **Riesgo aceptado (M3):** la línea de recompensa de una promoción (2x1 / avanzada) del destino conserva el `promotionId` del origen para que su importe se lea igual; esa promoción es de otra sucursal (no se puede leer allá ni cuenta capacidad en el destino). Se acepta y queda anotado.

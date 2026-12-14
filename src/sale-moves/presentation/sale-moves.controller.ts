@@ -5,6 +5,8 @@
  *   POST /sales/:id/move/preview  { targetTenantId }   read:Sale (session)
  *
  *   POST /sales/:id/move  (Idempotency-Key)            move:Sale (session) — T2
+ *   GET  /sales/:id/move/target-products?targetTenantId=&q=&cursor=&limit=
+ *                                                      move:Sale (session) — L14
  *
  * The read routes' guard only asks read:Sale in the session branch; `move:Sale` in
  * the origin and in the target, the memberships and the tills are reported
@@ -44,10 +46,13 @@ import {
   SaleMoveCommand,
   type MoveResult,
 } from '../application/sale-move-command.service';
+import { SaleMoveTargetProducts } from '../application/sale-move-target-products.service';
+import type { TargetProductsPage } from '../domain/move-target-search';
 import {
   MoveEligibilityQueryDto,
   MovePreviewDto,
   MoveSaleDto,
+  MoveTargetProductsQueryDto,
 } from './sale-move.dto';
 
 @Controller('sales')
@@ -57,6 +62,7 @@ export class SaleMovesController {
     private readonly eligibility: SaleMoveEligibility,
     private readonly previews: SaleMovePreview,
     private readonly moves: SaleMoveCommand,
+    private readonly targetProducts: SaleMoveTargetProducts,
   ) {}
 
   @Get(':id/move/eligibility')
@@ -93,6 +99,24 @@ export class SaleMovesController {
       id,
       body.targetTenantId,
     );
+  }
+
+  /**
+   * move-sale / L14 (doc 79 §3.1) — «Vincular con uno existente»: the
+   * target's products a LINK_EXISTING resolution accepts. The guard asks
+   * `move:Sale` in the session (origin) branch; membership + `read:Product`
+   * in the target are checked by the service (403).
+   */
+  @Get(':id/move/target-products')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['move', 'Sale'])
+  moveTargetProducts(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: MoveTargetProductsQueryDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<TargetProductsPage> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.targetProducts.search(user.userId, user.tenantId, id, query);
   }
 
   /**

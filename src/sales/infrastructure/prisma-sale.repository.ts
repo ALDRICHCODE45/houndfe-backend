@@ -1651,6 +1651,19 @@ export class PrismaSaleRepository implements ISaleRepository {
     `;
   }
 
+  /** See `ISaleRepository.findStatusForUpdate` (one row, status only). */
+  async findStatusForUpdate(id: string): Promise<Sale['status'] | null> {
+    const tenantId = this.requireTenantId();
+    const rows = await this.tenantPrisma.getClient().$queryRaw<
+      Array<{ status: Sale['status'] }>
+    >`
+      SELECT status::text AS status FROM sales
+      WHERE id = ${id} AND "tenantId" = ${tenantId}
+      FOR UPDATE
+    `;
+    return rows[0]?.status ?? null;
+  }
+
   async findByIdForUpdate(id: string): Promise<Sale | null> {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.requireTenantId();
@@ -2443,14 +2456,17 @@ export class PrismaSaleRepository implements ISaleRepository {
     paidAt: Date;
   } | null> {
     const prisma = this.tenantPrisma.getClient();
+    const tenantId = this.requireTenantId();
 
-    // Scoped by saleId (plus tenantId auto-injected by the tenant-scoped
-    // client at the top-level where), so a payment belonging to a different
-    // sale — or a missing payment — surfaces as P2025 and maps to null →
-    // the service turns that into a 404.
+    // Scoped by saleId AND an explicit tenantId, so a payment belonging to a
+    // different sale or another sucursal — or a missing payment — surfaces
+    // as P2025 and maps to null → the service turns that into a 404.
+    // move-sale L14 — `SalePayment` is NOT in TENANT_SCOPED_MODELS (the
+    // tenant client injects nothing here): without the explicit tenantId a
+    // session of one sucursal could edit another sucursal's payment.
     try {
       const updated = await prisma.salePayment.update({
-        where: { id: input.paymentId, saleId: input.saleId },
+        where: { id: input.paymentId, saleId: input.saleId, tenantId },
         data: { reference: input.reference },
         select: {
           id: true,

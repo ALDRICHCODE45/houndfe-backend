@@ -24,6 +24,34 @@ export class MoveEligibilityQueryDto {
   targetTenantId?: string;
 }
 
+/**
+ * move-sale / L14 (doc 79 §3.1) — GET /sales/:id/move/target-products. The
+ * query rules (q trimmed 1–100, limit 1–50, cursor) are checked by the
+ * service so they answer 400 INVALID_ARGUMENT; the shape here only bounds
+ * the raw strings.
+ */
+export class MoveTargetProductsQueryDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  targetTenantId!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  q?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  cursor?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(8)
+  limit?: string;
+}
+
 /** POST /sales/:id/move/preview */
 export class MovePreviewDto {
   @IsString()

@@ -10239,6 +10239,9 @@ export class SalesService {
    * move-sale verify M1 (doc 79 §7) — a MOVED sale (the origin of a move) is
    * read-only: 422 `SALE_MOVED`, checked under the sale row lock (the move
    * takes the same lock). A CANCELED sale keeps its editable reference.
+   * L14 — the guard locks and reads only the status (no aggregate load); a
+   * sale outside this branch ends in the same 404 before any write, and the
+   * repository write names the tenant too (SalePayment is not auto-scoped).
    */
   async updatePaymentReference(
     saleId: string,
@@ -10248,8 +10251,11 @@ export class SalesService {
     const normalized = dto.reference?.trim() ? dto.reference : null;
 
     const updated = await this.saleRepo.runInTransaction(async () => {
-      const sale = await this.saleRepo.findByIdForUpdate(saleId);
-      if (sale?.status === 'MOVED') throw new SaleMovedError();
+      const status = await this.saleRepo.findStatusForUpdate(saleId);
+      // Not in this sucursal (tenant-qualified lookup): the same 404 as a
+      // payment outside the sale, before any write.
+      if (status === null) return null;
+      if (status === 'MOVED') throw new SaleMovedError();
       return this.saleRepo.updatePaymentReference({
         saleId,
         paymentId,

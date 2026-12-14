@@ -66,6 +66,7 @@ function makeMockSaleRepo(overrides: Partial<ISaleRepository> = {}) {
     findDraftResponsesByUserId: jest.fn(),
     delete: jest.fn(),
     findByIdForUpdate: jest.fn(),
+    findStatusForUpdate: jest.fn(),
     acquireChargeIdempotency: jest.fn(),
     markChargeIdempotencySucceeded: jest.fn(),
     acquirePaymentIdempotency: jest.fn(),
@@ -2377,18 +2378,8 @@ describe('SalesService', () => {
       ).rejects.toThrow(EntityNotFoundError);
     });
 
-    const withStatus = (status: 'MOVED' | 'CANCELED') =>
-      Sale.fromPersistence({
-        id: 'sale-1',
-        userId: 'u1',
-        status,
-        items: [],
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      } as never);
-
     it('move-sale verify M1 — a MOVED sale is read-only: 422 SALE_MOVED, nothing written', async () => {
-      saleRepo.findByIdForUpdate.mockResolvedValue(withStatus('MOVED'));
+      saleRepo.findStatusForUpdate.mockResolvedValue('MOVED');
 
       await expect(
         service.updatePaymentReference('sale-1', paymentId, {
@@ -2399,7 +2390,7 @@ describe('SalesService', () => {
     });
 
     it('a CANCELED sale keeps its editable reference (unchanged behavior)', async () => {
-      saleRepo.findByIdForUpdate.mockResolvedValue(withStatus('CANCELED'));
+      saleRepo.findStatusForUpdate.mockResolvedValue('CANCELED');
       saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
 
       await expect(
@@ -2407,6 +2398,36 @@ describe('SalesService', () => {
           reference: 'REF-1',
         }),
       ).resolves.toEqual(updatedPayment);
+    });
+
+    it('L14 — locks only the sale status row (never loads the whole sale) before writing', async () => {
+      saleRepo.findStatusForUpdate.mockResolvedValue('CONFIRMED');
+      saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
+
+      await service.updatePaymentReference('sale-1', paymentId, {
+        reference: 'REF-1',
+      });
+
+      expect(saleRepo.findStatusForUpdate).toHaveBeenCalledWith('sale-1');
+      expect(saleRepo.findByIdForUpdate).not.toHaveBeenCalled();
+      expect(
+        saleRepo.findStatusForUpdate.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        saleRepo.updatePaymentReference.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('L14 — a sale that is not in this branch still answers 404 (the payment scope)', async () => {
+      saleRepo.findStatusForUpdate.mockResolvedValue(null);
+      saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
+
+      await expect(
+        service.updatePaymentReference('sale-x', paymentId, {
+          reference: 'REF-1',
+        }),
+      ).rejects.toThrow(EntityNotFoundError);
+      // Refused at the sale lookup: no write is even attempted.
+      expect(saleRepo.updatePaymentReference).not.toHaveBeenCalled();
     });
   });
 

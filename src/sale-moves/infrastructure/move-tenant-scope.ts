@@ -31,8 +31,12 @@
  *                      own tenant (nothing to restore, nothing to leak).
  *   runUnscoped(fn)    the same with `tenantId: null` + `isSuperAdmin: true`
  *                      (the tenant extension then adds no filter) — ONLY for
- *                      the product link store, whose reads name both tenants
- *                      explicitly (doc 75 link rules).
+ *                      code whose every query names its tenant explicitly:
+ *                      the product link store (doc 75 link rules, both
+ *                      tenants) and the in-transaction re-checks of
+ *                      `SaleMoveReader` (sale, blockers, links, tills,
+ *                      methods, folio; verify L1), which refuses to run
+ *                      scoped inside a transaction.
  *
  * All three refuse to run outside a transaction they can see.
  */

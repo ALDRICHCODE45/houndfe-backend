@@ -4291,7 +4291,7 @@ describe('PrismaSaleRepository', () => {
 
       expect(prisma.salePayment.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: 'pmt-1', saleId: 'sale-1' },
+          where: { id: 'pmt-1', saleId: 'sale-1', tenantId: 'tenant-1' },
           data: { reference: 'REF-1' },
         }),
       );
@@ -4321,11 +4321,45 @@ describe('PrismaSaleRepository', () => {
 
       expect(prisma.salePayment.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: 'pmt-1', saleId: 'sale-1' },
+          where: { id: 'pmt-1', saleId: 'sale-1', tenantId: 'tenant-1' },
           data: { reference: null },
         }),
       );
       expect(result?.reference).toBeNull();
+    });
+
+    it('move-sale L14 — always names the session tenant (SalePayment is not auto-scoped), and refuses without one', async () => {
+      prisma.salePayment.update.mockResolvedValue({
+        id: 'pmt-1',
+        method: 'CASH',
+        amountCents: 100,
+        reference: 'R',
+        createdAt: new Date('2026-05-08T10:30:00.000Z'),
+      });
+      tenantPrisma.getTenantId.mockReturnValue('tenant-2');
+
+      await repo.updatePaymentReference({
+        saleId: 'sale-1',
+        paymentId: 'pmt-1',
+        reference: 'R',
+      });
+
+      expect(prisma.salePayment.update.mock.calls[0][0].where).toEqual({
+        id: 'pmt-1',
+        saleId: 'sale-1',
+        tenantId: 'tenant-2',
+      });
+
+      prisma.salePayment.update.mockClear();
+      tenantPrisma.getTenantId.mockReturnValue(undefined);
+      await expect(
+        repo.updatePaymentReference({
+          saleId: 'sale-1',
+          paymentId: 'pmt-1',
+          reference: 'R',
+        }),
+      ).rejects.toMatchObject({ code: 'TENANT_CONTEXT_REQUIRED' });
+      expect(prisma.salePayment.update).not.toHaveBeenCalled();
     });
 
     it('returns null when the payment is not found (P2025)', async () => {
