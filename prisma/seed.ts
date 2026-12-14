@@ -1490,6 +1490,9 @@ async function main() {
       permissionKey('LinkedCustomerMoneySettings', 'update'),
       permissionKey('InterBranchBalance', 'read'),
       permissionKey('InterBranchSettlement', 'create'),
+      // move-sale / T1 (doc 79 §8, S7, S8) — move a sale to another
+      // sucursal (needed in both), Manager only.
+      permissionKey('Sale', 'move'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

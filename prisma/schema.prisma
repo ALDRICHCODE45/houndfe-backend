@@ -129,6 +129,10 @@ enum SaleStatus {
   DRAFT
   CONFIRMED
   CANCELED
+  // move-sale / T1 (doc 79 §1, §7) — the sale was moved to another sucursal
+  // (`SaleMove`): read-only, out of the origin totals, debt 0 (only fully
+  // paid sales move; CHECK `sales_moved_no_debt_chk`, migration-only).
+  MOVED
 }
 
 enum SaleCancelReason {
@@ -568,6 +572,9 @@ model Tenant {
   // linked-customers / T13a (doc 76 §9.8) — inter-branch store credit account.
   interBranchStoreCreditAsDebtor   InterBranchStoreCreditMovement[] @relation("InterBranchStoreCreditDebtor")
   interBranchStoreCreditAsCreditor InterBranchStoreCreditMovement[] @relation("InterBranchStoreCreditCreditor")
+  // move-sale / T1 (doc 79) — sales moved out of / into this sucursal.
+  saleMovesOut                     SaleMove[] @relation("SaleMoveOriginTenant")
+  saleMovesIn                      SaleMove[] @relation("SaleMoveTargetTenant")
   saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
@@ -1976,6 +1983,11 @@ enum StockMovementType {
   // PRODUCT, groupId = productId; delta = new − old raw value, balanceAfter
   // in the NEW scale (the row's quantityScale).
   UNIT_CONVERSION
+  // move-sale / T1 (doc 79 §5): a moved sale's units returned to the origin
+  // (like a cancellation) and deducted at the destination (may go negative).
+  // groupType SALE, groupId = the origin / target sale id.
+  SALE_MOVE_RETURN
+  SALE_MOVE_SALE
 }
 
 // reserved-stock / T1 (S2, S8) — when a sale takes its units out of stock.
@@ -2421,6 +2433,11 @@ model Sale {
       reservedStockOverridesLost SaleReservedStockOverride[] @relation("ReservedStockOverrideDonor")
       // customer-credit / T1 (S4) — manager approvals of this charge's credit.
       creditOverrides            SaleCreditOverride[]
+      // move-sale / T1 (doc 79) — the move of this sale (origin) / the move
+      // that created it (target). At most one each ("originSaleId" /
+      // "targetSaleId" are unique); lists so the FK can be composite.
+      saleMovesOut               SaleMove[] @relation("SaleMoveOriginSale")
+      saleMovesIn                SaleMove[] @relation("SaleMoveTargetSale")
 
       @@index([tenantId])
   @@index([tenantId, createdAt])
@@ -3067,6 +3084,8 @@ model User {
   businessSettingsUpdated       BusinessSettings[]
   businessSettingsEvents        BusinessSettingsEvent[]
   interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
+  // move-sale / T1 — who moved a sale (Restrict: audit).
+  saleMoves                       SaleMove[]
 
   @@map("users")
 }
@@ -4676,6 +4695,12 @@ enum CashMovementKind {
   // register) and handed to a cashier, received into the cashier's OPEN
   // session. Positive CASH, source DRIVER_HANDOVER (the handover id).
   DRIVER_HANDOVER
+  // move-sale / T1 (doc 79 §6) — a moved sale's money leaving the origin
+  // session (negative, per non-CREDIT method; `afterClose` when the origin
+  // session was already closed) and entering the chosen OPEN target session
+  // (positive). A record correction: no physical cash moves.
+  SALE_MOVED_OUT
+  SALE_MOVED_IN
 }
 
 enum CashCountKind {
@@ -4737,6 +4762,9 @@ model CashSession {
   saleCollections SaleCollection[]
   // audit-decisions-r2 / T7 (S9) — driver cash received into this session.
   driverCashHandovers DriverCashHandover[]
+  // move-sale / T1 (doc 79 §6) — moves whose money left / entered here.
+  saleMovesOut        SaleMove[] @relation("SaleMoveOriginSession")
+  saleMovesIn         SaleMove[] @relation("SaleMoveTargetSession")
 
   @@unique([tenantId, id])
   @@unique([tenantId, openingHandoverId])
@@ -4765,6 +4793,10 @@ model CashMovement {
   reason       String?
   occurredAt   DateTime
   createdAt    DateTime         @default(now())
+  // move-sale / T1 (doc 79 §6) — a correction booked after the session was
+  // closed (only SALE_MOVED_OUT; CHECK `cash_movements_after_close_kind`,
+  // migration-only). Never part of the closing snapshot.
+  afterClose   Boolean?         @default(false)
 
   tenant  Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   session CashSession @relation(fields: [tenantId, sessionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Cascade)
@@ -7341,4 +7373,49 @@ model InterBranchStoreCreditMovement {
   @@index([saleId])
   @@index([salePaymentId])
   @@map("inter_branch_store_credit_movements")
+}
+
+// move-sale / T1 (doc 79 §1, §4) — one sale moved from one sucursal to
+// another: the origin sale (status MOVED) and the new confirmed sale of the
+// target, who, when, why, the tills the money left / entered and the line /
+// customer / payment-method resolutions as applied. One row, two tenants:
+// NOT tenant-scoped (not in TENANT_SCOPED_MODELS); readers and writers name
+// both tenants explicitly. Written only by the move transaction (phase 2).
+// Composite FKs (tenant, id) to sales and cash sessions make a cross-tenant
+// mix-up impossible in the database (migration 20270113000000_move_sale).
+model SaleMove {
+  id                  String   @id @default(uuid())
+  originTenantId      String
+  originSaleId        String   @unique
+  targetTenantId      String
+  // NULL only until the move commits (the target sale is created in the
+  // same transaction).
+  targetSaleId        String?  @unique
+  reason              String
+  movedById           String
+  movedAt             DateTime @default(now())
+  // The session the origin money was registered in (null when the sale had
+  // no till movement) and whether it was already closed (afterClose
+  // correction, doc 79 §6).
+  originCashSessionId String?
+  originSessionClosed Boolean  @default(false)
+  targetCashSessionId String
+  // Product / customer / payment-method resolutions as applied.
+  resolutionsJson     Json
+  idempotencyKey      String
+  createdAt           DateTime @default(now())
+
+  originTenant  Tenant       @relation("SaleMoveOriginTenant", fields: [originTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  targetTenant  Tenant       @relation("SaleMoveTargetTenant", fields: [targetTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  originSale    Sale         @relation("SaleMoveOriginSale", fields: [originTenantId, originSaleId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  targetSale    Sale?        @relation("SaleMoveTargetSale", fields: [targetTenantId, targetSaleId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  originSession CashSession? @relation("SaleMoveOriginSession", fields: [originTenantId, originCashSessionId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  targetSession CashSession  @relation("SaleMoveTargetSession", fields: [targetTenantId, targetCashSessionId], references: [tenantId, id], onDelete: NoAction, onUpdate: Cascade)
+  movedBy       User         @relation(fields: [movedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([originTenantId, idempotencyKey])
+  @@index([originTenantId, movedAt])
+  @@index([targetTenantId, movedAt])
+  @@index([movedById])
+  @@map("sale_moves")
 }

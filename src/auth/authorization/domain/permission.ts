@@ -41,6 +41,9 @@ export type AppActions =
   | 'receive'
   | 'cancel'
   | 'resolve'
+  // move-sale / T1 (S7, S8; doc 79 §8) — `move:Sale`: move a sale to another
+  // sucursal. Needed in BOTH sucursales (origin and target).
+  | 'move'
   | 'manage';
 
 /** All possible subjects (resources) in the application. */
@@ -1427,5 +1430,17 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'create',
     description:
       'Registrar que dos sucursales saldaron su cuenta de saldo a favor compartido',
+  },
+
+  // move-sale / T1 (S7, S8; doc 79 §8). New action `move` on Sale, no
+  // manage row. Needed in BOTH sucursales (origin and target) plus a
+  // membership in both. Default role: factory Manager only (default-roles.ts
+  // MOVE_SALE_GRANTS); existing databases:
+  // scripts/ops/grant-move-sale-permissions.cjs.
+  {
+    subject: 'Sale',
+    action: 'move',
+    description:
+      'Mover una venta a otra sucursal (corrige stock, dinero, folio y cliente)',
   },
 ];

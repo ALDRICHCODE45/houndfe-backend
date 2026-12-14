@@ -79,7 +79,9 @@ describe('purchase-order permission registry', () => {
         // linked-customers / T12 (S6): additive linked-customer money keys.
         String(p.subject) !== 'LinkedCustomerMoneySettings' &&
         String(p.subject) !== 'InterBranchBalance' &&
-        String(p.subject) !== 'InterBranchSettlement',
+        String(p.subject) !== 'InterBranchSettlement' &&
+        // move-sale / T1 (S7, S8): additive move:Sale row only.
+        !(String(p.subject) === 'Sale' && String(p.action) === 'move'),
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

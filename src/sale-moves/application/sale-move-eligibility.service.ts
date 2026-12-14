@@ -1,0 +1,208 @@
+/**
+ * move-sale / T1 (doc 79 §2) — GET /sales/:id/move/eligibility.
+ *
+ *   blockers — the sale's own blockers (move-blockers.ts), including
+ *              NO_PERMISSION when the person lacks `move:Sale` in the
+ *              session (origin) branch.
+ *   targets  — the ACTIVE branches where the person is a member with
+ *              `move:Sale`, the current one excluded, sorted by name; each
+ *              with NO_OPEN_TILL_AT_TARGET when the person has no till there
+ *              to register into.
+ *   target   — only with `targetTenantId`: that branch's own verdict
+ *              (SAME_BRANCH, NOT_A_MEMBER, TARGET_INACTIVE, NO_PERMISSION,
+ *              NO_OPEN_TILL_AT_TARGET). A branch the person is not a member
+ *              of (or that does not exist) is NOT_A_MEMBER with no name.
+ *   canMove  — no sale blocker and: the requested target is clear, or
+ *              (no target asked) at least one listed target is clear.
+ *
+ * Permissions are always per branch through BranchAuthority (membership +
+ * the CASL ability built for that branch), never by role.
+ */
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { BranchAuthority } from '../../product-links/branch-authority';
+import {
+  computeSaleBlockers,
+  computeTargetBlockers,
+  type MoveBlocker,
+  type SaleMoveBlockerCode,
+  type TargetMoveBlockerCode,
+} from '../domain/move-blockers';
+import {
+  SaleMoveReader,
+  type MoveSale,
+  type WritableTill,
+} from '../infrastructure/sale-move.reader';
+
+export interface MoveTargetView {
+  tenantId: string;
+  name: string | null;
+  canMoveHere: boolean;
+  blockers: MoveBlocker<TargetMoveBlockerCode>[];
+}
+
+export interface MoveEligibilityView {
+  canMove: boolean;
+  blockers: MoveBlocker<SaleMoveBlockerCode>[];
+  targets: MoveTargetView[];
+  target?: MoveTargetView;
+}
+
+export interface MoveAssessment {
+  sale: MoveSale;
+  view: MoveEligibilityView;
+  /** The requested target's writable tills (only with a target). */
+  targetTills: WritableTill[];
+}
+
+export const SALE_NOT_FOUND = 'SALE_NOT_FOUND';
+
+export function saleNotFound(): NotFoundException {
+  return new NotFoundException({
+    statusCode: 404,
+    error: SALE_NOT_FOUND,
+    code: SALE_NOT_FOUND,
+    message: 'Sale not found',
+  });
+}
+
+@Injectable()
+export class SaleMoveEligibility {
+  constructor(
+    private readonly reader: SaleMoveReader,
+    private readonly authority: BranchAuthority,
+  ) {}
+
+  async evaluate(
+    userId: string,
+    originTenantId: string,
+    saleId: string,
+    targetTenantId?: string,
+  ): Promise<MoveEligibilityView> {
+    return (await this.assess(userId, originTenantId, saleId, targetTenantId))
+      .view;
+  }
+
+  async assess(
+    userId: string,
+    originTenantId: string,
+    saleId: string,
+    targetTenantId?: string,
+  ): Promise<MoveAssessment> {
+    const sale = await this.reader.loadSale(originTenantId, saleId);
+    if (!sale) throw saleNotFound();
+    const [facts, originAbility] = await Promise.all([
+      this.reader.saleFacts(sale),
+      this.authority.abilityIn(userId, originTenantId),
+    ]);
+    const blockers = computeSaleBlockers({
+      ...facts,
+      canMoveInOrigin: originAbility.can('move', 'Sale'),
+    });
+
+    const targets: MoveTargetView[] = [];
+    for (const branch of await this.authority.memberBranches(userId)) {
+      if (branch.tenantId === originTenantId) continue;
+      const ability = await this.authority.abilityIn(userId, branch.tenantId);
+      if (!ability.can('move', 'Sale')) continue;
+      const tills = await this.reader.writableTills(branch.tenantId, userId);
+      const targetBlockers = computeTargetBlockers({
+        originTenantId,
+        targetTenantId: branch.tenantId,
+        access: 'OK',
+        canMoveInTarget: true,
+        writableTillCount: tills.length,
+      });
+      targets.push({
+        tenantId: branch.tenantId,
+        name: branch.name,
+        canMoveHere: targetBlockers.length === 0,
+        blockers: targetBlockers,
+      });
+    }
+
+    let target: MoveTargetView | undefined;
+    let targetTills: WritableTill[] = [];
+    if (targetTenantId !== undefined) {
+      ({ target, tills: targetTills } = await this.assessTarget(
+        userId,
+        originTenantId,
+        targetTenantId,
+      ));
+    }
+
+    const canMove =
+      blockers.length === 0 &&
+      (target ? target.canMoveHere : targets.some((t) => t.canMoveHere));
+    return {
+      sale,
+      view: { canMove, blockers, targets, ...(target ? { target } : {}) },
+      targetTills,
+    };
+  }
+
+  private async assessTarget(
+    userId: string,
+    originTenantId: string,
+    targetTenantId: string,
+  ): Promise<{ target: MoveTargetView; tills: WritableTill[] }> {
+    if (targetTenantId === originTenantId) {
+      const blockers = computeTargetBlockers({
+        originTenantId,
+        targetTenantId,
+        access: 'OK',
+        canMoveInTarget: true,
+        writableTillCount: 0,
+      });
+      return {
+        target: {
+          tenantId: targetTenantId,
+          name: await this.reader.tenantName(targetTenantId),
+          canMoveHere: false,
+          blockers,
+        },
+        tills: [],
+      };
+    }
+    const access = await this.authority.accessIn(userId, targetTenantId);
+    if (access.kind !== 'OK') {
+      const blockers = computeTargetBlockers({
+        originTenantId,
+        targetTenantId,
+        access:
+          access.kind === 'NOT_A_MEMBER' ? 'NOT_A_MEMBER' : 'TARGET_INACTIVE',
+        canMoveInTarget: false,
+        writableTillCount: 0,
+      });
+      return {
+        target: {
+          tenantId: targetTenantId,
+          // Never reveal a branch the person does not belong to.
+          name:
+            access.kind === 'NOT_A_MEMBER'
+              ? null
+              : await this.reader.tenantName(targetTenantId),
+          canMoveHere: false,
+          blockers,
+        },
+        tills: [],
+      };
+    }
+    const tills = await this.reader.writableTills(targetTenantId, userId);
+    const blockers = computeTargetBlockers({
+      originTenantId,
+      targetTenantId,
+      access: 'OK',
+      canMoveInTarget: access.ability.can('move', 'Sale'),
+      writableTillCount: tills.length,
+    });
+    return {
+      target: {
+        tenantId: targetTenantId,
+        name: await this.reader.tenantName(targetTenantId),
+        canMoveHere: blockers.length === 0,
+        blockers,
+      },
+      tills,
+    };
+  }
+}

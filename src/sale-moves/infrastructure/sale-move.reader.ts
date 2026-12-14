@@ -1,0 +1,604 @@
+/**
+ * move-sale / T1 (doc 79 §2, §3) — every read of the move eligibility and
+ * preview. Uses the ROOT client on purpose: the question spans two
+ * sucursales (the sale's and the target) and the link / move tables are not
+ * tenant-scoped, so EVERY query names its tenant explicitly (`tenantId`, or
+ * `originTenantId` on sale_moves). Read-only: nothing here writes, locks or
+ * allocates (the folio is peeked, never incremented).
+ *
+ * Blocker sources (doc 79 §2):
+ *   status / debt / payment status / fulfillment columns → `sales`
+ *   ALREADY_MOVED      → sale_moves (originTenantId, originSaleId)
+ *   HAS_REFUNDS        → sale_refunds (tenantId, saleId)
+ *   HAS_LATER_PAYMENTS → sale_idempotency (tenantId, 'sale_payment', saleId)
+ *                        — every abono goes through POST /sales/:id/payments,
+ *                        which requires an Idempotency-Key — plus
+ *                        sale_payments with a «Cobrar todo» collectionId
+ *   STORE_CREDIT_PAID  → sale_payments method STORE_CREDIT
+ *   IN_FULFILLMENT     → sale columns + shipments, delivery_route_stops,
+ *                        driver_cash_custody (tenantId, saleId)
+ *   HAS_LOTS           → line products with useLotsAndExpirations, or a LOT
+ *                        stock movement of the sale (groupType SALE)
+ *   HAS_BULK           → line quantityScale ≠ 1, a presentation line, or a
+ *                        soldInBulk product
+ *   HAS_BACKORDERS     → backorders (tenantId, saleId)
+ *   PENDING_REQUESTS   → receipt_evidences PENDING; sale cancellation
+ *                        requests whose chatbot request is NEW / IN_PROGRESS
+ *   INVOICED           → no invoicing model yet (doc 77): never blocks
+ */
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { barcodeTwins } from '../../products/barcode/barcode-format';
+import {
+  matchReasons,
+  skuKey,
+  type SuggestionReason,
+} from '../../product-links/suggestions/suggestion-matching';
+import { PrismaService } from '../../shared/prisma/prisma.service';
+import { isWritableTillFor, type SaleMoveFacts } from '../domain/move-blockers';
+import type { CatalogMethod } from '../domain/move-preview';
+
+/** How many candidates a not-linked line lists (per line). */
+export const MAX_LINE_CANDIDATES = 10;
+
+const saleSelect = (tenantId: string) =>
+  ({
+    id: true,
+    tenantId: true,
+    status: true,
+    updatedAt: true,
+    folio: true,
+    subtotalCents: true,
+    discountCents: true,
+    totalCents: true,
+    paidCents: true,
+    debtCents: true,
+    changeDueCents: true,
+    paymentStatus: true,
+    confirmedAt: true,
+    customerId: true,
+    fulfillmentMode: true,
+    deliveryMethod: true,
+    deliveryStatus: true,
+    stockMode: true,
+    paymentIntent: true,
+    shippingApprovalId: true,
+    shippingChargeCents: true,
+    items: {
+      where: { tenantId },
+      orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }],
+      select: {
+        id: true,
+        productId: true,
+        variantId: true,
+        productName: true,
+        variantName: true,
+        quantity: true,
+        unitPriceCents: true,
+        discountAmountCents: true,
+        prePriceCentsBeforeDiscount: true,
+        promotionId: true,
+        quantityScale: true,
+        presentationId: true,
+        product: {
+          select: {
+            sku: true,
+            barcode: true,
+            useLotsAndExpirations: true,
+            soldInBulk: true,
+          },
+        },
+        variant: { select: { sku: true, barcode: true } },
+      },
+    },
+    payments: {
+      where: { tenantId },
+      orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }],
+      select: {
+        id: true,
+        method: true,
+        amountCents: true,
+        metadataJson: true,
+        collectionId: true,
+      },
+    },
+    customer: {
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        phoneCountryCode: true,
+        phone: true,
+        email: true,
+      },
+    },
+  }) satisfies Prisma.SaleSelect;
+
+export type MoveSale = Prisma.SaleGetPayload<{
+  select: ReturnType<typeof saleSelect>;
+}>;
+
+export interface WritableTill {
+  cashSessionId: string;
+  registerName: string;
+  openedBy: string;
+  openedAt: Date;
+}
+
+export interface OriginTill {
+  cashSessionId: string;
+  status: string;
+  frozenAt: Date | null;
+  registerName: string;
+}
+
+export type LineLink =
+  | {
+      status: 'LINKED';
+      groupId: string;
+      productId: string;
+      variantId: string | null;
+      /** null = the target product does not track stock. */
+      stockOnHand: number | null;
+    }
+  | { status: 'NOT_LINKED'; groupId: string | null };
+
+export interface LineCandidate {
+  productId: string;
+  variantId: string | null;
+  name: string;
+  sku: string | null;
+  barcode: string | null;
+  matchedBy: SuggestionReason[];
+  /** The candidate already belongs to a link group (of any branches). */
+  linked: boolean;
+}
+
+/** The catalog name a sale payment was charged with (custom methods). */
+export function catalogNameOf(metadataJson: unknown): string | null {
+  if (!metadataJson || typeof metadataJson !== 'object') return null;
+  const catalog = (metadataJson as { catalog?: unknown }).catalog;
+  if (!catalog || typeof catalog !== 'object') return null;
+  const name = (catalog as { name?: unknown }).name;
+  return typeof name === 'string' && name.trim() ? name : null;
+}
+
+const codesOf = (barcode: string | null | undefined): string[] => {
+  const code = barcode?.trim();
+  return code ? [code, ...barcodeTwins(code)] : [];
+};
+
+@Injectable()
+export class SaleMoveReader {
+  constructor(private readonly prisma: PrismaService) {}
+
+  loadSale(tenantId: string, saleId: string): Promise<MoveSale | null> {
+    return this.prisma.sale.findFirst({
+      where: { id: saleId, tenantId },
+      select: saleSelect(tenantId),
+    });
+  }
+
+  /** The sale-level facts (without the origin permission). */
+  async saleFacts(
+    sale: MoveSale,
+  ): Promise<Omit<SaleMoveFacts, 'canMoveInOrigin'>> {
+    const tenantId = sale.tenantId;
+    const saleId = sale.id;
+    const [
+      moves,
+      refunds,
+      laterPayments,
+      shipments,
+      routeStops,
+      custody,
+      backorders,
+      receipts,
+      cancellations,
+      lotMovements,
+    ] = await Promise.all([
+      this.prisma.saleMove.count({
+        where: { originTenantId: tenantId, originSaleId: saleId },
+      }),
+      this.prisma.saleRefund.count({ where: { tenantId, saleId } }),
+      this.prisma.saleIdempotency.count({
+        where: { tenantId, operation: 'sale_payment', saleId },
+      }),
+      this.prisma.shipment.count({ where: { tenantId, saleId } }),
+      this.prisma.deliveryRouteStop.count({ where: { tenantId, saleId } }),
+      this.prisma.driverCashCustody.count({ where: { tenantId, saleId } }),
+      this.prisma.backorder.count({ where: { tenantId, saleId } }),
+      this.prisma.receiptEvidence.count({
+        where: { tenantId, saleId, status: 'PENDING' },
+      }),
+      this.prisma.saleCancellationRequest.count({
+        where: {
+          tenantId,
+          saleId,
+          chatbotRequest: {
+            is: { tenantId, status: { in: ['NEW', 'IN_PROGRESS'] } },
+          },
+        },
+      }),
+      this.prisma.stockMovement.count({
+        where: {
+          tenantId,
+          groupType: 'SALE',
+          groupId: saleId,
+          lotId: { not: null },
+        },
+      }),
+    ]);
+    return {
+      status: sale.status,
+      alreadyMoved: moves > 0,
+      invoiced: false,
+      refundCount: refunds,
+      debtCents: sale.debtCents,
+      paymentStatus: sale.paymentStatus,
+      laterPaymentCount:
+        laterPayments +
+        sale.payments.filter((p) => p.collectionId !== null).length,
+      storeCreditPaymentCount: sale.payments.filter(
+        (p) => p.method === 'STORE_CREDIT',
+      ).length,
+      fulfillment: {
+        fulfillmentMode: sale.fulfillmentMode,
+        deliveryMethod: sale.deliveryMethod,
+        deliveryStatus: sale.deliveryStatus,
+        stockMode: sale.stockMode,
+        paymentIntent: sale.paymentIntent,
+        shippingApprovalId: sale.shippingApprovalId,
+        shippingChargeCents: sale.shippingChargeCents,
+        shipmentCount: shipments,
+        routeStopCount: routeStops,
+        driverCustodyCount: custody,
+      },
+      hasLots:
+        lotMovements > 0 ||
+        sale.items.some((i) => i.product.useLotsAndExpirations),
+      hasBulk: sale.items.some(
+        (i) =>
+          i.quantityScale !== 1 ||
+          i.presentationId !== null ||
+          i.product.soldInBulk,
+      ),
+      backorderCount: backorders,
+      pendingReceiptCount: receipts,
+      pendingCancellationRequestCount: cancellations,
+    };
+  }
+
+  async tenantName(tenantId: string): Promise<string | null> {
+    const row = await this.prisma.tenant.findFirst({
+      where: { id: tenantId },
+      select: { name: true },
+    });
+    return row?.name ?? null;
+  }
+
+  /**
+   * OPEN, non-frozen sessions of `tenantId` the actor may bind POS money to
+   * (the cash ledger rule: the actor owns the session; see
+   * `isWritableTillFor`), oldest first.
+   */
+  async writableTills(
+    tenantId: string,
+    actorId: string,
+  ): Promise<WritableTill[]> {
+    const rows = await this.prisma.cashSession.findMany({
+      where: {
+        tenantId,
+        status: 'OPEN',
+        frozenAt: null,
+        cashierUserId: actorId,
+      },
+      orderBy: [{ openedAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        status: true,
+        frozenAt: true,
+        cashierUserId: true,
+        openedAt: true,
+        register: { select: { name: true } },
+        cashier: { select: { name: true } },
+      },
+    });
+    return rows
+      .filter((row) => isWritableTillFor(row, actorId))
+      .map((row) => ({
+        cashSessionId: row.id,
+        registerName: row.register.name,
+        openedBy: row.cashier.name,
+        openedAt: row.openedAt,
+      }));
+  }
+
+  /**
+   * The session the sale's money was registered in: the session of its
+   * PAYMENT / SALE (change) cash movements. Null when the sale wrote no
+   * till movement. Several sessions (never for a sale without later
+   * payments) → the earliest movement's.
+   */
+  async originTill(sale: MoveSale): Promise<OriginTill | null> {
+    const movement = await this.prisma.cashMovement.findFirst({
+      where: {
+        tenantId: sale.tenantId,
+        OR: [
+          {
+            sourceType: 'PAYMENT',
+            sourceId: { in: sale.payments.map((p) => p.id) },
+          },
+          { sourceType: 'SALE', sourceId: sale.id },
+        ],
+      },
+      orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
+      select: { sessionId: true },
+    });
+    if (!movement) return null;
+    const session = await this.prisma.cashSession.findFirst({
+      where: { tenantId: sale.tenantId, id: movement.sessionId },
+      select: {
+        id: true,
+        status: true,
+        frozenAt: true,
+        register: { select: { name: true } },
+      },
+    });
+    if (!session) return null;
+    return {
+      cashSessionId: session.id,
+      status: session.status,
+      frozenAt: session.frozenAt,
+      registerName: session.register.name,
+    };
+  }
+
+  /**
+   * Each line's product in the target through the link group (doc 75) and,
+   * for a variant line, the variant link (same group and variantLinkKey).
+   * A product linked without its variant linked is NOT_LINKED (doc 79 §3).
+   */
+  async lineLinks(
+    sale: MoveSale,
+    targetTenantId: string,
+  ): Promise<Map<string, LineLink>> {
+    const origin = sale.tenantId;
+    const productIds = [...new Set(sale.items.map((i) => i.productId))];
+    const variantIds = [
+      ...new Set(
+        sale.items.map((i) => i.variantId).filter((v): v is string => !!v),
+      ),
+    ];
+    const members = await this.prisma.productLinkMember.findMany({
+      where: { tenantId: origin, productId: { in: productIds } },
+      select: { productId: true, groupId: true },
+    });
+    const groupOf = new Map(members.map((m) => [m.productId, m.groupId]));
+    const groupIds = [...new Set(members.map((m) => m.groupId))];
+    const targetMembers = groupIds.length
+      ? await this.prisma.productLinkMember.findMany({
+          where: { tenantId: targetTenantId, groupId: { in: groupIds } },
+          select: { groupId: true, productId: true },
+        })
+      : [];
+    const targetProductOf = new Map(
+      targetMembers.map((m) => [m.groupId, m.productId]),
+    );
+    const originVariantLinks = variantIds.length
+      ? await this.prisma.productVariantLink.findMany({
+          where: { tenantId: origin, variantId: { in: variantIds } },
+          select: { variantId: true, groupId: true, variantLinkKey: true },
+        })
+      : [];
+    const keyOf = new Map(
+      originVariantLinks.map((l) => [
+        l.variantId,
+        { groupId: l.groupId, key: l.variantLinkKey },
+      ]),
+    );
+    const targetVariantLinks = originVariantLinks.length
+      ? await this.prisma.productVariantLink.findMany({
+          where: {
+            tenantId: targetTenantId,
+            groupId: {
+              in: [...new Set(originVariantLinks.map((l) => l.groupId))],
+            },
+            variantLinkKey: {
+              in: originVariantLinks.map((l) => l.variantLinkKey),
+            },
+          },
+          select: { groupId: true, variantLinkKey: true, variantId: true },
+        })
+      : [];
+    const targetVariantOf = new Map(
+      targetVariantLinks.map((l) => [
+        `${l.groupId}|${l.variantLinkKey}`,
+        l.variantId,
+      ]),
+    );
+    const targetProductIds = [
+      ...new Set(targetMembers.map((m) => m.productId)),
+    ];
+    const targetVariantIds = [
+      ...new Set(targetVariantLinks.map((l) => l.variantId)),
+    ];
+    // An empty `in` list matches nothing (no query error).
+    const [products, variants] = await Promise.all([
+      this.prisma.product.findMany({
+        where: { tenantId: targetTenantId, id: { in: targetProductIds } },
+        select: { id: true, useStock: true, type: true, quantity: true },
+      }),
+      this.prisma.variant.findMany({
+        where: { tenantId: targetTenantId, id: { in: targetVariantIds } },
+        select: { id: true, productId: true, quantity: true },
+      }),
+    ]);
+    const productById = new Map(products.map((p) => [p.id, p]));
+    const variantById = new Map(variants.map((v) => [v.id, v]));
+    const tracks = (p: { useStock: boolean; type: string }) =>
+      p.useStock && p.type === 'PRODUCT';
+
+    const out = new Map<string, LineLink>();
+    for (const item of sale.items) {
+      const groupId = groupOf.get(item.productId) ?? null;
+      const targetProductId = groupId
+        ? targetProductOf.get(groupId)
+        : undefined;
+      const product = targetProductId
+        ? productById.get(targetProductId)
+        : undefined;
+      if (!groupId || !product) {
+        out.set(item.id, { status: 'NOT_LINKED', groupId });
+        continue;
+      }
+      if (!item.variantId) {
+        out.set(item.id, {
+          status: 'LINKED',
+          groupId,
+          productId: product.id,
+          variantId: null,
+          stockOnHand: tracks(product) ? product.quantity : null,
+        });
+        continue;
+      }
+      const link = keyOf.get(item.variantId);
+      const targetVariantId =
+        link && link.groupId === groupId
+          ? targetVariantOf.get(`${link.groupId}|${link.key}`)
+          : undefined;
+      const variant = targetVariantId
+        ? variantById.get(targetVariantId)
+        : undefined;
+      if (!variant || variant.productId !== product.id) {
+        out.set(item.id, { status: 'NOT_LINKED', groupId });
+        continue;
+      }
+      out.set(item.id, {
+        status: 'LINKED',
+        groupId,
+        productId: product.id,
+        variantId: variant.id,
+        stockOnHand: tracks(product) ? variant.quantity : null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * LINK_EXISTING candidates of a not-linked line in the target (doc 75
+   * §6.1 matching, codes only): the same trimmed case-insensitive SKU or the
+   * same barcode / its UPC-A ↔ EAN-13 twin. Non-archived products (a plain
+   * line) or variants of non-archived products (a variant line). Reasons are
+   * re-derived with the shared `matchReasons`.
+   */
+  async lineCandidates(
+    item: MoveSale['items'][number],
+    targetTenantId: string,
+  ): Promise<LineCandidate[]> {
+    const anchor = item.variantId
+      ? {
+          sku: item.variant?.sku ?? null,
+          barcode: item.variant?.barcode ?? null,
+        }
+      : { sku: item.product.sku, barcode: item.product.barcode };
+    const sku = skuKey(anchor.sku);
+    const codes = codesOf(anchor.barcode);
+    if (!sku && codes.length === 0) return [];
+    const skuSql = (column: string) =>
+      sku
+        ? Prisma.sql`lower(btrim(${Prisma.raw(column)})) = ${sku}`
+        : Prisma.sql`FALSE`;
+    const codeSql = (column: string) =>
+      codes.length
+        ? Prisma.sql`btrim(${Prisma.raw(column)}) = ANY(${codes}::text[])`
+        : Prisma.sql`FALSE`;
+    type Row = {
+      productId: string;
+      variantId: string | null;
+      name: string;
+      sku: string | null;
+      barcode: string | null;
+      linked: boolean;
+    };
+    const rows = item.variantId
+      ? await this.prisma.$queryRaw<Row[]>`
+          SELECT v."productId" AS "productId", v."id" AS "variantId",
+                 p."name" || ' · ' || v."name" AS "name",
+                 v."sku" AS "sku", v."barcode" AS "barcode",
+                 EXISTS (SELECT 1 FROM "product_variant_links" l
+                         WHERE l."tenantId" = v."tenantId" AND l."variantId" = v."id") AS "linked"
+          FROM "variants" v
+          JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = v."tenantId"
+          WHERE v."tenantId" = ${targetTenantId}
+            AND p."archivedAt" IS NULL
+            AND (${skuSql('v."sku"')} OR ${codeSql('v."barcode"')})
+          ORDER BY p."name", v."name", v."id"
+          LIMIT ${MAX_LINE_CANDIDATES * 2}`
+      : await this.prisma.$queryRaw<Row[]>`
+          SELECT p."id" AS "productId", NULL::text AS "variantId", p."name" AS "name",
+                 p."sku" AS "sku", p."barcode" AS "barcode",
+                 EXISTS (SELECT 1 FROM "product_link_members" m
+                         WHERE m."tenantId" = p."tenantId" AND m."productId" = p."id") AS "linked"
+          FROM "products" p
+          WHERE p."tenantId" = ${targetTenantId}
+            AND p."archivedAt" IS NULL
+            AND p."hasVariants" = false
+            AND (${skuSql('p."sku"')} OR ${codeSql('p."barcode"')})
+          ORDER BY p."name", p."id"
+          LIMIT ${MAX_LINE_CANDIDATES * 2}`;
+    const out: LineCandidate[] = [];
+    for (const row of rows) {
+      const matchedBy = matchReasons(
+        { name: '', sku: anchor.sku, barcode: anchor.barcode },
+        { name: '', sku: row.sku, barcode: row.barcode },
+        false,
+      );
+      if (matchedBy.length === 0) continue;
+      out.push({ ...row, matchedBy });
+      if (out.length === MAX_LINE_CANDIDATES) break;
+    }
+    return out;
+  }
+
+  /** The customer linked to the sale's customer in the target (doc 76). */
+  async linkedCustomer(
+    originTenantId: string,
+    customerId: string,
+    targetTenantId: string,
+  ): Promise<{ customerId: string; groupId: string } | null> {
+    const member = await this.prisma.customerLinkMember.findFirst({
+      where: { tenantId: originTenantId, customerId },
+      select: { groupId: true },
+    });
+    if (!member) return null;
+    const target = await this.prisma.customerLinkMember.findFirst({
+      where: { tenantId: targetTenantId, groupId: member.groupId },
+      select: { customerId: true },
+    });
+    return target
+      ? { customerId: target.customerId, groupId: member.groupId }
+      : null;
+  }
+
+  /** The target's ACTIVE payment-method catalog. */
+  async activeCatalog(targetTenantId: string): Promise<CatalogMethod[]> {
+    return this.prisma.paymentMethod.findMany({
+      where: { tenantId: targetTenantId, isActive: true },
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
+      select: { id: true, name: true, category: true },
+    });
+  }
+
+  /** The folio counter of the period (peek only: never upserted). */
+  async folioLastNumber(
+    targetTenantId: string,
+    period: string,
+  ): Promise<number | null> {
+    const row = await this.prisma.saleFolioCounter.findUnique({
+      where: { tenantId_period: { tenantId: targetTenantId, period } },
+      select: { lastNumber: true },
+    });
+    return row?.lastNumber ?? null;
+  }
+}

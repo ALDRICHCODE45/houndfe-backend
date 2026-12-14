@@ -1,0 +1,85 @@
+/**
+ * move-sale / T1 (doc 79 §2, §3) — phase 1 routes:
+ *
+ *   GET  /sales/:id/move/eligibility?targetTenantId=   read:Sale (session)
+ *   POST /sales/:id/move/preview  { targetTenantId }   read:Sale (session)
+ *
+ * The route guard only asks read:Sale in the session branch; `move:Sale` in
+ * the origin and in the target, the memberships and the tills are reported
+ * as blockers (eligibility) or as 422 MOVE_BLOCKED (preview). The person and
+ * the session branch come only from the JWT. Both are reads (no-store).
+ */
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Header,
+  HttpCode,
+  HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import { RequirePermissions } from '../../auth/authorization/decorators/require-permissions.decorator';
+import { PermissionsGuard } from '../../auth/authorization/guards/permissions.guard';
+import { CurrentUser } from '../../auth/decorators/current-user.decorator';
+import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
+import type { AuthenticatedUser } from '../../auth/interfaces/jwt-payload.interface';
+import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
+import {
+  SaleMoveEligibility,
+  type MoveEligibilityView,
+} from '../application/sale-move-eligibility.service';
+import {
+  SaleMovePreview,
+  type MovePreviewView,
+} from '../application/sale-move-preview.service';
+import { MoveEligibilityQueryDto, MovePreviewDto } from './sale-move.dto';
+
+@Controller('sales')
+@UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
+export class SaleMovesController {
+  constructor(
+    private readonly eligibility: SaleMoveEligibility,
+    private readonly previews: SaleMovePreview,
+  ) {}
+
+  @Get(':id/move/eligibility')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'Sale'])
+  moveEligibility(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: MoveEligibilityQueryDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<MoveEligibilityView> {
+    // TenantContextGuard already refuses a token without a tenant.
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.eligibility.evaluate(
+      user.userId,
+      user.tenantId,
+      id,
+      query.targetTenantId,
+    );
+  }
+
+  @Post(':id/move/preview')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'Sale'])
+  movePreview(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: MovePreviewDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<MovePreviewView> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.previews.preview(
+      user.userId,
+      user.tenantId,
+      id,
+      body.targetTenantId,
+    );
+  }
+}

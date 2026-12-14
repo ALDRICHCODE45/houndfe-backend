@@ -92,6 +92,7 @@ function movementRow(overrides: Partial<CashMovement> = {}): CashMovement {
     reason: null,
     occurredAt: new Date('2025-01-01T11:00:00.000Z'),
     createdAt: new Date('2025-01-01T11:00:00.000Z'),
+    afterClose: false,
     ...overrides,
   };
 }
