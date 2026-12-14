@@ -6671,6 +6671,10 @@ model TenantPosSettings {
   botCancelApprovalReminderHours    Int                   @default(24)
   refundDeductionType               RefundDeductionType   @default(NONE)
   refundDeductionPercent            Decimal?              @db.Decimal(5, 2)
+  // move-sale / T4 (L23) — `saleMove.closedTillCorrectionMaxDays`: days after
+  // a till's cut its money may still leave by a move (post-close correction).
+  // Null = no limit; 0..3650 (CHECK in the migration).
+  saleMoveClosedTillCorrectionMaxDays Int?                @default(30)
   updatedById                       String?
   createdAt                         DateTime @default(now())
   updatedAt                         DateTime @updatedAt

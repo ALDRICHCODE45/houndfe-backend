@@ -6,6 +6,10 @@
  * storage, command and query modules can share these mappers without a
  * dependency cycle.
  */
+import {
+  MOVED_MONEY_KINDS,
+  type MoveCounterpart,
+} from './cash-adapter-move-counterparts';
 import type {
   CashClosing,
   CashCount,
@@ -92,6 +96,8 @@ export function movementDocument(
     saleId: null,
     saleFolio: null,
   },
+  // move-sale / T4 — the other branch of a SALE_MOVED_OUT / IN row.
+  move: MoveCounterpart | null = null,
 ): CashJson {
   return {
     id: row.id,
@@ -110,6 +116,18 @@ export function movementDocument(
     saleFolio: sale.saleFolio,
     // move-sale / T3 — a post-close correction (doc 79 §7); absent = false.
     ...(row.afterClose ? { afterClose: true } : {}),
+    // move-sale / T4 — only on moved-money rows; unresolved → null.
+    ...(MOVED_MONEY_KINDS.has(row.kind)
+      ? {
+          otherBranch: move
+            ? {
+                tenantId: move.otherBranch.tenantId,
+                name: move.otherBranch.name,
+              }
+            : null,
+          otherFolio: move?.otherFolio ?? null,
+        }
+      : {}),
   };
 }
 

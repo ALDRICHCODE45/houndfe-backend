@@ -63,6 +63,8 @@ describe('PosSettingsService (S1)', () => {
       botCancelApprovalThresholdCents: null,
       botCancelApprovalReminderHours: 24,
       refundDeductionPolicy: { type: 'NONE', percent: null },
+      // move-sale / T4 (L23) — 30 days after the cut by default.
+      saleMoveClosedTillCorrectionMaxDays: 30,
       updatedAt: null,
     });
     expect(h.tenantPosSettings.findUnique).toHaveBeenCalledWith({
@@ -194,6 +196,62 @@ describe('PosSettingsService (S1)', () => {
         h.service.put('t1', 'actor', {
           manualPriceManagerApprovalPercent: null,
           ...bad,
+        }),
+      ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
+    }
+  });
+
+  it('move-sale L23: reads the stored limit (null = no limit); stores it only when sent; the domain guard refuses bad values', async () => {
+    const stored = harness({
+      tenantId: 't1',
+      manualPriceManagerApprovalPercent: null,
+      saleMoveClosedTillCorrectionMaxDays: null,
+      updatedAt: UPDATED,
+    });
+    await expect(stored.service.get('t1')).resolves.toMatchObject({
+      saleMoveClosedTillCorrectionMaxDays: null,
+    });
+
+    const h = harness(null);
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      saleMoveClosedTillCorrectionMaxDays: 45,
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: {
+          manualPriceManagerApprovalPercent: null,
+          saleMoveClosedTillCorrectionMaxDays: 45,
+          updatedById: 'actor',
+        },
+      }),
+    );
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+      saleMoveClosedTillCorrectionMaxDays: null,
+    });
+    expect(h.tenantPosSettings.upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          saleMoveClosedTillCorrectionMaxDays: null,
+        }),
+      }),
+    );
+    await h.service.put('t1', 'actor', {
+      manualPriceManagerApprovalPercent: null,
+    });
+    expect(
+      (
+        h.tenantPosSettings.upsert.mock.lastCall as unknown as [
+          { update: Record<string, unknown> },
+        ]
+      )[0].update,
+    ).not.toHaveProperty('saleMoveClosedTillCorrectionMaxDays');
+    for (const bad of [-1, 3651, 2.5]) {
+      await expect(
+        h.service.put('t1', 'actor', {
+          manualPriceManagerApprovalPercent: null,
+          saleMoveClosedTillCorrectionMaxDays: bad,
         }),
       ).rejects.toMatchObject({ code: 'POS_SETTINGS_INVALID' });
     }

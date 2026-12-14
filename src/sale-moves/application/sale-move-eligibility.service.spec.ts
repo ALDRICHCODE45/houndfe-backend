@@ -112,6 +112,88 @@ describe('SaleMoveEligibility (doc 79 §2)', () => {
     expect(open.warnings).toEqual([]);
   });
 
+  // move-sale / T4 (L23) — the origin branch's age limit for correcting a
+  // closed / frozen till (default 30 days; null = no limit).
+  describe('closed till age limit (L23)', () => {
+    const DAY = 86_400_000;
+    const NOW = new Date('2026-12-14T18:00:00.000Z');
+    const closedTill = (daysAgo: number) => ({
+      cashSessionId: 'cs-old',
+      status: 'CLOSED',
+      frozenAt: new Date(NOW.getTime() - daysAgo * DAY - DAY),
+      registerName: 'Caja 2',
+      anyClosed: true,
+      oldestClosedAt: new Date(NOW.getTime() - daysAgo * DAY),
+    });
+
+    it('a till closed 31 days ago blocks CLOSED_TILL_TOO_OLD (default 30)', async () => {
+      const w = world({ originTill: closedTill(31) });
+      const view = await service(w).evaluate(
+        USER,
+        ORIGIN,
+        'sale-1',
+        undefined,
+        NOW,
+      );
+      expect(codes(view.blockers)).toEqual(['CLOSED_TILL_TOO_OLD']);
+      expect(view.canMove).toBe(false);
+    });
+
+    it('within 30 days it is allowed (a POST_CLOSE_CORRECTION warning only)', async () => {
+      const view = await service(
+        world({ originTill: closedTill(29) }),
+      ).evaluate(USER, ORIGIN, 'sale-1', undefined, NOW);
+      expect(view.blockers).toEqual([]);
+      expect(codes(view.warnings)).toEqual(['POST_CLOSE_CORRECTION']);
+    });
+
+    it('reads the limit of the ORIGIN branch: a longer one allows it, null = no limit', async () => {
+      const w = world({
+        originTill: closedTill(200),
+        closedTillMaxDays: { [ORIGIN]: 365, [NORTE]: 1 },
+      });
+      const reader = fakeReader(w);
+      const view = await new SaleMoveEligibility(
+        reader,
+        fakeAuthority(w),
+      ).evaluate(USER, ORIGIN, 'sale-1', NORTE, NOW);
+      expect(view.blockers).toEqual([]);
+      expect(reader.calls).toContain(`closedTillMaxDays:${ORIGIN}`);
+      expect(reader.calls).not.toContain(`closedTillMaxDays:${NORTE}`);
+      const none = await service(
+        world({
+          originTill: closedTill(5000),
+          closedTillMaxDays: { [ORIGIN]: null },
+        }),
+      ).evaluate(USER, ORIGIN, 'sale-1', undefined, NOW);
+      expect(none.blockers).toEqual([]);
+    });
+
+    it('an OPEN till never reads the limit', async () => {
+      const w = world({
+        originTill: {
+          cashSessionId: 'cs',
+          status: 'OPEN',
+          frozenAt: null,
+          registerName: 'Caja 1',
+          anyClosed: false,
+          oldestClosedAt: null,
+        },
+      });
+      const reader = fakeReader(w);
+      await new SaleMoveEligibility(reader, fakeAuthority(w)).evaluate(
+        USER,
+        ORIGIN,
+        'sale-1',
+        undefined,
+        NOW,
+      );
+      expect(reader.calls.some((c) => c.startsWith('closedTillMaxDays'))).toBe(
+        false,
+      );
+    });
+  });
+
   it('404 SALE_NOT_FOUND for a sale of another branch (tenant filter)', async () => {
     await expect(
       service(world()).evaluate(USER, NORTE, 'sale-1'),

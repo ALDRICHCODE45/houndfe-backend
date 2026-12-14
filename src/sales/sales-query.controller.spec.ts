@@ -108,6 +108,16 @@ describe('SalesQueryController', () => {
     );
   });
 
+  // move-sale / T4 — the request user reads the trail (other sale id).
+  it('forwards the request user as the viewer of the detail', async () => {
+    const id = 'b5e2b8fd-bdfd-471f-b687-ec340d578885';
+    service.getSaleDetail.mockResolvedValue({ id });
+    await controller.detail(id, { user: { userId: 'u-ana' } } as never);
+    expect(service.getSaleDetail).toHaveBeenCalledWith(id, null, {
+      userId: 'u-ana',
+    });
+  });
+
   it('delegates GET /sales/:id to service', async () => {
     const id = 'b5e2b8fd-bdfd-471f-b687-ec340d578885';
     const response = { id, folio: 'V-0002' };

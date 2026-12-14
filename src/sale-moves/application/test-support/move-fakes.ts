@@ -174,6 +174,8 @@ export interface FakeWorld {
   customerCandidates?: Record<string, MoveCustomerCandidate[]>;
   /** L14 — target-products search rows per target tenant (in order). */
   targetProducts?: Record<string, TargetProductItem[]>;
+  /** T4 (L23) — per-branch closed-till correction limit; missing = 30. */
+  closedTillMaxDays?: Record<string, number | null>;
 }
 
 export function fakeReader(world: FakeWorld) {
@@ -199,6 +201,11 @@ export function fakeReader(world: FakeWorld) {
       return Promise.resolve(world.tills[tenantId] ?? []);
     },
     originTill: () => Promise.resolve(world.originTill ?? null),
+    closedTillCorrectionMaxDays: (tenantId: string) => {
+      calls.push(`closedTillMaxDays:${tenantId}`);
+      const limits = world.closedTillMaxDays ?? {};
+      return Promise.resolve(tenantId in limits ? limits[tenantId] : 30);
+    },
     lineLinks: (_sale: MoveSale, targetTenantId: string) => {
       calls.push(`lineLinks:${targetTenantId}`);
       return Promise.resolve(world.lineLinks ?? new Map<string, LineLink>());

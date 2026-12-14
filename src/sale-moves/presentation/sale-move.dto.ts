@@ -75,6 +75,14 @@ export class MoveProductResolutionDto {
   @IsNotEmpty()
   @MaxLength(64)
   targetProductId?: string;
+
+  // move-sale / T4 (FE ask) — LINK_EXISTING of a variant line: the target
+  // variant to pair it with (rules in the service: 400 RESOLUTION_INVALID).
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(64)
+  targetVariantId?: string;
 }
 
 export class MoveCustomerResolutionDto {

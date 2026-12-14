@@ -813,4 +813,102 @@ describe('closing sale lines with moved money (M1, H2)', () => {
     ]);
     expect(extras.sales[0]).not.toHaveProperty('movedOutCents');
   });
+
+  // move-sale / T4 (verify L22) — the cut line keeps the status the sale had
+  // when charged in this till: a sale moved AFTER the count started (its
+  // OUT is a correction, outside the cut) prints as charged, never «Movida».
+  it('L22 — a sale moved while the till was counting keeps its status as charged (CONFIRMED) in the cut', async () => {
+    const { buildClosingExtras } =
+      await import('./cash-adapter-closing-extras');
+    const { host, tenantPrisma } = makeTenantHarness();
+    seedActors(host, ['u1']);
+    seedSession(host, { status: 'SUBMITTED', frozenAt: new Date() });
+    host.db.sales.push(
+      { id: 'sale-o', tenantId: host.tenantId, folio: 'A-1', status: 'MOVED' },
+      // Arrived by a move, then moved again after the count: as charged here
+      // it was a normal sale too.
+      { id: 'sale-t', tenantId: host.tenantId, folio: 'A-2', status: 'MOVED' },
+      // Cancelled after the count: still read as cancelled (SMOKE-03).
+      {
+        id: 'sale-c',
+        tenantId: host.tenantId,
+        folio: 'A-3',
+        status: 'CANCELED',
+      },
+    );
+    host.db.salePayments.push(
+      { id: 'p-o', tenantId: host.tenantId, saleId: 'sale-o' },
+      { id: 'p-t', tenantId: host.tenantId, saleId: 'sale-t' },
+      { id: 'p-c', tenantId: host.tenantId, saleId: 'sale-c' },
+    );
+    const row = (over: Record<string, unknown>) => ({
+      tenantId: host.tenantId,
+      sessionId: 's-1',
+      method: 'CASH',
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      actorUserId: 'u1',
+      createdAt: new Date(),
+      reason: null,
+      afterClose: false,
+      ...over,
+    });
+    const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 10, minute));
+    host.db.movements.push(
+      row({
+        id: 'm-1',
+        kind: 'SALE_PAYMENT',
+        deltaCents: 700,
+        sourceType: 'PAYMENT',
+        sourceId: 'p-o',
+        occurredAt: at(1),
+      }),
+      row({
+        id: 'm-2',
+        kind: 'SALE_MOVED_OUT',
+        deltaCents: -700,
+        sourceType: 'SALE_MOVE_OUT',
+        sourceId: 'p-o',
+        afterClose: true,
+        reason: 'x',
+        occurredAt: at(5),
+      }),
+      row({
+        id: 'm-3',
+        kind: 'SALE_MOVED_IN',
+        deltaCents: 300,
+        sourceType: 'SALE_MOVE_IN',
+        sourceId: 'p-t',
+        occurredAt: at(2),
+      }),
+      row({
+        id: 'm-4',
+        kind: 'SALE_MOVED_OUT',
+        deltaCents: -300,
+        sourceType: 'SALE_MOVE_OUT',
+        sourceId: 'p-t',
+        afterClose: true,
+        reason: 'x',
+        occurredAt: at(6),
+      }),
+      row({
+        id: 'm-5',
+        kind: 'SALE_PAYMENT',
+        deltaCents: 200,
+        sourceType: 'PAYMENT',
+        sourceId: 'p-c',
+        occurredAt: at(3),
+      }),
+    );
+    const extras = await buildClosingExtras(
+      tenantPrisma.getClient(),
+      host.tenantId,
+      's-1',
+    );
+    expect(extras.sales.map((line) => [line.saleId, line.saleStatus])).toEqual([
+      ['sale-o', 'CONFIRMED'],
+      ['sale-t', 'CONFIRMED'],
+      ['sale-c', 'CANCELED'],
+    ]);
+  });
 });

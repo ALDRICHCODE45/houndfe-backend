@@ -227,6 +227,18 @@ describe('ListSalesQueryDto', () => {
       expect(dto.status).toEqual([ListSalesStatus.CONFIRMED]);
     });
 
+    // move-sale / T4 (doc 79 §7) — MOVED is its own filter value, like
+    // CANCELED (the default list stays CONFIRMED-only).
+    it('accepts status=MOVED alone and with CANCELED', async () => {
+      const alone = makeDto({ status: 'MOVED' });
+      const both = makeDto({ status: 'CANCELED,MOVED' });
+
+      expect(await validate(alone)).toHaveLength(0);
+      expect(alone.status).toEqual(['MOVED']);
+      expect(await validate(both)).toHaveLength(0);
+      expect(both.status).toEqual(['CANCELED', 'MOVED']);
+    });
+
     it('accepts paymentMethod csv with two enum values', async () => {
       const dto = makeDto({ paymentMethod: 'CASH,TRANSFER' });
       const errors = await validate(dto);

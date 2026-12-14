@@ -17,6 +17,10 @@
  *   warnings — never blocking (T3, doc 79 §6): POST_CLOSE_CORRECTION when a
  *              till holding the sale's money is already counted or closed
  *              (the move books a post-close correction there).
+ *   CLOSED_TILL_TOO_OLD (T4, L23) — sale blocker when that till's cut is
+ *              older than the ORIGIN branch allows (default 30 days; null =
+ *              no limit). Re-checked under the move's locks (preview.current
+ *              → assess with the move's clock).
  *
  * Permissions are always per branch through BranchAuthority (membership +
  * the CASL ability built for that branch), never by role.
@@ -25,6 +29,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import type { AppAbility } from '../../auth/authorization/domain/permission';
 import { BranchAuthority } from '../../product-links/branch-authority';
 import {
+  closedTillTooOld,
   computeSaleBlockers,
   computeTargetBlockers,
   type MoveBlocker,
@@ -103,9 +108,11 @@ export class SaleMoveEligibility {
     originTenantId: string,
     saleId: string,
     targetTenantId?: string,
+    now: Date = new Date(),
   ): Promise<MoveEligibilityView> {
-    return (await this.assess(userId, originTenantId, saleId, targetTenantId))
-      .view;
+    return (
+      await this.assess(userId, originTenantId, saleId, targetTenantId, now)
+    ).view;
   }
 
   async assess(
@@ -113,6 +120,7 @@ export class SaleMoveEligibility {
     originTenantId: string,
     saleId: string,
     targetTenantId?: string,
+    now: Date = new Date(),
   ): Promise<MoveAssessment> {
     const sale = await this.reader.loadSale(originTenantId, saleId);
     if (!sale) throw saleNotFound();
@@ -124,9 +132,21 @@ export class SaleMoveEligibility {
     const warnings = originTill?.anyClosed
       ? [POST_CLOSE_CORRECTION_WARNING]
       : [];
+    // T4 (L23) — the ORIGIN branch's limit, read only when a closed / frozen
+    // till holds the money.
+    const maxDays = originTill?.oldestClosedAt
+      ? await this.reader.closedTillCorrectionMaxDays(originTenantId)
+      : null;
     const blockers = computeSaleBlockers({
       ...facts,
       canMoveInOrigin: originAbility.can('move', 'Sale'),
+      closedTillTooOldMaxDays: closedTillTooOld(
+        originTill?.oldestClosedAt ?? null,
+        maxDays,
+        now,
+      )
+        ? maxDays
+        : null,
     });
 
     const targets: MoveTargetView[] = [];

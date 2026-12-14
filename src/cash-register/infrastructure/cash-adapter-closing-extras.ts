@@ -142,6 +142,20 @@ async function saleStates(
   };
 }
 
+/**
+ * move-sale / T4 (verify L22) — the status a cut line freezes is the one the
+ * sale had as charged in THIS till. `MOVED` only when its move-out is part of
+ * the cut (a normal SALE_MOVED_OUT row); a sale moved after the count started
+ * left as a post-close correction (outside the cut), so here it is still the
+ * sale that was charged (`CONFIRMED`). Other statuses are as read.
+ */
+export function statusAsCharged(
+  status: SaleStatus,
+  movedOutCentsInCut: number,
+): SaleStatus {
+  return status === 'MOVED' && movedOutCentsInCut === 0 ? 'CONFIRMED' : status;
+}
+
 export async function buildClosingExtras(
   tx: TenantClient,
   tenantId: string,
@@ -252,7 +266,10 @@ export async function buildClosingExtras(
     sales: [...lines.values()].map(
       ({ movedOutCents, movedInCents, ...line }) => ({
         ...line,
-        saleStatus: state.status.get(line.saleId) ?? 'CONFIRMED',
+        saleStatus: statusAsCharged(
+          state.status.get(line.saleId) ?? 'CONFIRMED',
+          movedOutCents,
+        ),
         pendingRefundCents: state.pending.get(line.saleId) ?? 0,
         ...(movedOutCents ? { movedOutCents } : {}),
         ...(movedInCents ? { movedInCents } : {}),

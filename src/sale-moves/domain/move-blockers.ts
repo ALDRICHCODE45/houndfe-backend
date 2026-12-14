@@ -22,6 +22,9 @@
  *   HAS_BACKORDERS — a backorder tied to the sale.
  *   PENDING_REQUESTS — a PENDING receipt or an unresolved bot cancellation
  *     request.
+ *   CLOSED_TILL_TOO_OLD (T4, L23) — a closed / frozen till holding the money
+ *     cut longer ago than the origin branch allows (setting
+ *     `saleMove.closedTillCorrectionMaxDays`, default 30, null = no limit).
  *   NO_PERMISSION — no `move:Sale` in the session (origin) branch.
  *
  * Target blockers: SAME_BRANCH, NOT_A_MEMBER and TARGET_INACTIVE
@@ -53,6 +56,7 @@ export type SaleMoveBlockerCode =
   | 'HAS_BULK'
   | 'HAS_BACKORDERS'
   | 'PENDING_REQUESTS'
+  | 'CLOSED_TILL_TOO_OLD'
   | 'NO_PERMISSION';
 
 export type TargetMoveBlockerCode =
@@ -84,6 +88,8 @@ const SALE_MESSAGES: Record<SaleMoveBlockerCode, string> = {
   HAS_BACKORDERS: 'La venta usó pedidos por reposición.',
   PENDING_REQUESTS:
     'La venta tiene comprobantes o solicitudes del bot sin resolver.',
+  CLOSED_TILL_TOO_OLD:
+    'La caja donde está el dinero de la venta cerró su corte hace demasiado tiempo para corregirla.',
   NO_PERMISSION: 'No tienes el permiso para mover ventas en esta sucursal.',
 };
 
@@ -129,6 +135,29 @@ export interface SaleMoveFacts {
   pendingCancellationRequestCount: number;
   /** `move:Sale` in the session (origin) branch. */
   canMoveInOrigin: boolean;
+  /**
+   * move-sale / T4 (L23) — the origin branch's limit in days when a closed /
+   * frozen till holding the sale's money is older than it (CLOSED_TILL_TOO_OLD);
+   * absent / null otherwise.
+   */
+  closedTillTooOldMaxDays?: number | null;
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * move-sale / T4 (L23, owner 2026-12-14) — a closed or frozen origin till is
+ * corrected by a move only within `maxDays` after its cut (`closedAt`, or
+ * `frozenAt` while still counting). `null` limit = no limit; no closed till →
+ * never too old. Exactly `maxDays` is still allowed.
+ */
+export function closedTillTooOld(
+  oldestClosedAt: Date | null,
+  maxDays: number | null,
+  now: Date,
+): boolean {
+  if (oldestClosedAt === null || maxDays === null) return false;
+  return now.getTime() - oldestClosedAt.getTime() > maxDays * DAY_MS;
 }
 
 const saleBlocker = (
@@ -188,9 +217,21 @@ export function computeSaleBlockers(
       facts.pendingCancellationRequestCount > 0
     )
       codes.push('PENDING_REQUESTS');
+    if (
+      facts.closedTillTooOldMaxDays !== undefined &&
+      facts.closedTillTooOldMaxDays !== null
+    )
+      codes.push('CLOSED_TILL_TOO_OLD');
   }
   if (!facts.canMoveInOrigin) codes.push('NO_PERMISSION');
-  return codes.map(saleBlocker);
+  return codes.map((code) =>
+    code === 'CLOSED_TILL_TOO_OLD'
+      ? {
+          code,
+          message: `La caja donde está el dinero de la venta cerró su corte hace más de ${facts.closedTillTooOldMaxDays} días (límite de la sucursal): ya no se puede corregir moviendo la venta.`,
+        }
+      : saleBlocker(code),
+  );
 }
 
 export interface TargetMoveFacts {

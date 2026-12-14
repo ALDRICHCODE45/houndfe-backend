@@ -1,4 +1,5 @@
 import {
+  closedTillTooOld,
   computeSaleBlockers,
   computeTargetBlockers,
   type SaleMoveFacts,
@@ -194,6 +195,49 @@ describe('computeSaleBlockers (doc 79 §2)', () => {
       'PENDING_REQUESTS',
       'NO_PERMISSION',
     ]);
+  });
+});
+
+// move-sale / T4 (L23, owner 2026-12-14) — a closed / frozen origin till
+// can be corrected only within the origin branch's limit (default 30 days
+// after its cut; null = no limit).
+describe('CLOSED_TILL_TOO_OLD (L23)', () => {
+  const DAY = 86_400_000;
+  const now = new Date('2026-12-14T18:00:00.000Z');
+  const ago = (days: number) => new Date(now.getTime() - days * DAY);
+
+  it('closedTillTooOld: older than the limit only; null limit or no closed till never', () => {
+    expect(closedTillTooOld(ago(31), 30, now)).toBe(true);
+    expect(closedTillTooOld(ago(30), 30, now)).toBe(false);
+    expect(closedTillTooOld(ago(29), 30, now)).toBe(false);
+    expect(
+      closedTillTooOld(new Date(now.getTime() - 30 * DAY - 1), 30, now),
+    ).toBe(true);
+    expect(closedTillTooOld(ago(400), null, now)).toBe(false);
+    expect(closedTillTooOld(null, 30, now)).toBe(false);
+    expect(closedTillTooOld(ago(1), 0, now)).toBe(true);
+  });
+
+  it('blocks in words with the branch limit, after the other money checks and before NO_PERMISSION', () => {
+    const blockers = computeSaleBlockers(
+      movable({
+        closedTillTooOldMaxDays: 30,
+        pendingReceiptCount: 1,
+        canMoveInOrigin: false,
+      }),
+    );
+    expect(blockers.map((b) => b.code)).toEqual([
+      'PENDING_REQUESTS',
+      'CLOSED_TILL_TOO_OLD',
+      'NO_PERMISSION',
+    ]);
+    expect(blockers[1].message).toContain('30 días');
+  });
+
+  it('a status blocker short-circuits it (a moved or cancelled sale is closed)', () => {
+    expect(
+      codes(movable({ status: 'MOVED', closedTillTooOldMaxDays: 30 })),
+    ).toEqual(['ALREADY_MOVED']);
   });
 });
 

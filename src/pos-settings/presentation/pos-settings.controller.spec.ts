@@ -81,6 +81,31 @@ describe('PosSettingsController (S1)', () => {
     });
   });
 
+  it('move-sale L23: passes saleMoveClosedTillCorrectionMaxDays through (null too); omitted stays omitted', async () => {
+    await controller.put(
+      T1,
+      {
+        manualPriceManagerApprovalPercent: 7,
+        saleMoveClosedTillCorrectionMaxDays: null,
+      },
+      user(T1),
+      ability(false) as never,
+    );
+    expect(service.put).toHaveBeenLastCalledWith(T1, 'u1', {
+      manualPriceManagerApprovalPercent: 7,
+      saleMoveClosedTillCorrectionMaxDays: null,
+    });
+    await controller.put(
+      T1,
+      { manualPriceManagerApprovalPercent: 7 },
+      user(T1),
+      ability(false) as never,
+    );
+    expect(service.put).toHaveBeenLastCalledWith(T1, 'u1', {
+      manualPriceManagerApprovalPercent: 7,
+    });
+  });
+
   it('answers a foreign tenant path with 404 before the service', () => {
     expect(() => controller.get(T2, user(T1), ability(false) as never)).toThrow(
       NotFoundException,

@@ -27,7 +27,7 @@
  *   | Condition                               | Exception                          | HTTP |
  *   |-----------------------------------------|------------------------------------|------|
  *   | Sale not found / wrong tenant           | `NotFoundException`                | 404  |
- *   | Sale status !== 'CONFIRMED'             | `BadRequestException('SALE_NOT_CONFIRMED')` | 400  |
+ *   | Sale status not CONFIRMED / MOVED      | `BadRequestException('SALE_NOT_CONFIRMED')` | 400  |
  *   | Quotation not found / wrong tenant      | `NotFoundException`                | 404  |
  *   | Renderer throws                         | `InternalServerErrorException('PDF_GENERATION_FAILED')` | 500  |
  *   | Invalid `format` param                  | `BadRequestException('INVALID_FORMAT')`     | 400  | (controller)
@@ -297,7 +297,10 @@ export class PdfGenerationService implements OnModuleInit {
       throw err;
     }
 
-    if (sale.status !== 'CONFIRMED') {
+    // move-sale / T4 (doc 79 §7, Q8) — a MOVED sale (moved to another
+    // branch) keeps its receipt, marked «Movida a …». Drafts and cancelled
+    // sales still answer 400.
+    if (sale.status !== 'CONFIRMED' && sale.status !== 'MOVED') {
       throw new BadRequestException('SALE_NOT_CONFIRMED');
     }
 
@@ -400,6 +403,7 @@ export class PdfGenerationService implements OnModuleInit {
         changeDueCents: sale.changeDueCents,
       },
       payments,
+      moveMarks: receiptMoveMarks(sale),
     };
   }
 
@@ -692,4 +696,24 @@ export class PdfGenerationService implements OnModuleInit {
       },
     };
   }
+}
+
+/**
+ * move-sale / T4 (doc 79 §7, Q8) — the marks of a moved sale's receipt:
+ * where it came from first, then where it went. Branch name / folio that
+ * cannot be resolved print «—» (never guessed).
+ */
+export function receiptMoveMarks(
+  sale: Pick<SaleDetailResponseDto, 'movedFrom' | 'movedTo'>,
+): string[] {
+  const marks: string[] = [];
+  if (sale.movedFrom)
+    marks.push(
+      `Movida desde ${sale.movedFrom.branchName ?? '—'} — folio ${sale.movedFrom.folio ?? '—'}`,
+    );
+  if (sale.movedTo)
+    marks.push(
+      `Movida a ${sale.movedTo.branchName ?? '—'} — folio ${sale.movedTo.folio ?? '—'}`,
+    );
+  return marks;
 }

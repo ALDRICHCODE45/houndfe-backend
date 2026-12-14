@@ -244,6 +244,7 @@ export class SaleMovePreview {
       originTenantId,
       saleId,
       targetTenantId,
+      now,
     );
     const blockers: MoveBlocker[] = [
       ...eligibility.blockers,

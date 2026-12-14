@@ -66,6 +66,11 @@ export interface MoveRequest {
     lineId: string;
     mode: 'COPY' | 'LINK_EXISTING';
     targetProductId?: string;
+    /**
+     * T4 (FE ask) — LINK_EXISTING of a variant line only: the target variant
+     * to pair the line's variant with (like PUT /products/:id/linked/variants).
+     */
+    targetVariantId?: string;
   }>;
   customerResolution?: {
     mode: 'LINKED' | 'LINK_EXISTING' | 'COPY' | 'NO_CUSTOMER';
@@ -88,6 +93,8 @@ export interface TargetMethod {
 export interface MoveCurrentState {
   lines: Array<{
     lineId: string;
+    /** T4 — the origin line sells a variant. */
+    variantLine?: boolean;
     target:
       | { status: 'LINKED'; productId: string; variantId: string | null }
       | { status: 'NOT_LINKED' };
@@ -113,7 +120,13 @@ export type PlannedLine =
       variantId: string | null;
     }
   | { lineId: string; mode: 'COPY' }
-  | { lineId: string; mode: 'LINK_EXISTING'; targetProductId: string };
+  | {
+      lineId: string;
+      mode: 'LINK_EXISTING';
+      targetProductId: string;
+      /** T4 — present only when the request names one. */
+      targetVariantId?: string;
+    };
 
 export type PlannedCustomer =
   | { mode: 'LINKED'; customerId: string }
@@ -140,6 +153,13 @@ export interface MovePlan {
 const invalid = (field: string, message: string) =>
   new MoveRuleError(400, 'RESOLUTION_INVALID', `${field}: ${message}`, {
     field,
+  });
+
+/** T4 — a refused `targetVariantId` (field named as the FE sends it). */
+const variantInvalid = (reason: string, message: string) =>
+  new MoveRuleError(400, 'RESOLUTION_INVALID', `targetVariantId: ${message}`, {
+    field: 'targetVariantId',
+    reason,
   });
 
 const nonEmpty = (value: unknown): value is string =>
@@ -189,6 +209,21 @@ export function planMoveResolutions(
       missing.lines.push(line.lineId);
       continue;
     }
+    // T4 — an explicit target variant: LINK_EXISTING of a variant line only.
+    if (r.targetVariantId !== undefined) {
+      if (r.mode !== 'LINK_EXISTING')
+        throw variantInvalid(
+          'ONLY_WITH_LINK_EXISTING',
+          `line ${line.lineId}: targetVariantId goes only with LINK_EXISTING`,
+        );
+      if (!nonEmpty(r.targetVariantId))
+        throw variantInvalid('INVALID', `line ${line.lineId}: empty value`);
+      if (line.variantLine !== true)
+        throw variantInvalid(
+          'NOT_A_VARIANT_LINE',
+          `line ${line.lineId} does not sell a variant`,
+        );
+    }
     if (r.mode === 'COPY') {
       lines.push({ lineId: line.lineId, mode: 'COPY' });
     } else if (r.mode === 'LINK_EXISTING') {
@@ -201,6 +236,9 @@ export function planMoveResolutions(
         lineId: line.lineId,
         mode: 'LINK_EXISTING',
         targetProductId: r.targetProductId,
+        ...(r.targetVariantId !== undefined
+          ? { targetVariantId: r.targetVariantId }
+          : {}),
       });
     } else {
       throw invalid('productResolutions', `line ${line.lineId}: unknown mode`);

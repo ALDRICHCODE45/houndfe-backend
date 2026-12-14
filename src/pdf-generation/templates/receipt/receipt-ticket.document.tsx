@@ -19,7 +19,7 @@
  * or spill onto a second page — there is no height estimate to keep in sync.
  * (Proved with a real render in the T2 probe: 3 / 12 / 40 items → 1 page.)
  */
-import { Document, Page, View } from '@react-pdf/renderer';
+import { Document, Page, Text, View } from '@react-pdf/renderer';
 import { PAPER_SIZES } from '../../pdf-generation.constants';
 import { formatA4DateTime, formatA4Money } from '../shared/a4-kit';
 import {
@@ -48,6 +48,7 @@ export function ReceiptTicketDocument({
   items,
   totals,
   payments,
+  moveMarks = [],
 }: ReceiptDocumentProps) {
   const customerName = customer.name?.trim() ? customer.name : PUBLIC_CUSTOMER;
   const shipping = totals.shippingChargeCents ?? 0;
@@ -69,6 +70,12 @@ export function ReceiptTicketDocument({
           <TicketKeyValue label="CAJERO" value={sale.cashier} />
           <TicketKeyValue label="VENDEDOR" value={sale.seller} />
           <TicketKeyValue label="CLIENTE" value={customerName} />
+          {moveMarks.map((mark) => (
+            // move-sale / T4 (Q8) — «Movida a Norte — folio A-…».
+            <Text key={mark} style={TICKET_STYLES.bold}>
+              {mark}
+            </Text>
+          ))}
 
           <TicketSectionHead left="PRODUCTO" right="IMPORTE" />
           {items.length === 0 ? (

@@ -15,6 +15,8 @@
  *   5. the stock rows through the journal (products → lots → variants),
  *      tenant by tenant in (tenant, id) order.
  */
+import { enqueueSaleMovedNotice } from '../../notifications/infrastructure/sale-moved-notice.writer';
+import type { SaleMovedNoticeInput } from '../domain/move-notices';
 import { Injectable } from '@nestjs/common';
 import {
   Prisma,
@@ -387,8 +389,9 @@ export class SaleMoveStore {
   /**
    * `sale.moved` in the outbox of ONE branch (aggregate = that branch's
    * sale), in the move transaction: published only if the move commits.
-   * The generic dispatcher emits it; the SALE_MOVED notice to the people
-   * with move:Sale is phase 4 (no listener yet → dispatched as a no-op).
+   * The generic dispatcher emits it (no in-process listener: a no-op). The
+   * SALE_MOVED staff notice (phase 4) rides its own durable row written in
+   * the same transaction (`enqueueMovedNotice`).
    * Call from a scope of `tenantId`.
    */
   async publishMoved(
@@ -403,6 +406,23 @@ export class SaleMoveStore {
       saleId,
       SALE_MOVED_EVENT,
       payload,
+    );
+  }
+
+  /**
+   * move-sale / T4 (doc 79 §7) — the SALE_MOVED staff notice of ONE branch,
+   * in the move transaction (written only if the move commits), next to its
+   * `sale.moved` event. Delivered by the notice consumer (notifications).
+   * Call from a scope of `tenantId`.
+   */
+  async enqueueMovedNotice(
+    tenantId: string,
+    notice: SaleMovedNoticeInput,
+  ): Promise<void> {
+    await enqueueSaleMovedNotice(
+      this.db() as unknown as Prisma.TransactionClient,
+      tenantId,
+      notice,
     );
   }
 }

@@ -36,6 +36,10 @@ export enum ListSalesStatus {
   DRAFT = 'DRAFT',
   CONFIRMED = 'CONFIRMED',
   CANCELED = 'CANCELED',
+  // move-sale / T4 (doc 79 §7) — the origin of a move. Like CANCELED: out
+  // of the default list (CONFIRMED only) and of every KPI, listed with its
+  // own status only when the filter asks for it.
+  MOVED = 'MOVED',
 }
 
 export enum ListSalesPaymentStatus {

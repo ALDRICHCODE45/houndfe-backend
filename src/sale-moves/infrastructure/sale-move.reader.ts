@@ -26,6 +26,7 @@
  *                        requests whose chatbot request is NEW / IN_PROGRESS
  *   INVOICED           → no invoicing model yet (doc 77): never blocks
  */
+import { DEFAULT_SALE_MOVE_CLOSED_TILL_CORRECTION_MAX_DAYS } from '../../pos-settings/domain/pos-settings';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ClsService } from 'nestjs-cls';
@@ -144,7 +145,16 @@ export interface OriginTill {
    * move books a post-close correction there (doc 79 §6).
    */
   anyClosed: boolean;
+  /**
+   * move-sale / T4 (L23) — the oldest cut among those closed / frozen
+   * sessions (`closedAt`, else `frozenAt`); null when none is closed.
+   */
+  oldestClosedAt?: Date | null;
 }
+
+/** T4 (L23) — default limit when the branch never saved its setting. */
+export const DEFAULT_CLOSED_TILL_CORRECTION_MAX_DAYS =
+  DEFAULT_SALE_MOVE_CLOSED_TILL_CORRECTION_MAX_DAYS;
 
 /**
  * move-sale / T2 (verify M3) — why a target product cannot receive a moved
@@ -406,18 +416,41 @@ export class SaleMoveReader {
         id: true,
         status: true,
         frozenAt: true,
+        closedAt: true,
         register: { select: { name: true } },
       },
     });
     const session = sessions.find((s) => s.id === movements[0].sessionId);
     if (!session) return null;
+    const cuts = sessions
+      .filter((s) => tillStatus(s) === 'CLOSED')
+      .map((s) => s.closedAt ?? s.frozenAt)
+      .filter((at): at is Date => at !== null)
+      .sort((a, b) => a.getTime() - b.getTime());
     return {
       cashSessionId: session.id,
       status: session.status,
       frozenAt: session.frozenAt,
       registerName: session.register.name,
       anyClosed: sessions.some((s) => tillStatus(s) === 'CLOSED'),
+      oldestClosedAt: cuts[0] ?? null,
     };
+  }
+
+  /**
+   * move-sale / T4 (L23) — the branch setting
+   * `saleMove.closedTillCorrectionMaxDays` (tenant_pos_settings): days after
+   * a till's cut its money may still leave by a move. No settings row → 30;
+   * a stored null = no limit. Explicit tenant filter.
+   */
+  async closedTillCorrectionMaxDays(tenantId: string): Promise<number | null> {
+    const row = await this.db().tenantPosSettings.findFirst({
+      where: { tenantId },
+      select: { saleMoveClosedTillCorrectionMaxDays: true },
+    });
+    return row
+      ? row.saleMoveClosedTillCorrectionMaxDays
+      : DEFAULT_CLOSED_TILL_CORRECTION_MAX_DAYS;
   }
 
   /**

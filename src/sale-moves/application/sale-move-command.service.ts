@@ -75,6 +75,7 @@
  *     idempotency key, the response for replays).
  * The same Idempotency-Key after a success returns the same 201 body.
  */
+import { movedNotices } from '../domain/move-notices';
 import {
   ConflictException,
   HttpException,
@@ -693,6 +694,28 @@ export class SaleMoveCommand {
     await inTarget(() =>
       this.store.publishMoved(targetTenantId, created.saleId, event),
     );
+    // T4 (doc 79 §7) — the SALE_MOVED staff notice of each branch (durable
+    // notice rows, same transaction): move:Sale holders there, plus the owner
+    // of each origin till the money left (post-close flagged).
+    const notices = movedNotices({
+      originTenantId,
+      originSaleId: saleId,
+      originFolio: sale.folio,
+      targetTenantId,
+      targetSaleId: created.saleId,
+      targetFolio: folio,
+      movedByUserId: userId,
+      movedByName: actor.displayName,
+      reason: input.reason,
+      originSessions,
+      postCloseSessionIds,
+    });
+    await inOrigin(() =>
+      this.store.enqueueMovedNotice(originTenantId, notices.origin),
+    );
+    await inTarget(() =>
+      this.store.enqueueMovedNotice(targetTenantId, notices.target),
+    );
     const result: MoveResult = {
       originSaleId: saleId,
       targetSaleId: created.saleId,
@@ -792,6 +815,8 @@ export class SaleMoveCommand {
       string,
       { productId: string; variantId: string | null }
     >();
+    // T4 — origin variant → the explicit target variant chosen (or null).
+    const pickedVariant = new Map<string, string | null>();
     for (const line of lines) {
       const item = itemOf.get(line.lineId)!;
       if (line.mode === 'LINKED') {
@@ -804,6 +829,18 @@ export class SaleMoveCommand {
       // One decision per origin product (two lines of it, two variants).
       const target =
         line.mode === 'LINK_EXISTING' ? line.targetProductId : null;
+      // T4 — one explicit target variant per origin variant.
+      if (line.mode === 'LINK_EXISTING' && item.variantId) {
+        const chosen = line.targetVariantId ?? null;
+        const before = pickedVariant.get(item.variantId);
+        if (before !== undefined && before !== chosen)
+          throw resolutionInvalid(
+            'targetVariantId',
+            'CONFLICTING',
+            `lines of the same variant need the same targetVariantId (${line.lineId})`,
+          );
+        pickedVariant.set(item.variantId, chosen);
+      }
       const seen = byProduct.get(item.productId);
       if (seen && (seen.mode !== line.mode || seen.target !== target))
         throw resolutionInvalid(
@@ -853,7 +890,16 @@ export class SaleMoveCommand {
           ),
       );
       let variantId: string | null = null;
-      if (item.variantId) {
+      if (item.variantId && line.targetVariantId) {
+        // T4 — pair it with the chosen variant (the PUT pairing rules).
+        await this.resolutions.pairVariant(parties, {
+          originProductId: item.productId,
+          originVariantId: item.variantId,
+          targetProductId: line.targetProductId,
+          targetVariantId: line.targetVariantId,
+        });
+        variantId = line.targetVariantId;
+      } else if (item.variantId) {
         variantId = await this.scope.run(
           parties.targetTenantId,
           parties.actorId,
@@ -913,9 +959,13 @@ export function targetPaymentMetadata(
 
 /** The preview pieces the resolution rules read. */
 function currentState(current: MovePreviewState): MoveCurrentState {
+  const variantLines = new Set(
+    current.sale.items.filter((i) => i.variantId !== null).map((i) => i.id),
+  );
   return {
     lines: current.view.lines.map((line) => ({
       lineId: line.lineId,
+      variantLine: variantLines.has(line.lineId),
       target:
         line.target.status === 'LINKED'
           ? {

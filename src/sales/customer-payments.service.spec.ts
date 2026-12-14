@@ -364,6 +364,33 @@ describe('CustomerPaymentsService', () => {
     });
   });
 
+  // move-sale / T4 (doc 79 §7, Q8) — a MOVED sale keeps its receipt.
+  it('a payment of a sale moved to another branch: status MOVED, its receipt still printable', async () => {
+    const { service } = serviceWith({
+      total: 1,
+      events: [
+        paymentEvent({
+          sale: {
+            id: 'sale-m',
+            folio: 'V-4',
+            status: 'MOVED',
+            totalCents: 5000,
+            changeDueCents: 0,
+          },
+          saleRows: [{ id: 'pay-2', method: 'CASH', amountCents: 5000 }],
+        }),
+      ],
+    });
+
+    const [event] = (await service.list(CUSTOMER_ID, { page: 1, limit: 50 }))
+      .data as CustomerPaymentEventDto[];
+
+    expect(event).toMatchObject({
+      sale: { status: 'MOVED' },
+      receiptPath: '/sales/sale-m/pdf',
+    });
+  });
+
   it('keeps the reader order across kinds', async () => {
     const { service } = serviceWith({
       total: 2,

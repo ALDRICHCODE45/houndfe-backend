@@ -41,6 +41,8 @@ import {
   ProductLinkCopies,
 } from '../../product-links/copies/product-link-copies.service';
 import { planLink } from '../../product-links/link/link-planner';
+import { randomUUID } from 'node:crypto';
+import { planMoveVariantPair } from '../domain/move-variant-pair';
 import type { LinkMemberRef } from '../../product-links/link/link.types';
 import { ProductLinkStore } from '../../product-links/link/product-link.store';
 import { DomainError } from '../../shared/domain/domain-error';
@@ -247,6 +249,123 @@ export class MoveResolutions {
           code: null,
         })),
       );
+    });
+  }
+
+  /**
+   * T4 (FE ask) — LINK_EXISTING with an explicit `targetVariantId`: pair the
+   * line's origin variant with that target variant the way
+   * PUT /products/:id/linked/variants does (doc 75 §6.3), inside the move
+   * transaction: `update:Product` in both branches (the PUT's guard in the
+   * session branch + its per-branch rule), the product lock, the locked group
+   * re-read, `planPairing` (via planMoveVariantPair) and its rows, with the
+   * PAIR_VARIANTS audit row. Called after `linkProduct`, so both products
+   * are members of one group. Every refusal: 400 RESOLUTION_INVALID with
+   * field `targetVariantId`.
+   */
+  async pairVariant(
+    parties: MoveParties,
+    pick: {
+      originProductId: string;
+      originVariantId: string;
+      targetProductId: string;
+      targetVariantId: string;
+    },
+  ): Promise<void> {
+    const { actorId, originTenantId, targetTenantId } = parties;
+    const [origin, target] = await Promise.all([
+      this.authority.accessIn(actorId, originTenantId),
+      this.authority.accessIn(actorId, targetTenantId),
+    ]);
+    if (
+      origin.kind !== 'OK' ||
+      target.kind !== 'OK' ||
+      !origin.ability.can('update', 'Product') ||
+      !target.ability.can('update', 'Product')
+    )
+      throw resolutionInvalid(
+        'targetVariantId',
+        'NO_PERMISSION',
+        'pairing variants needs update:Product in both branches',
+      );
+    const ref: LinkMemberRef = {
+      tenantId: originTenantId,
+      productId: pick.originProductId,
+    };
+    await this.scope.runUnscoped(async () => {
+      const tx =
+        this.tenantPrisma.getClient() as unknown as Prisma.TransactionClient;
+      await this.linkStore.lockProducts(tx, [ref]);
+      const membership = await this.linkStore.lockedMembership(tx, ref);
+      const targetMember = membership?.members.find(
+        (m) => m.tenantId === targetTenantId,
+      );
+      if (!membership || targetMember?.productId !== pick.targetProductId)
+        throw resolutionInvalid(
+          'targetVariantId',
+          'NOT_LINKED',
+          'the products are not linked together',
+        );
+      const state = await this.linkStore.pairingState(
+        tx,
+        membership.groupId,
+        membership.members,
+      );
+      const plan = planMoveVariantPair({
+        originTenantId,
+        originVariantId: pick.originVariantId,
+        originVariantIds: (state.variants.get(originTenantId) ?? []).map(
+          (v) => v.id,
+        ),
+        targetTenantId,
+        targetVariantId: pick.targetVariantId,
+        targetVariantIds: (state.variants.get(targetTenantId) ?? []).map(
+          (v) => v.id,
+        ),
+        rows: state.rows,
+        newKey: () => randomUUID(),
+      });
+      if (!plan.ok)
+        throw resolutionInvalid(
+          'targetVariantId',
+          plan.reason,
+          plan.reason === 'NOT_A_VARIANT_OF_TARGET'
+            ? 'the variant is not of the target product in the target branch'
+            : plan.reason === 'VARIANT_ALREADY_LINKED_ELSEWHERE'
+              ? 'that variant is already paired with another variant of the group'
+              : 'the variants cannot be paired',
+        );
+      if (!plan.deletes.length && !plan.inserts.length) return;
+      await this.linkStore.applyPairing(
+        tx,
+        membership.groupId,
+        plan.deletes,
+        plan.inserts,
+      );
+      // The PUT's PAIR_VARIANTS audit row (doc 75 §8.1), source = origin.
+      await this.linkStore.recordEvents(tx, [
+        {
+          groupId: membership.groupId,
+          actorId,
+          sourceTenantId: originTenantId,
+          targetTenantId,
+          sourceProductId: pick.originProductId,
+          targetProductId: pick.targetProductId,
+          op: 'PAIR_VARIANTS',
+          fields: [
+            ...new Set(
+              [...plan.deletes, ...plan.inserts]
+                .filter((r) => r.tenantId === targetTenantId)
+                .map((r) => r.variantLinkKey),
+            ),
+          ],
+          excludedKeys: [],
+          warnings: [],
+          status: 'PAIRED',
+          reason: 'SALE_MOVE',
+          code: null,
+        },
+      ]);
     });
   }
 

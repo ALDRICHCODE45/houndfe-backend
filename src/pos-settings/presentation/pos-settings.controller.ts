@@ -106,6 +106,13 @@ export class PosSettingsController {
       ...(dto.refundDeductionPolicy !== undefined
         ? { refundDeductionPolicy: dto.refundDeductionPolicy }
         : {}),
+      // move-sale / T4 (L23) — omitted = unchanged; null = no limit.
+      ...(dto.saleMoveClosedTillCorrectionMaxDays !== undefined
+        ? {
+            saleMoveClosedTillCorrectionMaxDays:
+              dto.saleMoveClosedTillCorrectionMaxDays,
+          }
+        : {}),
     });
   }
 

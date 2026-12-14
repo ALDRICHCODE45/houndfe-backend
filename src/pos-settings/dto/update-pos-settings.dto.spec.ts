@@ -41,6 +41,31 @@ describe('UpdatePosSettingsDto (S1)', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  // move-sale / T4 (L23) — days after a till's cut a sale may still be
+  // moved out of it: integer 0–3650 or null (no limit); omitted = unchanged.
+  describe('saleMoveClosedTillCorrectionMaxDays (move-sale L23)', () => {
+    it.each([0, 30, 3650, null])('accepts %p', async (value) => {
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          saleMoveClosedTillCorrectionMaxDays: value,
+        }),
+      ).resolves.toEqual({
+        manualPriceManagerApprovalPercent: null,
+        saleMoveClosedTillCorrectionMaxDays: value,
+      });
+    });
+
+    it.each([-1, 3651, 1.5, '30', true])('rejects %p', async (value) => {
+      await expect(
+        run({
+          manualPriceManagerApprovalPercent: null,
+          saleMoveClosedTillCorrectionMaxDays: value,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+  });
+
   describe('customer-credit T3 (S1) — enum policies: omitted keeps, null is 400', () => {
     const policyFields = [
       'creditOverLimitPolicy',

@@ -71,6 +71,7 @@ import {
   sharedStoreCreditDisabled,
   type LockedStoreCreditSource,
 } from '../customer-links/shared-money/shared-store-credit';
+import { SaleMoveTrailReader } from './infrastructure/sale-move-trail.reader';
 import {
   crossSourceTenantIds,
   isCrossStoreCredit,
@@ -1468,7 +1469,24 @@ export class SalesService {
     // 422 SHARED_STORE_CREDIT_DISABLED (own-sucursal store credit unchanged).
     @Optional()
     private readonly sharedStoreCredit?: SharedStoreCredit,
+    // move-sale / T4 (doc 79 §7) — `movedTo` / `movedFrom` of the detail.
+    // Provided by SalesModule; absent (direct unit constructors) → both null.
+    @Optional()
+    private readonly moveTrail?: SaleMoveTrailReader,
   ) {}
+
+  /**
+   * move-sale / T4 — who reads the detail: the explicit viewer, else the
+   * request user in CLS, else nobody (the trail then hides the other
+   * branch's sale id: fail closed).
+   */
+  private detailViewerId(viewer?: { userId: string } | null): string | null {
+    if (viewer?.userId) return viewer.userId;
+    const req = this.cls?.get<{ user?: { userId?: unknown } } | undefined>(
+      CLS_REQ,
+    );
+    return typeof req?.user?.userId === 'string' ? req.user.userId : null;
+  }
 
   /**
    * audit-decisions-r2 / T1 (S1) — `read:SaleComment` gates the COMMENT
@@ -4385,6 +4403,8 @@ export class SalesService {
     saleId: string,
     // pos-orders-shipping / T3 — the caller's ability, for `order.actions`.
     caller?: OrderCaller | null,
+    // move-sale / T4 — the person reading (the other sale's id in the trail).
+    viewer?: { userId: string } | null,
   ): Promise<SaleDetailResponseDto> {
     if (
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -4404,6 +4424,14 @@ export class SalesService {
     const comments = this.canReadSaleComments(caller)
       ? await this.saleCommentsRepo.findActiveBySale(saleId)
       : [];
+    // move-sale / T4 (doc 79 §7) — this branch's side of its moves.
+    const trail = this.moveTrail
+      ? await this.moveTrail.read(
+          this.tenantPrisma.getTenantId(),
+          saleId,
+          this.detailViewerId(viewer),
+        )
+      : { movedTo: null, movedFrom: null };
 
     return {
       id: sale.id,
@@ -4523,6 +4551,8 @@ export class SalesService {
         ...refund,
         createdAt: refund.createdAt.toISOString(),
       })),
+      movedTo: trail.movedTo,
+      movedFrom: trail.movedFrom,
     };
   }
 

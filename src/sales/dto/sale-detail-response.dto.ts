@@ -1,3 +1,4 @@
+import type { SaleMoveLink } from '../infrastructure/sale-move-trail.reader';
 import type { SaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type { SaleCancelReason } from '../domain/sale.entity';
 import type { SaleItemZeroPriceApproval } from '../domain/sale-item.entity';
@@ -278,4 +279,12 @@ export interface SaleDetailResponseDto {
   canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
   canceledBy: { id: string; name: string } | null;
   refunds: SaleDetailRefundDto[];
+  /**
+   * move-sale / T4 (doc 79 §7) — on a MOVED origin: where it went; on a
+   * moved-in sale: where it came from (a re-moved sale has both). Other
+   * branch by id and name only; `saleId` only with `read:Sale` there. Null
+   * when the sale never moved (optional only so older fixtures type-check).
+   */
+  movedTo?: SaleMoveLink | null;
+  movedFrom?: SaleMoveLink | null;
 }

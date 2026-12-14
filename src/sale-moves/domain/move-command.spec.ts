@@ -131,6 +131,119 @@ describe('planMoveResolutions', () => {
     expect([error.status, error.code]).toEqual([400, 'RESOLUTION_INVALID']);
   });
 
+  // move-sale / T4 (FE ask) — an explicit target variant for LINK_EXISTING.
+  describe('LINK_EXISTING targetVariantId (T4)', () => {
+    const withVariantLine = state({
+      lines: [
+        { lineId: 'l-free', target: { status: 'NOT_LINKED' } },
+        {
+          lineId: 'l-var',
+          variantLine: true,
+          target: { status: 'NOT_LINKED' },
+        },
+      ],
+    });
+    const refusal = (resolution: Record<string, unknown>) => {
+      const error = failure(() =>
+        planMoveResolutions(
+          withVariantLine,
+          request({
+            productResolutions: [
+              { lineId: 'l-free', mode: 'COPY' },
+              resolution as never,
+            ],
+          }),
+        ),
+      );
+      return [error.status, error.code, error.details];
+    };
+
+    it('a variant line carries the chosen target variant', () => {
+      const plan = planMoveResolutions(
+        withVariantLine,
+        request({
+          productResolutions: [
+            { lineId: 'l-free', mode: 'COPY' },
+            {
+              lineId: 'l-var',
+              mode: 'LINK_EXISTING',
+              targetProductId: 'p-x',
+              targetVariantId: 'v-m',
+            },
+          ],
+        }),
+      );
+      expect(plan.lines[1]).toEqual({
+        lineId: 'l-var',
+        mode: 'LINK_EXISTING',
+        targetProductId: 'p-x',
+        targetVariantId: 'v-m',
+      });
+    });
+
+    it('omitted → the previous plan (no key)', () => {
+      const plan = planMoveResolutions(
+        withVariantLine,
+        request({
+          productResolutions: [
+            { lineId: 'l-free', mode: 'COPY' },
+            { lineId: 'l-var', mode: 'LINK_EXISTING', targetProductId: 'p-x' },
+          ],
+        }),
+      );
+      expect(plan.lines[1]).not.toHaveProperty('targetVariantId');
+    });
+
+    it('a plain line → 400 RESOLUTION_INVALID (field targetVariantId)', () => {
+      const error = failure(() =>
+        planMoveResolutions(
+          withVariantLine,
+          request({
+            productResolutions: [
+              {
+                lineId: 'l-free',
+                mode: 'LINK_EXISTING',
+                targetProductId: 'p-x',
+                targetVariantId: 'v-m',
+              },
+              { lineId: 'l-var', mode: 'COPY' },
+            ],
+          }),
+        ),
+      );
+      expect([error.status, error.code, error.details]).toEqual([
+        400,
+        'RESOLUTION_INVALID',
+        { field: 'targetVariantId', reason: 'NOT_A_VARIANT_LINE' },
+      ]);
+    });
+
+    it('with COPY → 400 RESOLUTION_INVALID (only LINK_EXISTING takes it)', () => {
+      expect(
+        refusal({ lineId: 'l-var', mode: 'COPY', targetVariantId: 'v-m' }),
+      ).toEqual([
+        400,
+        'RESOLUTION_INVALID',
+        { field: 'targetVariantId', reason: 'ONLY_WITH_LINK_EXISTING' },
+      ]);
+    });
+
+    it('an empty value → 400 RESOLUTION_INVALID', () => {
+      expect(
+        refusal({
+          lineId: 'l-var',
+          mode: 'LINK_EXISTING',
+          targetProductId: 'p-x',
+          targetVariantId: ' ',
+        }),
+      ).toEqual([
+        400,
+        'RESOLUTION_INVALID',
+        { field: 'targetVariantId', reason: 'INVALID' },
+      ]);
+    });
+  });
+
   it('400 RESOLUTION_REQUIRED lists every missing line, the customer and every missing method', () => {
     const error = failure(() =>
       planMoveResolutions(

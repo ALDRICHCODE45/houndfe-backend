@@ -62,6 +62,7 @@ export function ReceiptA4Document({
   items,
   totals,
   payments,
+  moveMarks = [],
 }: ReceiptDocumentProps) {
   return (
     <Document title={`Recibo ${sale.folio}`}>
@@ -87,6 +88,16 @@ export function ReceiptA4Document({
             { label: 'Vendedor', value: sale.seller },
           ]}
         />
+        {moveMarks.length > 0 ? (
+          // move-sale / T4 (Q8) — «Movida a Norte — folio A-…».
+          <View style={styles.moveMarks} wrap={false}>
+            {moveMarks.map((mark) => (
+              <Text key={mark} style={styles.moveMark}>
+                {mark}
+              </Text>
+            ))}
+          </View>
+        ) : null}
         <CustomerSection customerName={customer.name} />
         <ItemsSection items={items} />
         <A4TotalsBlock
@@ -314,6 +325,17 @@ function formatMethod(method: string): string {
 const HAIRLINE = px(1);
 
 const styles = StyleSheet.create({
+  moveMarks: {
+    paddingVertical: px(6),
+    borderBottomWidth: HAIRLINE,
+    borderBottomColor: A4_COLORS.border,
+    borderBottomStyle: 'solid',
+  },
+  moveMark: {
+    fontFamily: A4_FONTS.bold,
+    fontSize: px(12.5),
+    color: A4_COLORS.ink,
+  },
   customerRow: {
     paddingVertical: px(6),
     borderBottomWidth: HAIRLINE,

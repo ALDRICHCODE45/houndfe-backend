@@ -352,6 +352,83 @@ describe('PdfGenerationService', () => {
     }
   });
 
+  // move-sale / T4 (doc 79 §7, Q8) — the receipt of a moved sale.
+  describe('moved sales (move-sale T4)', () => {
+    const link = (branchName: string, folio: string) => ({
+      tenantId: 't-other',
+      branchName,
+      saleId: null,
+      folio,
+      by: { userId: 'u-ana', name: 'Ana' },
+      at: '2026-12-14T16:16:00.000Z',
+      reason: 'Se registró por error',
+    });
+    const renderedProps = () =>
+      renderer.renderToStream.mock.calls[0][0].props as Record<string, unknown>;
+
+    beforeEach(() => {
+      renderer.renderToStream.mockReturnValue(
+        Readable.from([Buffer.from('%PDF-1.4 moved')]),
+      );
+    });
+
+    it('a MOVED origin sale is printable, marked «Movida a <sucursal> — folio <nuevo>»', async () => {
+      const sale = makeConfirmedSale({
+        status: 'MOVED',
+        movedTo: link('Norte', 'A-202612-000045'),
+        movedFrom: null,
+      });
+      salesService.getSaleDetail.mockResolvedValue(sale);
+
+      const result = await service.generateSalePdf(
+        sale.id,
+        'tenant-1',
+        'receipt-ticket',
+      );
+
+      expect(result.folio).toBe(sale.folio);
+      expect(renderedProps().moveMarks).toEqual([
+        'Movida a Norte — folio A-202612-000045',
+      ]);
+    });
+
+    it('the new sale of the destination is marked «Movida desde <sucursal> — folio <origen>»', async () => {
+      const sale = makeConfirmedSale({
+        movedFrom: link('Centro', 'A-202612-000010'),
+        movedTo: null,
+      });
+      salesService.getSaleDetail.mockResolvedValue(sale);
+
+      await service.generateSalePdf(sale.id, 'tenant-1', DEFAULT_FORMAT_KEY);
+
+      expect(renderedProps().moveMarks).toEqual([
+        'Movida desde Centro — folio A-202612-000010',
+      ]);
+    });
+
+    it('a re-moved sale (A→B→C) carries both marks, where it came from first', async () => {
+      const sale = makeConfirmedSale({
+        status: 'MOVED',
+        movedFrom: link('Centro', 'A-1'),
+        movedTo: link('Sur', 'S-9'),
+      });
+      salesService.getSaleDetail.mockResolvedValue(sale);
+
+      await service.generateSalePdf(sale.id, 'tenant-1', DEFAULT_FORMAT_KEY);
+
+      expect(renderedProps().moveMarks).toEqual([
+        'Movida desde Centro — folio A-1',
+        'Movida a Sur — folio S-9',
+      ]);
+    });
+
+    it('an unmoved sale has no marks', async () => {
+      salesService.getSaleDetail.mockResolvedValue(makeConfirmedSale());
+      await service.generateSalePdf('x', 'tenant-1', DEFAULT_FORMAT_KEY);
+      expect(renderedProps().moveMarks).toEqual([]);
+    });
+  });
+
   // ── OnModuleInit ───────────────────────────────────────────────────
 
   describe('onModuleInit', () => {
