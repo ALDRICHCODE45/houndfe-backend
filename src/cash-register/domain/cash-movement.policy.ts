@@ -315,6 +315,11 @@ export interface ExpectedCashInput {
  * Expected cash = opening fund once + every physical CASH delta. Opening is
  * only ever an attribute of the session (there is no OPENING movement kind),
  * so it cannot be counted twice. Non-cash channels never affect the drawer.
+ *
+ * move-sale (doc 79 §6): SALE_MOVED_OUT / SALE_MOVED_IN cash of an OPEN
+ * session counts (the record of the money moves with the sale; the person
+ * makes the physical cash follow it). A correction booked after the close
+ * (`afterClose`) never changes the expected cash of that cut.
  */
 export function expectedCashCents(input: ExpectedCashInput): number {
   assertNonNegativeCents(input.openingCents, 'openingCents');
@@ -322,7 +327,7 @@ export function expectedCashCents(input: ExpectedCashInput): number {
   let cashDelta = 0;
   for (const movement of input.movements) {
     assertValidCashMovement(movement);
-    if (movement.method !== 'CASH') {
+    if (movement.method !== 'CASH' || movement.afterClose === true) {
       continue;
     }
     cashDelta = addCents(cashDelta, movement.deltaCents, 'cashDeltaCents');

@@ -49,6 +49,14 @@ export interface ClosingSaleLine {
   readonly saleStatus: SaleStatus;
   /** SMOKE-03 — refund still owed to the customer when the cut was frozen. */
   readonly pendingRefundCents: number;
+  /**
+   * move-sale / T2 — money of the sale moved OUT of this session (origin of
+   * a move, SALE_MOVED_OUT) / INTO it (target, SALE_MOVED_IN), as positive
+   * cents of every method; present only when non-zero. Their cash part is
+   * already in `cashNetCents`.
+   */
+  readonly movedOutCents?: number;
+  readonly movedInCents?: number;
 }
 
 export interface ClosingManualMovement {
@@ -189,6 +197,8 @@ export async function buildClosingExtras(
       refundsCents: number;
       cashNetCents: number;
       firstOccurredAt: string;
+      movedOutCents: number;
+      movedInCents: number;
     }
   >();
   for (const movement of movements) {
@@ -204,6 +214,8 @@ export async function buildClosingExtras(
       refundsCents: 0,
       cashNetCents: 0,
       firstOccurredAt: movement.occurredAt.toISOString(),
+      movedOutCents: 0,
+      movedInCents: 0,
     };
     if (movement.kind === 'SALE_PAYMENT') {
       line.paymentsCents += movement.deltaCents;
@@ -211,6 +223,10 @@ export async function buildClosingExtras(
       line.changeCents += Math.abs(movement.deltaCents);
     } else if (movement.kind === 'REFUND_SETTLEMENT') {
       line.refundsCents += Math.abs(movement.deltaCents);
+    } else if (movement.kind === 'SALE_MOVED_OUT') {
+      line.movedOutCents += Math.abs(movement.deltaCents);
+    } else if (movement.kind === 'SALE_MOVED_IN') {
+      line.movedInCents += movement.deltaCents;
     }
     if (movement.method === 'CASH') {
       line.cashNetCents += movement.deltaCents;
@@ -227,11 +243,15 @@ export async function buildClosingExtras(
       actorName: nameOf(count.actorUserId),
       createdAt: count.createdAt.toISOString(),
     })),
-    sales: [...lines.values()].map((line) => ({
-      ...line,
-      saleStatus: state.status.get(line.saleId) ?? 'CONFIRMED',
-      pendingRefundCents: state.pending.get(line.saleId) ?? 0,
-    })),
+    sales: [...lines.values()].map(
+      ({ movedOutCents, movedInCents, ...line }) => ({
+        ...line,
+        saleStatus: state.status.get(line.saleId) ?? 'CONFIRMED',
+        pendingRefundCents: state.pending.get(line.saleId) ?? 0,
+        ...(movedOutCents ? { movedOutCents } : {}),
+        ...(movedInCents ? { movedInCents } : {}),
+      }),
+    ),
     manualMovements: manual.map((movement) => ({
       movementId: movement.id,
       kind: movement.kind as 'CASH_IN' | 'CASH_OUT',

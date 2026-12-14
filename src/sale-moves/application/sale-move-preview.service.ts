@@ -48,7 +48,11 @@ import {
   SaleMoveReader,
   catalogNameOf,
   type LineCandidate,
+  type LineLink,
   type MoveSale,
+  type OriginTill,
+  type TargetProductProblem,
+  type WritableTill,
 } from '../infrastructure/sale-move.reader';
 import { SaleMoveEligibility } from './sale-move-eligibility.service';
 
@@ -120,6 +124,18 @@ export interface MovePreviewView {
 
 type Unsigned = Omit<MovePreviewView, 'token' | 'expiresAt'>;
 
+/** move-sale / T2 — see `SaleMovePreview.current`. */
+export interface MovePreviewState {
+  view: Unsigned;
+  state: MoveTokenState;
+  hashes: MoveSectionHashes;
+  sale: MoveSale;
+  links: Map<string, LineLink>;
+  linkedCustomer: { customerId: string; groupId: string } | null;
+  targetTills: WritableTill[];
+  originTill: OriginTill | null;
+}
+
 export function moveBlocked(
   blockers: MoveBlocker[],
 ): UnprocessableEntityException {
@@ -175,14 +191,33 @@ export class SaleMovePreview {
     targetTenantId: string,
     now: Date = new Date(),
   ): Promise<MoveSectionHashes> {
-    const { state } = await this.build(
+    return (
+      await this.current(userId, originTenantId, saleId, targetTenantId, now)
+    ).hashes;
+  }
+
+  /**
+   * move-sale / T2 — what a preview would show right now plus the raw facts
+   * behind it (the sale, the line links, the linked customer, the writable
+   * target tills, the person's ability there) and the section hashes. The
+   * move calls it under its locks to verify the token and to read what it
+   * applies. Throws like `preview` when blocked.
+   */
+  async current(
+    userId: string,
+    originTenantId: string,
+    saleId: string,
+    targetTenantId: string,
+    now: Date = new Date(),
+  ): Promise<MovePreviewState> {
+    const built = await this.build(
       userId,
       originTenantId,
       saleId,
       targetTenantId,
       now,
     );
-    return sectionHashes(state);
+    return { ...built, hashes: sectionHashes(built.state) };
   }
 
   private async build(
@@ -191,11 +226,12 @@ export class SaleMovePreview {
     saleId: string,
     targetTenantId: string,
     now: Date,
-  ): Promise<{ view: Unsigned; state: MoveTokenState }> {
+  ): Promise<Omit<MovePreviewState, 'hashes'>> {
     const {
       sale,
       view: eligibility,
       targetTills,
+      targetAbility,
     } = await this.eligibility.assess(
       userId,
       originTenantId,
@@ -209,10 +245,18 @@ export class SaleMovePreview {
     // With a target, canMove ⇔ no sale and no target blocker.
     if (blockers.length > 0) throw moveBlocked(blockers);
 
+    // verify L1 — what the person may see of the target: product candidates
+    // and stock with read:Product there; the payment catalog with what the
+    // POS asks to list it (GET /sales/payment-methods: read:Sale).
+    const canReadProducts = targetAbility?.can('read', 'Product') ?? false;
+    const canReadMethods = targetAbility?.can('read', 'Sale') ?? false;
+
     const [links, catalog, originTill, folioLast, linkedCustomer] =
       await Promise.all([
         this.reader.lineLinks(sale, targetTenantId),
-        this.reader.activeCatalog(targetTenantId),
+        canReadMethods
+          ? this.reader.activeCatalog(targetTenantId)
+          : Promise.resolve([]),
         this.reader.originTill(sale),
         this.reader.folioLastNumber(targetTenantId, salePeriod(now)),
         sale.customerId
@@ -224,13 +268,24 @@ export class SaleMovePreview {
           : Promise.resolve(null),
       ]);
 
+    // verify M3 — a linked target product that cannot take the line
+    // (archived, lots, bulk) blocks the move, in words.
+    const unsuitable: MoveBlocker[] = [];
+    for (const item of sale.items) {
+      const link = links.get(item.id);
+      if (link?.status === 'LINKED' && link.problem)
+        unsuitable.push(targetProductBlocker(link.problem, item.productName));
+    }
+    if (unsuitable.length > 0) throw moveBlocked(unsuitable);
+
     const stock = projectStock(
       sale.items.map((item) => {
         const link = links.get(item.id);
         return link?.status === 'LINKED'
           ? {
               key: `${link.productId}|${link.variantId ?? ''}`,
-              onHand: link.stockOnHand,
+              // Without read:Product there the stock is not shown (L1).
+              onHand: canReadProducts ? link.stockOnHand : null,
               quantity: item.quantity,
             }
           : { key: null, onHand: null, quantity: item.quantity };
@@ -252,10 +307,9 @@ export class SaleMovePreview {
           : {
               status: 'NOT_LINKED',
               options: ['COPY', 'LINK_EXISTING'],
-              candidates: await this.reader.lineCandidates(
-                item,
-                targetTenantId,
-              ),
+              candidates: canReadProducts
+                ? await this.reader.lineCandidates(item, targetTenantId)
+                : [],
             };
       lines.push({
         lineId: item.id,
@@ -411,6 +465,38 @@ export class SaleMovePreview {
         options: p.targetMethodOptions ?? null,
       })),
     };
-    return { view, state };
+    return {
+      view,
+      state,
+      sale,
+      links,
+      linkedCustomer,
+      targetTills,
+      originTill,
+    };
+  }
+}
+
+/** move-sale / T2 (verify M3) — the line's target product cannot take it. */
+export function targetProductBlocker(
+  problem: TargetProductProblem,
+  productName: string,
+): MoveBlocker {
+  switch (problem) {
+    case 'ARCHIVED':
+      return {
+        code: 'TARGET_PRODUCT_INACTIVE',
+        message: `«${productName}» está archivado en la sucursal destino.`,
+      };
+    case 'LOTS':
+      return {
+        code: 'TARGET_PRODUCT_HAS_LOTS',
+        message: `«${productName}» lleva lotes en la sucursal destino.`,
+      };
+    case 'BULK':
+      return {
+        code: 'TARGET_PRODUCT_BULK',
+        message: `«${productName}» se vende a granel en la sucursal destino.`,
+      };
   }
 }

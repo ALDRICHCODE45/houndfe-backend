@@ -91,7 +91,7 @@ describeIfDb(
     async function seedSale(input: {
       tenantId: string;
       userId: string;
-      status: 'DRAFT' | 'CONFIRMED' | 'CANCELED';
+      status: 'DRAFT' | 'CONFIRMED' | 'CANCELED' | 'MOVED';
       canceledByUserId?: string;
     }): Promise<string> {
       const id = randomUUID();
@@ -195,6 +195,20 @@ describeIfDb(
         canceledBy: null,
         refunds: [],
       });
+    });
+
+    // move-sale / T2 (doc 79 §7) — the origin of a move stays readable.
+    it('reads a MOVED sale (lines and payments as they were)', async () => {
+      const cashierId = await seedUser('Cashier');
+      const saleId = await seedSale({
+        tenantId,
+        userId: cashierId,
+        status: 'MOVED',
+      });
+
+      const detail = await repo.findOneWithRelations(saleId);
+      expect(detail).not.toBeNull();
+      expect(detail).toMatchObject({ id: saleId, status: 'MOVED' });
     });
 
     it('keeps draft sales out of the detail read', async () => {

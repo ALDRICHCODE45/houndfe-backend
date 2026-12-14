@@ -1703,7 +1703,8 @@ describe('PrismaSaleRepository', () => {
           where: {
             id: 'sale-1',
             tenantId: 'tenant-1',
-            status: { in: ['CONFIRMED', 'CANCELED'] },
+            // move-sale / T2 — a MOVED sale stays readable (doc 79 §7).
+            status: { in: ['CONFIRMED', 'CANCELED', 'MOVED'] },
           },
           include: expect.objectContaining({
             // bot-sale-cancel / T4 — + the store credit balance.

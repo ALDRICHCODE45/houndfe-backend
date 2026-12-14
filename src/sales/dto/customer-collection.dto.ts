@@ -220,7 +220,7 @@ export interface CollectionResponseDto {
  */
 export interface CollectionReadSaleDto extends CollectionSaleResponseDto {
   paymentIds: string[];
-  saleStatus: 'CONFIRMED' | 'CANCELED';
+  saleStatus: 'CONFIRMED' | 'CANCELED' | 'MOVED';
 }
 
 /**

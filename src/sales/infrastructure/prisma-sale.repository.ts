@@ -3250,9 +3250,14 @@ export class PrismaSaleRepository implements ISaleRepository {
     const prisma = this.tenantPrisma.getClient();
     const tenantId = this.requireTenantId();
     // The detail is readable for confirmed and canceled sales; drafts stay
-    // private to the POS draft endpoints.
+    // private to the POS draft endpoints. move-sale / T2 (doc 79 §7) — a
+    // MOVED sale (origin of a move) keeps its lines and payments readable.
     const sale = await prisma.sale.findFirst({
-      where: { id, tenantId, status: { in: ['CONFIRMED', 'CANCELED'] } },
+      where: {
+        id,
+        tenantId,
+        status: { in: ['CONFIRMED', 'CANCELED', 'MOVED'] },
+      },
       include: {
         // quotation-sale-conversion / T1 — provenance link (S7).
         sourceQuotation: { select: { id: true, folio: true } },

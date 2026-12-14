@@ -147,5 +147,7 @@ export function toDomainMovement(row: CashMovement): DomainCashMovement {
     sourceType: row.sourceType as DomainCashMovement['sourceType'],
     sourceId: row.sourceId,
     reason: row.reason,
+    // move-sale / T2 — only a post-close correction carries the flag.
+    ...(row.afterClose ? { afterClose: true } : {}),
   };
 }

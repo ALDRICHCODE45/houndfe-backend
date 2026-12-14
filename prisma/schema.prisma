@@ -4796,7 +4796,7 @@ model CashMovement {
   // move-sale / T1 (doc 79 §6) — a correction booked after the session was
   // closed (only SALE_MOVED_OUT; CHECK `cash_movements_after_close_kind`,
   // migration-only). Never part of the closing snapshot.
-  afterClose   Boolean?         @default(false)
+  afterClose   Boolean          @default(false)
 
   tenant  Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   session CashSession @relation(fields: [tenantId, sessionId], references: [tenantId, id], onDelete: Restrict, onUpdate: Cascade)
@@ -7417,5 +7417,8 @@ model SaleMove {
   @@index([originTenantId, movedAt])
   @@index([targetTenantId, movedAt])
   @@index([movedById])
+  // move-sale / T2 — the till / closing reads of moved money.
+  @@index([originCashSessionId])
+  @@index([targetCashSessionId])
   @@map("sale_moves")
 }

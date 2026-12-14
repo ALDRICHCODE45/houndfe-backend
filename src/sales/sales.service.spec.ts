@@ -1700,6 +1700,37 @@ describe('SalesService', () => {
       expect(saleRepo.save).not.toHaveBeenCalled();
     });
 
+    // move-sale / T2 (doc 79 §7) — a MOVED sale is read-only too.
+    it('a MOVED sale rejects seller and due-date changes with SALE_MOVED', async () => {
+      const sale = Sale.fromPersistence({
+        id: 'sale-moved-1',
+        userId: 'user-1',
+        status: 'MOVED',
+        sellerUserId: 'seller-1',
+        confirmedAt: new Date('2026-05-15T18:00:00.000Z'),
+        dueDate: null,
+        items: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      saleRepo.findById.mockResolvedValue(sale);
+      (tenantPrisma.getClient as jest.Mock).mockReturnValue({
+        user: { findUnique: jest.fn().mockResolvedValue({ id: 'seller-2' }) },
+      });
+      await expect(
+        service.assignSeller(sale.id, 'actor-1', { sellerUserId: 'seller-2' }),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      await expect(
+        service.clearSeller(sale.id, 'actor-1'),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      await expect(
+        service.setDueDate(sale.id, { dueDate: '2099-01-01T00:00:00.000Z' }),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      expect(sale.sellerUserId).toBe('seller-1');
+      expect(saleRepo.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
     it('setDueDate keeps SALE_NOT_FOUND for a draft sale', async () => {
       saleRepo.findById.mockResolvedValue(
         Sale.fromPersistence({

@@ -245,6 +245,7 @@ import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import {
   InvalidDueDateError,
   SaleCanceledError,
+  SaleMovedError,
   SaleFullyPaidError,
   SellerNotFoundError,
 } from './domain/sale.errors';
@@ -9100,6 +9101,10 @@ export class SalesService {
     const sale = await this.saleRepo.findById(saleId);
     if (sale?.status === 'CANCELED') {
       throw new SaleCanceledError();
+    }
+    // move-sale / T2 (doc 79 §7) — the origin of a move is read-only.
+    if (sale?.status === 'MOVED') {
+      throw new SaleMovedError();
     }
     if (!sale || sale.status !== 'CONFIRMED') {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');

@@ -46,8 +46,14 @@ export class StockPlan {
     }
   }
 
-  /** Sale line: variant lines hit the variant, product lines go FEFO (S6). */
-  charge(item: StockChargeItem): void {
+  /**
+   * Sale line: variant lines hit the variant, product lines go FEFO (S6).
+   * move-sale / T2 — `allowNegative` (the destination of a moved sale only):
+   * the variant, or what non-expired lots cannot cover from the untracked
+   * portion, may go below zero; a lot never does.
+   */
+  charge(item: StockChargeItem, opts: { allowNegative?: boolean } = {}): void {
+    const allowNegative = opts.allowNegative === true;
     if (item.variantId) {
       this.apply({
         bucket: {
@@ -56,6 +62,7 @@ export class StockPlan {
           variantId: item.variantId,
         },
         delta: -item.quantity,
+        allowNegative,
       });
       return;
     }
@@ -64,7 +71,9 @@ export class StockPlan {
     const allocations = allocateFefo({
       productId: item.productId,
       quantity: item.quantity,
-      untrackedAvailable: this.untracked(product),
+      untrackedAvailable: allowNegative
+        ? Number.MAX_SAFE_INTEGER
+        : this.untracked(product),
       lots: product.lots,
       today: this.today,
     });
@@ -74,6 +83,7 @@ export class StockPlan {
           ? { kind: 'LOT', productId: item.productId, lotId: a.lotId }
           : { kind: 'PRODUCT_UNTRACKED', productId: item.productId },
         delta: -a.quantity,
+        allowNegative: a.lotId ? false : allowNegative,
       });
     }
   }
@@ -260,7 +270,13 @@ export class StockPlan {
       change,
     );
     const untracked = this.untracked(product);
-    if (untracked + change.delta < 0) {
+    // move-sale / T2 — only a DECREASE is refused below zero: an increase
+    // of a negative bucket (left by a moved sale, S6) recovers it.
+    if (
+      change.delta < 0 &&
+      untracked + change.delta < 0 &&
+      change.allowNegative !== true
+    ) {
       throw new InsufficientStockError(
         'PRODUCT_UNTRACKED',
         productId,
@@ -300,7 +316,7 @@ export class StockPlan {
         -change.delta,
       );
     }
-    if (product.quantity + change.delta < 0) {
+    if (change.delta < 0 && product.quantity + change.delta < 0) {
       throw new InsufficientStockError(
         'PRODUCT',
         productId,
@@ -334,7 +350,11 @@ export class StockPlan {
     const variant = product.variants.find((v) => v.id === variantId);
     if (!variant) throw new StockBucketNotFoundError('VARIANT', variantId);
     this.checkVersion('VARIANT', variantId, variant.stockVersion, change);
-    if (variant.quantity + change.delta < 0) {
+    if (
+      change.delta < 0 &&
+      variant.quantity + change.delta < 0 &&
+      change.allowNegative !== true
+    ) {
       throw new InsufficientStockError(
         'VARIANT',
         variantId,

@@ -13,6 +13,7 @@ import {
 import {
   InvalidDueDateError,
   SaleCanceledError,
+  SaleMovedError,
   SaleNotCancellableError,
   SaleDeliveredCannotCancelError,
   SaleNotDeliverableError,
@@ -23,7 +24,8 @@ import {
   type ShippingAddressSnapshot,
 } from './shipping-address-snapshot';
 
-export type SaleStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELED';
+/** move-sale / T2 — MOVED: the origin of a move (read-only, doc 79 §7). */
+export type SaleStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELED' | 'MOVED';
 export type SaleChannel = 'POS' | 'ONLINE';
 export type SaleDeliveryStatus =
   | 'PENDING'
@@ -913,10 +915,16 @@ export class Sale {
     this._sellerUserId = null;
   }
 
-  /** A canceled sale stays readable but is frozen for edits. */
+  /**
+   * A canceled sale stays readable but is frozen for edits; so is a moved
+   * one (move-sale / T2, doc 79 §7).
+   */
   private ensureNotCanceled(): void {
     if (this.status === 'CANCELED') {
       throw new SaleCanceledError();
+    }
+    if (this.status === 'MOVED') {
+      throw new SaleMovedError();
     }
   }
 

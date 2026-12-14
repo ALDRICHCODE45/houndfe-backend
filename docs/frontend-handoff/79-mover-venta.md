@@ -1,6 +1,6 @@
 # 79 — Mover una venta a otra sucursal
 
-Estado: **contrato propuesto (diseño)**, sin implementar. Origen: `frontend-houndfe-move-sale/odd/tasks/move-sale.md` (S1-S8, decisiones del dueño del 2026-12-11 y 2026-12-14).
+Estado: **fases 1 y 2 implementadas** (elegibilidad, vista previa y mover con la caja de origen abierta; detalle de la fase 2 en §11). Fases 3 y 4 pendientes. Origen: `frontend-houndfe-move-sale/odd/tasks/move-sale.md` (S1-S8, decisiones del dueño del 2026-12-11 y 2026-12-14).
 
 Para corregir una venta registrada en la sucursal equivocada. Decisiones del dueño: **se corrige todo** (stock, dinero, folio, cliente) en una sola operación de todo o nada; el dinero entra a una **caja abierta del destino** que elige la persona; **folio nuevo** en el destino y la venta original queda como «Movida a…»; un producto no vinculado se **copia o se vincula** ahí mismo; el stock del destino **puede quedar negativo con aviso**; las ventas complejas se **bloquean con el motivo en palabras**; motivo obligatorio y rastro visible en las dos sucursales.
 
@@ -100,7 +100,7 @@ Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `
 - `reason` obligatorio (3–500 caracteres).
 - Todo en una transacción: copias o vínculos de productos y cliente pedidos, stock (§5), dinero (§6), folio, venta nueva, estado `MOVED`, auditoría. `201` → `{ "originSaleId", "targetSaleId", "targetFolio", "warnings": ["NEGATIVE_STOCK"] }`.
 - Idempotencia: repetir con el mismo `Idempotency-Key` después de un movimiento exitoso devuelve **el mismo `201`**. Tras un corte de red, la forma de confirmar es `GET /sales/:id` (`movedTo`).
-- Errores: 409 `CONFLICT` con `changed: ["SALE" | "STOCK" | "LINKS" | "CUSTOMER" | "TILLS" | "METHODS"]` (qué parte cambió, para marcar esas secciones «Cambió»; la persona vuelve a ver la vista previa), 409 `TARGET_TILL_CLOSED`, 409 `ALREADY_MOVED`, 422 con los códigos de §2, 400 `RESOLUTION_REQUIRED` (falta resolver una línea, el cliente o un método de pago), 409 `CONCURRENT_UPDATE_CONFLICT` (reintentar).
+- Errores: 409 `CONFLICT` con `changed: ["SALE" | "STOCK" | "LINKS" | "CUSTOMER" | "TILLS" | "METHODS"]` (qué parte cambió, para marcar esas secciones «Cambió»; la persona vuelve a ver la vista previa), 409 `TARGET_TILL_CLOSED`, 409 `ALREADY_MOVED`, 422 con los códigos de §2, 400 `RESOLUTION_REQUIRED` (falta resolver una línea, el cliente o un método de pago), 409 `CONCURRENT_UPDATE_CONFLICT` (reintentar). Lista completa y formas exactas en §11.
 
 ## 5. Stock y kardex
 - Origen: cada línea **devuelve** su stock (como al cancelar), con movimiento nuevo `SALE_MOVE_RETURN` («Venta movida a Norte · A-…»).
@@ -142,3 +142,50 @@ Clave nueva `move:Sale` (acción `move`, sujeto `Sale`), en **las dos** sucursal
 4. Lecturas, lista y filtro, historial y avisos.
 
 Riesgo alto (stock, dinero, folios): cada fase con verificación independiente y pruebas de concurrencia.
+
+## 11. Fase 2 implementada — `POST /sales/:id/move`
+
+Permiso de la ruta: `move:Sale` en la sucursal de la sesión (origen). Dentro de la transacción se vuelve a comprobar todo: ser miembro activo y tener `move:Sale` en **las dos** sucursales, y cada bloqueo de §2.
+
+**Cuerpo y respuesta**: como §4. `reason` se recorta y debe quedar entre 3 y 500 caracteres. `201` → `{ "originSaleId", "targetSaleId", "targetFolio", "warnings": [] }`, con `warnings` ⊂ `["IMAGES_NOT_COPIED", "NEGATIVE_STOCK"]` (orden alfabético; `IMAGES_NOT_COPIED`: un producto copiado tenía imágenes y la copia se hizo sin ellas, se pueden subir después). Cabecera `Cache-Control: no-store`.
+
+**Resoluciones** (se validan contra lo que mostraría la vista previa en ese momento):
+- Líneas `NOT_LINKED`: `COPY` (copia vinculada **sin stock y sin imágenes**, necesita `create:Product` en el destino; el costo solo con `read:ProductCost` en el origen) o `LINK_EXISTING` + `targetProductId` (cualquier producto del destino; necesita `read:Product` en el destino y `update:Product` en cada sucursal cuyo vínculo cambia, reglas del doc 75 §6.2). Las líneas de un mismo producto llevan la misma resolución. Una línea con variante necesita su variante emparejada en el destino.
+- Líneas `LINKED`: no llevan resolución (si se manda → `RESOLUTION_INVALID`).
+- Cliente `NOT_LINKED`: `COPY` (copia vinculada sin mascotas, necesita `create:Customer` en el destino; los parecidos que mostró la vista previa quedan como «es otro cliente»), `LINK_EXISTING` + `targetCustomerId` **o** `matchToken` de los `candidates` (necesita `update:Customer` en el origen, doc 76 §5.2) o `NO_CUSTOMER`. Cliente `LINKED`: `LINKED` (por omisión) o `NO_CUSTOMER`. Sin cliente: nada o `NO_CUSTOMER`.
+- Pagos: cada pago que no es efectivo necesita uno de **sus** `targetMethodOptions`; si no hay ninguno (o la persona no puede ver el catálogo del destino) → `RESOLUTION_REQUIRED`. El efectivo no lleva método.
+
+**Errores**:
+
+| HTTP | `code` | Cuándo / campos extra |
+|---|---|---|
+| 400 | `IDEMPOTENCY_KEY_REQUIRED` / `IDEMPOTENCY_KEY_TOO_LONG` | falta la cabecera `Idempotency-Key` / más de 200 caracteres |
+| 400 | `INVALID_ARGUMENT` | `reason` fuera de 3–500 (o el cuerpo no cumple la forma) |
+| 400 | `MOVE_TOKEN_INVALID` | el `token` no es de una vista previa |
+| 400 | `RESOLUTION_REQUIRED` | `missing: { lines: [lineId…], customer: bool, payments: [paymentId…] }` — todo lo que falta de una vez |
+| 400 | `RESOLUTION_INVALID` | `field` (`productResolutions` / `customerResolution` / `paymentMethodResolutions`) y `reason` (p. ej. `NO_PERMISSION`, `SKU_TAKEN`, `GROUP_CONFLICT`, `ALREADY_LINKED`, `TARGET_ARCHIVED`, `TARGET_LOTS`, `TARGET_BULK`, `VARIANT_NOT_LINKED`, `MATCH_TOKEN_EXPIRED`) |
+| 404 | `SALE_NOT_FOUND` | la venta no es de la sucursal de la sesión |
+| 409 | `ALREADY_MOVED` | ya se movió |
+| 409 | `CONFLICT` | `changed: [...]` (§4) |
+| 409 | `MOVE_TOKEN_EXPIRED` | pasaron los 15 minutos de `expiresAt` |
+| 409 | `TARGET_TILL_CLOSED` | la caja elegida ya no está abierta o no es de la persona |
+| 409 | `ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED` | la caja donde se cobró ya está en arqueo o cerrada (llega en la fase 3) |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | esa `Idempotency-Key` ya se usó para otro movimiento (otra venta, otra persona u otro cuerpo) |
+| 409 | `CONCURRENT_UPDATE_CONFLICT` | otro cambio a la vez (bloqueo, tiempo de espera); reintentar |
+| 422 | `MOVE_BLOCKED` | `codes` / `blockers` de §2 |
+
+**Idempotencia**: la misma `Idempotency-Key` con el mismo cuerpo (el `token` no cuenta) después de un éxito devuelve **el mismo `201`**; dos envíos simultáneos con la misma clave: uno mueve y el otro recibe el mismo `201`.
+
+**Vista previa (cambios de la fase 2)**:
+- Un producto vinculado del destino que está archivado, lleva lotes o se vende a granel bloquea con 422 `MOVE_BLOCKED` y `TARGET_PRODUCT_INACTIVE` / `TARGET_PRODUCT_HAS_LOTS` / `TARGET_PRODUCT_BULK` (mensaje con el nombre del producto). Esos productos tampoco salen como `candidates`.
+- Sin `read:Product` en el destino: `stockOnHand` / `stockAfter` en `null` (sin aviso) y `candidates: []`. Sin `read:Sale` en el destino (la regla del catálogo del POS): `targetMethodOptions: []`.
+- Los `candidates` de cliente se buscan solo en el destino (antes del tope de 20).
+
+**Qué escribe** (una sola transacción en las dos sucursales; si algo falla no queda nada, ni copias ni vínculos):
+- Venta nueva del destino: `CONFIRMED`, folio nuevo del destino, `confirmedAt` original, mismas líneas (precio, descuento, cantidad, nombre como se cobró), mismos totales, cambio y pagos; la registra la persona que mueve; el vendedor se conserva si es miembro del destino; sin promoción, mascota ni lista de precios del origen (una línea de recompensa 2x1 conserva su promoción para que su importe se siga leyendo igual).
+- Stock: §5. Los movimientos `SALE_MOVE_RETURN` / `SALE_MOVE_SALE` traen en el kardex (`GET /inventory/movements`) `move: { originTenantId, originBranchName, originFolio, targetTenantId, targetBranchName, targetFolio }`; las demás filas no traen `move`. Stock negativo en lecturas: las cantidades salen con signo (`quantity: -1`, `quantityDisplay: "-1"`, `sellable: -1`, `stockOnHand: -1`); cualquier entrada posterior (recepción, ajuste, traspaso) lo recupera aunque siga negativo; una venta normal no vende de un stock negativo.
+- Dinero (§6, caja de origen abierta): un `SALE_MOVED_OUT` por pago en la caja de origen y un `SALE_MOVED_IN` por pago en la caja elegida, con el canal de cada pago (el del método del destino en tarjeta/transferencia) y el motivo. En efectivo se mueve lo que quedó en el cajón (pagado menos cambio). Si la venta no dejó movimientos en ninguna caja, no se mueve dinero de caja.
+- La venta original queda `MOVED` (solo lectura: cambiar vendedor o vencimiento → 422 `SALE_MOVED`; cobrar, abonar o cancelar ya lo rechazaban). `GET /sales/:id` la sigue mostrando con `status: "MOVED"`; `movedTo` / `movedFrom` llegan en la fase 4.
+- Aviso: queda el evento `sale.moved` en las dos sucursales; el aviso a quienes tienen `move:Sale` llega en la fase 4.
+- Corte: la línea de la venta en el detalle del corte trae `saleStatus: "MOVED"` y `movedOutCents` (origen) / `movedInCents` (destino) cuando hay dinero movido; el PDF del corte la marca «Movida a otra sucursal» / «Movida desde otra sucursal».
+

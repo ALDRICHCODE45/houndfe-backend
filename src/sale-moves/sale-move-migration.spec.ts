@@ -127,7 +127,7 @@ describe('move-sale migration (T1)', () => {
     expect(block('enum', 'CashMovementKind')).toMatch(/\bSALE_MOVED_OUT\b/);
     expect(block('enum', 'CashMovementKind')).toMatch(/\bSALE_MOVED_IN\b/);
     expect(block('model', 'CashMovement')).toMatch(
-      /afterClose\s+Boolean\?\s+@default\(false\)/,
+      /afterClose\s+Boolean\s+@default\(false\)/,
     );
     const model = block('model', 'SaleMove');
     expect(model).toMatch(/@@map\("sale_moves"\)/);

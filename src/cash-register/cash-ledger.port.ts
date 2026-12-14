@@ -53,4 +53,21 @@ export interface ICashLedger {
     receivedCents: number;
     occurredAt: Date;
   }): Promise<void>;
+
+  /**
+   * move-sale / T2 (doc 79 §6) — a moved sale's money: OUT of the origin
+   * session (OPEN, not frozen; any owner) as SALE_MOVED_OUT, or IN to the
+   * actor's own OPEN target session as SALE_MOVED_IN; one row per payment
+   * (`amountCents` = what it left in the till, cash net of change; zero
+   * skipped), source SALE_MOVE + the payment id, `reason` the move reason.
+   * Requires the caller's transaction bound to that session's tenant.
+   */
+  recordSaleMove(input: {
+    direction: 'OUT' | 'IN';
+    sessionId: string;
+    actorId: string;
+    reason: string;
+    payments: readonly CashLedgerPayment[];
+    occurredAt: Date;
+  }): Promise<void>;
 }

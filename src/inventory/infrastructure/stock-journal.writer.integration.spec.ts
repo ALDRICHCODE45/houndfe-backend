@@ -244,6 +244,165 @@ describeIfDb('StockJournalWriter (PostgreSQL integration)', () => {
     ).toBe(0);
   });
 
+  it('move-sale T2 (S6): only chargeMovedSale goes negative (SALE_MOVE_SALE); charge still refuses', async () => {
+    const product = await db().product.create({
+      data: { name: 'Destino', tenantId: TENANT, quantity: 1 },
+    });
+    await expect(
+      tx(() =>
+        writer.charge(
+          [{ productId: product.id, quantity: 3 }],
+          { saleId: 'sale-n', actor: ACTOR },
+          NOW,
+        ),
+      ),
+    ).rejects.toBeInstanceOf(InsufficientStockError);
+    const rows = await tx(() =>
+      writer.chargeMovedSale(
+        [{ productId: product.id, quantity: 3 }],
+        { saleId: 'sale-moved', actor: ACTOR },
+        NOW,
+      ),
+    );
+    expect(rows).toEqual([
+      expect.objectContaining({
+        type: 'SALE_MOVE_SALE',
+        groupType: 'SALE',
+        groupId: 'sale-moved',
+        delta: -3,
+        balanceAfter: -2,
+      }),
+    ]);
+    expect(
+      (await db().product.findUniqueOrThrow({ where: { id: product.id } }))
+        .quantity,
+    ).toBe(-2);
+
+    // (1) Any increase recovers it, even landing below zero.
+    const up = await tx(() =>
+      writer.apply(
+        [
+          {
+            bucket: { kind: 'PRODUCT_UNTRACKED', productId: product.id },
+            delta: 1,
+          },
+        ],
+        {
+          type: 'ADJUSTMENT',
+          groupType: 'ADJUSTMENT',
+          groupId: 'adj-1',
+          actor: ACTOR,
+        },
+        NOW,
+      ),
+    );
+    expect(up).toEqual([
+      expect.objectContaining({ delta: 1, balanceAfter: -1 }),
+    ]);
+    // (2) A normal charge that would take it further down is refused (app)…
+    await expect(
+      tx(() =>
+        writer.charge(
+          [{ productId: product.id, quantity: 1 }],
+          { saleId: 'sale-n2', actor: ACTOR },
+          NOW,
+        ),
+      ),
+    ).rejects.toBeInstanceOf(InsufficientStockError);
+    // … and the database CHECK rejects a direct decreasing SALE row too
+    // (only SALE_MOVE_SALE may take a bucket below zero).
+    const row = {
+      tenantId: TENANT,
+      productId: product.id,
+      productName: 'Destino',
+      bucketKind: 'PRODUCT_UNTRACKED' as const,
+      delta: -1,
+      balanceAfter: -2,
+      productBalanceAfter: -2,
+      groupType: 'SALE' as const,
+      groupId: 'sale-raw',
+      actorDisplayName: 'Sistema',
+    };
+    await expect(
+      db().stockMovement.create({ data: { ...row, type: 'SALE' } }),
+    ).rejects.toThrow(/stock_movements_balance_check/);
+    await expect(
+      db().stockMovement.create({ data: { ...row, type: 'ADJUSTMENT' } }),
+    ).rejects.toThrow(/stock_movements_balance_check/);
+    expect(
+      (await db().product.findUniqueOrThrow({ where: { id: product.id } }))
+        .quantity,
+    ).toBe(-1);
+  });
+
+  it('move-sale T2 (S6): a stocked sibling variant sells while the product total is negative', async () => {
+    const product = await db().product.create({
+      data: { name: 'Collar', tenantId: TENANT, hasVariants: true },
+    });
+    const m = await db().variant.create({
+      data: { tenantId: TENANT, productId: product.id, name: 'M', quantity: 0 },
+    });
+    const l = await db().variant.create({
+      data: { tenantId: TENANT, productId: product.id, name: 'L', quantity: 1 },
+    });
+    await tx(() =>
+      writer.chargeMovedSale(
+        [{ productId: product.id, variantId: m.id, quantity: 5 }],
+        { saleId: 'sale-moved-v', actor: ACTOR },
+        NOW,
+      ),
+    );
+    const sold = await tx(() =>
+      writer.charge(
+        [{ productId: product.id, variantId: l.id, quantity: 1 }],
+        { saleId: 'sale-l', actor: ACTOR },
+        NOW,
+      ),
+    );
+    expect(sold).toEqual([
+      expect.objectContaining({
+        type: 'SALE',
+        balanceAfter: 0,
+        productBalanceAfter: -5,
+      }),
+    ]);
+    await db().stockMovement.deleteMany({ where: { tenantId: TENANT } });
+    await db().variant.deleteMany({ where: { productId: product.id } });
+  });
+
+  it('move-sale T2: a moved sale returns its units as SALE_MOVE_RETURN, then counts as reversed', async () => {
+    const { product, a } = await seedLotsProduct();
+    await tx(() =>
+      writer.charge(
+        [{ productId: product.id, quantity: 3 }],
+        { saleId: 'sale-o', actor: ACTOR },
+        NOW,
+      ),
+    );
+    const back = await tx(() =>
+      writer.reverseSale(
+        { saleId: 'sale-o', actor: ACTOR, reversalType: 'SALE_MOVE_RETURN' },
+        NOW,
+      ),
+    );
+    expect(back.status).toBe('REVERSED');
+    expect(back.movements).toEqual([
+      expect.objectContaining({
+        type: 'SALE_MOVE_RETURN',
+        lotId: a.id,
+        delta: 3,
+      }),
+    ]);
+    const again = await tx(() =>
+      writer.reverseSale({ saleId: 'sale-o', actor: ACTOR }, NOW),
+    );
+    expect(again.status).toBe('ALREADY_REVERSED');
+    expect(
+      (await db().product.findUniqueOrThrow({ where: { id: product.id } }))
+        .quantity,
+    ).toBe(70);
+  });
+
   it('serialises concurrent charges so exactly one of two oversells fails', async () => {
     const product = await db().product.create({
       data: { name: 'Race', tenantId: TENANT, quantity: 10 },

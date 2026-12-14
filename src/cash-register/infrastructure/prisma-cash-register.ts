@@ -77,6 +77,7 @@ import {
   recordPayments as ledgerRecordPayments,
   recordRefund as ledgerRecordRefund,
   recordDriverHandover as ledgerRecordDriverHandover,
+  recordSaleMove as ledgerRecordSaleMove,
 } from './cash-adapter-ledger';
 import { manualMovement } from './cash-adapter-movements';
 import { openSession } from './cash-adapter-opening';
@@ -275,6 +276,23 @@ export class PrismaCashRegisterApplication
     const tenantId = this.tenantPrisma.getTenantId();
     const tx = this.tenantPrisma.getClient();
     await ledgerRecordDriverHandover(tx, tenantId, input);
+  }
+
+  async recordSaleMove(input: {
+    direction: 'OUT' | 'IN';
+    sessionId: string;
+    actorId: string;
+    reason: string;
+    payments: readonly CashLedgerPayment[];
+    occurredAt: Date;
+  }): Promise<void> {
+    requireAmbientTransaction(
+      this.tenantPrisma.isInTransaction(),
+      'recordSaleMove',
+    );
+    const tenantId = this.tenantPrisma.getTenantId();
+    const tx = this.tenantPrisma.getClient();
+    await ledgerRecordSaleMove(tx, tenantId, input);
   }
 
   // ── Idempotency helpers ─────────────────────────────────────────────

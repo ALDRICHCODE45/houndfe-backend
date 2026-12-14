@@ -29,5 +29,7 @@ import { CustomerLinkCopyStore } from './customer-link-copy.store';
   ],
   controllers: [CustomerLinkCopiesController],
   providers: [CustomerLinkCopies, CustomerLinkCopyStore],
+  // move-sale / T2 — the in-transaction COPY / LINK_EXISTING of a move.
+  exports: [CustomerLinkCopies],
 })
 export class CustomerLinkCopiesModule {}

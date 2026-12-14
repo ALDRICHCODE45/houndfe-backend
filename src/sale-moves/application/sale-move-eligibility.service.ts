@@ -19,6 +19,7 @@
  * the CASL ability built for that branch), never by role.
  */
 import { Injectable, NotFoundException } from '@nestjs/common';
+import type { AppAbility } from '../../auth/authorization/domain/permission';
 import { BranchAuthority } from '../../product-links/branch-authority';
 import {
   computeSaleBlockers,
@@ -52,6 +53,12 @@ export interface MoveAssessment {
   view: MoveEligibilityView;
   /** The requested target's writable tills (only with a target). */
   targetTills: WritableTill[];
+  /**
+   * The person's ability in the requested target (null without a target or
+   * when they are not an active member there): what the preview may show
+   * of it (verify L1).
+   */
+  targetAbility: AppAbility | null;
 }
 
 export const SALE_NOT_FOUND = 'SALE_NOT_FOUND';
@@ -122,12 +129,13 @@ export class SaleMoveEligibility {
 
     let target: MoveTargetView | undefined;
     let targetTills: WritableTill[] = [];
+    let targetAbility: AppAbility | null = null;
     if (targetTenantId !== undefined) {
-      ({ target, tills: targetTills } = await this.assessTarget(
-        userId,
-        originTenantId,
-        targetTenantId,
-      ));
+      ({
+        target,
+        tills: targetTills,
+        ability: targetAbility,
+      } = await this.assessTarget(userId, originTenantId, targetTenantId));
     }
 
     const canMove =
@@ -137,6 +145,7 @@ export class SaleMoveEligibility {
       sale,
       view: { canMove, blockers, targets, ...(target ? { target } : {}) },
       targetTills,
+      targetAbility,
     };
   }
 
@@ -144,7 +153,11 @@ export class SaleMoveEligibility {
     userId: string,
     originTenantId: string,
     targetTenantId: string,
-  ): Promise<{ target: MoveTargetView; tills: WritableTill[] }> {
+  ): Promise<{
+    target: MoveTargetView;
+    tills: WritableTill[];
+    ability: AppAbility | null;
+  }> {
     if (targetTenantId === originTenantId) {
       const blockers = computeTargetBlockers({
         originTenantId,
@@ -161,6 +174,7 @@ export class SaleMoveEligibility {
           blockers,
         },
         tills: [],
+        ability: null,
       };
     }
     const access = await this.authority.accessIn(userId, targetTenantId);
@@ -185,6 +199,7 @@ export class SaleMoveEligibility {
           blockers,
         },
         tills: [],
+        ability: null,
       };
     }
     const tills = await this.reader.writableTills(targetTenantId, userId);
@@ -203,6 +218,7 @@ export class SaleMoveEligibility {
         blockers,
       },
       tills,
+      ability: access.ability,
     };
   }
 }

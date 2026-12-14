@@ -113,6 +113,12 @@ export interface CashMovement {
   readonly sourceId: string;
   /** Required for MANUAL movements; ignored otherwise. */
   readonly reason?: string | null;
+  /**
+   * move-sale (doc 79 §6) — a correction booked after the session closed
+   * (SALE_MOVED_OUT only). Never part of the expected cash of that cut.
+   * Absent = false.
+   */
+  readonly afterClose?: boolean;
 }
 
 export interface CashCountLine {

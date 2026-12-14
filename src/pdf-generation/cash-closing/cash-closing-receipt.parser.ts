@@ -262,6 +262,20 @@ function parseSale(value: unknown, field: string): CashClosingReceiptSale {
       raw.pendingRefundCents === undefined
         ? null
         : readInteger(raw.pendingRefundCents, `${field}.pendingRefundCents`),
+    // move-sale / T2 — only on lines of a moved sale.
+    ...(raw.movedOutCents === undefined
+      ? {}
+      : {
+          movedOutCents: readInteger(
+            raw.movedOutCents,
+            `${field}.movedOutCents`,
+          ),
+        }),
+    ...(raw.movedInCents === undefined
+      ? {}
+      : {
+          movedInCents: readInteger(raw.movedInCents, `${field}.movedInCents`),
+        }),
   };
 }
 
@@ -269,7 +283,12 @@ function readSaleStatus(
   value: unknown,
   field: string,
 ): CashClosingReceiptSaleStatus {
-  if (value === 'DRAFT' || value === 'CONFIRMED' || value === 'CANCELED') {
+  if (
+    value === 'DRAFT' ||
+    value === 'CONFIRMED' ||
+    value === 'CANCELED' ||
+    value === 'MOVED'
+  ) {
     return value;
   }
   return fail(field);

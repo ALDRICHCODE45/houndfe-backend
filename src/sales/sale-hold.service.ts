@@ -58,7 +58,7 @@ export interface SaleHoldUpdatedEvent {
 }
 
 type LockedHoldRow = {
-  status: 'DRAFT' | 'CONFIRMED' | 'CANCELED';
+  status: 'DRAFT' | 'CONFIRMED' | 'CANCELED' | 'MOVED';
   paymentStatus: 'PAID' | 'PARTIAL' | 'CREDIT' | null;
   paidCents: number;
   paymentIntent: 'IN_STORE' | null;

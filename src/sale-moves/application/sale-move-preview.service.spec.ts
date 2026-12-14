@@ -554,4 +554,90 @@ describe('SaleMovePreview (doc 79 §3)', () => {
       expect(reader.calls.some((c) => c.startsWith('folio'))).toBe(false);
     });
   });
+
+  describe('T2 — target product suitability (verify M3)', () => {
+    it.each([
+      ['ARCHIVED', 'TARGET_PRODUCT_INACTIVE'],
+      ['LOTS', 'TARGET_PRODUCT_HAS_LOTS'],
+      ['BULK', 'TARGET_PRODUCT_BULK'],
+    ] as const)(
+      'a linked target product %s blocks with %s',
+      async (problem, code) => {
+        const links = new Map(linked);
+        links.set('line-1', {
+          ...(linked.get('line-1') as Extract<LineLink, { status: 'LINKED' }>),
+          problem,
+          targetName: 'Croquetas 2kg',
+        });
+        const { preview } = setup({ lineLinks: links });
+        const error = (await preview
+          .preview(USER, ORIGIN, 'sale-1', NORTE, NOW)
+          .catch((e: unknown) => e)) as UnprocessableEntityException;
+        expect(error).toBeInstanceOf(UnprocessableEntityException);
+        const body = error.getResponse() as {
+          codes: string[];
+          blockers: Array<{ message: string }>;
+        };
+        expect(body.codes).toEqual([code]);
+        expect(body.blockers[0].message).toContain('Croquetas 2kg');
+      },
+    );
+  });
+
+  describe('T2 — what the person may see of the target (verify L1)', () => {
+    it('without read:Product there: no stock numbers, no product candidates', async () => {
+      const w: Partial<FakeWorld> = {
+        grants: {
+          [ORIGIN]: [
+            ['read', 'Sale'],
+            ['move', 'Sale'],
+          ],
+          [NORTE]: [
+            ['move', 'Sale'],
+            ['read', 'Sale'],
+          ],
+        },
+        lineLinks: new Map<string, LineLink>([
+          ['line-1', linked.get('line-1')!],
+          ['line-2', { status: 'NOT_LINKED', groupId: null }],
+        ]),
+      };
+      const { preview, reader } = setup(w);
+      const view = await preview.preview(USER, ORIGIN, 'sale-1', NORTE, NOW);
+      expect(view.lines[0].target).toMatchObject({
+        status: 'LINKED',
+        stockOnHand: null,
+        stockAfter: null,
+        negativeWarning: false,
+      });
+      expect(view.lines[1].target).toMatchObject({
+        status: 'NOT_LINKED',
+        candidates: [],
+      });
+      expect(view.warnings).toEqual([]);
+      expect(reader.calls.some((c) => c.startsWith('lineCandidates'))).toBe(
+        false,
+      );
+    });
+
+    it('without read:Sale there (the POS catalog rule): no payment method options', async () => {
+      const { preview, reader } = setup({
+        grants: {
+          [ORIGIN]: [
+            ['read', 'Sale'],
+            ['move', 'Sale'],
+          ],
+          [NORTE]: [
+            ['move', 'Sale'],
+            ['read', 'Product'],
+          ],
+        },
+      });
+      const view = await preview.preview(USER, ORIGIN, 'sale-1', NORTE, NOW);
+      expect(view.payments[0].targetMethodOptions).toEqual([]);
+      expect(reader.calls.some((c) => c.startsWith('activeCatalog'))).toBe(
+        false,
+      );
+    });
+  });
 });

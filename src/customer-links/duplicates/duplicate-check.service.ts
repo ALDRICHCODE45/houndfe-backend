@@ -70,15 +70,24 @@ export class DuplicateCheck {
     private readonly tokens: MatchTokenSealer,
   ) {}
 
+  /**
+   * move-sale / T2 (verify M4) — `onlyTenantId` restricts the search to that
+   * one branch (the move's target) BEFORE the 20-match cap, so matches of
+   * other branches can never push the target's out.
+   */
   async check(
     userId: string,
     sessionTenantId: string,
     input: DuplicateCheckInput,
+    options: { onlyTenantId?: string } = {},
   ): Promise<{ matches: DuplicateMatch[] }> {
     const keys = matchKeysOf(input);
     if (!hasMatchKeys(keys)) return { matches: [] };
     const branches = (await this.authority.memberBranches(userId)).filter(
-      (b) => b.tenantId !== sessionTenantId,
+      (b) =>
+        b.tenantId !== sessionTenantId &&
+        (options.onlyTenantId === undefined ||
+          b.tenantId === options.onlyTenantId),
     );
     if (!branches.length) return { matches: [] };
 

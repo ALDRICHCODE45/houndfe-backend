@@ -61,9 +61,20 @@ export interface CashClosingReceiptSale {
   readonly saleStatus: CashClosingReceiptSaleStatus | null;
   /** smoke SMOKE-03 — refund still owed when frozen; `null` on older lines. */
   readonly pendingRefundCents: number | null;
+  /**
+   * move-sale / T2 — money of the sale moved OUT of this session (origin
+   * of a move) / INTO it (target), non-negative; present only when non-zero.
+   */
+  readonly movedOutCents?: number;
+  readonly movedInCents?: number;
 }
 
-export type CashClosingReceiptSaleStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELED';
+/** move-sale / T2 (H2) — + MOVED (the origin sale of a move). */
+export type CashClosingReceiptSaleStatus =
+  | 'DRAFT'
+  | 'CONFIRMED'
+  | 'CANCELED'
+  | 'MOVED';
 
 /** audit-fixes CAJA-11 — one manual cash entry (CASH_IN) or exit (CASH_OUT). */
 export interface CashClosingReceiptManualMovement {

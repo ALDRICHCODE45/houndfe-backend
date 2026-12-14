@@ -132,6 +132,23 @@ export interface OriginTill {
   registerName: string;
 }
 
+/**
+ * move-sale / T2 (verify M3) — why a target product cannot receive a moved
+ * line: archived, lot-tracked (lots are never chosen by a move) or bulk.
+ */
+export type TargetProductProblem = 'ARCHIVED' | 'LOTS' | 'BULK';
+
+export function targetProductProblem(p: {
+  archivedAt: Date | null;
+  useLotsAndExpirations: boolean;
+  soldInBulk: boolean;
+}): TargetProductProblem | null {
+  if (p.archivedAt !== null) return 'ARCHIVED';
+  if (p.useLotsAndExpirations) return 'LOTS';
+  if (p.soldInBulk) return 'BULK';
+  return null;
+}
+
 export type LineLink =
   | {
       status: 'LINKED';
@@ -140,6 +157,10 @@ export type LineLink =
       variantId: string | null;
       /** null = the target product does not track stock. */
       stockOnHand: number | null;
+      /** Set when the target product cannot take the line (M3). */
+      problem?: TargetProductProblem;
+      /** The target product's name (for the blocker message). */
+      targetName?: string;
     }
   | { status: 'NOT_LINKED'; groupId: string | null };
 
@@ -427,7 +448,16 @@ export class SaleMoveReader {
     const [products, variants] = await Promise.all([
       this.prisma.product.findMany({
         where: { tenantId: targetTenantId, id: { in: targetProductIds } },
-        select: { id: true, useStock: true, type: true, quantity: true },
+        select: {
+          id: true,
+          name: true,
+          useStock: true,
+          type: true,
+          quantity: true,
+          archivedAt: true,
+          useLotsAndExpirations: true,
+          soldInBulk: true,
+        },
       }),
       this.prisma.variant.findMany({
         where: { tenantId: targetTenantId, id: { in: targetVariantIds } },
@@ -452,6 +482,8 @@ export class SaleMoveReader {
         out.set(item.id, { status: 'NOT_LINKED', groupId });
         continue;
       }
+      const problem = targetProductProblem(product);
+      const suitability = problem ? { problem, targetName: product.name } : {};
       if (!item.variantId) {
         out.set(item.id, {
           status: 'LINKED',
@@ -459,6 +491,7 @@ export class SaleMoveReader {
           productId: product.id,
           variantId: null,
           stockOnHand: tracks(product) ? product.quantity : null,
+          ...suitability,
         });
         continue;
       }
@@ -480,6 +513,7 @@ export class SaleMoveReader {
         productId: product.id,
         variantId: variant.id,
         stockOnHand: tracks(product) ? variant.quantity : null,
+        ...suitability,
       });
     }
     return out;
@@ -489,8 +523,9 @@ export class SaleMoveReader {
    * LINK_EXISTING candidates of a not-linked line in the target (doc 75
    * §6.1 matching, codes only): the same trimmed case-insensitive SKU or the
    * same barcode / its UPC-A ↔ EAN-13 twin. Non-archived products (a plain
-   * line) or variants of non-archived products (a variant line). Reasons are
-   * re-derived with the shared `matchReasons`.
+   * line) or variants of non-archived products (a variant line); never a
+   * lot-tracked or bulk product (T2, verify M3: a move cannot sell them).
+   * Reasons are re-derived with the shared `matchReasons`.
    */
   async lineCandidates(
     item: MoveSale['items'][number],
@@ -532,6 +567,8 @@ export class SaleMoveReader {
           JOIN "products" p ON p."id" = v."productId" AND p."tenantId" = v."tenantId"
           WHERE v."tenantId" = ${targetTenantId}
             AND p."archivedAt" IS NULL
+            AND p."useLotsAndExpirations" = false
+            AND p."soldInBulk" = false
             AND (${skuSql('v."sku"')} OR ${codeSql('v."barcode"')})
           ORDER BY p."name", v."name", v."id"
           LIMIT ${MAX_LINE_CANDIDATES * 2}`
@@ -543,6 +580,8 @@ export class SaleMoveReader {
           FROM "products" p
           WHERE p."tenantId" = ${targetTenantId}
             AND p."archivedAt" IS NULL
+            AND p."useLotsAndExpirations" = false
+            AND p."soldInBulk" = false
             AND p."hasVariants" = false
             AND (${skuSql('p."sku"')} OR ${codeSql('p."barcode"')})
           ORDER BY p."name", p."id"

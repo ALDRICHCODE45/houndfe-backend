@@ -91,6 +91,44 @@ const group = (
 const PHONE = { phoneCountryCode: '52', phone: '5512345678' };
 
 describe('DuplicateCheck — POST /customers/duplicate-check (doc 76 §5.1)', () => {
+  it('move-sale T2 (M4): onlyTenantId searches that branch alone, before the cap', async () => {
+    const many = Array.from({ length: MAX_DUPLICATE_MATCHES }, (_, i) =>
+      row({ tenantId: 'norte', id: `n${i}` }),
+    );
+    const { service, store } = setup([
+      ...many,
+      row({ tenantId: 'sur', id: 's1' }),
+    ]);
+    store.find.mockImplementation((search: DuplicateSearch) =>
+      Promise.resolve(
+        [...many, row({ tenantId: 'sur', id: 's1' })].filter((r) =>
+          search.tenantIds.includes(r.tenantId),
+        ),
+      ),
+    );
+    const { matches } = await service.check(
+      'ana',
+      'centro',
+      { ...PHONE },
+      { onlyTenantId: 'sur' },
+    );
+    expect(store.find.mock.calls[0][0].tenantIds).toEqual(['sur']);
+    expect(matches.map((m) => m.customerName)).toEqual(['Roberto Pérez']);
+    expect(matches[0].tenantId).toBe('sur');
+    // A branch the person is not a member of (or the session one) → none.
+    expect(
+      await service.check('ana', 'centro', { ...PHONE }, { onlyTenantId: 'x' }),
+    ).toEqual({ matches: [] });
+    expect(
+      await service.check(
+        'ana',
+        'centro',
+        { ...PHONE },
+        { onlyTenantId: 'centro' },
+      ),
+    ).toEqual({ matches: [] });
+  });
+
   it('nothing to match (no email, phone without country code) → no query', async () => {
     const { service, store } = setup();
     expect(

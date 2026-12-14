@@ -191,7 +191,12 @@ describeIfDb(
         'Sale:read',
         'Sale:move',
       ]);
-      await alsoMemberOf(person.userId, norte, ['Sale:move']);
+      // T2 (verify L1): stock, candidates and the catalog need read access.
+      await alsoMemberOf(person.userId, norte, [
+        'Sale:move',
+        'Sale:read',
+        'Product:read',
+      ]);
       await alsoMemberOf(person.userId, sur, ['Sale:read']);
 
       // Products.

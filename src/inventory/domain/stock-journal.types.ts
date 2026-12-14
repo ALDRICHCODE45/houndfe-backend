@@ -79,6 +79,12 @@ export interface StockChange {
   expectedVersion?: number;
   /** Untracked change on a `useStock=false` product is dropped instead of rejected. */
   skipIfNotStocked?: boolean;
+  /**
+   * move-sale / T2 (doc 79 §5, S6) — the untracked portion / variant may go
+   * below zero. ONLY the destination of a moved sale sets it
+   * (`StockJournalWriter.chargeMovedSale`); a lot never goes negative.
+   */
+  allowNegative?: boolean;
 }
 
 export interface StockActor {

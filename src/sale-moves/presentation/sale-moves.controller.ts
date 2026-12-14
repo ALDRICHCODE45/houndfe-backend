@@ -4,7 +4,9 @@
  *   GET  /sales/:id/move/eligibility?targetTenantId=   read:Sale (session)
  *   POST /sales/:id/move/preview  { targetTenantId }   read:Sale (session)
  *
- * The route guard only asks read:Sale in the session branch; `move:Sale` in
+ *   POST /sales/:id/move  (Idempotency-Key)            move:Sale (session) — T2
+ *
+ * The read routes' guard only asks read:Sale in the session branch; `move:Sale` in
  * the origin and in the target, the memberships and the tills are reported
  * as blockers (eligibility) or as 422 MOVE_BLOCKED (preview). The person and
  * the session branch come only from the JWT. Both are reads (no-store).
@@ -15,6 +17,7 @@ import {
   ForbiddenException,
   Get,
   Header,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -37,7 +40,15 @@ import {
   SaleMovePreview,
   type MovePreviewView,
 } from '../application/sale-move-preview.service';
-import { MoveEligibilityQueryDto, MovePreviewDto } from './sale-move.dto';
+import {
+  SaleMoveCommand,
+  type MoveResult,
+} from '../application/sale-move-command.service';
+import {
+  MoveEligibilityQueryDto,
+  MovePreviewDto,
+  MoveSaleDto,
+} from './sale-move.dto';
 
 @Controller('sales')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -45,6 +56,7 @@ export class SaleMovesController {
   constructor(
     private readonly eligibility: SaleMoveEligibility,
     private readonly previews: SaleMovePreview,
+    private readonly moves: SaleMoveCommand,
   ) {}
 
   @Get(':id/move/eligibility')
@@ -81,5 +93,30 @@ export class SaleMovesController {
       id,
       body.targetTenantId,
     );
+  }
+
+  /**
+   * move-sale / T2 (doc 79 §4) — the move itself, all or nothing. The guard
+   * asks `move:Sale` in the session (origin) branch; membership + `move:Sale`
+   * in BOTH branches are re-checked inside the move's transaction.
+   */
+  @Post(':id/move')
+  @HttpCode(HttpStatus.CREATED)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['move', 'Sale'])
+  move(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: MoveSaleDto,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<MoveResult> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.moves.move({
+      userId: user.userId,
+      originTenantId: user.tenantId,
+      saleId: id,
+      idempotencyKey,
+      body,
+    });
   }
 }

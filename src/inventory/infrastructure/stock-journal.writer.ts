@@ -54,6 +54,13 @@ import type {
  * listeners in between); a cancellation releases them (`SALE_RELEASE`, then
  * the listeners).
  */
+/** move-sale / T2 — the row types that give a sale's units back. */
+type SaleReversalType = 'SALE_CANCELLATION' | 'SALE_MOVE_RETURN';
+const SALE_REVERSAL_TYPES: readonly SaleReversalType[] = [
+  'SALE_CANCELLATION',
+  'SALE_MOVE_RETURN',
+];
+
 /** Migration whose completion marks the moment the journal went live. */
 const JOURNAL_MIGRATION = '20261104020000_inventory_journal_storage';
 
@@ -273,6 +280,37 @@ export class StockJournalWriter {
         // reserved-stock / T1 — an AT_DELIVERY charge reserves the very same
         // FEFO buckets instead of consuming them.
         type: sale.reserve ? 'SALE_RESERVE' : 'SALE',
+        groupType: 'SALE',
+        groupId: sale.saleId,
+        actor: sale.actor,
+      },
+      now,
+    );
+  }
+
+  /**
+   * move-sale / T2 (doc 79 §5; S6) — the destination side of a moved sale:
+   * its lines charged exactly like `charge` (variant lines hit the variant,
+   * product lines FEFO over non-expired lots) as `SALE_MOVE_SALE` rows of
+   * the NEW sale (groupType SALE, groupId = the target sale), except that
+   * the variant / untracked portion may go below zero (the owner allowed a
+   * negative destination stock for this operation only; a lot never goes
+   * negative). The ONLY journal path that accepts a negative balance.
+   */
+  async chargeMovedSale(
+    items: StockChargeItem[],
+    sale: { saleId: string; actor: StockActor },
+    now: Date = new Date(),
+  ): Promise<AppliedStockMovement[]> {
+    const plan = await this.lockAndPlan(
+      items.map((i) => i.productId),
+      now,
+    );
+    for (const item of items) plan.charge(item, { allowNegative: true });
+    return this.persist(
+      plan,
+      {
+        type: 'SALE_MOVE_SALE',
         groupType: 'SALE',
         groupId: sale.saleId,
         actor: sale.actor,
@@ -515,6 +553,11 @@ export class StockJournalWriter {
    * `SALE_CANCELLATION` rows, with the same versioning and locking as any
    * other write. `ALREADY_REVERSED` means cancellation rows exist and nothing
    * was written.
+   *
+   * move-sale / T2 (doc 79 §5) — `reversalType: 'SALE_MOVE_RETURN'` restores
+   * a moved sale's units to the origin with the very same semantics (same
+   * buckets, legacy lines, rescale, backorder allocation afterwards), only
+   * the row type differs. Either type counts as "already reversed".
    */
   async reverseSale(
     sale: {
@@ -522,6 +565,7 @@ export class StockJournalWriter {
       actor: StockActor;
       lines?: StockChargeItem[];
       confirmedAt?: Date | null;
+      reversalType?: SaleReversalType;
     },
     now: Date = new Date(),
   ): Promise<SaleReversalOutcome> {
@@ -568,7 +612,7 @@ export class StockJournalWriter {
     );
     // Re-check under the product locks: a concurrent cancel committed first.
     const reversed = await db.stockMovement.count({
-      where: { ...group, type: 'SALE_CANCELLATION' },
+      where: { ...group, type: { in: [...SALE_REVERSAL_TYPES] } },
     });
     if (reversed > 0) return { status: 'ALREADY_REVERSED', movements: [] };
 
@@ -608,7 +652,7 @@ export class StockJournalWriter {
     const restored = await this.persist(
       plan,
       {
-        type: 'SALE_CANCELLATION',
+        type: sale.reversalType ?? 'SALE_CANCELLATION',
         groupType: 'SALE',
         groupId: sale.saleId,
         actor: sale.actor,
@@ -637,6 +681,7 @@ export class StockJournalWriter {
       actor: StockActor;
       lines?: StockChargeItem[];
       confirmedAt?: Date | null;
+      reversalType?: SaleReversalType;
     },
     group: { tenantId: string; groupType: 'SALE'; groupId: string },
     now: Date,
@@ -659,7 +704,7 @@ export class StockJournalWriter {
     );
     // Re-check under the product locks: a concurrent cancel committed first.
     const reversed = await db.stockMovement.count({
-      where: { ...group, type: 'SALE_CANCELLATION' },
+      where: { ...group, type: { in: [...SALE_REVERSAL_TYPES] } },
     });
     if (reversed > 0) return { status: 'ALREADY_REVERSED', movements: [] };
 
@@ -689,7 +734,7 @@ export class StockJournalWriter {
     const restored = await this.persist(
       plan,
       {
-        type: 'SALE_CANCELLATION',
+        type: sale.reversalType ?? 'SALE_CANCELLATION',
         groupType: 'SALE',
         groupId: sale.saleId,
         actor: sale.actor,

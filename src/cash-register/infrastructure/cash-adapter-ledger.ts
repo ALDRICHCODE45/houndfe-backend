@@ -28,7 +28,10 @@ import {
 } from '../application/cash-application.errors';
 import type { CashLedgerPayment, CashPaymentMethod } from '../cash-ledger.port';
 import type { TenantClient } from './cash-adapter-client';
-import { planLedgerPayments } from './cash-adapter-ledger-movements';
+import {
+  planLedgerPayments,
+  planSaleMoveMovements,
+} from './cash-adapter-ledger-movements';
 import { toDomainSession } from './cash-adapter-mappers';
 import {
   assertActiveMember,
@@ -171,6 +174,55 @@ export async function recordDriverHandover(
   }
   await persistLedgerMovements(tx, tenantId, session, input.actorId, {
     movements: [movement],
+    occurredAt: input.occurredAt,
+  });
+}
+
+/**
+ * move-sale / T2 (doc 79 §6; S2, S3) — the money of a moved sale:
+ *
+ *   OUT — out of the ORIGIN session (one negative SALE_MOVED_OUT per
+ *         payment). Same session row lock and active-membership check as
+ *         every POS path; the session must still take operational movements
+ *         (OPEN, not frozen). The owner may be another cashier: the person
+ *         moving corrects a sale someone else charged (the move permission
+ *         was checked by the caller in that branch).
+ *   IN  — into the chosen TARGET session (one positive SALE_MOVED_IN per
+ *         target payment): exactly the POS ledger rule (owner + OPEN).
+ *
+ * The caller's ambient transaction is required (facade). A post-close
+ * correction (afterClose) is phase 3 and never written here.
+ */
+export async function recordSaleMove(
+  tx: TenantClient,
+  tenantId: string,
+  input: {
+    direction: 'OUT' | 'IN';
+    sessionId: string;
+    actorId: string;
+    reason: string;
+    payments: readonly CashLedgerPayment[];
+    occurredAt: Date;
+  },
+): Promise<void> {
+  assertNonEmptyText(input.reason, 'reason');
+  let session: CashSession;
+  if (input.direction === 'IN') {
+    session = await requireSessionForLedger(
+      tx,
+      tenantId,
+      input.sessionId,
+      input.actorId,
+    );
+  } else {
+    session = await requireSessionLocked(tx, tenantId, input.sessionId);
+    await assertActiveMember(tx, tenantId, input.actorId);
+    assertOperationalWriteAllowed(toDomainSession(session));
+  }
+  const planned = planSaleMoveMovements(session.id, input);
+  if (planned.length === 0) return;
+  await persistLedgerMovements(tx, tenantId, session, input.actorId, {
+    movements: planned,
     occurredAt: input.occurredAt,
   });
 }

@@ -509,7 +509,17 @@ function saleRow(sale: CashClosingReceiptSale): LedgerRowData {
       folio:
         sale.saleStatus === 'CANCELED'
           ? { text: folio, bold: true, sub: 'Cancelada', tone: 'warning' }
-          : { text: folio, bold: true },
+          : sale.saleStatus === 'MOVED' || (sale.movedOutCents ?? 0) > 0
+            ? // move-sale / T2 — its money left this till with the move.
+              {
+                text: folio,
+                bold: true,
+                sub: 'Movida a otra sucursal',
+                tone: 'warning',
+              }
+            : (sale.movedInCents ?? 0) > 0
+              ? { text: folio, bold: true, sub: 'Movida desde otra sucursal' }
+              : { text: folio, bold: true },
       at: formatA4DateTime(sale.firstOccurredAt),
       payments: formatA4Money(sale.paymentsCents),
       change: formatA4Money(sale.changeCents),

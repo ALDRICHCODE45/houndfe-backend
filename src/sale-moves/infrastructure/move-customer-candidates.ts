@@ -30,12 +30,18 @@ export class MoveCustomerCandidates {
     customer: MoveCustomerContact,
     targetTenantId: string,
   ): Promise<MoveCustomerCandidate[]> {
-    const { matches } = await this.duplicates.check(userId, originTenantId, {
-      customerId: customer.id,
-      phoneCountryCode: customer.phoneCountryCode,
-      phone: customer.phone,
-      email: customer.email,
-    });
+    // Only the target, before the 20-match cap (verify M4).
+    const { matches } = await this.duplicates.check(
+      userId,
+      originTenantId,
+      {
+        customerId: customer.id,
+        phoneCountryCode: customer.phoneCountryCode,
+        phone: customer.phone,
+        email: customer.email,
+      },
+      { onlyTenantId: targetTenantId },
+    );
     return matches
       .filter((m) => m.tenantId === targetTenantId)
       .map((m) => ({

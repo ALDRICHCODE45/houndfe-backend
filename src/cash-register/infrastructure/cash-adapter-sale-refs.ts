@@ -10,6 +10,9 @@
  *   - REFUND  → a `SaleRefundSettlement` id → its refund → its `saleId`
  *               (`null` for a store credit payout, bot-sale-cancel / T4)
  *   - MANUAL  → never a sale            → `null`
+ *   - SALE_MOVE → a `SalePayment` id (move-sale doc 79 §6: the origin
+ *               payment for SALE_MOVED_OUT, the target payment for
+ *               SALE_MOVED_IN) → its `saleId`, like PAYMENT
  *
  * Resolution is read-only, tenant-scoped on every table and batched (one
  * query per table for the whole movement list, never per row). A source that
@@ -50,7 +53,12 @@ export async function resolveMovementSales(
   tenantId: string,
   movements: readonly MovementSource[],
 ): Promise<Map<string, MovementSaleRef>> {
-  const paymentIds = idsOf(movements, 'PAYMENT');
+  const paymentIds = [
+    ...new Set([
+      ...idsOf(movements, 'PAYMENT'),
+      ...idsOf(movements, 'SALE_MOVE'),
+    ]),
+  ];
   const changeIds = idsOf(movements, 'SALE');
   const settlementIds = idsOf(movements, 'REFUND');
 
@@ -114,6 +122,7 @@ export async function resolveMovementSales(
   for (const movement of movements) {
     switch (movement.sourceType) {
       case 'PAYMENT':
+      case 'SALE_MOVE':
         result.set(movement.id, refOf(saleOfPayment.get(movement.sourceId)));
         break;
       case 'SALE':

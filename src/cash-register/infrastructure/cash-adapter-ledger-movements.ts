@@ -62,6 +62,47 @@ export function planLedgerPayments(
   return planned;
 }
 
+/**
+ * move-sale / T2 (doc 79 §6) — the moved money of one side of a move: one
+ * row per payment, on the payment's own channel (catalog snapshot), source
+ * SALE_MOVE + the payment id (origin payment for OUT, target payment for IN;
+ * a replay fails closed on source uniqueness). `amountCents` is what the
+ * payment left in the till (cash: net of the change); zero is skipped.
+ */
+export function planSaleMoveMovements(
+  sessionId: string,
+  input: {
+    direction: 'OUT' | 'IN';
+    reason: string;
+    payments: readonly CashLedgerPayment[];
+  },
+): DomainCashMovement[] {
+  const planned: DomainCashMovement[] = [];
+  for (const payment of input.payments) {
+    assertNonNegativeCents(payment.amountCents, 'amountCents');
+    assertStorageRangeCents(payment.amountCents, 'amountCents');
+    if (payment.amountCents === 0) continue;
+    const method = ledgerMethodToCashMethod(payment.method);
+    const catalog = readCatalogIdentity(payment.metadataJson);
+    const channel = resolveCashChannel({ method, catalog });
+    const movement: DomainCashMovement = {
+      sessionId,
+      deltaCents:
+        input.direction === 'OUT' ? -payment.amountCents : payment.amountCents,
+      method,
+      channelKey: channel.channelKey,
+      channelLabel: channel.channelLabel,
+      kind: input.direction === 'OUT' ? 'SALE_MOVED_OUT' : 'SALE_MOVED_IN',
+      sourceType: 'SALE_MOVE',
+      sourceId: payment.paymentId,
+      reason: input.reason,
+    };
+    assertValidCashMovement(movement);
+    planned.push(movement);
+  }
+  return planned;
+}
+
 /** Extract the catalog snapshot used for a non-cash channel label, if any. */
 function readCatalogIdentity(metadata: unknown): CashCatalogIdentity | null {
   if (!isRecord(metadata)) {

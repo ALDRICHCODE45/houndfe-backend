@@ -260,7 +260,13 @@ export function world(over: Partial<FakeWorld> = {}): FakeWorld {
         ['read', 'Sale'],
         ['move', 'Sale'],
       ],
-      [NORTE]: [['move', 'Sale']],
+      // T2 (verify L1) — products and the payment catalog are shown only
+      // with read:Product / read:Sale there.
+      [NORTE]: [
+        ['move', 'Sale'],
+        ['read', 'Sale'],
+        ['read', 'Product'],
+      ],
       [SUR]: [['move', 'Sale']],
     },
     tills: { [NORTE]: [TILL_NORTE] },

@@ -1576,3 +1576,66 @@ describe('closing receipt audit fixes (CAJA-08/11/19)', () => {
     expect(text).toContain('Total en efectivo');
   });
 });
+
+describe('move-sale / T2 (H2) — a session with a moved sale', () => {
+  const MOVED_SALE = {
+    saleId: 'sale-m',
+    saleFolio: 'A-202612-000030',
+    paymentsCents: 39000,
+    changeCents: 0,
+    refundsCents: 0,
+    cashNetCents: 0,
+    firstOccurredAt: '2026-01-15T17:40:00.000Z',
+    saleStatus: 'MOVED',
+    pendingRefundCents: 0,
+    movedOutCents: 39000,
+  };
+  const MOVED_IN_SALE = {
+    saleId: 'sale-n',
+    saleFolio: 'A-202612-000045',
+    paymentsCents: 0,
+    changeCents: 0,
+    refundsCents: 0,
+    cashNetCents: 39000,
+    firstOccurredAt: '2026-01-15T17:45:00.000Z',
+    saleStatus: 'CONFIRMED',
+    pendingRefundCents: 0,
+    movedInCents: 39000,
+  };
+
+  function movedDocument(sales: unknown[]): CashDocument {
+    const document = makeDocument();
+    return {
+      ...document,
+      snapshot: {
+        ...(document.snapshot as Record<string, CashJson>),
+        sales: toCashJson(sales),
+      },
+    };
+  }
+
+  it('parses MOVED and the moved amounts (absent keys stay absent)', () => {
+    const receipt = parseCashClosingReceipt(
+      movedDocument([MOVED_SALE, MOVED_IN_SALE]),
+    );
+    expect(receipt.snapshot.sales).toEqual([MOVED_SALE, MOVED_IN_SALE]);
+  });
+
+  it('fails closed on a text moved amount', () => {
+    expect(() =>
+      parseCashClosingReceipt(
+        movedDocument([{ ...MOVED_SALE, movedOutCents: '1' }]),
+      ),
+    ).toThrow(CashClosingSnapshotParseError);
+  });
+
+  it('renders the moved sale marks', () => {
+    const text = renderText(
+      parseCashClosingReceipt(movedDocument([MOVED_SALE, MOVED_IN_SALE])),
+    );
+    expect(text).toContain('A-202612-000030');
+    expect(text).toContain('Movida a otra sucursal');
+    expect(text).toContain('Movida desde otra sucursal');
+    expect(text).not.toContain('Cancelada');
+  });
+});
