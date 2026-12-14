@@ -1,3 +1,4 @@
+import type { SaleMoveLink } from '../infrastructure/sale-move-trail.reader';
 import type { SaleLinePetView } from '../../customer-pets/domain/customer-pet-sale-line';
 import type { SaleCancelReason } from '../domain/sale.entity';
 import type { SaleItemZeroPriceApproval } from '../domain/sale-item.entity';
@@ -10,7 +11,9 @@ export type SaleTimelineEventType =
   | 'SALE_REGISTERED'
   | 'PAYMENT_RECEIVED'
   | 'PRODUCTS_DELIVERED'
-  | 'COMMENT';
+  | 'COMMENT'
+  | 'SALE_MOVED_OUT'
+  | 'SALE_MOVED_IN';
 
 type TimelineActor = { id: string; name: string } | null;
 
@@ -47,7 +50,32 @@ export type SaleDetailTimelineEventDto =
       actor: { id: string; name: string };
       body: string;
       commentId: string;
+    }
+  /**
+   * move-sale / T4b (doc 79 §7) — the move in the history of both sales,
+   * from the same `movedTo` / `movedFrom` links (no other read of the other
+   * branch). `saleId` follows their gating: null without `read:Sale` there.
+   */
+  | {
+      type: 'SALE_MOVED_OUT';
+      at: string;
+      by: SaleMoveLink['by'];
+      reason: string;
+      to: SaleTimelineMoveBranch;
+    }
+  | {
+      type: 'SALE_MOVED_IN';
+      at: string;
+      by: SaleMoveLink['by'];
+      reason: string;
+      from: SaleTimelineMoveBranch;
     };
+
+/** move-sale / T4b — the other side of a move, as shown in the timeline. */
+export type SaleTimelineMoveBranch = Pick<
+  SaleMoveLink,
+  'tenantId' | 'branchName' | 'folio' | 'saleId'
+>;
 
 export interface SaleDetailItemDto {
   /**
@@ -278,4 +306,12 @@ export interface SaleDetailResponseDto {
   canceledVia: 'BOT' | 'POS' | 'SYSTEM' | null;
   canceledBy: { id: string; name: string } | null;
   refunds: SaleDetailRefundDto[];
+  /**
+   * move-sale / T4 (doc 79 §7) — on a MOVED origin: where it went; on a
+   * moved-in sale: where it came from (a re-moved sale has both). Other
+   * branch by id and name only; `saleId` only with `read:Sale` there. Null
+   * when the sale never moved (optional only so older fixtures type-check).
+   */
+  movedTo?: SaleMoveLink | null;
+  movedFrom?: SaleMoveLink | null;
 }

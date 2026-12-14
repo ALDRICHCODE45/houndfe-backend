@@ -128,10 +128,14 @@ export class SalesQueryController {
   @RequirePermissions(['read', 'Sale'])
   detail(
     @Param('id', new ParseUUIDPipe()) id: string,
-    @Req() req?: RequestWithAbility,
+    @Req() req?: RequestWithAbility & { user?: { userId?: string } },
   ) {
     // pos-orders-shipping / T3 — the ability drives `order.actions`.
-    return this.salesService.getSaleDetail(id, req?.ability ?? null);
+    // move-sale / T4 — the person reading (the trail's other sale id).
+    const userId = req?.user?.userId;
+    return userId
+      ? this.salesService.getSaleDetail(id, req?.ability ?? null, { userId })
+      : this.salesService.getSaleDetail(id, req?.ability ?? null);
   }
 
   @Patch(':id/due-date')

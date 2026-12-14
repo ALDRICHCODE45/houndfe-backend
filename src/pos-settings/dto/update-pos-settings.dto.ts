@@ -29,6 +29,8 @@ import {
   MANUAL_PRICE_APPROVAL_PERCENT_MAX,
   MANUAL_PRICE_APPROVAL_PERCENT_MIN,
   RESERVED_STOCK_POLICIES,
+  SALE_MOVE_CLOSED_TILL_DAYS_MAX,
+  SALE_MOVE_CLOSED_TILL_DAYS_MIN,
   STOCK_DEDUCTION_MODES,
   type CreditOverduePolicy,
   type CreditOverLimitPolicy,
@@ -116,4 +118,15 @@ export class UpdatePosSettingsDto {
 
   @Allow()
   refundDeductionPolicy?: unknown;
+
+  // move-sale / T4 (L23) — days after a till's cut a sale may still be moved
+  // out of it: integer 0–3650, null = no limit; omitted = unchanged.
+  @ValidateIf(
+    (_o: UpdatePosSettingsDto, value: unknown) =>
+      value !== undefined && value !== null,
+  )
+  @IsInt()
+  @Min(SALE_MOVE_CLOSED_TILL_DAYS_MIN)
+  @Max(SALE_MOVE_CLOSED_TILL_DAYS_MAX)
+  saleMoveClosedTillCorrectionMaxDays?: number | null;
 }

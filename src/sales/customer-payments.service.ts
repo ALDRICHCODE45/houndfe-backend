@@ -153,8 +153,9 @@ export class CustomerPaymentsService {
         totalCents: event.sale.totalCents,
       },
       cashier: event.cashier,
+      // move-sale / T4 (Q8) — a MOVED sale's receipt stays printable.
       receiptPath:
-        event.sale.status === 'CONFIRMED'
+        event.sale.status === 'CONFIRMED' || event.sale.status === 'MOVED'
           ? `/sales/${event.sale.id}/pdf`
           : null,
     };

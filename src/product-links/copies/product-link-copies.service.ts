@@ -96,6 +96,35 @@ export interface CopyInput {
   bodyVariants?: CreateProductDto['variants'];
 }
 
+/**
+ * move-sale / T2 (doc 79 §3, §4; S5) — why a copy requested by a sale move
+ * cannot be made (the move answers 400 RESOLUTION_INVALID with it).
+ */
+export class MoveCopyRefusedError extends Error {
+  constructor(
+    readonly reason:
+      | 'NOT_FOUND'
+      | 'NOT_A_MEMBER'
+      | 'TENANT_INACTIVE'
+      | 'NO_PERMISSION'
+      | 'ALREADY_LINKED'
+      | 'NOT_SUPPORTED'
+      | 'VALIDATION',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'MoveCopyRefusedError';
+  }
+}
+
+export interface MoveCopyResult {
+  productId: string;
+  /** Source variant → created target variant. */
+  variants: Array<{ sourceVariantId: string; targetVariantId: string }>;
+  /** The source had images; a move copy is created without them. */
+  imagesNotCopied: boolean;
+}
+
 export interface CopyItem {
   sourceProductId: string;
   targets: CopyTarget[];
@@ -174,6 +203,111 @@ export class ProductLinkCopies {
     }
     const group = await this.store.findGroup(source.tenantId, source.id);
     return { groupId: linkedGroupId(group), results };
+  }
+
+  /**
+   * move-sale / T2 (doc 79 §3, §4; S5) — the COPY resolution of a sale move:
+   * a linked copy of `sourceProductId` in `targetTenantId`, WITHOUT stock
+   * (mode SAME, initial stock 0), inside the CALLER'S transaction (the move's
+   * single all-or-nothing transaction) with the CLS tenant already set to
+   * the target (the move's tenant scope). Same use cases as «Copiar a»:
+   * ProductsService.create (joins the ambient transaction) and
+   * ProductLinkCopyStore.finishCopyInTx (link rows + CREATED audit row), so
+   * a later failure of the move rolls the copy back with everything else.
+   * Images are NOT copied (a storage side effect cannot roll back):
+   * `imagesNotCopied`. Bulk and lot-tracked sources never reach here (the
+   * move blocks HAS_BULK / HAS_LOTS) and are refused. Permission: like the
+   * copy route, `create:Product` in the target; cost only with
+   * `read:ProductCost` in the origin. Any refusal throws
+   * MoveCopyRefusedError and writes nothing.
+   */
+  async copyForMove(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceProductId: string;
+    targetTenantId: string;
+  }): Promise<MoveCopyResult> {
+    if (!this.tenantPrisma.isInTransaction()) {
+      throw new Error('copyForMove must run inside the move transaction');
+    }
+    if (this.tenantPrisma.getTenantId() !== input.targetTenantId) {
+      throw new Error('copyForMove must run in the target tenant scope');
+    }
+    const access = await this.authority.accessIn(
+      input.actorId,
+      input.targetTenantId,
+    );
+    if (access.kind !== 'OK') {
+      throw new MoveCopyRefusedError(
+        access.kind,
+        'Not an active member of the target branch',
+      );
+    }
+    if (!access.ability.can('create', 'Product')) {
+      throw new MoveCopyRefusedError(
+        'NO_PERMISSION',
+        'Creating products in the target branch is not allowed',
+      );
+    }
+    const source = await this.store.loadSource(
+      input.sourceTenantId,
+      input.sourceProductId,
+    );
+    if (!source) {
+      throw new MoveCopyRefusedError('NOT_FOUND', 'Product not found');
+    }
+    if (source.soldInBulk || source.useLotsAndExpirations) {
+      throw new MoveCopyRefusedError(
+        'NOT_SUPPORTED',
+        'A bulk or lot-tracked product cannot be copied by a sale move',
+      );
+    }
+    const group = await this.store.findGroup(source.tenantId, source.id);
+    if (group?.members.some((m) => m.tenantId === input.targetTenantId)) {
+      throw new MoveCopyRefusedError(
+        'ALREADY_LINKED',
+        'The product is already linked in the target branch',
+      );
+    }
+    const copyCost = (
+      await this.authority.abilityIn(input.actorId, input.sourceTenantId)
+    ).can('read', 'ProductCost');
+    let payload: CopyPayload;
+    try {
+      payload = buildCopyPayload(
+        source,
+        { tenantId: input.targetTenantId, mode: 'SAME', initialStock: 0 },
+        undefined,
+        { copyCost },
+      );
+    } catch (error) {
+      const kind = classifyCopyError(error);
+      if (kind.kind === 'VALIDATION') {
+        throw new MoveCopyRefusedError('VALIDATION', kind.message);
+      }
+      throw error;
+    }
+    const created = (await this.products.create(payload.dto)) as {
+      id: string;
+    };
+    const done = await this.store.finishCopyInTx({
+      actorId: input.actorId,
+      source,
+      targetTenantId: input.targetTenantId,
+      targetProductId: created.id,
+      variants: payload.variants,
+      fields: payload.fields,
+      warnings: [
+        ...(payload.costNotCopied ? ['COST_NOT_COPIED'] : []),
+        ...(source.images.length ? ['IMAGES_NOT_COPIED'] : []),
+      ],
+      bulk: null,
+    });
+    return {
+      productId: created.id,
+      variants: done.variants,
+      imagesNotCopied: source.images.length > 0,
+    };
   }
 
   /** POST /product-links/copies — every target validated before any copy. */

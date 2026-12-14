@@ -43,4 +43,10 @@ export interface ReceiptDocumentProps {
   items: ReceiptLineItem[];
   totals: TotalsBlockProps;
   payments: Payment[];
+  /**
+   * move-sale / T4 (doc 79 §7, Q8) — «Movida desde Centro — folio A-…» /
+   * «Movida a Norte — folio A-…» (that order); empty for an unmoved sale.
+   * Optional so older callers keep type-checking.
+   */
+  moveMarks?: string[];
 }

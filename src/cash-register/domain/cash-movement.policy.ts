@@ -9,6 +9,15 @@
  *   - CASH_OUT          negative CASH, source MANUAL, reason required
  *   - DRIVER_HANDOVER   positive CASH, source DRIVER_HANDOVER (one per
  *                       received driver handover; audit-decisions-r2 S9)
+ *   - SALE_MOVED_OUT    negative, any non-CREDIT method, source SALE_MOVE_OUT
+ *   - SALE_MOVED_IN     positive, any non-CREDIT method, source SALE_MOVE_IN
+ *                       (move-sale doc 79 §6: unlike CASH_IN / CASH_OUT they
+ *                       are not cash-only; CREDIT never reaches a CashMethod)
+ *
+ * move-sale / T3 — `afterClose` (a correction booked after the cut was
+ * frozen or closed) only on a SALE_MOVED_OUT (`assertValidCashMovement`,
+ * mirrored by the DB CHECK "cash_movements_after_close_kind") and only into a
+ * frozen / closed session (`assertAfterCloseSession`).
  *
  * This blocks arbitrary credit/source injection through manual endpoints and
  * gives `sourceType` + `sourceId` as the replay/idempotency key (the adapter
@@ -25,9 +34,11 @@ import type {
   CashMethod,
   CashMovement,
   CashMovementKind,
+  CashSession,
   CashSourceType,
 } from './cash-register.types';
 import { assertNonEmptyText, isNonEmptyText } from './cash-guards';
+import { assertOperationalWriteAllowed, isFrozen } from './cash-session.policy';
 
 export type CashMovementSign = 'POSITIVE' | 'NEGATIVE';
 
@@ -40,6 +51,8 @@ export const CASH_MOVEMENT_SIGNS: Readonly<
   CASH_IN: 'POSITIVE',
   CASH_OUT: 'NEGATIVE',
   DRIVER_HANDOVER: 'POSITIVE',
+  SALE_MOVED_OUT: 'NEGATIVE',
+  SALE_MOVED_IN: 'POSITIVE',
 };
 
 export const CASH_MOVEMENT_SOURCES: Readonly<
@@ -51,6 +64,8 @@ export const CASH_MOVEMENT_SOURCES: Readonly<
   CASH_IN: 'MANUAL',
   CASH_OUT: 'MANUAL',
   DRIVER_HANDOVER: 'DRIVER_HANDOVER',
+  SALE_MOVED_OUT: 'SALE_MOVE_OUT',
+  SALE_MOVED_IN: 'SALE_MOVE_IN',
 };
 
 export function assertValidCashMovement(movement: CashMovement): void {
@@ -88,6 +103,13 @@ export function assertValidCashMovement(movement: CashMovement): void {
       },
     );
   }
+  if (movement.afterClose === true && movement.kind !== 'SALE_MOVED_OUT') {
+    throw cashRuleViolation(
+      CASH_RULE_CODES.AFTER_CLOSE_NOT_ALLOWED,
+      'only a moved sale leaving a closed till is a post-close correction',
+      { kind: movement.kind },
+    );
+  }
   if (movement.kind === 'SALE_CHANGE' && movement.method !== 'CASH') {
     throw cashRuleViolation(
       CASH_RULE_CODES.CHANGE_NOT_CASH,
@@ -117,6 +139,34 @@ export function assertValidCashMovement(movement: CashMovement): void {
         { kind: movement.kind },
       );
     }
+  }
+}
+
+/**
+ * move-sale / T3 (doc 79 §6) — where a movement may be written: a post-close
+ * correction (`afterClose`) only into a frozen (counting / submitted) or
+ * closed session, never an operational one; any other movement only into an
+ * operational session (OPEN, not frozen). The closing snapshot of that
+ * session is never rewritten: the correction is read beside it.
+ */
+export function assertAfterCloseSession(
+  movement: CashMovement,
+  session: CashSession,
+): void {
+  if (movement.afterClose !== true) {
+    assertOperationalWriteAllowed(session);
+    return;
+  }
+  if (movement.kind !== 'SALE_MOVED_OUT' || !isFrozen(session)) {
+    throw cashRuleViolation(
+      CASH_RULE_CODES.AFTER_CLOSE_NOT_ALLOWED,
+      'a post-close correction goes only into a counted or closed till',
+      {
+        kind: movement.kind,
+        sessionId: session.id,
+        status: session.status,
+      },
+    );
   }
 }
 
@@ -307,6 +357,11 @@ export interface ExpectedCashInput {
  * Expected cash = opening fund once + every physical CASH delta. Opening is
  * only ever an attribute of the session (there is no OPENING movement kind),
  * so it cannot be counted twice. Non-cash channels never affect the drawer.
+ *
+ * move-sale (doc 79 §6): SALE_MOVED_OUT / SALE_MOVED_IN cash of an OPEN
+ * session counts (the record of the money moves with the sale; the person
+ * makes the physical cash follow it). A correction booked after the close
+ * (`afterClose`) never changes the expected cash of that cut.
  */
 export function expectedCashCents(input: ExpectedCashInput): number {
   assertNonNegativeCents(input.openingCents, 'openingCents');
@@ -314,7 +369,7 @@ export function expectedCashCents(input: ExpectedCashInput): number {
   let cashDelta = 0;
   for (const movement of input.movements) {
     assertValidCashMovement(movement);
-    if (movement.method !== 'CASH') {
+    if (movement.method !== 'CASH' || movement.afterClose === true) {
       continue;
     }
     cashDelta = addCents(cashDelta, movement.deltaCents, 'cashDeltaCents');

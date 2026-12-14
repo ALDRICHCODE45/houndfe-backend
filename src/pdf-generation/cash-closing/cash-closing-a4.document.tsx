@@ -24,6 +24,10 @@
  *     entries/exits are printed when the snapshot froze them.
  *   - People are printed by NAME. A user id (UUID) is never printed: an
  *     actor without a resolvable name reads «Usuario sin nombre».
+ *   - move-sale / T3 (doc 79 §6): «Correcciones después del corte» — sales
+ *     moved to another branch after the cut — printed BELOW the frozen cut
+ *     (which never changes), with the «diferencia con correcciones» marked
+ *     informative. Printed only when there is one.
  */
 import { Document, StyleSheet, Text, View } from '@react-pdf/renderer';
 import {
@@ -46,6 +50,8 @@ import {
 import type { CashSnapshotHandover } from '../../cash-register/domain/cash-snapshot';
 import type {
   CashClosingPdfDocumentProps,
+  CashClosingReceipt,
+  CashClosingReceiptCorrection,
   CashClosingReceiptHandover,
   CashClosingReceiptManualMovement,
   CashClosingReceiptDriverHandover,
@@ -169,6 +175,7 @@ export function CashClosingA4Document({
         <SalesSection snapshot={snapshot} />
         <ManualMovementsSection snapshot={snapshot} />
         <DriverHandoversSection snapshot={snapshot} />
+        <PostCloseCorrectionsSection receipt={receipt} />
         <DiscrepancyNotes snapshot={snapshot} />
       </A4Page>
     </Document>
@@ -509,7 +516,17 @@ function saleRow(sale: CashClosingReceiptSale): LedgerRowData {
       folio:
         sale.saleStatus === 'CANCELED'
           ? { text: folio, bold: true, sub: 'Cancelada', tone: 'warning' }
-          : { text: folio, bold: true },
+          : sale.saleStatus === 'MOVED' || (sale.movedOutCents ?? 0) > 0
+            ? // move-sale / T2 — its money left this till with the move.
+              {
+                text: folio,
+                bold: true,
+                sub: 'Movida a otra sucursal',
+                tone: 'warning',
+              }
+            : (sale.movedInCents ?? 0) > 0
+              ? { text: folio, bold: true, sub: 'Movida desde otra sucursal' }
+              : { text: folio, bold: true },
       at: formatA4DateTime(sale.firstOccurredAt),
       payments: formatA4Money(sale.paymentsCents),
       change: formatA4Money(sale.changeCents),
@@ -650,6 +667,96 @@ function DriverHandoversSection({
       />
     </A4Section>
   );
+}
+
+const CORRECTION_COLUMNS: readonly LedgerColumn[] = [
+  { key: 'sale', label: 'Venta', flex: 1.6 },
+  { key: 'at', label: 'Registrada', flex: 1.2 },
+  { key: 'channel', label: 'Método', flex: 1.1 },
+  { key: 'actor', label: 'Movió', flex: 1.2 },
+  { key: 'reason', label: 'Motivo', flex: 1.9 },
+  { key: 'amount', label: 'Salió de la caja', flex: 1.2, align: 'right' },
+];
+
+function correctionRow(
+  correction: CashClosingReceiptCorrection,
+): LedgerRowData {
+  const target = correction.target;
+  const moved = target
+    ? `Movida a ${target.branchName ?? 'otra sucursal'}${
+        target.saleFolio ? ` · ${target.saleFolio}` : ''
+      }`
+    : 'Movida a otra sucursal';
+  return {
+    key: correction.movementId,
+    cells: {
+      sale: {
+        text: correction.saleFolio ?? 'Venta sin folio',
+        bold: true,
+        sub: moved,
+      },
+      at: formatA4DateTime(correction.at),
+      channel: correction.channelLabel,
+      actor: correction.by.name ?? UNNAMED_USER_LABEL,
+      reason: correction.reason ?? '—',
+      amount: { text: formatA4Money(correction.amountCents), bold: true },
+    },
+  };
+}
+
+/**
+ * move-sale / T3 (doc 79 §6) — sales moved to another branch after this cut:
+ * their money left this till as a correction booked after the close. The
+ * frozen cut above is never rewritten; the «diferencia con correcciones» is
+ * informative only.
+ */
+function PostCloseCorrectionsSection({
+  receipt,
+}: {
+  receipt: CashClosingReceipt;
+}) {
+  const corrections = receipt.postCloseCorrections;
+  if (corrections.length === 0) {
+    return null;
+  }
+  const difference = receipt.differenceWithCorrections;
+  const total: LedgerRowData | undefined = difference
+    ? {
+        key: 'difference-with-corrections',
+        cells: {
+          sale: { text: 'Diferencia con correcciones', bold: true },
+          reason: 'Informativa: la diferencia oficial del corte no cambia.',
+          amount: differenceCell(
+            difference.differenceWithCorrectionsCents,
+            `Al cerrar: ${differenceLabel(difference.differenceCents)}`,
+          ),
+        },
+      }
+    : undefined;
+  return (
+    <A4Section
+      title="Correcciones después del corte"
+      aside={`${corrections.length} ${
+        corrections.length === 1 ? 'corrección' : 'correcciones'
+      }`}
+      hint="Ventas movidas a otra sucursal después de cerrar este corte. El corte de arriba queda como se cerró; la diferencia con correcciones (solo efectivo) es informativa."
+    >
+      <LedgerTable
+        columns={CORRECTION_COLUMNS}
+        rows={corrections.map(correctionRow)}
+        {...(total ? { total } : {})}
+        emptyText="Sin correcciones."
+      />
+    </A4Section>
+  );
+}
+
+/** «$X faltante» / «$X sobrante» / «Sin diferencia» as plain text. */
+function differenceLabel(cents: number): string {
+  if (cents === 0) {
+    return 'sin diferencia';
+  }
+  return `${formatA4Money(Math.abs(cents))} ${cents < 0 ? 'faltante' : 'sobrante'}`;
 }
 
 /**

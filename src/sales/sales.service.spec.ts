@@ -66,6 +66,7 @@ function makeMockSaleRepo(overrides: Partial<ISaleRepository> = {}) {
     findDraftResponsesByUserId: jest.fn(),
     delete: jest.fn(),
     findByIdForUpdate: jest.fn(),
+    findStatusForUpdate: jest.fn(),
     acquireChargeIdempotency: jest.fn(),
     markChargeIdempotencySucceeded: jest.fn(),
     acquirePaymentIdempotency: jest.fn(),
@@ -1700,6 +1701,37 @@ describe('SalesService', () => {
       expect(saleRepo.save).not.toHaveBeenCalled();
     });
 
+    // move-sale / T2 (doc 79 §7) — a MOVED sale is read-only too.
+    it('a MOVED sale rejects seller and due-date changes with SALE_MOVED', async () => {
+      const sale = Sale.fromPersistence({
+        id: 'sale-moved-1',
+        userId: 'user-1',
+        status: 'MOVED',
+        sellerUserId: 'seller-1',
+        confirmedAt: new Date('2026-05-15T18:00:00.000Z'),
+        dueDate: null,
+        items: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      saleRepo.findById.mockResolvedValue(sale);
+      (tenantPrisma.getClient as jest.Mock).mockReturnValue({
+        user: { findUnique: jest.fn().mockResolvedValue({ id: 'seller-2' }) },
+      });
+      await expect(
+        service.assignSeller(sale.id, 'actor-1', { sellerUserId: 'seller-2' }),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      await expect(
+        service.clearSeller(sale.id, 'actor-1'),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      await expect(
+        service.setDueDate(sale.id, { dueDate: '2099-01-01T00:00:00.000Z' }),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      expect(sale.sellerUserId).toBe('seller-1');
+      expect(saleRepo.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
     it('setDueDate keeps SALE_NOT_FOUND for a draft sale', async () => {
       saleRepo.findById.mockResolvedValue(
         Sale.fromPersistence({
@@ -2344,6 +2376,80 @@ describe('SalesService', () => {
           reference: 'REF-1',
         }),
       ).rejects.toThrow(EntityNotFoundError);
+    });
+
+    it('move-sale verify M1 — a MOVED sale is read-only: 422 SALE_MOVED, nothing written', async () => {
+      saleRepo.findStatusForUpdate.mockResolvedValue('MOVED');
+
+      await expect(
+        service.updatePaymentReference('sale-1', paymentId, {
+          reference: 'REF-1',
+        }),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      expect(saleRepo.updatePaymentReference.mock.calls).toHaveLength(0);
+    });
+
+    it('a CANCELED sale keeps its editable reference (unchanged behavior)', async () => {
+      saleRepo.findStatusForUpdate.mockResolvedValue('CANCELED');
+      saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
+
+      await expect(
+        service.updatePaymentReference('sale-1', paymentId, {
+          reference: 'REF-1',
+        }),
+      ).resolves.toEqual(updatedPayment);
+    });
+
+    it('L14 — locks only the sale status row (never loads the whole sale) before writing', async () => {
+      saleRepo.findStatusForUpdate.mockResolvedValue('CONFIRMED');
+      saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
+
+      await service.updatePaymentReference('sale-1', paymentId, {
+        reference: 'REF-1',
+      });
+
+      expect(saleRepo.findStatusForUpdate).toHaveBeenCalledWith('sale-1');
+      expect(saleRepo.findByIdForUpdate).not.toHaveBeenCalled();
+      expect(
+        saleRepo.findStatusForUpdate.mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        saleRepo.updatePaymentReference.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('L14 — a sale that is not in this branch still answers 404 (the payment scope)', async () => {
+      saleRepo.findStatusForUpdate.mockResolvedValue(null);
+      saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
+
+      await expect(
+        service.updatePaymentReference('sale-x', paymentId, {
+          reference: 'REF-1',
+        }),
+      ).rejects.toThrow(EntityNotFoundError);
+      // Refused at the sale lookup: no write is even attempted.
+      expect(saleRepo.updatePaymentReference).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('reReserveSaleStock (move-sale verify L3)', () => {
+    it('refuses a MOVED sale with 422 SALE_MOVED before touching the stock', async () => {
+      (
+        tenantPrisma as unknown as { runInTransaction: unknown }
+      ).runInTransaction = jest.fn((work: () => Promise<unknown>) => work());
+      saleRepo.findByIdForUpdate.mockResolvedValue(
+        Sale.fromPersistence({
+          id: 'sale-1',
+          userId: 'u1',
+          status: 'MOVED',
+          items: [],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } as never),
+      );
+
+      await expect(
+        service.reReserveSaleStock('sale-1', 'u1'),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
     });
   });
 

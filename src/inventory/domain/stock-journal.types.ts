@@ -35,7 +35,11 @@ export type StockMovementType =
   | 'TRANSFER_SHORTAGE_RETURN'
   // bulk-selling / T1 (S2): a product converted to / from bulk (groupType
   // PRODUCT, groupId = productId); one row per non-zero bucket.
-  | 'UNIT_CONVERSION';
+  | 'UNIT_CONVERSION'
+  // move-sale / T1 (doc 79 §5): a moved sale's units returned to the origin
+  // and deducted at the destination (groupType SALE, groupId = saleId).
+  | 'SALE_MOVE_RETURN'
+  | 'SALE_MOVE_SALE';
 
 export type StockAdjustmentReason =
   | 'PHYSICAL_COUNT'
@@ -75,6 +79,12 @@ export interface StockChange {
   expectedVersion?: number;
   /** Untracked change on a `useStock=false` product is dropped instead of rejected. */
   skipIfNotStocked?: boolean;
+  /**
+   * move-sale / T2 (doc 79 §5, S6) — the untracked portion / variant may go
+   * below zero. ONLY the destination of a moved sale sets it
+   * (`StockJournalWriter.chargeMovedSale`); a lot never goes negative.
+   */
+  allowNegative?: boolean;
 }
 
 export interface StockActor {

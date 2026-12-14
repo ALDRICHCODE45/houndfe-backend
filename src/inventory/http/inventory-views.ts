@@ -10,6 +10,7 @@ import {
   type ReservedStockIndex,
 } from '../infrastructure/backorder-reserved-stock';
 import type { MovementView, StockSnapshot } from './inventory-contract';
+import type { SaleMoveRef } from './inventory-sale-refs';
 
 const NO_RESERVATION: ReservedBreakdown = { backorders: 0, deferredSales: 0 };
 
@@ -148,6 +149,7 @@ export function buildStockSnapshot(
 export function toMovementView(
   row: StockMovement,
   saleFolios: ReadonlyMap<string, string | null> = new Map(),
+  saleMoves: ReadonlyMap<string, SaleMoveRef> = new Map(),
 ): MovementView {
   const saleId = row.groupType === 'SALE' ? row.groupId : null;
   const scale = row.quantityScale ?? 1;
@@ -172,6 +174,13 @@ export function toMovementView(
     group: { type: row.groupType, id: row.groupId },
     saleId,
     saleFolio: saleId === null ? null : (saleFolios.get(saleId) ?? null),
+    // move-sale / T2 (doc 79 §5) — only on the rows of a moved sale
+    // (keyed by the row: a re-moved sale has one move per side, verify H2).
+    ...(saleId !== null &&
+    (row.type === 'SALE_MOVE_RETURN' || row.type === 'SALE_MOVE_SALE') &&
+    saleMoves.has(row.id)
+      ? { move: saleMoves.get(row.id) }
+      : {}),
     actor: { displayName: row.actorDisplayName },
     quantityScale: scale,
     balanceAfterDisplay: quantityDisplay(row.balanceAfter, scale),

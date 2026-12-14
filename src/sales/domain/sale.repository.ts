@@ -252,6 +252,13 @@ export interface ISaleRepository {
   findByIdForUpdate(id: string): Promise<Sale | null>;
 
   /**
+   * move-sale L14 — locks the sale row `FOR UPDATE` (tenant-qualified) and
+   * reads only its status; null when the sale is not in this tenant. For
+   * writes that only need the status guard (no aggregate load).
+   */
+  findStatusForUpdate(id: string): Promise<Sale['status'] | null>;
+
+  /**
    * Locks the sale row `FOR UPDATE` (tenant-qualified; no-op when it does not
    * exist) WITHOUT reading it. First step of the lock order sales row → pets
    * → sale_items rows for the draft writes that carry a pet (customer-pets /

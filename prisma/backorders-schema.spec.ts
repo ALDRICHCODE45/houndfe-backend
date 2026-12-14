@@ -523,6 +523,8 @@ describe('restock-backorder journal enum migration drift guard (T2a)', () => {
       'TRANSFER_SHORTAGE_RETURN',
       // Added later by 20261227000000_bulk_selling_enums (bulk-selling T1).
       'UNIT_CONVERSION',
+      'SALE_MOVE_RETURN',
+      'SALE_MOVE_SALE',
     ]);
     expect(enumMembers('StockMovementGroupType')).toEqual([
       'SALE',

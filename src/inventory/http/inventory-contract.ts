@@ -15,6 +15,7 @@ import type {
   StockMovementType,
   StockRemovalCause,
 } from '../domain/stock-journal.types';
+import type { SaleMoveRef } from './inventory-sale-refs';
 
 export const ADJUSTMENT_REASONS = [
   'PHYSICAL_COUNT',
@@ -132,6 +133,11 @@ export interface MovementView {
   saleId: string | null;
   /** Folio of that sale; null for non-sale movements or a sale without folio. */
   saleFolio: string | null;
+  /**
+   * move-sale / T2 (doc 79 §5) — on SALE_MOVE_RETURN / SALE_MOVE_SALE rows
+   * only: both sides of the move (branch and folio), to show the other folio.
+   */
+  move?: SaleMoveRef;
   actor: { displayName: string };
   /**
    * bulk-selling / T1 (S2) — the product's scale when the row was written

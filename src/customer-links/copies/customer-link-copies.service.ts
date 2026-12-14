@@ -74,6 +74,38 @@ import type {
   SourceCustomer,
 } from './customer-copy.types';
 
+/**
+ * move-sale / T2 (doc 79 §4; S5) — why a customer COPY / LINK_EXISTING
+ * requested by a sale move cannot be made (the move answers 400
+ * RESOLUTION_INVALID with it).
+ */
+export class MoveCustomerRefusedError extends Error {
+  constructor(
+    readonly reason:
+      | 'NOT_FOUND'
+      | 'NOT_A_MEMBER'
+      | 'TENANT_INACTIVE'
+      | 'NO_PERMISSION'
+      | 'ALREADY_LINKED'
+      | 'GROUP_CONFLICT'
+      | 'VALIDATION',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'MoveCustomerRefusedError';
+  }
+}
+
+/** What a move copy of a customer carries (no pets: S8 + no pet routes). */
+const MOVE_COPY_INCLUDE = Object.freeze({
+  data: true,
+  fiscal: true,
+  commercial: false,
+  notes: true,
+  addresses: true,
+  pets: false,
+});
+
 export interface CustomerCopyInput {
   actorId: string;
   sourceTenantId: string;
@@ -272,6 +304,169 @@ export class CustomerLinkCopies {
           }))
         : [];
     return this.createCopy(ctx, plan, distinctFrom);
+  }
+
+  /**
+   * move-sale / T2 (doc 79 §4; S5) — the customer COPY of a sale move: a
+   * linked copy of the sale's customer in `targetTenantId`, inside the
+   * CALLER'S transaction (the move's single all-or-nothing transaction)
+   * with the CLS tenant already set to the target. What «Copiar a» does,
+   * minus pets: `create:Customer` there; the source's group already having
+   * a customer there → ALREADY_LINKED (the preview would have shown it
+   * LINKED); the duplicates the person saw in the preview and passed over
+   * are recorded DISTINCT (onDuplicate CREATE); the row
+   * (CustomerLinkCopyStore.createCopyCustomerInTx) and the link + CREATED
+   * audit row (finishCopyInTx). Throws MoveCustomerRefusedError.
+   */
+  async copyForMove(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceCustomerId: string;
+    targetTenantId: string;
+  }): Promise<{ customerId: string }> {
+    this.assertMoveScope(input.targetTenantId);
+    const access = await this.authority.accessIn(
+      input.actorId,
+      input.targetTenantId,
+    );
+    if (access.kind !== 'OK') {
+      throw new MoveCustomerRefusedError(
+        access.kind,
+        'Not an active member of the target branch',
+      );
+    }
+    if (!access.ability.can('create', 'Customer')) {
+      throw new MoveCustomerRefusedError(
+        'NO_PERMISSION',
+        'Creating customers in the target branch is not allowed',
+      );
+    }
+    const source = await this.store.loadSource(
+      input.sourceTenantId,
+      input.sourceCustomerId,
+    );
+    if (!source) {
+      throw new MoveCustomerRefusedError('NOT_FOUND', 'Customer not found');
+    }
+    const group = await this.store.findGroup(source.tenantId, source.id);
+    if (group?.members.some((m) => m.tenantId === input.targetTenantId)) {
+      throw new MoveCustomerRefusedError(
+        'ALREADY_LINKED',
+        'The customer is already linked in the target branch',
+      );
+    }
+    let plan: CustomerCopyPlan;
+    try {
+      plan = buildCustomerCopy(source, { ...MOVE_COPY_INCLUDE });
+    } catch (error) {
+      const kind = classifyCustomerCopyError(error);
+      if (kind.kind === 'VALIDATION') {
+        throw new MoveCustomerRefusedError('VALIDATION', kind.message);
+      }
+      throw error;
+    }
+    const keys = copyMatchKeys(source, { ...MOVE_COPY_INCLUDE });
+    const candidates =
+      keys.phonePairs.length || keys.email
+        ? await this.store.findDuplicates(
+            input.targetTenantId,
+            { tenantId: source.tenantId, id: source.id },
+            keys,
+            group?.groupId ?? null,
+          )
+        : [];
+    const customerId = await this.store.createCopyCustomerInTx(
+      input.targetTenantId,
+      plan.dto,
+    );
+    await this.store.finishCopyInTx({
+      actorId: input.actorId,
+      source: { tenantId: source.tenantId, id: source.id },
+      targetTenantId: input.targetTenantId,
+      targetCustomerId: customerId,
+      preferredPaymentMethod: plan.preferredPaymentMethod,
+      distinctFrom: candidates.map((c) => ({
+        customerId: c.customerId,
+        matchedBy: c.matchedBy,
+      })),
+      fields: plan.fields,
+    });
+    return { customerId };
+  }
+
+  /**
+   * move-sale / T2 (doc 79 §4; S5) — the customer LINK_EXISTING of a sale
+   * move: links the sale's customer with an existing, unarchived customer of
+   * the target, in the CALLER'S transaction (target tenant scope). The
+   * linking rule of doc 76 §5.2: `update:Customer` in the SESSION (origin)
+   * branch and an active membership in the target. Group rules of
+   * CustomerLinkCopyStore.linkExistingInTx (ALREADY_LINKED, GROUP_CONFLICT).
+   */
+  async linkForMove(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceCustomerId: string;
+    targetTenantId: string;
+    targetCustomerId: string;
+  }): Promise<void> {
+    this.assertMoveScope(input.targetTenantId);
+    const [session, target] = await Promise.all([
+      this.authority.accessIn(input.actorId, input.sourceTenantId),
+      this.authority.accessIn(input.actorId, input.targetTenantId),
+    ]);
+    if (target.kind !== 'OK') {
+      throw new MoveCustomerRefusedError(
+        target.kind,
+        'Not an active member of the target branch',
+      );
+    }
+    if (session.kind !== 'OK' || !session.ability.can('update', 'Customer')) {
+      throw new MoveCustomerRefusedError(
+        'NO_PERMISSION',
+        'Linking customers needs update:Customer in this branch',
+      );
+    }
+    const exists = await this.tenantPrisma.getClient().customer.findFirst({
+      where: {
+        tenantId: input.targetTenantId,
+        id: input.targetCustomerId,
+        archivedAt: null,
+      },
+      select: { id: true },
+    });
+    if (!exists) {
+      throw new MoveCustomerRefusedError(
+        'NOT_FOUND',
+        'The customer does not exist in the target branch',
+      );
+    }
+    try {
+      await this.store.linkExistingInTx({
+        actorId: input.actorId,
+        source: { tenantId: input.sourceTenantId, id: input.sourceCustomerId },
+        targetTenantId: input.targetTenantId,
+        targetCustomerId: input.targetCustomerId,
+      });
+    } catch (error) {
+      if (error instanceof GroupConflictError) {
+        throw new MoveCustomerRefusedError('GROUP_CONFLICT', error.message);
+      }
+      if (error instanceof AlreadyLinkedError) {
+        throw new MoveCustomerRefusedError('ALREADY_LINKED', error.message);
+      }
+      throw error;
+    }
+  }
+
+  private assertMoveScope(targetTenantId: string): void {
+    if (!this.tenantPrisma.isInTransaction()) {
+      throw new Error(
+        'A move copy / link must run inside the move transaction',
+      );
+    }
+    if (this.tenantPrisma.getTenantId() !== targetTenantId) {
+      throw new Error('A move copy / link must run in the target tenant scope');
+    }
   }
 
   /** The session-branch ability, built on first need and then reused. */

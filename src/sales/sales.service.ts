@@ -71,6 +71,7 @@ import {
   sharedStoreCreditDisabled,
   type LockedStoreCreditSource,
 } from '../customer-links/shared-money/shared-store-credit';
+import { SaleMoveTrailReader } from './infrastructure/sale-move-trail.reader';
 import {
   crossSourceTenantIds,
   isCrossStoreCredit,
@@ -245,6 +246,7 @@ import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import {
   InvalidDueDateError,
   SaleCanceledError,
+  SaleMovedError,
   SaleFullyPaidError,
   SellerNotFoundError,
 } from './domain/sale.errors';
@@ -1467,7 +1469,24 @@ export class SalesService {
     // 422 SHARED_STORE_CREDIT_DISABLED (own-sucursal store credit unchanged).
     @Optional()
     private readonly sharedStoreCredit?: SharedStoreCredit,
+    // move-sale / T4 (doc 79 §7) — `movedTo` / `movedFrom` of the detail.
+    // Provided by SalesModule; absent (direct unit constructors) → both null.
+    @Optional()
+    private readonly moveTrail?: SaleMoveTrailReader,
   ) {}
+
+  /**
+   * move-sale / T4 — who reads the detail: the explicit viewer, else the
+   * request user in CLS, else nobody (the trail then hides the other
+   * branch's sale id: fail closed).
+   */
+  private detailViewerId(viewer?: { userId: string } | null): string | null {
+    if (viewer?.userId) return viewer.userId;
+    const req = this.cls?.get<{ user?: { userId?: unknown } } | undefined>(
+      CLS_REQ,
+    );
+    return typeof req?.user?.userId === 'string' ? req.user.userId : null;
+  }
 
   /**
    * audit-decisions-r2 / T1 (S1) — `read:SaleComment` gates the COMMENT
@@ -4384,6 +4403,8 @@ export class SalesService {
     saleId: string,
     // pos-orders-shipping / T3 — the caller's ability, for `order.actions`.
     caller?: OrderCaller | null,
+    // move-sale / T4 — the person reading (the other sale's id in the trail).
+    viewer?: { userId: string } | null,
   ): Promise<SaleDetailResponseDto> {
     if (
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -4403,6 +4424,14 @@ export class SalesService {
     const comments = this.canReadSaleComments(caller)
       ? await this.saleCommentsRepo.findActiveBySale(saleId)
       : [];
+    // move-sale / T4 (doc 79 §7) — this branch's side of its moves.
+    const trail = this.moveTrail
+      ? await this.moveTrail.read(
+          this.tenantPrisma.getTenantId(),
+          saleId,
+          this.detailViewerId(viewer),
+        )
+      : { movedTo: null, movedFrom: null };
 
     return {
       id: sale.id,
@@ -4509,6 +4538,10 @@ export class SalesService {
           body: comment.body,
           author: comment.author,
         })),
+        // move-sale / T4b (doc 79 §7) — SALE_MOVED_OUT / SALE_MOVED_IN from
+        // the same trail (same `saleId` gating, no other cross-branch read).
+        movedTo: trail.movedTo,
+        movedFrom: trail.movedFrom,
       }),
       canceledAt: sale.canceledAt?.toISOString() ?? null,
       cancelReason: sale.cancelReason ?? null,
@@ -4522,6 +4555,8 @@ export class SalesService {
         ...refund,
         createdAt: refund.createdAt.toISOString(),
       })),
+      movedTo: trail.movedTo,
+      movedFrom: trail.movedFrom,
     };
   }
 
@@ -9101,6 +9136,10 @@ export class SalesService {
     if (sale?.status === 'CANCELED') {
       throw new SaleCanceledError();
     }
+    // move-sale / T2 (doc 79 §7) — the origin of a move is read-only.
+    if (sale?.status === 'MOVED') {
+      throw new SaleMovedError();
+    }
     if (!sale || sale.status !== 'CONFIRMED') {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
     }
@@ -9534,6 +9573,8 @@ export class SalesService {
           'SALE_NOT_FOUND',
         );
       }
+      // move-sale verify L3 (doc 79 §7) — the origin of a move is read-only.
+      if (sale.status === 'MOVED') throw new SaleMovedError();
       const stock = this.requireSaleStock();
       const actor: SaleStockActor = { kind: 'user', userId: actorId };
       const reReserved = await stock.reReserveShortage({ saleId, actor });
@@ -10228,6 +10269,13 @@ export class SalesService {
    * string is normalized to null so the stored value stays nullable. The
    * update is scoped to the sale via the repository port, so a payment that
    * does not belong to the sale (or does not exist) yields a 404.
+   *
+   * move-sale verify M1 (doc 79 §7) — a MOVED sale (the origin of a move) is
+   * read-only: 422 `SALE_MOVED`, checked under the sale row lock (the move
+   * takes the same lock). A CANCELED sale keeps its editable reference.
+   * L14 — the guard locks and reads only the status (no aggregate load); a
+   * sale outside this branch ends in the same 404 before any write, and the
+   * repository write names the tenant too (SalePayment is not auto-scoped).
    */
   async updatePaymentReference(
     saleId: string,
@@ -10236,10 +10284,17 @@ export class SalesService {
   ) {
     const normalized = dto.reference?.trim() ? dto.reference : null;
 
-    const updated = await this.saleRepo.updatePaymentReference({
-      saleId,
-      paymentId,
-      reference: normalized,
+    const updated = await this.saleRepo.runInTransaction(async () => {
+      const status = await this.saleRepo.findStatusForUpdate(saleId);
+      // Not in this sucursal (tenant-qualified lookup): the same 404 as a
+      // payment outside the sale, before any write.
+      if (status === null) return null;
+      if (status === 'MOVED') throw new SaleMovedError();
+      return this.saleRepo.updatePaymentReference({
+        saleId,
+        paymentId,
+        reference: normalized,
+      });
     });
 
     if (!updated) {

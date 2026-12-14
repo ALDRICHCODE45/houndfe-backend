@@ -307,7 +307,12 @@ export class QuotationResponseDto {
  * helper. `pagination.total` is the row count BEFORE
  * `limit`/`skip` apply; `data.length` is the page size.
  */
-export type QuotationLinkedSaleStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELED';
+/** move-sale / T2 (M2) — + MOVED (the sale was moved to another branch). */
+export type QuotationLinkedSaleStatus =
+  | 'DRAFT'
+  | 'CONFIRMED'
+  | 'CANCELED'
+  | 'MOVED';
 
 export interface QuotationListResponseDto {
   data: QuotationResponseDto[];

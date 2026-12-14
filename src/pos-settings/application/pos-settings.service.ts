@@ -63,6 +63,9 @@ const toResponse = (row: TenantPosSettings | null): PosSettingsResponse =>
         creditRemindersEnabled: row.creditRemindersEnabled,
         creditReminderOffsetsDays: row.creditReminderOffsetsDays,
         ...botCancelSettingsOf(row),
+        // move-sale / T4 (L23) — null = no limit.
+        saleMoveClosedTillCorrectionMaxDays:
+          row.saleMoveClosedTillCorrectionMaxDays,
         updatedAt: row.updatedAt.toISOString(),
       }
     : {
@@ -172,6 +175,13 @@ export class PosSettingsService {
             creditReminderOffsetsDays: normalizeCreditReminderOffsets(
               input.creditReminderOffsetsDays,
             ),
+          }
+        : {}),
+      // move-sale / T4 (L23) — omitted = unchanged; null = no limit.
+      ...(input.saleMoveClosedTillCorrectionMaxDays !== undefined
+        ? {
+            saleMoveClosedTillCorrectionMaxDays:
+              input.saleMoveClosedTillCorrectionMaxDays,
           }
         : {}),
       ...(botCancel

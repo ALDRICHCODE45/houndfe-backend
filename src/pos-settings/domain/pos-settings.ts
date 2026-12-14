@@ -134,6 +134,11 @@ export interface PosSettingsInput {
   botCancelApprovalThresholdCents?: unknown;
   botCancelApprovalReminderHours?: unknown;
   refundDeductionPolicy?: unknown;
+  /**
+   * move-sale / T4 (L23) — days after a till's cut a sale may still be moved
+   * out of it (post-close correction). Omitted = keep; null = no limit.
+   */
+  saleMoveClosedTillCorrectionMaxDays?: number | null;
 }
 
 export interface PosSettingsResponse {
@@ -151,9 +156,22 @@ export interface PosSettingsResponse {
   botCancelApprovalThresholdCents: number | null;
   botCancelApprovalReminderHours: number;
   refundDeductionPolicy: RefundDeductionPolicy;
+  /** move-sale / T4 (L23) — default 30; null = no limit. */
+  saleMoveClosedTillCorrectionMaxDays: number | null;
   /** ISO timestamp of the last PUT; null while the defaults apply. */
   updatedAt: string | null;
 }
+
+/** move-sale / T4 (L23) — the owner's default and the bounds (CHECK). */
+export const DEFAULT_SALE_MOVE_CLOSED_TILL_CORRECTION_MAX_DAYS = 30;
+export const SALE_MOVE_CLOSED_TILL_DAYS_MIN = 0;
+export const SALE_MOVE_CLOSED_TILL_DAYS_MAX = 3650;
+
+export const isValidSaleMoveClosedTillDays = (value: unknown): boolean =>
+  value === null ||
+  (Number.isInteger(value) &&
+    (value as number) >= SALE_MOVE_CLOSED_TILL_DAYS_MIN &&
+    (value as number) <= SALE_MOVE_CLOSED_TILL_DAYS_MAX);
 
 export const DEFAULT_POS_SETTINGS: PosSettingsResponse = {
   manualPriceManagerApprovalPercent: null,
@@ -169,6 +187,8 @@ export const DEFAULT_POS_SETTINGS: PosSettingsResponse = {
   botCancelApprovalThresholdCents: null,
   botCancelApprovalReminderHours: DEFAULT_BOT_CANCEL_REMINDER_HOURS,
   refundDeductionPolicy: { ...DEFAULT_REFUND_DEDUCTION_POLICY },
+  saleMoveClosedTillCorrectionMaxDays:
+    DEFAULT_SALE_MOVE_CLOSED_TILL_CORRECTION_MAX_DAYS,
   updatedAt: null,
 };
 
@@ -419,5 +439,11 @@ export function assertValidPosSettings(input: PosSettingsInput): void {
     !isValidCreditReminderOffsets(input.creditReminderOffsetsDays)
   ) {
     throw invalid('creditReminderOffsetsDays');
+  }
+  if (
+    input.saleMoveClosedTillCorrectionMaxDays !== undefined &&
+    !isValidSaleMoveClosedTillDays(input.saleMoveClosedTillCorrectionMaxDays)
+  ) {
+    throw invalid('saleMoveClosedTillCorrectionMaxDays');
   }
 }

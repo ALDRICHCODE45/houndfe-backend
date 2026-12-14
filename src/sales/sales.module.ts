@@ -21,6 +21,7 @@ import { ProductsModule } from '../products/products.module';
 import { InventoryModule } from '../inventory/inventory.module';
 import { StockAlertsModule } from '../stock-alerts/stock-alerts.module';
 import { SaleStockService } from './sale-stock.service';
+import { SaleMoveTrailReader } from './infrastructure/sale-move-trail.reader';
 import { SaleCreditService } from './credit/sale-credit.service';
 import { AuthModule } from '../auth/auth.module';
 import { SaleEventListener } from './listeners/sale-event.listener';
@@ -139,6 +140,8 @@ import {
   ],
   providers: [
     SalesService,
+    // move-sale / T4 (doc 79 §7) — `movedTo` / `movedFrom` of the detail.
+    SaleMoveTrailReader,
     // sales-history-redesign — overdue cut-off / current month clock.
     { provide: SALES_CLOCK, useValue: () => new Date() },
     // sales-history-redesign S11 — customer statement data. The PDF route

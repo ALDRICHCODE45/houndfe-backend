@@ -14,6 +14,8 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { Customer } from '../../customers/domain/customer.entity';
+import type { CreateCustomerDto } from '../../customers/dto/create-customer.dto';
 import { canonicalCustomerPair } from '../customer-link-groups.repository';
 import type { CopyMatchKeys } from './customer-copy-payload';
 import type {
@@ -546,6 +548,73 @@ export class CustomerLinkCopyStore {
       select: { id: true },
     });
     return { groupId, eventId: event.id };
+  }
+
+  /**
+   * move-sale / T2 (doc 79 §4; S5) — the customer row of a move COPY,
+   * written in the CALLER'S transaction (the move's), which
+   * CustomersService.create cannot do (it opens its own root transaction).
+   * Mirrors that create for what a copy carries (S8: no credit, store credit,
+   * isTrusted or archive state): the domain entity validates and normalises
+   * the fields (Customer.create), then the row and its address copies
+   * (trimmed like the create). Returns the new customer id.
+   */
+  async createCopyCustomerInTx(
+    targetTenantId: string,
+    dto: CreateCustomerDto,
+  ): Promise<string> {
+    const tx = this.txClient();
+    const customer = Customer.create({
+      id: crypto.randomUUID(),
+      firstName: dto.firstName,
+      lastName: dto.lastName,
+      phoneCountryCode: dto.phoneCountryCode,
+      phone: dto.phone,
+      email: dto.email,
+      globalPriceListId: dto.globalPriceListId,
+      comments: dto.comments,
+      businessName: dto.businessName,
+      fiscalZipCode: dto.fiscalZipCode,
+      rfc: dto.rfc,
+      fiscalRegime: dto.fiscalRegime,
+      billingStreet: dto.billingStreet,
+      billingExteriorNumber: dto.billingExteriorNumber,
+      billingInteriorNumber: dto.billingInteriorNumber,
+      billingZipCode: dto.billingZipCode,
+      billingNeighborhood: dto.billingNeighborhood,
+      billingMunicipality: dto.billingMunicipality,
+      billingCity: dto.billingCity,
+      billingState: dto.billingState,
+    });
+    const text = (value: string | null | undefined) => value?.trim() || null;
+    await tx.customer.create({
+      data: {
+        ...customer.toPersistence(),
+        tenantId: targetTenantId,
+      } as Prisma.CustomerUncheckedCreateInput,
+    });
+    if (dto.addresses?.length) {
+      await tx.customerAddress.createMany({
+        data: dto.addresses.map((addr) => ({
+          customerId: customer.id,
+          street: addr.street.trim(),
+          exteriorNumber: text(addr.exteriorNumber),
+          interiorNumber: text(addr.interiorNumber),
+          zipCode: text(addr.zipCode),
+          neighborhood: text(addr.neighborhood),
+          municipality: text(addr.municipality),
+          city: text(addr.city),
+          state: addr.state ?? null,
+          latitude: addr.latitude ?? null,
+          longitude: addr.longitude ?? null,
+          visualReferences: text(addr.visualReferences),
+          carrierPhone: text(addr.carrierPhone),
+          label: text(addr.label),
+          tenantId: targetTenantId,
+        })),
+      });
+    }
+    return customer.id;
   }
 
   /** Audit row of a target that was not created / linked (doc 76 §7). */

@@ -36,6 +36,18 @@ export class SaleCanceledError extends BusinessRuleViolationError {
   }
 }
 
+/**
+ * move-sale / T2 (doc 79 §7) — the origin sale of a move (status MOVED) is
+ * readable (GET /sales/:id) but read-only, like a cancelled one: every
+ * change is rejected before any write. Code `SALE_MOVED` (HTTP 422 via the
+ * DomainExceptionFilter default branch, the `SALE_CANCELED` precedent).
+ */
+export class SaleMovedError extends BusinessRuleViolationError {
+  constructor() {
+    super('SALE_MOVED', 'SALE_MOVED');
+  }
+}
+
 export class SaleDeliveredCannotCancelError extends BusinessRuleViolationError {
   constructor() {
     super('SALE_DELIVERED_CANNOT_CANCEL', 'SALE_DELIVERED_CANNOT_CANCEL');

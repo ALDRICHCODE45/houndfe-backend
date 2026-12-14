@@ -1,4 +1,17 @@
-import type { SaleDetailTimelineEventDto } from '../dto/sale-detail-response.dto';
+import type {
+  SaleDetailTimelineEventDto,
+  SaleTimelineMoveBranch,
+} from '../dto/sale-detail-response.dto';
+import type { SaleMoveLink } from '../infrastructure/sale-move-trail.reader';
+
+function moveBranch(link: SaleMoveLink): SaleTimelineMoveBranch {
+  return {
+    tenantId: link.tenantId,
+    branchName: link.branchName,
+    folio: link.folio,
+    saleId: link.saleId,
+  };
+}
 
 export function buildSaleTimeline(input: {
   createdAt: Date;
@@ -25,6 +38,12 @@ export function buildSaleTimeline(input: {
     body: string;
     author: { id: string; name: string } | null;
   }>;
+  /**
+   * move-sale / T4b (doc 79 §7) — the trail links of GET /sales/:id
+   * (already gated by the reader); each becomes one timeline event.
+   */
+  movedTo?: SaleMoveLink | null;
+  movedFrom?: SaleMoveLink | null;
 }): SaleDetailTimelineEventDto[] {
   const sortedPaymentEvents: SaleDetailTimelineEventDto[] = input.payments
     .slice()
@@ -71,6 +90,29 @@ export function buildSaleTimeline(input: {
         commentId: comment.id,
       })),
   ];
+
+  // move-sale / T4b — a moved-in sale's arrival, then (re-moved) its exit.
+  // Pushed after registration, payments and comments so a tie on `at` (the
+  // new sale is created at the move instant) keeps SALE_REGISTERED first
+  // (stable sort).
+  if (input.movedFrom) {
+    timeline.push({
+      type: 'SALE_MOVED_IN',
+      at: input.movedFrom.at,
+      by: input.movedFrom.by,
+      reason: input.movedFrom.reason,
+      from: moveBranch(input.movedFrom),
+    });
+  }
+  if (input.movedTo) {
+    timeline.push({
+      type: 'SALE_MOVED_OUT',
+      at: input.movedTo.at,
+      by: input.movedTo.by,
+      reason: input.movedTo.reason,
+      to: moveBranch(input.movedTo),
+    });
+  }
 
   if (input.deliveryStatus === 'DELIVERED') {
     timeline.push({

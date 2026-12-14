@@ -131,7 +131,7 @@ describeIfDb('Customer statement PDF (PostgreSQL)', () => {
     opts: {
       tenantId?: string;
       customerId?: string;
-      status?: 'CONFIRMED' | 'CANCELED';
+      status?: 'CONFIRMED' | 'CANCELED' | 'MOVED';
       confirmedAt: Date;
       totalCents?: number;
       debtCents?: number;
@@ -392,6 +392,31 @@ describeIfDb('Customer statement PDF (PostgreSQL)', () => {
     expect(statement.paymentsTotalCents).toBe(10_500);
     // The canceled sale stays out of the sales list.
     expect(statement.sales.map((s) => s.id)).toEqual([change.id]);
+  });
+
+  // move-sale / T4 (doc 79 §7; risk item 1) — a sale moved to another branch
+  // counts only there: its origin payments are not money received here.
+  it('payments and sales: a MOVED sale (moved to another branch) is out of both, a CANCELED one stays marked', async () => {
+    const b = await branch('EdoMovida');
+    const moved = await sale(b, {
+      status: 'MOVED',
+      confirmedAt: mxMidnight('2026-03-05'),
+      totalCents: 3000,
+    });
+    const kept = await sale(b, {
+      confirmedAt: mxMidnight('2026-03-06'),
+      totalCents: 1000,
+    });
+    await pay(b, moved.id, mxMidnight('2026-03-05'), 3000, 'CASH');
+    const p2 = await pay(b, kept.id, mxMidnight('2026-03-06'), 1000, 'CASH');
+
+    await statementPdf(b, b.c1).expect(200);
+    const [statement] = rendered;
+
+    expect(statement.payments.map((p) => p.id)).toEqual([p2]);
+    expect(statement.paymentsTotalCents).toBe(1000);
+    expect(statement.sales.map((s) => s.id)).toEqual([kept.id]);
+    expect(statement.periodTotals.totalCents).toBe(1000);
   });
 
   it('unknown or foreign-tenant customer → 404 CUSTOMER_NOT_FOUND (code-only), nothing rendered', async () => {

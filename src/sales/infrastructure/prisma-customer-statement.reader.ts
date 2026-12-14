@@ -92,6 +92,9 @@ export class PrismaCustomerStatementReader implements ICustomerStatementReader {
       FROM "sale_payments" p
       JOIN "sales" s ON s."id" = p."saleId" AND s."tenantId" = ${tenantId}
       WHERE p."tenantId" = ${tenantId} AND s."customerId" = ${customerId}
+        -- move-sale / T4 (doc 79 §7): the money of a sale moved to another
+        -- branch counts only there (its new sale); never here as well.
+        AND s."status" <> 'MOVED'
         AND p."createdAt" >= ((${from}::date::timestamp AT TIME ZONE ${timeZone}) AT TIME ZONE 'UTC')
         AND p."createdAt" < ((${to}::date::timestamp AT TIME ZONE ${timeZone}) AT TIME ZONE 'UTC')
       ORDER BY p."createdAt" ASC, p."id" ASC

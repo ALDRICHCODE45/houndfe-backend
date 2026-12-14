@@ -184,7 +184,13 @@ export class CollectionReadService {
         paymentStatus:
           debtCents === 0 ? 'PAID' : paidCents === 0 ? 'CREDIT' : 'PARTIAL',
         paymentIds: rows.map((row) => row.id),
-        saleStatus: sale.status === 'CANCELED' ? 'CANCELED' : 'CONFIRMED',
+        // move-sale / T2 (M2) — never report a MOVED sale as CONFIRMED (a
+        // sale with «Cobrar todo» payments cannot move today, but the read
+        // must not lie if that ever changes).
+        saleStatus:
+          sale.status === 'CANCELED' || sale.status === 'MOVED'
+            ? sale.status
+            : 'CONFIRMED',
       };
       // Q1 order keys: the debt BEFORE the collection is what was allocated.
       return {

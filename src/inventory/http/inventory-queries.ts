@@ -17,7 +17,7 @@ import {
 } from './inventory-contract';
 import { InventoryCursor } from './inventory-cursor';
 import { InventoryStockReader } from './inventory-stock-reader';
-import { loadSaleFolios } from './inventory-sale-refs';
+import { loadSaleFolios, loadSaleMoveRefs } from './inventory-sale-refs';
 import { toMovementView } from './inventory-views';
 
 @Injectable()
@@ -75,7 +75,13 @@ export class InventoryQueries {
           tenantId,
           page,
         );
-        const items = page.map((row) => toMovementView(row, folios));
+        // move-sale / T2 — both folios of a moved sale's rows.
+        const moves = await loadSaleMoveRefs(
+          this.db.getClient(),
+          tenantId,
+          page,
+        );
+        const items = page.map((row) => toMovementView(row, folios, moves));
         const last = items.at(-1);
         return {
           items,

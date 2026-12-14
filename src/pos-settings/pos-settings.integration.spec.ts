@@ -132,6 +132,8 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
       botCancelApprovalThresholdCents: null,
       botCancelApprovalReminderHours: 24,
       refundDeductionPolicy: { type: 'NONE', percent: null },
+      // move-sale / T4 (L23) — 30 days after the cut by default.
+      saleMoveClosedTillCorrectionMaxDays: 30,
       updatedAt: null,
     });
     await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 15 });
@@ -152,6 +154,45 @@ describeDb('POS manager approval settings + PIN (PostgreSQL)', () => {
     await expect(
       db.tenantPosSettings.create({
         data: { tenantId: t1, manualPriceManagerApprovalPercent: 100 },
+      }),
+    ).rejects.toBeInstanceOf(Prisma.PrismaClientUnknownRequestError);
+  });
+
+  it('move-sale L23 — saleMoveClosedTillCorrectionMaxDays: default 30, stored per tenant, null = no limit, omitted keeps it, CHECK 0..3650', async () => {
+    const t1 = await tenant();
+    const t2 = await tenant();
+    const actor = await user();
+    await settings.put(t1, actor, {
+      manualPriceManagerApprovalPercent: null,
+      saleMoveClosedTillCorrectionMaxDays: 7,
+    });
+    await expect(settings.get(t1)).resolves.toMatchObject({
+      saleMoveClosedTillCorrectionMaxDays: 7,
+    });
+    await expect(settings.get(t2)).resolves.toMatchObject({
+      saleMoveClosedTillCorrectionMaxDays: 30,
+    });
+    // Omitted = unchanged.
+    await settings.put(t1, actor, { manualPriceManagerApprovalPercent: 10 });
+    await expect(settings.get(t1)).resolves.toMatchObject({
+      saleMoveClosedTillCorrectionMaxDays: 7,
+    });
+    await settings.put(t1, actor, {
+      manualPriceManagerApprovalPercent: null,
+      saleMoveClosedTillCorrectionMaxDays: null,
+    });
+    await expect(settings.get(t1)).resolves.toMatchObject({
+      saleMoveClosedTillCorrectionMaxDays: null,
+    });
+    // A first row created by another PUT keeps the default.
+    await settings.put(t2, actor, { manualPriceManagerApprovalPercent: 5 });
+    await expect(settings.get(t2)).resolves.toMatchObject({
+      saleMoveClosedTillCorrectionMaxDays: 30,
+    });
+    await expect(
+      db.tenantPosSettings.update({
+        where: { tenantId: t1 },
+        data: { saleMoveClosedTillCorrectionMaxDays: 3651 },
       }),
     ).rejects.toBeInstanceOf(Prisma.PrismaClientUnknownRequestError);
   });

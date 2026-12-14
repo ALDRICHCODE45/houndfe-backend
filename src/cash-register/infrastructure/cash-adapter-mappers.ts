@@ -6,6 +6,10 @@
  * storage, command and query modules can share these mappers without a
  * dependency cycle.
  */
+import {
+  MOVED_MONEY_KINDS,
+  type MoveCounterpart,
+} from './cash-adapter-move-counterparts';
 import type {
   CashClosing,
   CashCount,
@@ -92,6 +96,8 @@ export function movementDocument(
     saleId: null,
     saleFolio: null,
   },
+  // move-sale / T4 — the other branch of a SALE_MOVED_OUT / IN row.
+  move: MoveCounterpart | null = null,
 ): CashJson {
   return {
     id: row.id,
@@ -100,13 +106,28 @@ export function movementDocument(
     method: asCashMethod(row.method),
     channelKey: row.channelKey,
     channelLabel: row.channelLabel,
-    sourceType: row.sourceType as CashJson,
+    // L14 — a row written with the former shared SALE_MOVE reads by kind.
+    sourceType: domainSourceType(row),
     sourceId: row.sourceId,
     actorUserId: row.actorUserId,
     reason: row.reason,
     occurredAt: iso(row.occurredAt),
     saleId: sale.saleId,
     saleFolio: sale.saleFolio,
+    // move-sale / T3 — a post-close correction (doc 79 §7); absent = false.
+    ...(row.afterClose ? { afterClose: true } : {}),
+    // move-sale / T4 — only on moved-money rows; unresolved → null.
+    ...(MOVED_MONEY_KINDS.has(row.kind)
+      ? {
+          otherBranch: move
+            ? {
+                tenantId: move.otherBranch.tenantId,
+                name: move.otherBranch.name,
+              }
+            : null,
+          otherFolio: move?.otherFolio ?? null,
+        }
+      : {}),
   };
 }
 
@@ -136,6 +157,18 @@ export function toDomainSession(row: CashSession): DomainCashSession {
   };
 }
 
+/**
+ * move-sale / verify H2 — rows written before the per-direction source types
+ * carry the former shared `SALE_MOVE`; they read by their kind, in the domain
+ * and in the movement JSON (L14).
+ */
+function domainSourceType(row: CashMovement): DomainCashMovement['sourceType'] {
+  if (row.sourceType === 'SALE_MOVE') {
+    return row.kind === 'SALE_MOVED_IN' ? 'SALE_MOVE_IN' : 'SALE_MOVE_OUT';
+  }
+  return row.sourceType as DomainCashMovement['sourceType'];
+}
+
 export function toDomainMovement(row: CashMovement): DomainCashMovement {
   return {
     sessionId: row.sessionId,
@@ -144,8 +177,10 @@ export function toDomainMovement(row: CashMovement): DomainCashMovement {
     channelKey: row.channelKey,
     channelLabel: row.channelLabel,
     kind: row.kind,
-    sourceType: row.sourceType as DomainCashMovement['sourceType'],
+    sourceType: domainSourceType(row),
     sourceId: row.sourceId,
     reason: row.reason,
+    // move-sale / T2 — only a post-close correction carries the flag.
+    ...(row.afterClose ? { afterClose: true } : {}),
   };
 }

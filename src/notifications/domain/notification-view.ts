@@ -47,6 +47,11 @@ import {
   type SaleCancelApprovalPayload,
 } from './sale-cancel-approval-notice';
 import {
+  SALE_MOVED_NOTICE,
+  saleMovedNoticeText,
+  type SaleMovedPayload,
+} from './sale-moved-notice';
+import {
   isRefundNoticeType,
   refundNoticeText,
   type RefundBotCancelPendingPayload,
@@ -138,6 +143,7 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
   if (isRefundNoticeType(row.type)) return toRefundNoticeView(row);
   if (isSaleCancelApprovalNoticeType(row.type))
     return toSaleCancelApprovalView(row);
+  if (row.type === SALE_MOVED_NOTICE) return toSaleMovedView(row);
   const payload = payloadOf(row.payload);
   const reason = (NOTICE_REASONS as readonly unknown[]).includes(
     payload?.reason,
@@ -172,6 +178,36 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
       (UNANSWERED_LEVELS as readonly unknown[]).includes(payload?.level)
         ? (payload?.level as UnansweredLevel)
         : null,
+  };
+}
+
+/**
+ * move-sale / T4: `SALE_MOVED`. The sale of this branch and its folio from
+ * the payload (the origin sale, or the new sale of the target).
+ */
+function toSaleMovedView(row: NotificationViewRow): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<SaleMovedPayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...saleMovedNoticeText(payload),
+    requestId: null,
+    saleId: typeof payload.saleId === 'string' ? payload.saleId : null,
+    backorderId: null,
+    transferId: null,
+    customerId: null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
+    subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
   };
 }
 

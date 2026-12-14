@@ -12,6 +12,10 @@
  * session and closing lists page (`skip`/`take`) and count in PostgreSQL;
  * conditional grants keep the per-row path above.
  */
+import {
+  moveCounterparts,
+  type MoveCounterpart,
+} from './cash-adapter-move-counterparts';
 import { Prisma } from '@prisma/client';
 import type { CashClosing, CashCount, CashSession } from '@prisma/client';
 import { expectedCashCents, projectCashSession } from '../domain';
@@ -58,7 +62,11 @@ import { resolveListScope } from './cash-adapter-list-scope';
 import { NO_SALE, resolveMovementSales } from './cash-adapter-sale-refs';
 import { normalizePage, parseRange } from './cash-adapter-paging';
 import { userNames } from './cash-adapter-storage';
-import { document, iso } from './cash-adapter-values';
+import { document, iso, json } from './cash-adapter-values';
+import {
+  differenceWithCorrections,
+  loadPostCloseCorrections,
+} from './cash-adapter-post-close';
 
 export async function queryRegisters(
   tx: TenantClient,
@@ -179,6 +187,10 @@ export async function querySession(
   const saleRefs = blind
     ? new Map<string, typeof NO_SALE>()
     : await resolveMovementSales(tx, tenantId, movementRows);
+  // move-sale / T4 — the other branch / folio of each moved-money row.
+  const moveRefs = blind
+    ? new Map<string, MoveCounterpart | null>()
+    : await moveCounterparts(tx, tenantId, movementRows, saleRefs);
   // S1 — additive blind discovery. A frozen COUNTING session owned by the
   // declarant hides `channelSnapshot`/`movements`, so the client cannot know
   // which channels the blind count must declare. Expose the IDENTITY list
@@ -209,9 +221,21 @@ export async function querySession(
     movements: blind
       ? []
       : movementRows.map((movement) =>
-          movementDocument(movement, saleRefs.get(movement.id) ?? NO_SALE),
+          movementDocument(
+            movement,
+            saleRefs.get(movement.id) ?? NO_SALE,
+            moveRefs.get(movement.id) ?? null,
+          ),
         ),
     counts: counts.map((count) => countDocument(count)),
+    // move-sale / T3 (doc 79 §7) — corrections booked after the count /
+    // close (never shown to a blind projection).
+    // T4 (verify L22) — an OPEN session cannot hold one (they go only into
+    // frozen / closed sessions): not queried.
+    postCloseCorrections:
+      blind || (row.status === 'OPEN' && row.frozenAt === null)
+        ? []
+        : await loadPostCloseCorrections(tx, tenantId, row.id),
     handovers: handovers.map((handover) => handoverDocument(handover)),
     closing: closing
       ? {
@@ -480,10 +504,22 @@ export async function queryClosing(
   if (!isClosingVisible(actor, row, session)) {
     assertAbility(actor, CASH_AUDIT_REQUIREMENT, closingInstance(row, session));
   }
-  return closingDocument(
-    row,
-    await withReadTimeNames(tx, decodeClosingSnapshot(row.snapshotJson)),
+  const snapshot = decodeClosingSnapshot(row.snapshotJson);
+  // move-sale / T3 (doc 79 §6, §7) — the corrections booked after this cut
+  // and the informative difference with them, BESIDE the snapshot (which is
+  // returned exactly as stored).
+  const corrections = await loadPostCloseCorrections(
+    tx,
+    tenantId,
+    row.sessionId,
   );
+  return {
+    ...closingDocument(row, await withReadTimeNames(tx, snapshot)),
+    postCloseCorrections: json(corrections),
+    differenceWithCorrections: json(
+      differenceWithCorrections(snapshot, corrections),
+    ),
+  };
 }
 
 type ClosingSnapshotJson = ReturnType<typeof decodeClosingSnapshot>;

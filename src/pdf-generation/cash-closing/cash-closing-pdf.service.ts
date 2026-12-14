@@ -11,6 +11,10 @@
  *   - The actor (userId + CASL ability) is forwarded to the port so the
  *     application rechecks tenant/instance scope; a denied query rejects and
  *     this service passes the HTTP exception through untouched.
+ *   - move-sale / T3 (doc 79 §6): the same query answers, BESIDE the frozen
+ *     snapshot, the corrections booked after the cut (a sale moved to
+ *     another branch after its till closed) and the informative difference
+ *     with them; they are printed in their own section, the cut unchanged.
  *   - A malformed payload fails CLOSED with 500
  *     `CASH_CLOSING_SNAPSHOT_INVALID` — we never render a guessed or
  *     zero-filled cut.

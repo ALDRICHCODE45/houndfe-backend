@@ -72,6 +72,13 @@ import {
   type RefundNotice,
 } from '../domain/refund-notice';
 import {
+  SALE_MOVED_GRANTS,
+  asSaleMovedNotice,
+  saleMovedRecipients,
+  type SaleMovedNotice,
+  type SaleMovedPayload,
+} from '../domain/sale-moved-notice';
+import {
   emailDisabledAmong,
   resolveRecipients,
   usersWithGrants,
@@ -189,6 +196,11 @@ export class ChatbotRequestNotifyConsumer {
     const approvalNotice = asSaleCancelApprovalNotice(row.payload);
     if (approvalNotice) {
       await this.applySaleCancelApprovalNotice(tx, row, approvalNotice);
+      return;
+    }
+    const movedNotice = asSaleMovedNotice(row.payload);
+    if (movedNotice) {
+      await this.applySaleMovedNotice(tx, row, movedNotice);
       return;
     }
     const notice = parseNotice(row.payload);
@@ -399,6 +411,103 @@ export class ChatbotRequestNotifyConsumer {
         notice,
       ) as unknown as Prisma.InputJsonObject,
       dedupKey: notice.dedupKey,
+    });
+  }
+
+  /**
+   * move-sale / T4 (doc 79 §7): `SALE_MOVED`, one row per branch of a move.
+   * Recipients in the row's branch: `move:Sale` holders, plus (origin only)
+   * the owner of each origin till the money left while still an active
+   * member there, flagged with the post-close line when their till was
+   * already counted / closed. Per-person payload, no email, idempotent per
+   * `dedupKey` (one per move and branch), realtime hook, row PUBLISHED.
+   */
+  private async applySaleMovedNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: SaleMovedNotice,
+  ): Promise<void> {
+    const sideTenant =
+      notice.side === 'ORIGIN' ? notice.originTenantId : notice.targetTenantId;
+    // The row must belong to the branch it names (never notify another one).
+    if (row.tenantId !== sideTenant)
+      throw new Error('sale moved notice written for another branch');
+    const holders = await usersWithGrants(tx, row.tenantId, SALE_MOVED_GRANTS);
+    const owners = notice.side === 'ORIGIN' ? notice.tillOwners : [];
+    const ownerIds = [...new Set(owners.map((owner) => owner.userId))];
+    const members = new Set(
+      ownerIds.length === 0
+        ? []
+        : (
+            await tx.tenantMembership.findMany({
+              where: {
+                tenantId: row.tenantId,
+                userId: { in: ownerIds },
+                user: { isActive: true },
+              },
+              select: { userId: true },
+            })
+          ).map((member) => member.userId),
+    );
+    const recipients = saleMovedRecipients(holders, owners, members);
+    if (recipients.length > 0) {
+      const branches = await tx.tenant.findMany({
+        where: { id: { in: [notice.originTenantId, notice.targetTenantId] } },
+        select: { id: true, name: true },
+      });
+      const nameOf = (id: string) =>
+        branches.find((branch) => branch.id === id)?.name ?? null;
+      const base: SaleMovedPayload = {
+        side: notice.side,
+        saleId: notice.saleId,
+        saleFolio:
+          notice.side === 'ORIGIN' ? notice.originFolio : notice.targetFolio,
+        originFolio: notice.originFolio,
+        originBranchName: nameOf(notice.originTenantId),
+        targetFolio: notice.targetFolio,
+        targetBranchName: nameOf(notice.targetTenantId),
+        movedByName: notice.movedByName,
+        reason: notice.reason,
+      };
+      const created = await tx.notification.createManyAndReturn({
+        data: recipients.map((recipient) => ({
+          tenantId: row.tenantId,
+          userId: recipient.userId,
+          type: notice.type,
+          requestId: null,
+          // SAFETY: the payload holds only strings, null and `true` flags.
+          payload: {
+            ...base,
+            ...(recipient.tillOwner ? { tillOwner: true } : {}),
+            ...(recipient.postClose ? { postCloseCorrection: true } : {}),
+          } as unknown as Prisma.InputJsonObject,
+          dedupKey: notice.dedupKey,
+        })),
+        skipDuplicates: true,
+        select: { id: true, userId: true, type: true },
+      });
+      const events = created.map((item) => ({
+        tenantId: row.tenantId,
+        userId: item.userId,
+        notificationId: item.id,
+        type: item.type,
+        requestId: null,
+      }));
+      if (this.events.publishCreatedMany) {
+        await this.events.publishCreatedMany(tx, events);
+      } else {
+        for (const event of events) {
+          await this.events.publishCreated(tx, event);
+        }
+      }
+    }
+    await tx.outboxEvent.update({
+      where: { id: row.id },
+      data: {
+        status: OutboxEventStatus.PUBLISHED,
+        publishedAt: new Date(),
+        lastError: null,
+      },
     });
   }
 

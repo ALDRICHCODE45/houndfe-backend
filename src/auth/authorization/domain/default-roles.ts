@@ -163,6 +163,10 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   ...g('LinkedCustomerMoneySettings', 'update'),
   ...g('InterBranchBalance', 'read'),
   ...g('InterBranchSettlement', 'create'),
+  // move-sale / T1 (S7, S8; doc 79 §8) — move a sale to another sucursal
+  // (needed in both). «Se asigna de fábrica al rol Gerente»; removable from
+  // Admin → Roles.
+  ...g('Sale', 'move'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -424,6 +428,19 @@ export const LINKED_CUSTOMER_MONEY_GRANTS: Readonly<
     ...g('InterBranchSettlement', 'create'),
   ],
 };
+
+/**
+ * move-sale / T1 delta for EXISTING databases (S7, S8; doc 79 §8: «Se asigna
+ * de fábrica al rol Gerente») = new defaults − linked-money defaults (pinned
+ * by default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-move-sale-permissions.cjs AFTER the linked-money script;
+ * same role matching. The Manager is the top factory role, so nothing
+ * propagates (custom roles above it are reported).
+ */
+export const MOVE_SALE_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
+  {
+    Manager: [...g('Sale', 'move')],
+  };
 
 /**
  * ROLES-19 — `Order` is a dead subject (no route checks it; the role editor

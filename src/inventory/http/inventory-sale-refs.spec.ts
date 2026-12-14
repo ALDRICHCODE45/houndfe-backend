@@ -4,7 +4,7 @@
  * `saleFolio`. The folios are read in ONE tenant-scoped batch per page.
  */
 import type { StockMovement } from '@prisma/client';
-import { loadSaleFolios } from './inventory-sale-refs';
+import { loadSaleFolios, loadSaleMoveRefs } from './inventory-sale-refs';
 import { toMovementView } from './inventory-views';
 
 const TENANT = 'tenant-1';
@@ -128,5 +128,110 @@ describe('toMovementView balance display texts (bulk-read-gaps)', () => {
       balanceAfterDisplay: '4.600',
       productBalanceAfterDisplay: '12.400',
     });
+  });
+});
+
+describe('loadSaleMoveRefs (move-sale T2, doc 79 §5)', () => {
+  const move = {
+    originTenantId: 'centro',
+    originSaleId: 'sale-o',
+    targetTenantId: 'norte',
+    targetSaleId: 'sale-t',
+    originTenant: { name: 'Centro' },
+    targetTenant: { name: 'Norte' },
+    originSale: { folio: 'A-202612-000010' },
+    targetSale: { folio: 'A-202612-000045' },
+  };
+  const ref = {
+    originTenantId: 'centro',
+    originBranchName: 'Centro',
+    originFolio: 'A-202612-000010',
+    targetTenantId: 'norte',
+    targetBranchName: 'Norte',
+    targetFolio: 'A-202612-000045',
+  };
+
+  it('reads the moves of the page SALE_MOVE_* rows in one query (both sides)', async () => {
+    const findMany = jest
+      .fn<Promise<unknown[]>, [{ where: unknown }]>()
+      .mockResolvedValue([move]);
+    const refs = await loadSaleMoveRefs(
+      { saleMove: { findMany } } as never,
+      'norte',
+      [
+        saleRow('m-1', 'sale-t', 'SALE_MOVE_SALE'),
+        saleRow('m-2', 'sale-x', 'SALE'),
+      ],
+    );
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findMany.mock.calls[0][0].where).toEqual({
+      OR: [
+        { originTenantId: 'norte', originSaleId: { in: ['sale-t'] } },
+        { targetTenantId: 'norte', targetSaleId: { in: ['sale-t'] } },
+      ],
+    });
+    // verify H2 — keyed by the kardex row (a sale may be the target of one
+    // move and the origin of the next).
+    expect(refs.get('m-1')).toEqual(ref);
+    expect(refs.has('sale-t')).toBe(false);
+    expect(refs.has('m-2')).toBe(false);
+  });
+
+  it('a re-moved sale (target of move 1, origin of move 2): each row gets its own move', async () => {
+    const second = {
+      originTenantId: 'norte',
+      originSaleId: 'sale-t',
+      targetTenantId: 'sur',
+      targetSaleId: 'sale-s',
+      originTenant: { name: 'Norte' },
+      targetTenant: { name: 'Sur' },
+      originSale: { folio: 'A-202612-000045' },
+      targetSale: { folio: 'A-202612-000003' },
+    };
+    const findMany = jest.fn().mockResolvedValue([second, move]);
+    const refs = await loadSaleMoveRefs(
+      { saleMove: { findMany } } as never,
+      'norte',
+      [
+        saleRow('m-return', 'sale-t', 'SALE_MOVE_RETURN'),
+        saleRow('m-sale', 'sale-t', 'SALE_MOVE_SALE'),
+      ],
+    );
+    expect(refs.get('m-sale')).toEqual(ref);
+    expect(refs.get('m-return')).toEqual({
+      originTenantId: 'norte',
+      originBranchName: 'Norte',
+      originFolio: 'A-202612-000045',
+      targetTenantId: 'sur',
+      targetBranchName: 'Sur',
+      targetFolio: 'A-202612-000003',
+    });
+  });
+
+  it('no move row on the page → no query', async () => {
+    const findMany = jest.fn();
+    expect(
+      await loadSaleMoveRefs({ saleMove: { findMany } }, 'norte', [
+        saleRow('m-2', 'sale-x', 'SALE'),
+      ]),
+    ).toEqual(new Map());
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('the view carries `move` only on the moved rows', () => {
+    const refs = new Map([
+      ['m-1', ref],
+      ['m-2', ref],
+    ]);
+    expect(
+      toMovementView(
+        saleRow('m-1', 'sale-t', 'SALE_MOVE_SALE'),
+        new Map(),
+        refs,
+      ).move,
+    ).toEqual(ref);
+    expect(
+      toMovementView(saleRow('m-2', 'sale-t', 'SALE'), new Map(), refs),
+    ).not.toHaveProperty('move');
   });
 });
