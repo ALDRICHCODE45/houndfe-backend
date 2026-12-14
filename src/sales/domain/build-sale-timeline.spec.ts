@@ -399,4 +399,126 @@ describe('buildSaleTimeline', () => {
       });
     });
 
+// move-sale / T4b (doc 79 §7, §7.2) — the move appears in the history of
+// both sales: SALE_MOVED_OUT on the MOVED origin (where it went) and
+// SALE_MOVED_IN on the new sale (where it came from), built only from the
+// `movedTo` / `movedFrom` links the trail reader already returns (same
+// `saleId` gating: null when the viewer cannot read the other branch).
+describe('buildSaleTimeline — SALE_MOVED_OUT / SALE_MOVED_IN (move-sale T4b)', () => {
+  const cashier = { id: 'cashier-1', name: 'César' };
+  const base = {
+    createdAt: new Date('2026-12-10T16:00:00.000Z'),
+    confirmedAt: new Date('2026-12-10T16:05:00.000Z'),
+    deliveryStatus: 'DELIVERED' as const,
+    register: 'Principal',
+    cashier,
+    payments: [
+      {
+        method: 'CASH',
+        amountCents: 2000,
+        reference: null,
+        createdAt: new Date('2026-12-10T16:04:00.000Z'),
+        userId: null,
+        user: null,
+      },
+    ],
+  };
+  const movedTo = {
+    tenantId: 'sur',
+    branchName: 'Sur',
+    saleId: null,
+    folio: 'A-202612-000077',
+    by: { userId: 'u-luis', name: 'Luis' },
+    at: '2026-12-14T18:00:00.000Z',
+    reason: 'Era de Sur',
+  };
+  const movedFrom = {
+    tenantId: 'centro',
+    branchName: 'Centro',
+    saleId: 'sale-centro',
+    folio: 'A-202612-000010',
+    by: { userId: 'u-ana', name: null },
+    at: '2026-12-14T16:16:00.000Z',
+    reason: 'Se registró en Centro por error',
+  };
 
+  it('no trail (keys absent or null) → no move events', () => {
+    expect(
+      buildSaleTimeline(base).some((e) => e.type.startsWith('SALE_MOVED')),
+    ).toBe(false);
+    expect(
+      buildSaleTimeline({ ...base, movedTo: null, movedFrom: null }).some((e) =>
+        e.type.startsWith('SALE_MOVED'),
+      ),
+    ).toBe(false);
+  });
+
+  it('MOVED origin → SALE_MOVED_OUT last, with by, reason and to (saleId gated by the reader)', () => {
+    const result = buildSaleTimeline({ ...base, movedTo });
+    expect(result.map((e) => e.type)).toEqual([
+      'SALE_REGISTERED',
+      'PAYMENT_RECEIVED',
+      'PRODUCTS_DELIVERED',
+      'SALE_MOVED_OUT',
+    ]);
+    expect(result[3]).toEqual({
+      type: 'SALE_MOVED_OUT',
+      at: '2026-12-14T18:00:00.000Z',
+      by: { userId: 'u-luis', name: 'Luis' },
+      reason: 'Era de Sur',
+      to: {
+        tenantId: 'sur',
+        branchName: 'Sur',
+        folio: 'A-202612-000077',
+        saleId: null,
+      },
+    });
+  });
+
+  it('moved-in sale → SALE_MOVED_IN with from (other sale id when the reader gave it)', () => {
+    const result = buildSaleTimeline({
+      ...base,
+      createdAt: new Date('2026-12-14T16:16:00.000Z'),
+      movedFrom,
+    });
+    const event = result.find((e) => e.type === 'SALE_MOVED_IN');
+    expect(event).toEqual({
+      type: 'SALE_MOVED_IN',
+      at: '2026-12-14T16:16:00.000Z',
+      by: { userId: 'u-ana', name: null },
+      reason: 'Se registró en Centro por error',
+      from: {
+        tenantId: 'centro',
+        branchName: 'Centro',
+        folio: 'A-202612-000010',
+        saleId: 'sale-centro',
+      },
+    });
+    // Same instant as the new sale's creation → stays after SALE_REGISTERED.
+    expect(result.map((e) => e.type).slice(-2)).toEqual([
+      'SALE_REGISTERED',
+      'SALE_MOVED_IN',
+    ]);
+  });
+
+  it('chain A→B→C: B shows SALE_MOVED_IN then SALE_MOVED_OUT, in time order', () => {
+    const result = buildSaleTimeline({ ...base, movedTo, movedFrom });
+    const moves = result.filter((e) => e.type.startsWith('SALE_MOVED'));
+    expect(moves.map((e) => e.type)).toEqual([
+      'SALE_MOVED_IN',
+      'SALE_MOVED_OUT',
+    ]);
+    expect(moves.map((e) => e.at)).toEqual([movedFrom.at, movedTo.at]);
+  });
+
+  it('orders by time, not by kind: an OUT older than the IN comes first', () => {
+    const result = buildSaleTimeline({
+      ...base,
+      movedTo: { ...movedTo, at: '2026-12-14T10:00:00.000Z' },
+      movedFrom,
+    });
+    expect(
+      result.filter((e) => e.type.startsWith('SALE_MOVED')).map((e) => e.type),
+    ).toEqual(['SALE_MOVED_OUT', 'SALE_MOVED_IN']);
+  });
+});

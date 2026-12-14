@@ -15,6 +15,10 @@
  * another product, a plain line and a target variant already paired to
  * another variant of the group answer 400 RESOLUTION_INVALID and write
  * nothing; omitted keeps the previous answer (400 VARIANT_NOT_LINKED).
+ * T4b: two lines of the same variant with different picks (CONFLICTING),
+ * no `update:Product` in the target (NO_PERMISSION) and the same
+ * Idempotency-Key with only `targetVariantId` changed (409
+ * IDEMPOTENCY_KEY_REUSED) — each writes nothing more.
  */
 import type { INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
@@ -112,11 +116,15 @@ describeIfDb(
       await disconnectWorldPrisma();
     });
 
-    async function grant(userId: string, tenantId: string) {
+    async function grant(
+      userId: string,
+      tenantId: string,
+      grants: string[] = GRANTS,
+    ) {
       const role = await prisma.role.create({
         data: { tenantId, name: `move-variant-${randomUUID()}` },
       });
-      for (const g of GRANTS) {
+      for (const g of grants) {
         const [subject, action] = g.split(':');
         const permission = await prisma.permission.upsert({
           where: { subject_action: { subject, action } },
@@ -132,12 +140,15 @@ describeIfDb(
       });
     }
 
-    async function seed(line: 'COLLAR_M' | 'CORREA' = 'COLLAR_M') {
+    async function seed(
+      line: 'COLLAR_M' | 'CORREA' = 'COLLAR_M',
+      opts: { secondLine?: boolean; norteGrants?: string[] } = {},
+    ) {
       const centro = await world.tenant('Centro');
       const norte = await world.tenant('Norte');
       tenants.push(centro, norte);
       const person = await world.member(centro, 'Ana Mover', GRANTS);
-      await grant(person.userId, norte);
+      await grant(person.userId, norte, opts.norteGrants);
       const norteToken = jwt.sign({
         sub: person.userId,
         email: `${person.userId}@dz.test`,
@@ -262,6 +273,21 @@ describeIfDb(
                 unitPriceCents: 10000,
               },
       });
+      // T4b — a second line of the same variant (Collar M ×1 again).
+      const item2 = opts.secondLine
+        ? await prisma.saleItem.create({
+            data: {
+              tenantId: centro,
+              saleId: sale.id,
+              productId: collarC.id,
+              variantId: cM.id,
+              productName: 'Collar',
+              variantName: 'M',
+              quantity: 1,
+              unitPriceCents: 0,
+            },
+          })
+        : null;
       await prisma.stockMovement.create({
         data: {
           tenantId: centro,
@@ -306,6 +332,7 @@ describeIfDb(
         till,
         sale,
         item,
+        item2,
       };
     }
     type World = Awaited<ReturnType<typeof seed>>;
@@ -335,6 +362,53 @@ describeIfDb(
         });
       return { status: res.status, body: res.body as Record<string, unknown> };
     }
+
+    /** T4b — the preview token, then POSTs with any key / resolutions. */
+    async function previewToken(s: World): Promise<string> {
+      const p = await request(server())
+        .post(`/sales/${s.sale.id}/move/preview`)
+        .set(auth(s.person.token))
+        .send({ targetTenantId: s.norte });
+      expect([p.status, p.body]).toEqual([200, expect.anything()]);
+      return (p.body as MovePreviewView).token;
+    }
+    async function post(
+      s: World,
+      token: string,
+      key: string,
+      productResolutions: Record<string, unknown>[],
+    ): Promise<{ status: number; body: Record<string, unknown> }> {
+      const res = await request(server())
+        .post(`/sales/${s.sale.id}/move`)
+        .set(auth(s.person.token))
+        .set('Idempotency-Key', key)
+        .send({
+          targetTenantId: s.norte,
+          targetCashSessionId: s.till.id,
+          reason: 'Se registró en la sucursal equivocada',
+          token,
+          productResolutions,
+        });
+      return { status: res.status, body: res.body as Record<string, unknown> };
+    }
+    /** No link, pair or link audit row of the origin product. */
+    const noLinkWritten = async (s: World) => {
+      expect(
+        await prisma.productLinkMember.count({
+          where: { productId: { in: [s.collarC.id, s.collarN.id] } },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.productVariantLink.count({
+          where: { variantId: { in: [s.cM.id, s.nMediano.id, s.nGrande.id] } },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.productLinkEvent.count({
+          where: { sourceTenantId: s.centro },
+        }),
+      ).toBe(0);
+    };
 
     const qty = async (id: string) =>
       (await prisma.variant.findUniqueOrThrow({ where: { id } })).quantity;
@@ -492,6 +566,101 @@ describeIfDb(
       expect(pairs.map((p) => p.variantId).sort()).toEqual(
         [s.cS.id, s.nMediano.id].sort(),
       );
+    });
+
+    it("T4b — two lines of the same variant with different targetVariantId → 400 CONFLICTING, nothing written (the first line's link and pair rolled back)", async () => {
+      const s = await seed('COLLAR_M', { secondLine: true });
+      const token = await previewToken(s);
+      const res = await post(s, token, randomUUID(), [
+        {
+          lineId: s.item.id,
+          mode: 'LINK_EXISTING',
+          targetProductId: s.collarN.id,
+          targetVariantId: s.nMediano.id,
+        },
+        {
+          lineId: s.item2!.id,
+          mode: 'LINK_EXISTING',
+          targetProductId: s.collarN.id,
+          targetVariantId: s.nGrande.id,
+        },
+      ]);
+      expect([
+        res.status,
+        res.body.code,
+        res.body.field,
+        res.body.reason,
+      ]).toEqual([400, 'RESOLUTION_INVALID', 'targetVariantId', 'CONFLICTING']);
+      await nothingWritten(s);
+      expect(await qty(s.nGrande.id)).toBe(5);
+      await noLinkWritten(s);
+      expect(
+        await prisma.saleMove.count({ where: { originSaleId: s.sale.id } }),
+      ).toBe(0);
+    });
+
+    it('T4b — no update:Product in the target → 400 RESOLUTION_INVALID NO_PERMISSION (the link step refuses first), nothing written', async () => {
+      const s = await seed('COLLAR_M', {
+        norteGrants: GRANTS.filter((g) => g !== 'Product:update'),
+      });
+      const res = await move(s, {
+        mode: 'LINK_EXISTING',
+        targetProductId: s.collarN.id,
+        targetVariantId: s.nMediano.id,
+      });
+      // Coded: linking (doc 75 §6.2) and pairing (doc 75 §6.3) need the
+      // same update:Product in both branches; the link runs first, so its
+      // refusal (field productResolutions) is the one the person sees.
+      expect([
+        res.status,
+        res.body.code,
+        res.body.field,
+        res.body.reason,
+      ]).toEqual([
+        400,
+        'RESOLUTION_INVALID',
+        'productResolutions',
+        'NO_PERMISSION',
+      ]);
+      await nothingWritten(s);
+      await noLinkWritten(s);
+    });
+
+    it('T4b — the same Idempotency-Key with only targetVariantId changed → 409 IDEMPOTENCY_KEY_REUSED, nothing more written', async () => {
+      const s = await seed();
+      const token = await previewToken(s);
+      const key = randomUUID();
+      const pick = (variantId: string) => [
+        {
+          lineId: s.item.id,
+          mode: 'LINK_EXISTING',
+          targetProductId: s.collarN.id,
+          targetVariantId: variantId,
+        },
+      ];
+      const first = await post(s, token, key, pick(s.nMediano.id));
+      expect([first.status, first.body]).toEqual([201, expect.anything()]);
+      // The same body again → the same 201 (the replay).
+      const again = await post(s, token, key, pick(s.nMediano.id));
+      expect([again.status, again.body]).toEqual([201, first.body]);
+
+      const other = await post(s, token, key, pick(s.nGrande.id));
+      expect([other.status, other.body.code]).toEqual([
+        409,
+        'IDEMPOTENCY_KEY_REUSED',
+      ]);
+      expect(await prisma.sale.count({ where: { tenantId: s.norte } })).toBe(1);
+      expect(
+        await prisma.saleMove.count({ where: { originSaleId: s.sale.id } }),
+      ).toBe(1);
+      expect([await qty(s.nMediano.id), await qty(s.nGrande.id)]).toEqual([
+        4, 5,
+      ]);
+      expect(
+        await prisma.productVariantLink.count({
+          where: { variantId: s.nGrande.id },
+        }),
+      ).toBe(0);
     });
   },
 );

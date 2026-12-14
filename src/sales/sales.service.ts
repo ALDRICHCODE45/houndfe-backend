@@ -4538,6 +4538,10 @@ export class SalesService {
           body: comment.body,
           author: comment.author,
         })),
+        // move-sale / T4b (doc 79 §7) — SALE_MOVED_OUT / SALE_MOVED_IN from
+        // the same trail (same `saleId` gating, no other cross-branch read).
+        movedTo: trail.movedTo,
+        movedFrom: trail.movedFrom,
       }),
       canceledAt: sale.canceledAt?.toISOString() ?? null,
       cancelReason: sale.cancelReason ?? null,

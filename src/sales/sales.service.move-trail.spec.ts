@@ -119,6 +119,64 @@ describe('SalesService.getSaleDetail — movedTo / movedFrom (move-sale T4)', ()
     expect(read).toHaveBeenCalledWith('centro', SALE_ID, null);
   });
 
+  it('T4b — the timeline carries SALE_MOVED_OUT / SALE_MOVED_IN from the same trail (no other read)', async () => {
+    const chain: SaleMoveTrail = {
+      movedTo: TRAIL.movedTo,
+      movedFrom: {
+        tenantId: 'sur',
+        branchName: 'Sur',
+        saleId: null,
+        folio: 'A-202612-000003',
+        by: { userId: 'u-luis', name: 'Luis' },
+        at: '2026-12-12T09:00:00.000Z',
+        reason: 'Era de Centro',
+      },
+    };
+    const read = jest.fn().mockResolvedValue(chain);
+    const service = build({ trail: { read } });
+    const detail = await service.getSaleDetail(SALE_ID, null, {
+      userId: 'u-ana',
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+    const moves = detail.timeline.filter(
+      (e) => e.type === 'SALE_MOVED_IN' || e.type === 'SALE_MOVED_OUT',
+    );
+    expect(moves).toEqual([
+      {
+        type: 'SALE_MOVED_IN',
+        at: '2026-12-12T09:00:00.000Z',
+        by: { userId: 'u-luis', name: 'Luis' },
+        reason: 'Era de Centro',
+        from: {
+          tenantId: 'sur',
+          branchName: 'Sur',
+          folio: 'A-202612-000003',
+          saleId: null,
+        },
+      },
+      {
+        type: 'SALE_MOVED_OUT',
+        at: '2026-12-14T16:16:00.000Z',
+        by: { userId: 'u-ana', name: 'Ana' },
+        reason: 'Se registró en Centro por error',
+        to: {
+          tenantId: 'norte',
+          branchName: 'Norte',
+          folio: 'A-202612-000045',
+          saleId: 'sale-norte',
+        },
+      },
+    ]);
+  });
+
+  it('no trail reader → no move events in the timeline', async () => {
+    const service = build({});
+    const detail = await service.getSaleDetail(SALE_ID);
+    expect(detail.timeline.some((e) => e.type.startsWith('SALE_MOVED'))).toBe(
+      false,
+    );
+  });
+
   it('both keys are null when no trail reader is wired (stable keys)', async () => {
     const service = build({});
     const detail = await service.getSaleDetail(SALE_ID);

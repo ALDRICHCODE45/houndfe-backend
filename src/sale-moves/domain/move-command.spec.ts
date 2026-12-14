@@ -431,4 +431,27 @@ describe('moveRequestHash', () => {
       moveRequestHash('sale-1', a),
     );
   });
+
+  it('T4b — only targetVariantId differs → another fingerprint (IDEMPOTENCY_KEY_REUSED on replay)', () => {
+    const pick = (targetVariantId?: string) =>
+      request({
+        productResolutions: [
+          {
+            lineId: 'l-var',
+            mode: 'LINK_EXISTING',
+            targetProductId: 'p-n',
+            ...(targetVariantId ? { targetVariantId } : {}),
+          },
+        ],
+      });
+    expect(moveRequestHash('sale-1', pick('v-m'))).toBe(
+      moveRequestHash('sale-1', pick('v-m')),
+    );
+    expect(moveRequestHash('sale-1', pick('v-m'))).not.toBe(
+      moveRequestHash('sale-1', pick('v-l')),
+    );
+    expect(moveRequestHash('sale-1', pick('v-m'))).not.toBe(
+      moveRequestHash('sale-1', pick()),
+    );
+  });
 });

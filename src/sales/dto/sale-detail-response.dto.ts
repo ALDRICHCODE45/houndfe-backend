@@ -11,7 +11,9 @@ export type SaleTimelineEventType =
   | 'SALE_REGISTERED'
   | 'PAYMENT_RECEIVED'
   | 'PRODUCTS_DELIVERED'
-  | 'COMMENT';
+  | 'COMMENT'
+  | 'SALE_MOVED_OUT'
+  | 'SALE_MOVED_IN';
 
 type TimelineActor = { id: string; name: string } | null;
 
@@ -48,7 +50,32 @@ export type SaleDetailTimelineEventDto =
       actor: { id: string; name: string };
       body: string;
       commentId: string;
+    }
+  /**
+   * move-sale / T4b (doc 79 §7) — the move in the history of both sales,
+   * from the same `movedTo` / `movedFrom` links (no other read of the other
+   * branch). `saleId` follows their gating: null without `read:Sale` there.
+   */
+  | {
+      type: 'SALE_MOVED_OUT';
+      at: string;
+      by: SaleMoveLink['by'];
+      reason: string;
+      to: SaleTimelineMoveBranch;
+    }
+  | {
+      type: 'SALE_MOVED_IN';
+      at: string;
+      by: SaleMoveLink['by'];
+      reason: string;
+      from: SaleTimelineMoveBranch;
     };
+
+/** move-sale / T4b — the other side of a move, as shown in the timeline. */
+export type SaleTimelineMoveBranch = Pick<
+  SaleMoveLink,
+  'tenantId' | 'branchName' | 'folio' | 'saleId'
+>;
 
 export interface SaleDetailItemDto {
   /**
