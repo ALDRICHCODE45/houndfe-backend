@@ -10241,6 +10241,90 @@ describe('SalesService', () => {
         expect(paymentEvent.paymentMethodSubtitle).toBeUndefined();
       }
     });
+
+    // linked-customers §9.7 — the source sucursal of a cross-branch store
+    // credit part reaches the wire; every other row carries `null`.
+    it('passes storeCreditSource through ({tenantId, branchName} or null) and keeps every existing payment key', async () => {
+      const row = (
+        paymentId: string,
+        method: string,
+        storeCreditSource: { tenantId: string; branchName: string } | null,
+      ) => ({
+        paymentId,
+        method,
+        amountCents: 130,
+        tenderedCents: 130,
+        changeCents: 0,
+        reference: null,
+        paidAt: new Date('2026-05-08T10:30:00.000Z'),
+        createdAt: new Date('2026-05-08T10:30:00.000Z'),
+        userId: 'u1',
+        user: { id: 'u1', name: 'Cajero' },
+        paymentMethodId: null,
+        paymentMethodName: null,
+        paymentMethodSubtitle: null,
+        storeCreditSource,
+      });
+      saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
+        ...baseDetailShape(),
+        payments: [
+          row('p-centro', 'STORE_CREDIT', {
+            tenantId: 'tenant-centro',
+            branchName: 'Sucursal Centro',
+          }),
+          row('p-own', 'STORE_CREDIT', null),
+          row('p-cash', 'CASH', null),
+        ],
+      } as any);
+
+      const result = await service.getSaleDetail(saleId);
+
+      expect(result.payments[0]).toEqual({
+        paymentId: 'p-centro',
+        method: 'STORE_CREDIT',
+        amountCents: 130,
+        tenderedCents: 130,
+        changeCents: 0,
+        reference: null,
+        paidAt: '2026-05-08T10:30:00.000Z',
+        paymentMethodId: undefined,
+        paymentMethodName: undefined,
+        paymentMethodSubtitle: undefined,
+        storeCreditSource: {
+          tenantId: 'tenant-centro',
+          branchName: 'Sucursal Centro',
+        },
+      });
+      expect(result.payments[1]).toHaveProperty('storeCreditSource', null);
+      expect(result.payments[2]).toHaveProperty('storeCreditSource', null);
+    });
+
+    it('defaults storeCreditSource to null when the repository row omits it', async () => {
+      saleRepo.findOneWithRelations = jest.fn().mockResolvedValue({
+        ...baseDetailShape(),
+        payments: [
+          {
+            paymentId: 'p-old',
+            method: 'CASH',
+            amountCents: 1000,
+            tenderedCents: 1000,
+            changeCents: 0,
+            reference: null,
+            paidAt: new Date('2026-05-08T10:30:00.000Z'),
+            createdAt: new Date('2026-05-08T10:30:00.000Z'),
+            userId: 'u1',
+            user: { id: 'u1', name: 'Cajero' },
+            paymentMethodId: null,
+            paymentMethodName: null,
+            paymentMethodSubtitle: null,
+          },
+        ],
+      } as any);
+
+      const result = await service.getSaleDetail(saleId);
+
+      expect(result.payments[0]).toHaveProperty('storeCreditSource', null);
+    });
   });
 
   describe('price override use cases', () => {

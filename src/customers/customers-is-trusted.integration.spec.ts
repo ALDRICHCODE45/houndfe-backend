@@ -66,6 +66,7 @@ const LEGACY_LIST_KEYS = [
   'globalPriceList',
   'addresses',
   'matchedPetName',
+  'linkedBranchCount',
 ];
 
 describeIfDb('PATCH /customers/:id isTrusted (PostgreSQL)', () => {

@@ -72,6 +72,7 @@ const ROW_KEYS = [
   'activePetsCount',
   'petSpecies',
   'matchedPetName',
+  'linkedBranchCount', // linked-customers / T2 (doc 76 §3.2)
   'metrics',
   'credit', // customer-credit / T1 (S3)
 ];
@@ -829,6 +830,7 @@ describeIfDb('GET /customers/listing (PostgreSQL)', () => {
         'globalPriceList',
         'addresses',
         'matchedPetName',
+        'linkedBranchCount', // linked-customers / T2 (doc 76 §3.2)
       ]);
       expect(res.body[1].addresses).toHaveLength(1);
     });

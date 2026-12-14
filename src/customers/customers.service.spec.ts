@@ -408,6 +408,11 @@ describe('CustomersService pets (customer-pets / T1)', () => {
         include: {
           globalPriceList: { select: { id: true, name: true } },
           addresses: { orderBy: { createdAt: 'asc' } },
+          linkMember: {
+            select: {
+              group: { select: { _count: { select: { members: true } } } },
+            },
+          },
         },
       });
       expect(result).toHaveLength(1);
@@ -520,6 +525,7 @@ describe('CustomersService isTrusted (customers-listing T4, contract §6, §6.1)
     'globalPriceList',
     'addresses',
     'matchedPetName',
+    'linkedBranchCount',
   ].sort();
 
   const row = (over: Record<string, unknown> = {}) => ({

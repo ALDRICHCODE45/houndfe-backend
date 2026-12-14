@@ -167,6 +167,14 @@ export type AppSubjects =
   // store credit movements (read) and the manual adjustments / conversion to
   // a bank transfer (update). The balance itself is visible with read:Customer.
   | 'CustomerStoreCredit'
+  // linked-customers / T12 (S6; doc 76 §8, §9.4) — the business-wide switches
+  // of shared credit / store credit across linked customers (PUT needs it in
+  // EVERY active sucursal). Phase 5b (§9.8, registered now, no route yet):
+  // the inter-branch store credit account (read the balances / record a
+  // settlement).
+  | 'LinkedCustomerMoneySettings'
+  | 'InterBranchBalance'
+  | 'InterBranchSettlement'
   | 'all';
 
 /**
@@ -1391,5 +1399,33 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'update',
     description:
       'Ajustar el saldo a favor de los clientes o convertirlo en transferencia',
+  },
+
+  // linked-customers / T12 (S6, doc 76 §8, §9.4, §9.8). Granular rows, no
+  // manage row. Default role: factory Manager only (default-roles.ts
+  // LINKED_CUSTOMER_MONEY_GRANTS); existing databases:
+  // scripts/ops/grant-linked-customer-money-permissions.cjs.
+  //   update:LinkedCustomerMoneySettings — PUT /business-settings/
+  //                                        linked-customers; required in
+  //                                        EVERY active sucursal.
+  //   read:InterBranchBalance / create:InterBranchSettlement — phase 5b
+  //                                        (§9.8), no route yet.
+  {
+    subject: 'LinkedCustomerMoneySettings',
+    action: 'update',
+    description:
+      'Compartir el crédito y el saldo a favor de los clientes vinculados entre sucursales (ajuste del negocio)',
+  },
+  {
+    subject: 'InterBranchBalance',
+    action: 'read',
+    description:
+      'Ver la cuenta entre sucursales del saldo a favor compartido (quién le debe a quién)',
+  },
+  {
+    subject: 'InterBranchSettlement',
+    action: 'create',
+    description:
+      'Registrar que dos sucursales saldaron su cuenta de saldo a favor compartido',
   },
 ];

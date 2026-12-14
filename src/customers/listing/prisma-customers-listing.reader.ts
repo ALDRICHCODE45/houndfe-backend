@@ -50,6 +50,8 @@ interface PageRecord extends Partial<CustomerSalesMetricsRecord> {
   petSpecies: string[];
   matchedPetName: string | null;
   matchedAddressId?: string | null;
+  /** linked-customers / T2 (absent in older unit doubles → 0). */
+  linkedBranchCount?: number | null;
 }
 
 /**
@@ -173,6 +175,7 @@ function toRow(
     activePetsCount: Number(row.activePetsCount),
     petSpecies: row.petSpecies,
     matchedPetName: row.matchedPetName,
+    linkedBranchCount: Number(row.linkedBranchCount ?? 0),
     // §4.4: only when a location filter is active; every listed row then
     // has a matching address (the filter is an EXISTS over the same ones).
     ...(withMatchedAddress && row.matchedAddressId

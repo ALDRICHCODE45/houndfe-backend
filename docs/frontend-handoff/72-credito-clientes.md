@@ -141,7 +141,7 @@ Orden:
 
 Dónde cae esta revisión respecto a las demás del cobro (líneas sin precio, total en $0.00, stock apartado): §13. Qué aprobación falló cuando hay varias: §14.
 
-La revisión bloquea la fila del cliente, así que **dos cobros en paralelo del mismo cliente no pueden pasar el límite los dos**: el segundo ve la deuda del primero.
+La revisión bloquea la fila del cliente, así que **dos cobros en paralelo del mismo cliente no pueden pasar el límite los dos**: el segundo ve la deuda del primero. Con el **crédito compartido** entre clientes vinculados prendido (doc 76 §9.6), la deuda que cuenta es la de todo el grupo y el bloqueo abarca a todos los clientes vinculados.
 
 ### 5.1 `WARN`: el cobro pasa con aviso
 

@@ -106,7 +106,11 @@ describe('PERMISSION_REGISTRY — audit-decisions-r2', () => {
         // bot-sale-cancel / T3 (S10): additive read:RefundBankDetails.
         String(p.subject) !== 'RefundBankDetails' &&
         // bot-sale-cancel / T4 (S11): additive read/update:CustomerStoreCredit.
-        String(p.subject) !== 'CustomerStoreCredit',
+        String(p.subject) !== 'CustomerStoreCredit' &&
+        // linked-customers / T12 (S6): additive linked-customer money keys.
+        String(p.subject) !== 'LinkedCustomerMoneySettings' &&
+        String(p.subject) !== 'InterBranchBalance' &&
+        String(p.subject) !== 'InterBranchSettlement',
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

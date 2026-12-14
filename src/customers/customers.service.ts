@@ -21,6 +21,8 @@ import {
 } from './customer-search.sql';
 import { safeTimeZone } from './credit/customer-credit';
 import { readCustomerCreditBlocks } from './credit/customer-credit.reader';
+import { SharedCreditBlockReader } from '../customer-links/shared-money/shared-credit-block.reader';
+import { LinkedStoreCreditReader } from '../customer-links/shared-money/linked-store-credit.reader';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   overdueCutoff,
@@ -76,6 +78,18 @@ export const escapeLike = (term: string) => term.replace(/[\\%_]/g, '\\$&');
 /** Trimmed text, `null` when absent, null or blank. */
 const textOrNull = (value: string | null | undefined) => value?.trim() || null;
 
+/**
+ * linked-customers / T2 (S3, doc 76 §3.2) — the group's member count for
+ * `linkedBranchCount` of the `GET /customers` items, loaded with the list
+ * query (no per-row query). The relation goes through the composite
+ * (tenantId, customerId) FK, so only this branch's own member rows are read.
+ */
+const LINK_COUNT_INCLUDE = {
+  linkMember: {
+    select: { group: { select: { _count: { select: { members: true } } } } },
+  },
+} as const satisfies Prisma.CustomerInclude;
+
 /** audit-fixes D26 — the three delivery fields of a new address. */
 const addressExtras = (dto: CreateAddressDto) => ({
   visualReferences: textOrNull(dto.visualReferences),
@@ -94,6 +108,15 @@ export class CustomersService {
     // Optional so existing `new CustomersService(repo, prisma, tenantPrisma)`
     // callers keep compiling (default Mexico City).
     @Optional() private readonly config?: ConfigService,
+    // linked-customers / T12 (doc 76 §9.6) — `credit.shared` of the detail
+    // read. Provided by the global SharedMoneyModule; absent (direct unit
+    // constructors, modules booted without it) = no `shared` key.
+    @Optional()
+    private readonly sharedCreditBlocks?: SharedCreditBlockReader,
+    // linked-customers / T13b (doc 76 §9.7 «Lectura») — `linkedStoreCredit`
+    // of every detail response. Global SharedMoneyModule; absent = no key.
+    @Optional()
+    private readonly linkedStoreCredit?: LinkedStoreCreditReader,
   ) {}
 
   // ==================== Customer CRUD ====================
@@ -174,6 +197,7 @@ export class CustomersService {
     const include = {
       globalPriceList: { select: { id: true, name: true } },
       addresses: { orderBy: { createdAt: 'asc' } },
+      ...LINK_COUNT_INCLUDE,
     } satisfies Prisma.CustomerInclude;
     const active = { archivedAt: null } satisfies Prisma.CustomerWhereInput;
 
@@ -456,10 +480,13 @@ export class CustomersService {
       include: {
         globalPriceList: { select: { id: true; name: true } };
         addresses: true;
-      };
+      } & typeof LINK_COUNT_INCLUDE;
     }>,
     matchedPetName: string | null,
   ) {
+    // linked-customers / T2 — OTHER branches of the group; a group left
+    // with one member reads as unlinked.
+    const groupMembers = c.linkMember?.group._count.members ?? 0;
     return {
       ...Customer.fromPersistence({
         id: c.id,
@@ -491,6 +518,7 @@ export class CustomersService {
       globalPriceList: c.globalPriceList ?? null,
       addresses: c.addresses,
       matchedPetName,
+      linkedBranchCount: groupMembers > 1 ? groupMembers - 1 : 0,
     };
   }
 
@@ -511,6 +539,15 @@ export class CustomersService {
     });
 
     if (!data) throw new EntityNotFoundError('Customer', customerId);
+
+    // linked-customers / T13b (§9.7) — balances of the linked customers in
+    // the other sucursales (sucursal name + amount only), only with
+    // `sharedStoreCredit` on and a real group; the list rows never read it.
+    const linkedStoreCredit = await this.linkedStoreCredit?.read(
+      this.tenantPrisma.getTenantId(),
+      customerId,
+      prisma,
+    );
 
     const customer = Customer.fromPersistence({
       id: data.id,
@@ -549,6 +586,7 @@ export class CustomersService {
       // bot-sale-cancel / T4 (S11, doc 74 §7) — «saldo a favor», with the
       // permission to read the customer (no extra grant).
       storeCreditBalanceCents: data.storeCreditBalanceCents,
+      ...(linkedStoreCredit ? { linkedStoreCredit } : {}),
       // customer-pets / T1: only the detail read (`GET /customers/:id`) adds it.
       ...(options.withPetCount
         ? { activePetsCount: data._count?.pets ?? 0 }
@@ -576,16 +614,25 @@ export class CustomersService {
       this.config?.get<string>('PROMOTIONS_BUSINESS_TIMEZONE'),
       DEFAULT_BUSINESS_TIMEZONE,
     );
+    const overdueBefore = overdueCutoff(new Date(), timeZone);
     const blocks = await readCustomerCreditBlocks(
       this.tenantPrisma.getClient(),
       {
         tenantId,
         customerIds: [customerId],
-        overdueBefore: overdueCutoff(new Date(), timeZone),
+        overdueBefore,
       },
     );
     const block = blocks.get(customerId);
     if (!block) throw new EntityNotFoundError('Customer', customerId);
-    return block;
+    // linked-customers / T12 (§9.6) — the group debt, only with shared credit
+    // on and a real group; the block's own numbers stay this sucursal's.
+    const shared = await this.sharedCreditBlocks?.read({
+      tenantId,
+      customerId,
+      overdueBefore,
+      block,
+    });
+    return shared ? { ...block, shared } : block;
   }
 }

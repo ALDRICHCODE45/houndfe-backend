@@ -119,6 +119,13 @@ import { SearchRecentsModule } from './search-recents/search-recents.module';
 import { ProductLinksModule } from './product-links/product-links.module';
 import { ProductLinkCopiesModule } from './product-links/copies/product-link-copies.module';
 import { ProductLinkSuggestionsModule } from './product-links/suggestions/suggestions.module';
+import { CustomerLinksModule } from './customer-links/customer-links.module';
+import { CustomerLinkCopiesModule } from './customer-links/copies/customer-link-copies.module';
+import { CustomerLinkPrefillModule } from './customer-links/prefill/customer-link-prefill.module';
+import { CustomerLinkUnlinkModule } from './customer-links/unlink/customer-link-unlink.module';
+import { SharedMoneyModule } from './customer-links/shared-money/shared-money.module';
+import { BusinessSettingsModule } from './business-settings/business-settings.module';
+import { InterBranchModule } from './inter-branch/inter-branch.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -287,6 +294,22 @@ import { TransfersModule } from './transfers/transfers.module';
     ProductLinkCopiesModule,
     // linked-products / T9 — /product-links/suggestions and /dismissals.
     ProductLinkSuggestionsModule,
+    // linked-customers (doc 76) — /customer-links/*,
+    // /me/preferences/linked-customers.
+    CustomerLinksModule,
+    // linked-customers / T3 — POST /customer-links/copies.
+    CustomerLinkCopiesModule,
+    // linked-customers / T6 — GET /customers/:id/linked/:tenantId/prefill
+    // and DELETE /customers/:id/link.
+    CustomerLinkPrefillModule,
+    CustomerLinkUnlinkModule,
+    // linked-customers / T12 (doc 76 §9.4, §9.6) — shared money across
+    // linked customers (global: SalesModule / CustomersModule inject it
+    // optionally) and GET|PUT /business-settings/linked-customers.
+    SharedMoneyModule,
+    BusinessSettingsModule,
+    // linked-customers / T13b (doc 76 §9.8) — «Norte le debe a Centro».
+    InterBranchModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +

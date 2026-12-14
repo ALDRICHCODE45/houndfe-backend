@@ -1,0 +1,41 @@
+-- linked-customers / T5 follow-up (S7, L11) — the e-mail side of
+-- `POST /customers/duplicate-check` (called debounced while typing, ~400 ms)
+-- and of the copy duplicate lookup compares `lower(btrim(c."email")) = $1`
+-- (src/customer-links/duplicates/duplicate-check.store.ts,
+-- src/customer-links/copies/customer-link-copy.store.ts). Until now only
+-- `customers (tenantId)` narrowed it: every row of the branch was read.
+--
+--   1. Partial expression index "customers_tenantId_email_lower_idx" on
+--      customers("tenantId", lower(btrim("email"))) WHERE "email" IS NOT NULL
+--      (customers without e-mail never match the lookup). The strict `=` of
+--      the predicate implies "email" IS NOT NULL, so the planner can use the
+--      partial index; the expression must stay textually
+--      `lower(btrim("email"))` in the stores (guarded by
+--      src/customer-links/duplicates/customer-email-lookup-index-migration.spec.ts).
+--
+-- The expression index lives in SQL ONLY: Prisma's DSL cannot express an
+-- expression index, so prisma/schema.prisma declares no index on email and
+-- documents this one with a "Migration-only" comment on `Customer` (the
+-- repository's convention for partial / INCLUDE / expression indexes, e.g.
+-- 20261209000000_search_sku_expression_index). Never "fix" a drift report
+-- (`prisma migrate diff`) by dropping it.
+--
+-- Additive only: one new index, no data change. Idempotent (IF NOT EXISTS).
+-- A plain CREATE INDEX takes a SHARE lock on "customers" (reads go on,
+-- writes wait) for the duration of one btree build, like
+-- "customers_tenantId_id_key" (20270111000000_linked_customers); the table
+-- is small per tenant. `SET LOCAL lock_timeout` bounds the wait for the lock
+-- and Prisma runs this file as one transaction, so on a timeout nothing is
+-- applied.
+--
+-- Failed deploy: fix the cause, then
+--   prisma migrate resolve --rolled-back 20270111000100_customer_email_lookup_index
+-- and deploy again.
+--
+-- Rollback (manual; the lookup keeps working, only slower):
+--   DROP INDEX IF EXISTS "customers_tenantId_email_lower_idx";
+
+SET LOCAL lock_timeout = '5s';
+
+-- CreateIndex (migration-only partial expression index)
+CREATE INDEX IF NOT EXISTS "customers_tenantId_email_lower_idx" ON "customers"("tenantId", lower(btrim("email"))) WHERE "email" IS NOT NULL;

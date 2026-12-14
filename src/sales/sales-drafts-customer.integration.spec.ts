@@ -176,6 +176,8 @@ describeIfDb(
         id: b.customerId,
         firstName: 'Rosa',
         lastName: 'Pérez',
+        // Doc 74 §7 (T4): the draft's customer carries its store credit balance.
+        storeCreditBalanceCents: 0,
       });
       expect(row.shippingAddress).toEqual({
         id: b.addressId,
@@ -195,7 +197,7 @@ describeIfDb(
       expect(row.shippingAddressId).toBe(b.addressId);
       // Nothing beyond the summary leaks from the customer row.
       expect(Object.keys(row.customer).sort()).toEqual(
-        ['firstName', 'id', 'lastName'].sort(),
+        ['firstName', 'id', 'lastName', 'storeCreditBalanceCents'].sort(),
       );
     });
 

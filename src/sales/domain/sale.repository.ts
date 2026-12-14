@@ -939,6 +939,12 @@ export interface ISaleRepository {
       paymentMethodId: string | null;
       paymentMethodName: string | null;
       paymentMethodSubtitle: string | null;
+      /**
+       * linked-customers §9.7 — source sucursal of a cross-branch store
+       * credit part; null on own-branch store credit and every other
+       * method. Optional only so older repository mocks type-check.
+       */
+      storeCreditSource?: { tenantId: string; branchName: string } | null;
     }>;
     /** Cancellation facts; null on non-canceled sales. Absent on older repository mocks. */
     canceledAt?: Date | null;

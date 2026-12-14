@@ -7312,6 +7312,169 @@ describe('PrismaSaleRepository', () => {
     });
   });
 
+  // linked-customers §9.7 — the source sucursal of a cross-branch store
+  // credit part on the detail payment rows («Saldo a favor · Centro»).
+  describe('findOneWithRelations — storeCreditSource (linked-customers §9.7)', () => {
+    const saleId = 'b5e2b8fd-bdfd-471f-b687-ec340d578885';
+    const baseSaleRow = {
+      id: saleId,
+      folio: 'V-0042',
+      status: 'CONFIRMED',
+      channel: 'POS',
+      register: 'Principal',
+      confirmedAt: new Date('2026-05-08T11:00:00.000Z'),
+      createdAt: new Date('2026-05-08T10:00:00.000Z'),
+      subtotalCents: 1000,
+      discountCents: 0,
+      totalCents: 1000,
+      paidCents: 1000,
+      debtCents: 0,
+      changeDueCents: 0,
+      paymentStatus: 'PAID',
+      deliveryStatus: 'DELIVERED',
+      customer: null,
+      user: { id: 'u1', name: 'Cajero' },
+      seller: null,
+      items: [],
+    };
+    const paymentRow = (
+      id: string,
+      method: string,
+      amountCents: number,
+      storeCreditSourceTenantId: string | null,
+    ) => ({
+      id,
+      method,
+      amountCents,
+      reference: null,
+      metadataJson: null,
+      createdAt: new Date('2026-05-08T10:30:00.000Z'),
+      userId: 'u1',
+      user: { id: 'u1', name: 'Cajero' },
+      storeCreditSourceTenantId,
+    });
+
+    let saleFindFirst: jest.Mock;
+    let tenantFindMany: jest.Mock;
+    beforeEach(() => {
+      const client = prisma as unknown as {
+        sale: { findFirst: jest.Mock };
+        tenant?: { findMany: jest.Mock };
+      };
+      saleFindFirst = client.sale.findFirst;
+      tenantFindMany = jest.fn();
+      client.tenant = { findMany: tenantFindMany };
+    });
+
+    it('selects the source column and resolves every branch name in ONE batched lookup by explicit tenant id', async () => {
+      saleFindFirst.mockResolvedValue({
+        ...baseSaleRow,
+        payments: [
+          paymentRow('p-cash', 'CASH', 100, null),
+          paymentRow('p-own', 'STORE_CREDIT', 200, null),
+          paymentRow('p-centro', 'STORE_CREDIT', 130, 'tenant-centro'),
+          paymentRow('p-sur', 'STORE_CREDIT', 70, 'tenant-sur'),
+          paymentRow('p-centro-2', 'STORE_CREDIT', 50, 'tenant-centro'),
+        ],
+      });
+      tenantFindMany.mockResolvedValue([
+        { id: 'tenant-centro', name: 'Sucursal Centro' },
+        { id: 'tenant-sur', name: 'Sucursal Sur' },
+      ]);
+
+      const result = await repo.findOneWithRelations(saleId);
+
+      const [findArgs] = saleFindFirst.mock.calls[0] as [
+        { include: { payments: { select: Record<string, unknown> } } },
+      ];
+      expect(findArgs.include.payments.select.storeCreditSourceTenantId).toBe(
+        true,
+      );
+      expect(tenantFindMany).toHaveBeenCalledTimes(1);
+      expect(tenantFindMany).toHaveBeenCalledWith({
+        where: { id: { in: ['tenant-centro', 'tenant-sur'] } },
+        select: { id: true, name: true },
+      });
+      expect(result!.payments.map((p) => p.storeCreditSource)).toEqual([
+        null,
+        null,
+        { tenantId: 'tenant-centro', branchName: 'Sucursal Centro' },
+        { tenantId: 'tenant-sur', branchName: 'Sucursal Sur' },
+        { tenantId: 'tenant-centro', branchName: 'Sucursal Centro' },
+      ]);
+    });
+
+    it('skips the lookup and keeps null when no part comes from another branch (own branch marked = null)', async () => {
+      saleFindFirst.mockResolvedValue({
+        ...baseSaleRow,
+        payments: [
+          paymentRow('p-own', 'STORE_CREDIT', 200, null),
+          // Defensive: a row marked with the sale's own tenant is not cross.
+          paymentRow('p-self', 'STORE_CREDIT', 100, 'tenant-1'),
+          paymentRow('p-card', 'CARD', 700, null),
+        ],
+      });
+
+      const result = await repo.findOneWithRelations(saleId);
+
+      expect(tenantFindMany).not.toHaveBeenCalled();
+      expect(result!.payments.map((p) => p.storeCreditSource)).toEqual([
+        null,
+        null,
+        null,
+      ]);
+    });
+
+    it('falls back to an empty branch name when the source tenant row is gone', async () => {
+      saleFindFirst.mockResolvedValue({
+        ...baseSaleRow,
+        payments: [paymentRow('p-x', 'STORE_CREDIT', 130, 'tenant-gone')],
+      });
+      tenantFindMany.mockResolvedValue([]);
+
+      const result = await repo.findOneWithRelations(saleId);
+
+      expect(result!.payments[0].storeCreditSource).toEqual({
+        tenantId: 'tenant-gone',
+        branchName: '',
+      });
+    });
+
+    it('keeps every existing payment row key unchanged (only storeCreditSource is added)', async () => {
+      saleFindFirst.mockResolvedValue({
+        ...baseSaleRow,
+        payments: [
+          paymentRow('p-centro', 'STORE_CREDIT', 130, 'tenant-centro'),
+        ],
+      });
+      tenantFindMany.mockResolvedValue([
+        { id: 'tenant-centro', name: 'Sucursal Centro' },
+      ]);
+
+      const result = await repo.findOneWithRelations(saleId);
+
+      expect(result!.payments[0]).toEqual({
+        paymentId: 'p-centro',
+        method: 'STORE_CREDIT',
+        amountCents: 130,
+        tenderedCents: 130,
+        changeCents: 0,
+        reference: null,
+        paidAt: new Date('2026-05-08T10:30:00.000Z'),
+        createdAt: new Date('2026-05-08T10:30:00.000Z'),
+        userId: 'u1',
+        user: { id: 'u1', name: 'Cajero' },
+        paymentMethodId: null,
+        paymentMethodName: null,
+        paymentMethodSubtitle: null,
+        storeCreditSource: {
+          tenantId: 'tenant-centro',
+          branchName: 'Sucursal Centro',
+        },
+      });
+    });
+  });
+
   describe('snapshotItemsEqual — pure comparison', () => {
     it('compares independent equivalent snapshots (no reference shortcut) with domain-lowercase vs persisted-uppercase enums', () => {
       const { incoming, persisted } = makeSnapshotItemPair();

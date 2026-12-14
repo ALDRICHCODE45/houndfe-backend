@@ -20,8 +20,11 @@ import { StoreCreditMovementType } from '@prisma/client';
 import {
   applyStoreCreditMovement,
   movementKind,
+  type StoreCreditMovementRow,
 } from '../../customers/store-credit/store-credit-ledger';
 import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { reverseCrossStoreCredit } from '../shared-store-credit/cross-store-credit';
+import type { StoreCreditSourceRef } from '../shared-store-credit/store-credit-sources';
 
 type TenantClient = ReturnType<TenantPrismaService['getClient']>;
 
@@ -102,6 +105,76 @@ export async function creditRefundToStoreCredit(
     refundId: input.refundId,
     byUserId: input.actor?.id ?? null,
   });
+  await recordStoreCreditSettlement(tx, tenantId, input, movement, {});
+}
+
+/**
+ * linked-customers / T13a (S6, doc 76 §9.7) — the cancellation of a sale
+ * paid in part with ANOTHER sucursal's store credit: that part goes back to
+ * the customer of THAT sucursal (SALE_CANCEL_RESTORE in its ledger) and the
+ * inter-branch USE is reversed (REVERSAL row). For the refund of the sale's
+ * sucursal it is one more automatic `store_credit` settlement (it never
+ * stays pending), with a STORE_CREDITED history row whose `after` also
+ * names `sourceTenantId`. The caller holds the source row lock
+ * (`SharedStoreCredit.lockForRestore`).
+ */
+export async function restoreRefundToSourceStoreCredit(
+  tx: TenantClient,
+  tenantId: string,
+  input: {
+    refundId: string;
+    saleId: string;
+    salePaymentId: string;
+    source: StoreCreditSourceRef;
+    amountCents: number;
+    actor: { id: string; name: string | null } | null;
+    now: Date;
+  },
+): Promise<void> {
+  if (input.amountCents <= 0) return;
+  const movement = await reverseCrossStoreCredit(tx, {
+    debtorTenantId: tenantId,
+    source: input.source,
+    amountCents: input.amountCents,
+    saleId: input.saleId,
+    salePaymentId: input.salePaymentId,
+    refundId: input.refundId,
+    byUserId: input.actor?.id ?? null,
+  });
+  await recordStoreCreditSettlement(
+    tx,
+    tenantId,
+    {
+      refundId: input.refundId,
+      amountCents: input.amountCents,
+      type: 'SALE_CANCEL_RESTORE',
+      actor: input.actor,
+      atCreation: true,
+      now: input.now,
+    },
+    movement,
+    { sourceTenantId: input.source.tenantId },
+  );
+}
+
+/** The refund side of a store credit credit: settlement, counters, history. */
+async function recordStoreCreditSettlement(
+  tx: TenantClient,
+  tenantId: string,
+  input: {
+    refundId: string;
+    amountCents: number;
+    type: Extract<
+      StoreCreditMovementType,
+      'REFUND_CREDIT' | 'SALE_CANCEL_RESTORE'
+    >;
+    actor: { id: string; name: string | null } | null;
+    atCreation: boolean;
+    now: Date;
+  },
+  movement: Pick<StoreCreditMovementRow, 'id' | 'balanceAfterCents'>,
+  extraAfter: { sourceTenantId?: string },
+): Promise<void> {
   await tx.saleRefundSettlement.create({
     data: {
       tenantId,
@@ -134,6 +207,7 @@ export async function creditRefundToStoreCredit(
         movement: input.type,
         movementId: movement.id,
         balanceAfterCents: movement.balanceAfterCents,
+        ...extraAfter,
       },
     },
   });

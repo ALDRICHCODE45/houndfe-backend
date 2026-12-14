@@ -179,7 +179,10 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
         { provide: SHIPPING_LABEL_MANAGERS, useValue: [manager] },
         PosShipmentService,
         { provide: SHIPMENT_STORE, useClass: PrismaShipmentStore },
-        { provide: SHIPMENT_CLOCK, useValue: () => new Date() },
+        // Same fixed clock as the actions service: the pickup rules of the
+        // shipment views are recomputed from it (§10.6), so the real date
+        // must not decide whether the 2026-12-02 label can still be picked up.
+        { provide: SHIPMENT_CLOCK, useValue: () => NOW },
         { provide: SHIPPING_LABEL_PURCHASERS, useValue: [purchaser] },
         {
           provide: SHIPMENT_FILE_STORAGE,
@@ -769,7 +772,7 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
     expect(read.status).toBe(200);
     // Label bought Wed 2026-12-02 → up to Sun 6 and at most 3 days ahead of
     // today (EP audit); the earliest day is the day after the label but
-    // never before the (real) clock of this route.
+    // never before the clock of this route (pinned to NOW, Wed 2026-12-02).
     expect(read.body.pickup).toEqual({
       status: null,
       date: null,
@@ -779,8 +782,8 @@ describeDb('POS shipment cancel / pickup routes (PostgreSQL)', () => {
       rules: {
         available: true,
         requiredAtPurchase: false,
-        earliestDate: String(read.body.pickup?.rules?.earliestDate),
-        latestDate: String(read.body.pickup?.rules?.latestDate),
+        earliestDate: '2026-12-03',
+        latestDate: '2026-12-05',
         weekdaysOnly: true,
         windows: [
           { from: '11:00', to: '16:00' },
