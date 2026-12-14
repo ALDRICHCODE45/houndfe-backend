@@ -112,7 +112,7 @@ Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `
 - Destino: entra a la caja abierta elegida, por método, con un movimiento nuevo `SALE_MOVED_IN` (aparece en el corte del destino como «Venta movida desde Centro»).
 - Origen, **caja abierta**: sale con `SALE_MOVED_OUT` por método («Venta movida a Norte»).
 - Origen, **caja ya cerrada** («Corrige todo»): el corte no se reabre ni cambia su foto. La salida se registra como **corrección posterior al corte** ligada a esa caja (`SALE_MOVED_OUT` con `afterClose: true`), con motivo, quién y cuándo. El corte muestra su foto original más una sección «Correcciones después del corte», así la diferencia que se vio al cerrar queda explicada sin reescribir la historia.
-- Nunca entra ni sale efectivo físico por esta operación: es una corrección de registro. El efectivo físico ya está donde está.
+- **Efectivo esperado:** con la caja de origen abierta, el efectivo esperado del origen baja y el del destino sube por el monto en efectivo movido (decisión del dueño: el dinero pasa a la caja del destino). La persona que mueve debe asegurarse de que el efectivo físico esté donde dice el registro: si quedó en el cajón del origen, se lleva al del destino. Con la caja de origen cerrada, la corrección posterior no cambia el efectivo esperado de ese corte (la foto queda igual) y solo suma en el destino.
 - En el corte cerrado se devuelven las dos cosas: la lista de correcciones y una «diferencia con correcciones», marcada como **informativa** (la diferencia oficial del corte no cambia).
 
 ## 7. Lecturas
