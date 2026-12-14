@@ -108,6 +108,8 @@ export function movementDocument(
     occurredAt: iso(row.occurredAt),
     saleId: sale.saleId,
     saleFolio: sale.saleFolio,
+    // move-sale / T3 — a post-close correction (doc 79 §7); absent = false.
+    ...(row.afterClose ? { afterClose: true } : {}),
   };
 }
 

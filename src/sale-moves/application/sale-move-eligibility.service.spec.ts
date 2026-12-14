@@ -21,6 +21,7 @@ describe('SaleMoveEligibility (doc 79 §2)', () => {
     expect(view).toEqual({
       canMove: true,
       blockers: [],
+      warnings: [],
       targets: [
         { tenantId: NORTE, name: 'Norte', canMoveHere: true, blockers: [] },
         {
@@ -75,6 +76,40 @@ describe('SaleMoveEligibility (doc 79 §2)', () => {
     ).evaluate(USER, ORIGIN, 'sale-1');
     expect(codes(view.blockers)).toEqual(['HAS_REFUNDS', 'NO_PERMISSION']);
     expect(view.canMove).toBe(false);
+  });
+
+  it('T3 — the money in a closed (or frozen) till warns POST_CLOSE_CORRECTION in words; it never blocks', async () => {
+    const view = await service(
+      world({
+        originTill: {
+          cashSessionId: 'cs-old',
+          status: 'CLOSED',
+          frozenAt: new Date(),
+          registerName: 'Caja 2',
+          anyClosed: true,
+        },
+      }),
+    ).evaluate(USER, ORIGIN, 'sale-1');
+    expect(view.canMove).toBe(true);
+    expect(view.blockers).toEqual([]);
+    expect(view.warnings).toEqual([
+      {
+        code: 'POST_CLOSE_CORRECTION',
+        message: expect.stringContaining('corte') as string,
+      },
+    ]);
+    const open = await service(
+      world({
+        originTill: {
+          cashSessionId: 'cs',
+          status: 'OPEN',
+          frozenAt: null,
+          registerName: 'Caja 1',
+          anyClosed: false,
+        },
+      }),
+    ).evaluate(USER, ORIGIN, 'sale-1');
+    expect(open.warnings).toEqual([]);
   });
 
   it('404 SALE_NOT_FOUND for a sale of another branch (tenant filter)', async () => {

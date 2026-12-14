@@ -28,7 +28,10 @@ import type {
 } from '../../cash-register/domain/cash-snapshot';
 import type {
   CashClosingReceipt,
+  CashClosingReceiptCorrectedChannel,
+  CashClosingReceiptCorrection,
   CashClosingReceiptDeclarationNote,
+  CashClosingReceiptDifferenceWithCorrections,
   CashClosingReceiptHandover,
   CashClosingReceiptManualMovement,
   CashClosingReceiptDriverHandover,
@@ -347,6 +350,118 @@ function parseDriverHandover(
   };
 }
 
+/** move-sale / T3 — one post-close correction (outside the snapshot). */
+function parseCorrection(
+  value: unknown,
+  field: string,
+): CashClosingReceiptCorrection {
+  const raw = readObject(value, field);
+  if (raw.kind !== 'SALE_MOVED_OUT') {
+    return fail(`${field}.kind`);
+  }
+  const by = readObject(raw.by, `${field}.by`);
+  const target =
+    raw.target === null ? null : readObject(raw.target, `${field}.target`);
+  return {
+    movementId: readNonEmptyString(raw.movementId, `${field}.movementId`),
+    kind: raw.kind,
+    saleId: readNullableNonEmptyString(raw.saleId, `${field}.saleId`),
+    saleFolio: readOptionalText(raw.saleFolio, `${field}.saleFolio`),
+    target:
+      target === null
+        ? null
+        : {
+            tenantId: readNonEmptyString(
+              target.tenantId,
+              `${field}.target.tenantId`,
+            ),
+            branchName: readOptionalText(
+              target.branchName,
+              `${field}.target.branchName`,
+            ),
+            saleFolio: readOptionalText(
+              target.saleFolio,
+              `${field}.target.saleFolio`,
+            ),
+          },
+    method: readCashMethod(raw.method, `${field}.method`),
+    channelKey: readNonEmptyString(raw.channelKey, `${field}.channelKey`),
+    channelLabel: readNonEmptyString(raw.channelLabel, `${field}.channelLabel`),
+    amountCents: readInteger(raw.amountCents, `${field}.amountCents`),
+    deltaCents: readInteger(raw.deltaCents, `${field}.deltaCents`),
+    by: {
+      userId: readNonEmptyString(by.userId, `${field}.by.userId`),
+      name: readOptionalText(by.name, `${field}.by.name`),
+    },
+    at: readIsoString(raw.at, `${field}.at`),
+    reason: readOptionalText(raw.reason, `${field}.reason`),
+  };
+}
+
+function parseCorrectedChannel(
+  value: unknown,
+  field: string,
+): CashClosingReceiptCorrectedChannel {
+  const raw = readObject(value, field);
+  return {
+    channelKey: readNonEmptyString(raw.channelKey, `${field}.channelKey`),
+    channelLabel: readNonEmptyString(raw.channelLabel, `${field}.channelLabel`),
+    method: readCashMethod(raw.method, `${field}.method`),
+    differenceCents: readInteger(
+      raw.differenceCents,
+      `${field}.differenceCents`,
+    ),
+    correctionsCents: readInteger(
+      raw.correctionsCents,
+      `${field}.correctionsCents`,
+    ),
+    differenceWithCorrectionsCents: readInteger(
+      raw.differenceWithCorrectionsCents,
+      `${field}.differenceWithCorrectionsCents`,
+    ),
+  };
+}
+
+/** move-sale / T3 — absent / null → null; malformed → fail closed. */
+function parseDifferenceWithCorrections(
+  value: unknown,
+): CashClosingReceiptDifferenceWithCorrections | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const field = 'differenceWithCorrections';
+  const raw = readObject(value, field);
+  if (raw.informative !== true) {
+    return fail(`${field}.informative`);
+  }
+  return {
+    informative: true,
+    expectedCashCents: readInteger(
+      raw.expectedCashCents,
+      `${field}.expectedCashCents`,
+    ),
+    correctionsCashCents: readInteger(
+      raw.correctionsCashCents,
+      `${field}.correctionsCashCents`,
+    ),
+    expectedCashWithCorrectionsCents: readInteger(
+      raw.expectedCashWithCorrectionsCents,
+      `${field}.expectedCashWithCorrectionsCents`,
+    ),
+    differenceCents: readInteger(
+      raw.differenceCents,
+      `${field}.differenceCents`,
+    ),
+    differenceWithCorrectionsCents: readInteger(
+      raw.differenceWithCorrectionsCents,
+      `${field}.differenceWithCorrectionsCents`,
+    ),
+    channels: readArray(raw.channels, `${field}.channels`).map((item, i) =>
+      parseCorrectedChannel(item, `${field}.channels[${i}]`),
+    ),
+  };
+}
+
 function parseSnapshot(
   raw: Record<string, unknown>,
 ): CashClosingReceiptSnapshot {
@@ -470,5 +585,20 @@ export function parseCashClosingReceipt(value: unknown): CashClosingReceipt {
     return fail('folio');
   }
 
-  return { id, sessionId, folio, createdAt, snapshot };
+  return {
+    id,
+    sessionId,
+    folio,
+    createdAt,
+    snapshot,
+    // move-sale / T3 — outside the frozen snapshot; absent on older reads.
+    postCloseCorrections: readOptionalList(
+      root.postCloseCorrections,
+      'postCloseCorrections',
+      parseCorrection,
+    ),
+    differenceWithCorrections: parseDifferenceWithCorrections(
+      root.differenceWithCorrections,
+    ),
+  };
 }

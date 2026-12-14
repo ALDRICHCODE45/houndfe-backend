@@ -251,6 +251,9 @@ describeIfDb(
         'Product:update',
         'Customer:update',
         'InventoryJournal:read',
+        // T3 — the person counts their own till (START_COUNT).
+        'CashCount:create',
+        'CashSession:read',
         ...(opts.originReads === false
           ? []
           : ['Product:read', 'Customer:read']),
@@ -1020,18 +1023,439 @@ describeIfDb(
       ).toBe(0);
     });
 
-    it('409 ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED when the origin till is no longer open (phase 3)', async () => {
+    // ── T3 (phase 3): the origin till already counted / closed ───────────────
+
+    /** A supervisor of Centro who verifies and closes (independent closer). */
+    const closerOf = (s: World) =>
+      world.member(s.centro, 'Luis Supervisor', [
+        'CashClosing:create',
+        'CashClosing:read',
+        'CashSession:read',
+        'CashSessionAudit:read',
+      ]);
+
+    /** START_COUNT through the real route (owner = the person). */
+    const startCount = (s: World, sessionId = s.centroTill.id) =>
+      request(server())
+        .post(`/cash-sessions/${sessionId}/start-count`)
+        .set(auth(s.person.token))
+        .set('Idempotency-Key', randomUUID())
+        .send({});
+
+    /**
+     * After a real START_COUNT: the blind declaration (cash 0: the money was
+     * in Norte's drawer; every other channel as expected), an independent
+     * verification, SUBMITTED and the drawer released — ready to CLOSE.
+     */
+    async function submit(s: World, closerId: string) {
+      const session = await prisma.cashSession.findUniqueOrThrow({
+        where: { id: s.centroTill.id },
+      });
+      const expectedJson = session.expectedJson as {
+        channels: Array<{ channelKey: string; expectedCents: number }>;
+      };
+      const lines = expectedJson.channels.map((c) => ({
+        channelKey: c.channelKey,
+        amountCents: c.channelKey === 'CASH' ? 0 : c.expectedCents,
+      }));
+      for (const [kind, actorUserId] of [
+        ['DECLARATION', s.person.userId],
+        ['VERIFICATION', closerId],
+      ] as const)
+        await prisma.cashCount.create({
+          data: {
+            tenantId: s.centro,
+            sessionId: session.id,
+            kind,
+            revision: 1,
+            actorUserId,
+            linesJson: lines,
+            notes: 'Faltó el efectivo de A-202612-000010',
+          },
+        });
+      await prisma.cashSession.update({
+        where: { id: session.id },
+        data: {
+          status: 'SUBMITTED',
+          submittedAt: new Date(),
+          drawerReleasedAt: new Date(),
+        },
+      });
+    }
+
+    const closeTill = (s: World, closerToken: string) =>
+      request(server())
+        .post(`/cash-sessions/${s.centroTill.id}/close`)
+        .set(auth(closerToken))
+        .set('Idempotency-Key', randomUUID())
+        .send({});
+
+    /** The stored closing row and session row, as stored (byte for byte). */
+    const storedCut = async (s: World) => {
+      const closing = await prisma.cashClosing.findFirstOrThrow({
+        where: { tenantId: s.centro, sessionId: s.centroTill.id },
+      });
+      const session = await prisma.cashSession.findUniqueOrThrow({
+        where: { id: s.centroTill.id },
+      });
+      return {
+        closingId: closing.id,
+        bytes: JSON.stringify({
+          folio: closing.folio,
+          closedByUserId: closing.closedByUserId,
+          createdAt: closing.createdAt,
+          snapshotJson: closing.snapshotJson,
+          status: session.status,
+          frozenAt: session.frozenAt,
+          submittedAt: session.submittedAt,
+          closedAt: session.closedAt,
+          expectedJson: session.expectedJson,
+        }),
+      };
+    };
+
+    const centroMoveRows = (s: World, sessionId = s.centroTill.id) =>
+      prisma.cashMovement.findMany({
+        where: { tenantId: s.centro, sessionId, kind: 'SALE_MOVED_OUT' },
+        orderBy: { deltaCents: 'asc' },
+      });
+
+    it('T3 — origin till already CLOSED: the move books a post-close correction; the stored cut never changes; the closing read and its PDF show the corrections and the informative difference', async () => {
+      const s = await seed();
+      const closer = await closerOf(s);
+      expect((await startCount(s)).status).toBe(200);
+      await submit(s, closer.userId);
+      const closed = await closeTill(s, closer.token);
+      expect(closed.status).toBe(201);
+      const before = await storedCut(s);
+      const stored = JSON.parse(before.bytes) as {
+        snapshotJson: { expectedCents: number; declaredCents: number };
+      };
+      expect(stored.snapshotJson).toMatchObject({
+        expectedCents: 39000,
+        declaredCents: 0,
+      });
+      expect(await expected(s.centro, s.centroTill.id)).toBe(39000);
+
+      // Eligibility and preview: a warning in words, never a blocker.
+      const elig = await request(server())
+        .get(`/sales/${s.sale.id}/move/eligibility`)
+        .set(auth(s.person.token));
+      expect(elig.status).toBe(200);
+      expect(elig.body).toMatchObject({
+        canMove: true,
+        blockers: [],
+        warnings: [{ code: 'POST_CLOSE_CORRECTION' }],
+      });
+      const p = await preview(s);
+      expect(p.originTill).toMatchObject({
+        cashSessionId: s.centroTill.id,
+        status: 'CLOSED',
+      });
+      expect(p.warnings).toEqual(['NEGATIVE_STOCK', 'POST_CLOSE_CORRECTION']);
+
+      const res = await move(s, body(s, p.token));
+      expect(res.status).toBe(201);
+      const out = moved(res);
+
+      // Origin: one correction per payment, flagged, in the CLOSED session.
+      expect(
+        (await centroMoveRows(s)).map((m) => [
+          m.method,
+          m.deltaCents,
+          m.afterClose,
+          m.reason,
+          m.actorUserId,
+        ]),
+      ).toEqual([
+        [
+          'CARD_DEBIT',
+          -50000,
+          true,
+          'Se registró en Centro por error',
+          s.person.userId,
+        ],
+        [
+          'CASH',
+          -39000,
+          true,
+          'Se registró en Centro por error',
+          s.person.userId,
+        ],
+      ]);
+      // Target unchanged: IN into the OPEN till of the person (not flagged).
+      const ins = await prisma.cashMovement.findMany({
+        where: { tenantId: s.norte, sessionId: s.norteTill.id },
+      });
+      expect(ins.map((m) => [m.kind, m.afterClose]).sort()).toEqual([
+        ['SALE_MOVED_IN', false],
+        ['SALE_MOVED_IN', false],
+      ]);
+      expect(await expected(s.norte, s.norteTill.id)).toBe(39000);
+
+      // The cut as stored: byte for byte; expected cash stays as closed.
+      expect((await storedCut(s)).bytes).toBe(before.bytes);
+      expect(await expected(s.centro, s.centroTill.id)).toBe(39000);
+      expect(
+        await prisma.saleMove.findUniqueOrThrow({
+          where: { originSaleId: s.sale.id },
+        }),
+      ).toMatchObject({
+        originCashSessionId: s.centroTill.id,
+        originSessionClosed: true,
+      });
+
+      // The closing read: the stored snapshot + the corrections.
+      const read = await request(server())
+        .get(`/cash-closings/${before.closingId}`)
+        .set(auth(closer.token));
+      expect(read.status).toBe(200);
+      const doc = read.body as Record<string, unknown> & {
+        snapshot: Record<string, unknown>;
+      };
+      expect(doc.snapshot).toMatchObject(
+        stored.snapshotJson as Record<string, unknown>,
+      );
+      const correction = {
+        kind: 'SALE_MOVED_OUT',
+        saleId: s.sale.id,
+        saleFolio: 'A-202612-000010',
+        target: {
+          tenantId: s.norte,
+          branchName: 'Norte',
+          saleFolio: out.targetFolio,
+        },
+        by: { userId: s.person.userId, name: 'Ana Mover' },
+        reason: 'Se registró en Centro por error',
+      };
+      // Same instant for both rows: order by method for the assertion.
+      const rows = [
+        ...(doc.postCloseCorrections as Array<{ method: string }>),
+      ].sort((a, b) => a.method.localeCompare(b.method));
+      expect(rows).toEqual([
+        expect.objectContaining({
+          ...correction,
+          method: 'CARD_DEBIT',
+          channelLabel: 'Terminal EVO',
+          amountCents: 50000,
+          deltaCents: -50000,
+        }),
+        expect.objectContaining({
+          ...correction,
+          method: 'CASH',
+          channelKey: 'CASH',
+          amountCents: 39000,
+          deltaCents: -39000,
+        }),
+      ]);
+      // «Diferencia con correcciones»: the −39000 shortage is explained.
+      expect(doc.differenceWithCorrections).toMatchObject({
+        informative: true,
+        expectedCashCents: 39000,
+        correctionsCashCents: -39000,
+        expectedCashWithCorrectionsCents: 0,
+        differenceCents: -39000,
+        differenceWithCorrectionsCents: 0,
+      });
+
+      // The session detail shows them too (its expected stays frozen).
+      const sessionRead = await request(server())
+        .get(`/cash-sessions/${s.centroTill.id}`)
+        .set(auth(closer.token));
+      expect(sessionRead.status).toBe(200);
+      const sessionDoc = sessionRead.body as {
+        session: { expectedCashCents: number };
+        postCloseCorrections: unknown[];
+        movements: Array<{ kind: string; afterClose?: boolean }>;
+      };
+      expect(sessionDoc.session.expectedCashCents).toBe(39000);
+      expect(sessionDoc.postCloseCorrections).toHaveLength(2);
+      expect(
+        sessionDoc.movements
+          .filter((m) => m.kind === 'SALE_MOVED_OUT')
+          .map((m) => m.afterClose),
+      ).toEqual([true, true]);
+
+      // The PDF data parses and renders.
+      const receipt = parseCashClosingReceipt(read.body);
+      expect(receipt.postCloseCorrections).toHaveLength(2);
+      expect(
+        receipt.differenceWithCorrections?.differenceWithCorrectionsCents,
+      ).toBe(0);
+      const pdf = await renderToBuffer(
+        createElement(CashClosingA4Document, { receipt }) as never,
+      );
+      expect(pdf.length).toBeGreaterThan(1000);
+    });
+
+    it('T3 — mixed: payments over an OPEN and a CLOSED till → each OUT row goes where its money is', async () => {
+      const s = await seed();
+      const register = await prisma.cashRegister.create({
+        data: { tenantId: s.centro, name: 'Caja vieja' },
+      });
+      const old = await prisma.cashSession.create({
+        data: {
+          tenantId: s.centro,
+          registerId: register.id,
+          cashierUserId: s.person.userId,
+          openingCents: 0,
+          status: 'CLOSED',
+          frozenAt: new Date(),
+          submittedAt: new Date(),
+          closedAt: new Date(),
+          drawerReleasedAt: new Date(),
+        },
+      });
+      // The cash (and its change) was registered in the old, closed till.
+      await prisma.cashMovement.updateMany({
+        where: {
+          tenantId: s.centro,
+          OR: [{ sourceId: s.cash.id }, { sourceId: s.sale.id }],
+        },
+        data: { sessionId: old.id },
+      });
+      const p = await preview(s);
+      expect(p.warnings).toContain('POST_CLOSE_CORRECTION');
+      const res = await move(s, body(s, p.token));
+      expect(res.status).toBe(201);
+      expect(
+        (await centroMoveRows(s)).map((m) => [
+          m.method,
+          m.deltaCents,
+          m.afterClose,
+        ]),
+      ).toEqual([['CARD_DEBIT', -50000, false]]);
+      expect(
+        (await centroMoveRows(s, old.id)).map((m) => [
+          m.method,
+          m.deltaCents,
+          m.afterClose,
+        ]),
+      ).toEqual([['CASH', -39000, true]]);
+      // The open till: the card left it; the closed one keeps its expected.
+      expect(await expected(s.centro, s.centroTill.id)).toBe(0);
+      expect(await expected(s.centro, old.id)).toBe(39000);
+      expect(await expected(s.norte, s.norteTill.id)).toBe(39000);
+      expect(
+        (
+          await prisma.saleMove.findUniqueOrThrow({
+            where: { originSaleId: s.sale.id },
+          })
+        ).originSessionClosed,
+      ).toBe(true);
+    });
+
+    it('T3 — START_COUNT vs move, both orders: the move first → a normal row the frozen expected includes; the count first → the stale preview is a CONFLICT (TILLS) and the next move a correction', async () => {
+      // a) The move first.
+      const a = await seed();
+      const pa = await preview(a);
+      expect((await move(a, body(a, pa.token))).status).toBe(201);
+      expect((await startCount(a)).status).toBe(200);
+      const frozenA = await prisma.cashSession.findUniqueOrThrow({
+        where: { id: a.centroTill.id },
+      });
+      expect(
+        (frozenA.expectedJson as { cashExpectedCents: number })
+          .cashExpectedCents,
+      ).toBe(0);
+      expect((await centroMoveRows(a)).map((m) => m.afterClose)).toEqual([
+        false,
+        false,
+      ]);
+
+      // b) The count first.
+      const b = await seed();
+      const stale = await preview(b);
+      expect((await startCount(b)).status).toBe(200);
+      const conflict = await move(b, body(b, stale.token));
+      expect([conflict.status, err(conflict).code]).toEqual([409, 'CONFLICT']);
+      expect(err(conflict).changed).toEqual(['TILLS']);
+      const fresh = await preview(b);
+      expect(fresh.warnings).toContain('POST_CLOSE_CORRECTION');
+      expect((await move(b, body(b, fresh.token))).status).toBe(201);
+      expect((await centroMoveRows(b)).map((m) => m.afterClose)).toEqual([
+        true,
+        true,
+      ]);
+      const frozenB = await prisma.cashSession.findUniqueOrThrow({
+        where: { id: b.centroTill.id },
+      });
+      expect(
+        (frozenB.expectedJson as { cashExpectedCents: number })
+          .cashExpectedCents,
+      ).toBe(39000);
+    });
+
+    it('T3 — START_COUNT and a move at the same time serialize on the session row: the outcome is one of the two orders, never a mix', async () => {
       const s = await seed();
       const p = await preview(s);
-      await prisma.cashSession.update({
-        where: { id: s.centroTill.id },
-        data: { status: 'COUNTING', frozenAt: new Date() },
-      });
-      const res = await move(s, body(s, p.token));
-      expect([res.status, err(res).code]).toEqual([
-        409,
-        'ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED',
+      const [count, res] = await Promise.all([
+        startCount(s),
+        move(s, body(s, p.token)),
       ]);
+      expect(count.status).toBe(200);
+      const frozen = (
+        await prisma.cashSession.findUniqueOrThrow({
+          where: { id: s.centroTill.id },
+        })
+      ).expectedJson as { cashExpectedCents: number };
+      const rows = await centroMoveRows(s);
+      if (res.status === 201) {
+        // The move went first: normal rows, counted in the frozen expected.
+        expect(rows.map((m) => m.afterClose)).toEqual([false, false]);
+        expect(frozen.cashExpectedCents).toBe(0);
+      } else {
+        // The count went first: the preview is stale, nothing moved.
+        expect([res.status, err(res).code]).toEqual([409, 'CONFLICT']);
+        expect(rows).toEqual([]);
+        expect(frozen.cashExpectedCents).toBe(39000);
+      }
+    });
+
+    it('T3 — CLOSE vs move on a SUBMITTED till, the move first and both at once: the cut never takes the correction (expected, sales lines) and its read lists it', async () => {
+      for (const concurrent of [false, true]) {
+        const s = await seed();
+        const closer = await closerOf(s);
+        expect((await startCount(s)).status).toBe(200);
+        await submit(s, closer.userId);
+        const p = await preview(s);
+        expect(p.originTill?.status).toBe('CLOSED');
+        let closed: Awaited<ReturnType<typeof move>>;
+        let res: Awaited<ReturnType<typeof move>>;
+        if (concurrent) {
+          [closed, res] = await Promise.all([
+            closeTill(s, closer.token),
+            move(s, body(s, p.token)),
+          ]);
+        } else {
+          res = await move(s, body(s, p.token));
+          closed = await closeTill(s, closer.token);
+        }
+        expect([res.status, closed.status]).toEqual([201, 201]);
+        expect((await centroMoveRows(s)).map((m) => m.afterClose)).toEqual([
+          true,
+          true,
+        ]);
+        const closing = await prisma.cashClosing.findFirstOrThrow({
+          where: { tenantId: s.centro, sessionId: s.centroTill.id },
+        });
+        const snapshot = closing.snapshotJson as {
+          expectedCents: number;
+          sales: Array<{ saleId: string; movedOutCents?: number }>;
+        };
+        expect(snapshot.expectedCents).toBe(39000);
+        expect(snapshot.sales).toEqual([
+          expect.objectContaining({ saleId: s.sale.id, cashNetCents: 39000 }),
+        ]);
+        expect(snapshot.sales[0]).not.toHaveProperty('movedOutCents');
+        const read = await request(server())
+          .get(`/cash-closings/${closing.id}`)
+          .set(auth(closer.token));
+        expect(
+          (read.body as { postCloseCorrections: unknown[] })
+            .postCloseCorrections,
+        ).toHaveLength(2);
+      }
     });
 
     it('a failure in the LAST step rolls back BOTH sides: stock, copies, folio, money, status — nothing left behind', async () => {

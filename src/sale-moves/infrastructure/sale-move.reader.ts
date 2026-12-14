@@ -39,7 +39,7 @@ import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import type { TenantClsStore } from '../../shared/tenant/tenant-cls-store.interface';
 import { isWritableTillFor, type SaleMoveFacts } from '../domain/move-blockers';
-import type { CatalogMethod } from '../domain/move-preview';
+import { tillStatus, type CatalogMethod } from '../domain/move-preview';
 import type {
   TargetProductItem,
   TargetSearchQuery,
@@ -138,6 +138,12 @@ export interface OriginTill {
   status: string;
   frozenAt: Date | null;
   registerName: string;
+  /**
+   * move-sale / T3 — some session holding the sale's money (this one or
+   * another: mixed) is already counted or closed (not OPEN, or frozen): the
+   * move books a post-close correction there (doc 79 §6).
+   */
+  anyClosed: boolean;
 }
 
 /**
@@ -373,11 +379,12 @@ export class SaleMoveReader {
    * PAYMENT / SALE (change) cash movements, or — a sale that arrived by a
    * move (verify H2) — the SALE_MOVED_IN rows of its payments. Null when the
    * sale wrote no till movement. Several sessions (never for a sale without
-   * later payments) → the earliest movement's.
+   * later payments) → the earliest movement's, with `anyClosed` over all of
+   * them (T3).
    */
   async originTill(sale: MoveSale): Promise<OriginTill | null> {
     const paymentIds = sale.payments.map((p) => p.id);
-    const movement = await this.db().cashMovement.findFirst({
+    const movements = await this.db().cashMovement.findMany({
       where: {
         tenantId: sale.tenantId,
         OR: [
@@ -389,9 +396,12 @@ export class SaleMoveReader {
       orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
       select: { sessionId: true },
     });
-    if (!movement) return null;
-    const session = await this.db().cashSession.findFirst({
-      where: { tenantId: sale.tenantId, id: movement.sessionId },
+    if (!movements.length) return null;
+    const sessions = await this.db().cashSession.findMany({
+      where: {
+        tenantId: sale.tenantId,
+        id: { in: [...new Set(movements.map((m) => m.sessionId))] },
+      },
       select: {
         id: true,
         status: true,
@@ -399,12 +409,14 @@ export class SaleMoveReader {
         register: { select: { name: true } },
       },
     });
+    const session = sessions.find((s) => s.id === movements[0].sessionId);
     if (!session) return null;
     return {
       cashSessionId: session.id,
       status: session.status,
       frozenAt: session.frozenAt,
       registerName: session.register.name,
+      anyClosed: sessions.some((s) => tillStatus(s) === 'CLOSED'),
     };
   }
 

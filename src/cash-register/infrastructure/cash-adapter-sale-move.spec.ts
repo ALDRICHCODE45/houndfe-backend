@@ -10,7 +10,11 @@
  *   - a SALE_MOVE_OUT / SALE_MOVE_IN movement resolves to the sale of its payment (closing
  *     lines include the moved money).
  */
-import { expectedCashCents } from '../domain';
+import {
+  assertAfterCloseSession,
+  assertValidCashMovement,
+  expectedCashCents,
+} from '../domain';
 import { recordSaleMove } from './cash-adapter-ledger';
 import { planSaleMoveMovements } from './cash-adapter-ledger-movements';
 import { movementDocument, toDomainMovement } from './cash-adapter-mappers';
@@ -39,6 +43,16 @@ function seedSession(host: Host, over: Record<string, unknown> = {}): string {
     ...over,
   });
   return 's-1';
+}
+
+/** The rule code a synchronous call throws (null when it does not). */
+function thrownCode(fn: () => unknown): string | null {
+  try {
+    fn();
+  } catch (error) {
+    return (error as { code?: string }).code ?? null;
+  }
+  return null;
 }
 
 const catalog = (name: string) => ({
@@ -93,6 +107,28 @@ describe('planSaleMoveMovements', () => {
     ]);
   });
 
+  it('T3 — afterClose marks every planned OUT row; IN never takes it', () => {
+    const out = planSaleMoveMovements('s-1', {
+      direction: 'OUT',
+      reason: 'x',
+      afterClose: true,
+      payments: [{ paymentId: 'p', method: 'cash', amountCents: 5 }],
+    });
+    expect(out).toEqual([
+      expect.objectContaining({ kind: 'SALE_MOVED_OUT', afterClose: true }),
+    ]);
+    expect(
+      thrownCode(() =>
+        planSaleMoveMovements('s-1', {
+          direction: 'IN',
+          reason: 'x',
+          afterClose: true,
+          payments: [{ paymentId: 'p', method: 'cash', amountCents: 5 }],
+        }),
+      ),
+    ).toBe('CASH_AFTER_CLOSE_NOT_ALLOWED');
+  });
+
   it('rejects a negative amount', () => {
     expect(() =>
       planSaleMoveMovements('s-1', {
@@ -131,7 +167,77 @@ describe('recordSaleMove', () => {
     });
   });
 
-  it('OUT: refuses a frozen (counting) or closed session', async () => {
+  it('T3 — OUT of a frozen (counting / submitted) or closed session of another cashier: a post-close correction (afterClose), the session untouched', async () => {
+    for (const over of [
+      { status: 'OPEN', frozenAt: new Date() },
+      { status: 'COUNTING', frozenAt: new Date() },
+      { status: 'SUBMITTED', frozenAt: new Date() },
+      { status: 'CLOSED', frozenAt: new Date(), closedAt: new Date() },
+    ]) {
+      const { host, tenantPrisma } = makeTenantHarness();
+      seedActors(host, ['u1', 'u2']);
+      seedSession(host, over);
+      const before = JSON.stringify(host.db.sessions);
+      await recordSaleMove(tenantPrisma.getClient(), host.tenantId, {
+        direction: 'OUT',
+        sessionId: 's-1',
+        actorId: 'u2',
+        reason: 'Se registró en Centro por error',
+        payments: [
+          { paymentId: 'p-1', method: 'cash', amountCents: 700 },
+          {
+            paymentId: 'p-2',
+            method: 'card_debit',
+            amountCents: 500,
+            metadataJson: catalog('Terminal EVO'),
+          },
+        ],
+        occurredAt: new Date(),
+      });
+      expect(
+        host.db.movements.map((m) => [
+          m.kind,
+          m.deltaCents,
+          m.method,
+          m.afterClose,
+          m.reason,
+        ]),
+      ).toEqual([
+        [
+          'SALE_MOVED_OUT',
+          -700,
+          'CASH',
+          true,
+          'Se registró en Centro por error',
+        ],
+        [
+          'SALE_MOVED_OUT',
+          -500,
+          'CARD_DEBIT',
+          true,
+          'Se registró en Centro por error',
+        ],
+      ]);
+      expect(JSON.stringify(host.db.sessions)).toBe(before);
+    }
+  });
+
+  it('T3 — OUT of an OPEN session writes a normal row (afterClose false)', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    seedActors(host, ['u1']);
+    seedSession(host);
+    await recordSaleMove(tenantPrisma.getClient(), host.tenantId, {
+      direction: 'OUT',
+      sessionId: 's-1',
+      actorId: 'u1',
+      reason: 'x x x',
+      payments: [{ paymentId: 'p-1', method: 'cash', amountCents: 1 }],
+      occurredAt: new Date(),
+    });
+    expect(host.db.movements[0].afterClose).toBe(false);
+  });
+
+  it('T3 — IN never goes into a frozen or closed session (the target till is OPEN)', async () => {
     for (const over of [
       { status: 'COUNTING', frozenAt: new Date() },
       { status: 'CLOSED', frozenAt: new Date(), closedAt: new Date() },
@@ -141,7 +247,7 @@ describe('recordSaleMove', () => {
       seedSession(host, over);
       await expect(
         recordSaleMove(tenantPrisma.getClient(), host.tenantId, {
-          direction: 'OUT',
+          direction: 'IN',
           sessionId: 's-1',
           actorId: 'u1',
           reason: 'x x x',
@@ -151,6 +257,24 @@ describe('recordSaleMove', () => {
       ).rejects.toMatchObject({ code: 'CASH_SESSION_NOT_WRITABLE' });
       expect(host.db.movements).toHaveLength(0);
     }
+  });
+
+  it('T3 — a correction of a closed session is still one row per source (a replay fails closed)', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    seedActors(host, ['u1']);
+    seedSession(host, { status: 'CLOSED', frozenAt: new Date() });
+    const input = {
+      direction: 'OUT' as const,
+      sessionId: 's-1',
+      actorId: 'u1',
+      reason: 'x x x',
+      payments: [{ paymentId: 'p-1', method: 'cash' as const, amountCents: 5 }],
+      occurredAt: new Date(),
+    };
+    await recordSaleMove(tenantPrisma.getClient(), host.tenantId, input);
+    await expect(
+      recordSaleMove(tenantPrisma.getClient(), host.tenantId, input),
+    ).rejects.toMatchObject({ code: 'CASH_MOVEMENT_DUPLICATE_SOURCE' });
   });
 
   it('IN: only into a session owned by the actor', async () => {
@@ -367,6 +491,150 @@ describe('expected cash with moved money (doc 79 §6)', () => {
   });
 });
 
+describe('T3 — the post-close correction rule (doc 79 §6)', () => {
+  const out = {
+    sessionId: 's-1',
+    deltaCents: -5,
+    method: 'CASH' as const,
+    channelKey: 'CASH',
+    channelLabel: 'Efectivo',
+    kind: 'SALE_MOVED_OUT' as const,
+    sourceType: 'SALE_MOVE_OUT' as const,
+    sourceId: 'p',
+    reason: 'x',
+    afterClose: true,
+  };
+  const session = (over: Record<string, unknown> = {}) => ({
+    id: 's-1',
+    tenantId: 't',
+    registerId: 'r',
+    cashierUserId: 'u1',
+    status: 'OPEN' as const,
+    openingCents: 0,
+    frozenAt: null as Date | null,
+    drawerReleasedAt: null,
+    ...over,
+  });
+
+  it('only a SALE_MOVED_OUT may carry afterClose', () => {
+    expect(() => assertValidCashMovement(out)).not.toThrow();
+    for (const other of [
+      {
+        ...out,
+        kind: 'SALE_MOVED_IN' as const,
+        sourceType: 'SALE_MOVE_IN' as const,
+        deltaCents: 5,
+      },
+      {
+        ...out,
+        kind: 'CASH_OUT' as const,
+        sourceType: 'MANUAL' as const,
+      },
+      {
+        ...out,
+        kind: 'SALE_PAYMENT' as const,
+        sourceType: 'PAYMENT' as const,
+        deltaCents: 5,
+      },
+    ])
+      expect(thrownCode(() => assertValidCashMovement(other))).toBe(
+        'CASH_AFTER_CLOSE_NOT_ALLOWED',
+      );
+  });
+
+  it('a correction goes only into a frozen or closed session; a normal SALE_MOVED_OUT only into an operational one', () => {
+    expect(
+      thrownCode(() =>
+        assertAfterCloseSession(out, session({ status: 'OPEN' })),
+      ),
+    ).toBe('CASH_AFTER_CLOSE_NOT_ALLOWED');
+    for (const over of [
+      { frozenAt: new Date() },
+      { status: 'COUNTING', frozenAt: new Date() },
+      { status: 'SUBMITTED', frozenAt: new Date() },
+      { status: 'CLOSED', frozenAt: new Date() },
+    ])
+      expect(
+        thrownCode(() => assertAfterCloseSession(out, session(over))),
+      ).toBeNull();
+    const normal = { ...out, afterClose: false };
+    expect(
+      thrownCode(() => assertAfterCloseSession(normal, session())),
+    ).toBeNull();
+    expect(
+      thrownCode(() =>
+        assertAfterCloseSession(normal, session({ status: 'CLOSED' })),
+      ),
+    ).toBe('CASH_SESSION_NOT_WRITABLE');
+  });
+
+  it('the expected cash of the closed session stays as closed after the correction', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    seedActors(host, ['u1']);
+    seedSession(host, { status: 'CLOSED', frozenAt: new Date() });
+    host.db.movements.push({
+      id: 'm-pay',
+      tenantId: host.tenantId,
+      sessionId: 's-1',
+      kind: 'SALE_PAYMENT',
+      deltaCents: 39000,
+      method: 'CASH',
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      sourceType: 'PAYMENT',
+      sourceId: 'p-1',
+      actorUserId: 'u1',
+      reason: null,
+      afterClose: false,
+      occurredAt: new Date(),
+      createdAt: new Date(),
+    });
+    const expectedNow = () =>
+      expectedCashCents({
+        openingCents: 1000,
+        movements: host.db.movements.map((row) =>
+          toDomainMovement(row as never),
+        ),
+      });
+    expect(expectedNow()).toBe(40000);
+    await recordSaleMove(tenantPrisma.getClient(), host.tenantId, {
+      direction: 'OUT',
+      sessionId: 's-1',
+      actorId: 'u1',
+      reason: 'x x x',
+      payments: [{ paymentId: 'p-1', method: 'cash', amountCents: 39000 }],
+      occurredAt: new Date(),
+    });
+    expect(host.db.movements).toHaveLength(2);
+    expect(expectedNow()).toBe(40000);
+  });
+
+  it('the movement JSON flags a correction (only when true)', () => {
+    const row = {
+      id: 'm',
+      tenantId: 't',
+      sessionId: 's-1',
+      kind: 'SALE_MOVED_OUT',
+      deltaCents: -1,
+      method: 'CASH',
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      sourceType: 'SALE_MOVE_OUT',
+      sourceId: 'p',
+      actorUserId: 'u1',
+      reason: 'x',
+      occurredAt: new Date(),
+      createdAt: new Date(),
+    } as const;
+    expect(movementDocument({ ...row, afterClose: true })).toMatchObject({
+      afterClose: true,
+    });
+    expect(movementDocument({ ...row, afterClose: false })).not.toHaveProperty(
+      'afterClose',
+    );
+  });
+});
+
 describe('resolveMovementSales (M1)', () => {
   it('a SALE_MOVE movement belongs to the sale of its payment', async () => {
     const { host, tenantPrisma } = makeTenantHarness();
@@ -480,5 +748,69 @@ describe('closing sale lines with moved money (M1, H2)', () => {
       }),
     ]);
     expect(extras.sales[0]).not.toHaveProperty('movedInCents');
+  });
+
+  it('T3 — a post-close correction booked while the session was frozen never enters the frozen cut lines', async () => {
+    const { buildClosingExtras } =
+      await import('./cash-adapter-closing-extras');
+    const { host, tenantPrisma } = makeTenantHarness();
+    seedActors(host, ['u1']);
+    seedSession(host, { status: 'SUBMITTED', frozenAt: new Date() });
+    host.db.sales.push({
+      id: 'sale-o',
+      tenantId: host.tenantId,
+      folio: 'A-1',
+      status: 'MOVED',
+    });
+    host.db.salePayments.push({
+      id: 'p-o',
+      tenantId: host.tenantId,
+      saleId: 'sale-o',
+    });
+    const base = {
+      tenantId: host.tenantId,
+      sessionId: 's-1',
+      method: 'CASH',
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      actorUserId: 'u1',
+      createdAt: new Date(),
+      sourceId: 'p-o',
+    };
+    host.db.movements.push(
+      {
+        ...base,
+        id: 'm-1',
+        kind: 'SALE_PAYMENT',
+        deltaCents: 700,
+        sourceType: 'PAYMENT',
+        reason: null,
+        afterClose: false,
+        occurredAt: new Date(Date.UTC(2026, 0, 1, 10, 1)),
+      },
+      {
+        ...base,
+        id: 'm-2',
+        kind: 'SALE_MOVED_OUT',
+        deltaCents: -700,
+        sourceType: 'SALE_MOVE_OUT',
+        reason: 'x',
+        afterClose: true,
+        occurredAt: new Date(Date.UTC(2026, 0, 1, 10, 2)),
+      },
+    );
+    const extras = await buildClosingExtras(
+      tenantPrisma.getClient(),
+      host.tenantId,
+      's-1',
+    );
+    expect(extras.sales).toEqual([
+      expect.objectContaining({
+        saleId: 'sale-o',
+        paymentsCents: 700,
+        cashNetCents: 700,
+      }),
+    ]);
+    expect(extras.sales[0]).not.toHaveProperty('movedOutCents');
   });
 });

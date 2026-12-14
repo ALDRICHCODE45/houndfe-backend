@@ -16,7 +16,9 @@
  *   3. the origin cash session(s), then the target session, FOR UPDATE (the
  *      POS ledger locks a session before a sale; the only writer that could
  *      hold the origin session and want THIS sale is an abono of it, refused
- *      anyway for a paid sale);
+ *      anyway for a paid sale). START_COUNT and CLOSE lock the same session
+ *      row (requireSessionLocked) and take no sale lock, so they serialize
+ *      with a move without inversion (T3);
  *   4. the customer rows FOR KEY SHARE, sorted by (tenant, id);
  *   5. the stock rows through the journal (products → lots → variants),
  *      tenant by tenant in tenant-id order, all taken BEFORE any stock
@@ -59,8 +61,11 @@
  *     target methods), its stock out as SALE_MOVE_SALE (may go negative:
  *     the journal's only negative path) → warning NEGATIVE_STOCK, then the
  *     low-stock edge of the target (verify M2);
- *   - the money: SALE_MOVED_OUT per payment out of the OPEN origin session
- *     (a closed one is phase 3: 409 ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED),
+ *   - the money: SALE_MOVED_OUT per payment out of the origin session that
+ *     holds it — an OPEN one as a normal row; one already counted / closed
+ *     (T3, doc 79 §6) as a post-close correction (`afterClose`: its cut and
+ *     expected cash never change; each payment's row goes where its money
+ *     is, so a sale over an open and a closed till gets one of each),
  *     SALE_MOVED_IN per target payment into the chosen OPEN target session
  *     of the actor; only for money that was in a till (a sale without till
  *     movements moves no till money). A sale that arrived by a move takes
@@ -92,6 +97,7 @@ import {
   computeTargetBlockers,
   isWritableTillFor,
 } from '../domain/move-blockers';
+import { tillStatus } from '../domain/move-preview';
 import {
   MoveRuleError,
   moveRequestHash,
@@ -331,16 +337,18 @@ export class SaleMoveCommand {
       saleId,
       sale.payments.map((p) => p.id),
     );
+    // T3 — a session already counted / closed is not refused (the former
+    // 409 ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED is gone): the ledger books
+    // the money out of it as a post-close correction. Its lock is the one
+    // START_COUNT / CLOSE take: a move and a close serialize, and the
+    // second one sees the final state.
     const originSessions = await this.store.lockSessions(
       originTenantId,
       movements.map((m) => m.sessionId),
     );
-    if (originSessions.some((s) => s.status !== 'OPEN' || s.frozenAt !== null))
-      throw new MoveRuleError(
-        409,
-        'ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED',
-        'The till where the sale was charged is already closed (or being counted); moving it is not supported yet',
-      );
+    const postCloseSessionIds = originSessions
+      .filter((s) => tillStatus(s) === 'CLOSED')
+      .map((s) => s.id);
     const [targetSession] = await this.store.lockSessions(targetTenantId, [
       body.targetCashSessionId,
     ]);
@@ -700,7 +708,7 @@ export class SaleMoveCommand {
       movedById: userId,
       movedAt: now,
       originCashSessionId: originSessions[0]?.id ?? null,
-      originSessionClosed: false,
+      originSessionClosed: postCloseSessionIds.length > 0,
       targetCashSessionId: targetSession.id,
       idempotencyKey: input.key,
       resolutionsJson: {
@@ -716,6 +724,8 @@ export class SaleMoveCommand {
           targetPaymentId: created.paymentIdOf.get(p.paymentId) ?? null,
         })),
         originSessionIds: originSessions.map((s) => s.id),
+        // T3 — the sessions the money left as a post-close correction.
+        postCloseSessionIds,
         response: { ...result },
       } as unknown as Prisma.InputJsonValue,
     });

@@ -69,6 +69,8 @@ export function planLedgerPayments(
  * target payment for IN; a replay fails closed on source uniqueness, and a
  * payment that arrived by a move can still leave by the next one). `amountCents` is what the
  * payment left in the till (cash: net of the change); zero is skipped.
+ * T3 — `afterClose`: the OUT rows are a post-close correction of a frozen /
+ * closed origin session (an IN row never is: CASH_AFTER_CLOSE_NOT_ALLOWED).
  */
 export function planSaleMoveMovements(
   sessionId: string,
@@ -76,6 +78,7 @@ export function planSaleMoveMovements(
     direction: 'OUT' | 'IN';
     reason: string;
     payments: readonly CashLedgerPayment[];
+    afterClose?: boolean;
   },
 ): DomainCashMovement[] {
   const planned: DomainCashMovement[] = [];
@@ -97,6 +100,7 @@ export function planSaleMoveMovements(
       sourceType: input.direction === 'OUT' ? 'SALE_MOVE_OUT' : 'SALE_MOVE_IN',
       sourceId: payment.paymentId,
       reason: input.reason,
+      ...(input.afterClose === true ? { afterClose: true } : {}),
     };
     assertValidCashMovement(movement);
     planned.push(movement);

@@ -1,6 +1,6 @@
 # 79 — Mover una venta a otra sucursal
 
-Estado: **fases 1 y 2 implementadas** (elegibilidad, vista previa, búsqueda de productos del destino para «Vincular con uno existente» (§3.1) y mover con la caja de origen abierta; detalle de la fase 2 en §11, con cancelar o volver a mover una venta que llegó movida). Fases 3 y 4 pendientes. Origen: `frontend-houndfe-move-sale/odd/tasks/move-sale.md` (S1-S8, decisiones del dueño del 2026-12-11 y 2026-12-14).
+Estado: **fases 1, 2 y 3 implementadas** (elegibilidad, vista previa, búsqueda de productos del destino para «Vincular con uno existente» (§3.1), mover con la caja de origen abierta (detalle en §11, con cancelar o volver a mover una venta que llegó movida) y **con la caja de origen ya en arqueo o cerrada** como corrección posterior al corte, con su vista en el corte y en la caja (§6, §7.1, §11)). Fase 4 pendiente. Origen: `frontend-houndfe-move-sale/odd/tasks/move-sale.md` (S1-S8, decisiones del dueño del 2026-12-11 y 2026-12-14).
 
 Para corregir una venta registrada en la sucursal equivocada. Decisiones del dueño: **se corrige todo** (stock, dinero, folio, cliente) en una sola operación de todo o nada; el dinero entra a una **caja abierta del destino** que elige la persona; **folio nuevo** en el destino y la venta original queda como «Movida a…»; un producto no vinculado se **copia o se vincula** ahí mismo; el stock del destino **puede quedar negativo con aviso**; las ventas complejas se **bloquean con el motivo en palabras**; motivo obligatorio y rastro visible en las dos sucursales.
 
@@ -47,6 +47,7 @@ Si cualquier paso falla, no cambia nada.
 Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `changed` en `CONFLICT`, `LINK_EXISTING` libre, candidatos de cliente, idempotencia, ticket, aviso y diferencia informativa.
 
 - Bloqueos del destino: `NOT_A_MEMBER`, `NO_PERMISSION` (falta `move:Sale` allá), `TARGET_INACTIVE`, `SAME_BRANCH`, `NO_OPEN_TILL_AT_TARGET` (ninguna caja abierta en el destino donde la persona pueda registrar).
+- **Avisos** (fase 3; nunca bloquean): `warnings: [{ "code": "POST_CLOSE_CORRECTION", "message": "…" }]` (misma forma que un bloqueo) cuando alguna caja que guarda el dinero de la venta ya está **en arqueo o con el corte cerrado**: el dinero saldrá de ella como corrección posterior al corte (§6). Sin aviso: `warnings: []`. La caja de origen cerrada **no es un bloqueo** (no existe código de bloqueo para eso).
 
 ## 3. Vista previa
 
@@ -74,6 +75,7 @@ Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `
     { "paymentId": "…", "method": "CASH", "amountCents": 20000 }
   ],
   "originTill": { "cashSessionId": "…", "status": "OPEN" | "CLOSED", "registerName": "Caja 1" },
+  "warnings": ["NEGATIVE_STOCK", "POST_CLOSE_CORRECTION"],
   "targetTills": [ { "cashSessionId": "…", "registerName": "Caja 1", "openedBy": "Ana" } ],
   "totals": { "totalCents": 70000 }
 }
@@ -85,7 +87,8 @@ Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `
 - Cliente: `candidates` usa la misma regla que la revisión de duplicados (doc 76 §5.1: teléfono o correo, con `linkable` y `matchToken`; sin acceso allá, nombre y sucursal). Con `LINK_EXISTING` se vincula a uno de ellos.
 - `LINK_EXISTING` de productos acepta **cualquier** producto del destino que la persona pueda leer (no solo `candidates`); se valida con las reglas de vínculo del doc 75 §6.2 (si no se puede, 400 `RESOLUTION_INVALID` con el motivo). Para buscarlo: §3.1.
 - Tarjeta y transferencia (**decidido por el dueño, 2026-12-14:** «Pasa a un método de Norte, elegible (Recomendado)»): el pago queda registrado con el método del destino que elija la persona (viene preseleccionado el equivalente sugerido). El FE agrega una nota de que el depósito llegó donde se cobró.
-- `token`: cambia si cambia algo de lo mostrado (venta, stock, vínculos, cliente, cajas, métodos). Válido 15 minutos; `expiresAt` dice hasta cuándo, para mostrar «Revisar de nuevo» antes de mover.
+- `originTill.status`: `CLOSED` también cuando la caja está en arqueo (congelada) aunque todavía no se haya cerrado el corte. `warnings` (orden alfabético): `NEGATIVE_STOCK` (algún stock del destino queda negativo) y `POST_CLOSE_CORRECTION` (fase 3: alguna caja que guarda el dinero de la venta ya está en arqueo o cerrada — la de `originTill` u otra, si el dinero quedó en dos cajas —; el dinero saldrá de ella como corrección posterior al corte, §6). Ninguno bloquea.
+- `token`: cambia si cambia algo de lo mostrado (venta, stock, vínculos, cliente, cajas, métodos). Válido 15 minutos; `expiresAt` dice hasta cuándo, para mostrar «Revisar de nuevo» antes de mover. Si la caja de origen empieza su arqueo (o se cierra) después de la vista previa, mover responde 409 `CONFLICT` con `changed: ["TILLS"]`: la nueva vista previa ya trae `CLOSED` y el aviso.
 
 ## 3.1 Buscar un producto del destino («Vincular con uno existente»)
 
@@ -153,18 +156,62 @@ Orden de las comprobaciones: `q`/`limit`/`cursor` → venta → misma sucursal �
 - Destino: entra a la caja abierta elegida, por método, con un movimiento nuevo `SALE_MOVED_IN` (aparece en el corte del destino como «Venta movida desde Centro»).
 - Origen, **caja abierta**: sale con `SALE_MOVED_OUT` por método («Venta movida a Norte»).
 - Origen, **caja ya cerrada** («Corrige todo»): el corte no se reabre ni cambia su foto. La salida se registra como **corrección posterior al corte** ligada a esa caja (`SALE_MOVED_OUT` con `afterClose: true`), con motivo, quién y cuándo. El corte muestra su foto original más una sección «Correcciones después del corte», así la diferencia que se vio al cerrar queda explicada sin reescribir la historia.
+- **Fase 3 (implementada):** «caja ya cerrada» incluye la caja **en arqueo** (conteo empezado, declarada o lista para cerrar): su efectivo esperado ya se congeló al empezar el conteo, así que también recibe la salida como corrección posterior. Se decide por caja, bajo el bloqueo de la caja: el dinero de cada pago sale de la caja donde está (la del cobro, o — venta que llegó movida — la caja donde entró con `SALE_MOVED_IN`); si la venta tiene dinero en una caja abierta y en otra cerrada, cada fila va a la suya (normal en la abierta, corrección en la cerrada). No cambia: la foto guardada del corte (esperado, declarado, verificado, diferencias, folio, líneas de venta, datos del PDF), el estado y las fechas de la caja ni su efectivo esperado. El destino no cambia: entra a una caja **abierta** de la persona.
+- **Permisos (fase 3):** los mismos que con la caja abierta (§8, §11): `move:Sale` en las dos sucursales; ningún permiso extra para corregir una caja cerrada (puede ser de otro cajero, como con la caja abierta).
+- **Mover y cerrar a la vez:** empezar el conteo, cerrar el corte y mover toman el mismo bloqueo de la caja, así que van uno después del otro: si el movimiento va primero en una caja abierta, sus filas son normales y el conteo las incluye; si el conteo empieza primero, la vista previa anterior ya no vale (`CONFLICT` `TILLS`) y el siguiente movimiento es corrección. Con la caja ya en arqueo, cerrar antes o después del movimiento da lo mismo: la fila es corrección, la foto del corte no la incluye y la lectura del corte la muestra.
 - **Efectivo esperado:** con la caja de origen abierta, el efectivo esperado del origen baja y el del destino sube por el monto en efectivo movido (decisión del dueño: el dinero pasa a la caja del destino). La persona que mueve debe asegurarse de que el efectivo físico esté donde dice el registro: si quedó en el cajón del origen, se lleva al del destino. Con la caja de origen cerrada, la corrección posterior no cambia el efectivo esperado de ese corte (la foto queda igual) y solo suma en el destino.
 - En el corte cerrado se devuelven las dos cosas: la lista de correcciones y una «diferencia con correcciones», marcada como **informativa** (la diferencia oficial del corte no cambia).
 
 ## 7. Lecturas
 - **Venta original `MOVED`**: `GET /sales/:id` sigue devolviendo sus líneas y pagos tal como eran, **solo lectura** (no se puede editar, cobrar, cancelar ni volver a mover). Su deuda queda en 0 (solo se mueven ventas pagadas completas).
 - **Reportes que cambian**: las ventas `MOVED` quedan fuera de los totales e indicadores del origen (resumen de ventas de la sucursal, serie de ventas, reporte del vendedor y analíticas que hoy cuentan `CONFIRMED`/`CANCELED`); la venta nueva cuenta en el destino. La lista de ventas las muestra con estado `MOVED` y filtro propio.
-- **Correcciones en el corte**: se leen en el detalle de la caja y del corte existentes (el endpoint exacto y la forma de cada fila — folio de la venta, sucursal destino, monto por método, quién, cuándo, motivo — se fijan en la fase 3 y quedan en este doc).
+- **Correcciones en el corte**: se leen en el detalle de la caja y del corte existentes (fase 3, forma exacta en §7.1).
 - `GET /sales/:id`: `movedTo` (en la original) / `movedFrom` (en la nueva): `{ tenantId, branchName, saleId|null, folio, by: { userId, name }, at, reason }`. `saleId` solo con `read:Sale` en esa sucursal.
 - Estado `MOVED` en la lista de ventas y en el filtro de estado. Las ventas `MOVED` no cuentan en reportes de ventas del origen (como las canceladas, pero aparte); la venta nueva cuenta en el destino con su **fecha original de venta** (`confirmedAt` original) y la fecha de movimiento aparte.
 - Historial: evento en las dos ventas.
 - Aviso interno tipo `SALE_MOVED` a quienes tienen `move:Sale` en cada una de las dos sucursales (por defecto, gerentes): «Venta A-… movida de Centro a Norte por Ana · Motivo: …».
 - Ticket: la venta original se puede seguir imprimiendo, con la marca «Movida a Norte · A-…»; la venta nueva tiene su propio ticket con su folio y «Movida desde Centro · A-…».
+
+## 7.1 Correcciones después del corte (fase 3)
+
+Sin endpoints nuevos: los de siempre traen dos campos nuevos **al lado** de la foto del corte (nunca dentro de `snapshot`, que sale tal como se guardó).
+
+`GET /cash-closings/:id` (`read:CashClosing`, mismas reglas de visibilidad):
+
+```json
+{
+  "id": "…", "sessionId": "…", "folio": "CC-000124", "createdAt": "…",
+  "snapshot": { "…": "la foto del corte, sin cambios" },
+  "postCloseCorrections": [
+    { "movementId": "…", "kind": "SALE_MOVED_OUT",
+      "saleId": "…", "saleFolio": "A-202612-000010",
+      "target": { "tenantId": "…", "branchName": "Norte", "saleFolio": "A-202612-000045" },
+      "method": "CASH", "channelKey": "CASH", "channelLabel": "Efectivo",
+      "amountCents": 39000, "deltaCents": -39000,
+      "by": { "userId": "…", "name": "Ana" },
+      "at": "2026-12-14T20:05:00.000Z",
+      "reason": "Se registró en Centro por error" }
+  ],
+  "differenceWithCorrections": {
+    "informative": true,
+    "expectedCashCents": 39000,
+    "correctionsCashCents": -39000,
+    "expectedCashWithCorrectionsCents": 0,
+    "differenceCents": -39000,
+    "differenceWithCorrectionsCents": 0,
+    "channels": [
+      { "channelKey": "CASH", "channelLabel": "Efectivo", "method": "CASH",
+        "differenceCents": -39000, "correctionsCents": -39000, "differenceWithCorrectionsCents": 0 }
+    ]
+  }
+}
+```
+
+- `postCloseCorrections`: una fila **por pago** movido (una venta con tarjeta y efectivo da dos filas), de la más antigua a la más nueva. `saleId` / `saleFolio`: la venta de **esta** sucursal (ahora `MOVED`). `target`: sucursal destino y el folio nuevo allá (sin id de la venta del destino; eso llega con `movedTo` en la fase 4). `amountCents` positivo (lo que salió de la caja, efectivo ya sin el cambio); `deltaCents` como se registró (negativo). `method` / `channelKey` / `channelLabel`: el canal del pago en el corte. `by`: quién movió; `at`: cuándo; `reason`: el motivo del movimiento. Cualquier dato que no se pueda resolver sale `null` (nunca se inventa). Sin correcciones: `[]`.
+- `differenceWithCorrections` (**informativa**, la diferencia oficial del corte no cambia): `differenceCents` = declarado − esperado del efectivo tal como se cerró; `correctionsCashCents` = suma de las correcciones en efectivo (negativa); `differenceWithCorrectionsCents` = `differenceCents − correctionsCashCents` (p. ej. faltaron $390 al cerrar porque el efectivo estaba en Norte → con la corrección, sin diferencia). `channels`: lo mismo por canal del corte (y una fila más por un canal que solo aparece en las correcciones, con `differenceCents: 0`). `null` cuando no hay correcciones.
+- `GET /cash-closings/:id/pdf`: el PDF del corte imprime la foto igual que antes y, solo si hay correcciones, una sección «Correcciones después del corte» (venta, «Movida a Norte · A-…», hora, método, quién, motivo, monto) con la fila «Diferencia con correcciones» marcada informativa.
+- `GET /cash-sessions/:id` (detalle de la caja): `postCloseCorrections` con la misma forma (`[]` en la vista a ciegas del cajero durante su conteo), y cada movimiento que es corrección trae `afterClose: true` (los demás no traen la clave). El efectivo esperado de la caja sigue siendo el congelado.
+- La foto del corte (`snapshot.sales`) nunca incluye una corrección, aunque la caja se cierre después del movimiento (caja en arqueo): la línea de la venta queda como se cobró y la corrección aparece aparte.
 
 ## 8. Permisos
 Clave nueva `move:Sale` (acción `move`, sujeto `Sale`), en **las dos** sucursales (origen y destino), más ser miembro de ambas. Se asigna de fábrica al rol Gerente.
@@ -210,7 +257,7 @@ Permiso de la ruta: `move:Sale` en la sucursal de la sesión (origen). Dentro de
 | 409 | `CONFLICT` | `changed: [...]` (§4) |
 | 409 | `MOVE_TOKEN_EXPIRED` | pasaron los 15 minutos de `expiresAt` |
 | 409 | `TARGET_TILL_CLOSED` | la caja elegida ya no está abierta o no es de la persona |
-| 409 | `ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED` | la caja donde se cobró ya está en arqueo o cerrada (llega en la fase 3) |
+| — | ~~`ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED`~~ | **eliminado en la fase 3**: la caja de origen en arqueo o cerrada ya no se rechaza; el dinero sale como corrección posterior al corte (§6, §7.1). Ningún endpoint responde este código |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | esa `Idempotency-Key` ya se usó para otro movimiento (otra venta, otra persona u otro cuerpo), también si los dos envíos llegan a la vez |
 | 409 | `CONCURRENT_UPDATE_CONFLICT` | otro cambio a la vez (bloqueo, interbloqueo, tiempo de espera de la transacción o del pool de conexiones); reintentar |
 | 422 | `MOVE_BLOCKED` | `codes` / `blockers` de §2 |
@@ -225,7 +272,7 @@ Permiso de la ruta: `move:Sale` en la sucursal de la sesión (origen). Dentro de
 **Qué escribe** (una sola transacción en las dos sucursales; si algo falla no queda nada, ni copias ni vínculos):
 - Venta nueva del destino: `CONFIRMED`, folio nuevo del destino, `confirmedAt` original, el mismo canal (`POS` / `ONLINE`), mismas líneas (precio, descuento, cantidad, nombre como se cobró), mismos totales, cambio y pagos (cada pago conserva los datos que traía; en tarjeta/transferencia solo cambia el método del catálogo por el del destino elegido); la registra la persona que mueve; el vendedor se conserva si es miembro del destino; sin promoción, mascota ni lista de precios del origen (una línea de recompensa 2x1 conserva su promoción para que su importe se siga leyendo igual).
 - Stock: §5. Los movimientos `SALE_MOVE_RETURN` / `SALE_MOVE_SALE` traen en el kardex (`GET /inventory/movements`) `move: { originTenantId, originBranchName, originFolio, targetTenantId, targetBranchName, targetFolio }` **del movimiento de esa fila** (una venta que llegó movida y se vuelve a mover tiene las dos: la fila `SALE_MOVE_SALE` con el movimiento por el que llegó y la `SALE_MOVE_RETURN` con el que se fue); las demás filas no traen `move`. Las alertas de stock bajo corren de los dos lados como en una venta y una cancelación: la devolución del origen puede re-armar su alerta y el descuento del destino puede dispararla (`stock.low.detected`). Stock negativo en lecturas: las cantidades salen con signo (`quantity: -1`, `quantityDisplay: "-1"`, `sellable: -1`, `stockOnHand: -1`); cualquier entrada posterior (recepción, ajuste, traspaso) lo recupera aunque siga negativo; una venta normal no vende de un stock negativo.
-- Dinero (§6, caja de origen abierta): un `SALE_MOVED_OUT` por pago en la caja de origen y un `SALE_MOVED_IN` por pago en la caja elegida, con el canal de cada pago (el del método del destino en tarjeta/transferencia) y el motivo. En efectivo se mueve lo que quedó en el cajón (pagado menos cambio). Si la venta no dejó movimientos en ninguna caja, no se mueve dinero de caja.
+- Dinero (§6): un `SALE_MOVED_OUT` por pago en la caja de origen donde está ese dinero y un `SALE_MOVED_IN` por pago en la caja elegida, con el canal de cada pago (el del método del destino en tarjeta/transferencia) y el motivo. En efectivo se mueve lo que quedó en el cajón (pagado menos cambio). Si la venta no dejó movimientos en ninguna caja, no se mueve dinero de caja. Fase 3: si esa caja de origen ya está en arqueo o cerrada, su `SALE_MOVED_OUT` lleva `afterClose: true` (corrección posterior al corte, §6, §7.1) y el registro del movimiento queda con `originSessionClosed: true`.
 - La venta original queda `MOVED` (solo lectura: cambiar vendedor o vencimiento, editar la referencia de un pago (`PATCH /sales/:saleId/payments/:paymentId/reference`), crear, editar o borrar comentarios (`/sales/:id/comments`) y `POST /sales/:id/stock/re-reserve` → 422 `SALE_MOVED`; cobrar, abonar o cancelar ya lo rechazaban; también lo rechazan, con su código de siempre, «cotización desde venta» (`POST /quotations/from-sale/:saleId`, solo borradores: 409 `SALE_NOT_DRAFT`), y el bot en `PATCH /chatbot-api/sales/:saleId/delivery` (422 `SALE_DELIVERY_NOT_READY`) y `PATCH …/:saleId/payment-intent` (409 `PAY_IN_STORE_SALE_NOT_CONFIRMED`), que exigen `CONFIRMED`). En una venta cancelada estas ediciones (referencia, comentarios) siguen permitidas como hasta ahora. `GET /sales/:id` la sigue mostrando con `status: "MOVED"`; `movedTo` / `movedFrom` llegan en la fase 4.
 - Aviso: queda el evento `sale.moved` en las dos sucursales; el aviso a quienes tienen `move:Sale` llega en la fase 4.
 - Corte: la línea de la venta en el detalle del corte trae `saleStatus: "MOVED"` y `movedOutCents` (origen) / `movedInCents` (destino) cuando hay dinero movido; el PDF del corte la marca «Movida a otra sucursal» / «Movida desde otra sucursal».
@@ -234,7 +281,8 @@ Permiso de la ruta: `move:Sale` en la sucursal de la sesión (origen). Dentro de
 - **Cancelarla** en el destino funciona como cualquier venta: su stock vuelve a esa sucursal (se revierten sus filas `SALE_MOVE_SALE` con filas `SALE_CANCELLATION`, una sola vez aunque se repita la cancelación), corren las reglas de siempre (pedidos por reposición pendientes, alerta de stock bajo) y el reembolso sigue la política de la sucursal. Su `confirmedAt` es el de la venta original, pero nunca se trata como venta anterior al kardex: lo que el movimiento no descontó (p. ej. un producto que no llevaba stock entonces) no se devuelve. La venta original sigue `MOVED`.
 - **Venta en línea entregada**: una venta que llegó movida conserva su canal (`ONLINE` / `POS`) y queda entregada (`deliveryStatus: "DELIVERED"`; las que tienen entrega pendiente no se mueven, `IN_FULFILLMENT`), así que al cancelarla en el destino sigue las reglas de cancelación de **su canal**: una venta `ONLINE` (del bot) entregada **no se puede cancelar** (`SALE_DELIVERED_CANNOT_CANCEL`, doc 52), igual que si se hubiera registrado ahí; una venta de mostrador (`POS`) entregada sí. El movimiento no cambia esa regla.
 - **Reembolso al cancelarla** (verificado): la obligación de reembolso queda **en el destino** por lo cobrado (`paidCents`, ya sin el cambio) menos las deducciones de la política del destino; el origen no recibe reembolso ni movimientos de caja. Si se paga en efectivo desde la caja del destino, el efectivo esperado de esa caja queda en: lo que entró con `SALE_MOVED_IN` (neto del cambio) menos lo pagado (`REFUND_SETTLEMENT`); la caja del origen no cambia.
-- **Volver a moverla** (p. ej. Centro → Norte → Sur) está permitido con las mismas reglas: el stock vuelve a Norte (`SALE_MOVE_RETURN`), el dinero sale de la caja de Norte en la que entró (por pago, lo que entró con `SALE_MOVED_IN`, ya sin el cambio) con `SALE_MOVED_OUT` y entra a la caja elegida de Sur; Norte queda `MOVED` y cada fila del kardex muestra su propio movimiento (ver «Stock» arriba). La caja de Norte debe seguir abierta (si no, 409 `ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED`, fase 3).
+- **Volver a moverla** (p. ej. Centro → Norte → Sur) está permitido con las mismas reglas: el stock vuelve a Norte (`SALE_MOVE_RETURN`), el dinero sale de la caja de Norte en la que entró (por pago, lo que entró con `SALE_MOVED_IN`, ya sin el cambio) con `SALE_MOVED_OUT` y entra a la caja elegida de Sur; Norte queda `MOVED` y cada fila del kardex muestra su propio movimiento (ver «Stock» arriba). Fase 3: si la caja de Norte ya está en arqueo o cerrada, la salida es una corrección posterior al corte de esa caja (§6, §7.1); su corte no cambia.
+- **Cancelar una venta que llegó desde una caja cerrada** (fase 3, verificado): igual que arriba (stock y reembolso en el destino); la corrección de la caja de origen no cambia.
 
 **Riesgo aceptado (M3):** la línea de recompensa de una promoción (2x1 / avanzada) del destino conserva el `promotionId` del origen para que su importe se lea igual; esa promoción es de otra sucursal (no se puede leer allá ni cuenta capacidad en el destino). Se acepta y queda anotado.
 

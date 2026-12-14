@@ -56,7 +56,10 @@ export interface ICashLedger {
 
   /**
    * move-sale / T2 (doc 79 §6) — a moved sale's money: OUT of the origin
-   * session (OPEN, not frozen; any owner) as SALE_MOVED_OUT, or IN to the
+   * session (any owner) as SALE_MOVED_OUT — T3: of an OPEN session a normal
+   * row; of a frozen (counting / submitted) or CLOSED one a post-close
+   * correction (`afterClose`, never part of its expected cash or its cut;
+   * decided under the session lock) — or IN to the
    * actor's own OPEN target session as SALE_MOVED_IN; one row per payment
    * (`amountCents` = what it left in the till, cash net of change; zero
    * skipped), source SALE_MOVE_OUT / SALE_MOVE_IN + the payment id (one

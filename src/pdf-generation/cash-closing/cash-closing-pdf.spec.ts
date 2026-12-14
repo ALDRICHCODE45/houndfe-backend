@@ -1639,3 +1639,136 @@ describe('move-sale / T2 (H2) — a session with a moved sale', () => {
     expect(text).not.toContain('Cancelada');
   });
 });
+
+describe('move-sale / T3 — post-close corrections (doc 79 §6, §7)', () => {
+  const CORRECTION = {
+    movementId: 'm-out',
+    kind: 'SALE_MOVED_OUT',
+    saleId: 'sale-m',
+    saleFolio: 'A-202612-000030',
+    target: {
+      tenantId: 'norte',
+      branchName: 'Norte',
+      saleFolio: 'A-202612-000045',
+    },
+    method: 'CASH',
+    channelKey: 'CASH',
+    channelLabel: 'Efectivo',
+    amountCents: 1_000,
+    deltaCents: -1_000,
+    by: { userId: RECEIVER_ID, name: 'Ana Mover' },
+    at: '2026-01-16T10:00:00.000Z',
+    reason: 'Se registró en Centro por error',
+  };
+  const DIFFERENCE = {
+    informative: true,
+    expectedCashCents: 55_000,
+    correctionsCashCents: -1_000,
+    expectedCashWithCorrectionsCents: 54_000,
+    differenceCents: -1_000,
+    differenceWithCorrectionsCents: 0,
+    channels: [
+      {
+        channelKey: 'CASH',
+        channelLabel: 'Efectivo',
+        method: 'CASH',
+        differenceCents: -1_000,
+        correctionsCents: -1_000,
+        differenceWithCorrectionsCents: 0,
+      },
+    ],
+  };
+
+  function correctedDocument(
+    corrections: unknown = [CORRECTION],
+    difference: unknown = DIFFERENCE,
+  ): CashDocument {
+    return {
+      ...makeDocument(),
+      postCloseCorrections: toCashJson(corrections),
+      differenceWithCorrections: toCashJson(difference),
+    };
+  }
+
+  it('parses the corrections and the informative difference (outside the frozen snapshot)', () => {
+    const receipt = parseCashClosingReceipt(correctedDocument());
+    expect(receipt.postCloseCorrections).toEqual([CORRECTION]);
+    expect(receipt.differenceWithCorrections).toEqual(DIFFERENCE);
+    // The frozen snapshot is parsed as before.
+    expect(receipt.snapshot.expectedCents).toBe(55_000);
+  });
+
+  it('absent (older readers / no corrections) → [] and null', () => {
+    const receipt = makeReceipt();
+    expect(receipt.postCloseCorrections).toEqual([]);
+    expect(receipt.differenceWithCorrections).toBeNull();
+    const none = parseCashClosingReceipt(correctedDocument([], null));
+    expect(none.postCloseCorrections).toEqual([]);
+    expect(none.differenceWithCorrections).toBeNull();
+  });
+
+  it('a correction without target / person / reason still parses (null)', () => {
+    const receipt = parseCashClosingReceipt(
+      correctedDocument([
+        {
+          ...CORRECTION,
+          saleFolio: null,
+          target: null,
+          by: { userId: RECEIVER_ID, name: null },
+          reason: null,
+        },
+      ]),
+    );
+    expect(receipt.postCloseCorrections[0]).toMatchObject({
+      saleFolio: null,
+      target: null,
+      by: { name: null },
+      reason: null,
+    });
+  });
+
+  it.each([
+    ['a text amount', [{ ...CORRECTION, amountCents: '1000' }], DIFFERENCE],
+    ['another kind', [{ ...CORRECTION, kind: 'CASH_OUT' }], DIFFERENCE],
+    ['a bad time', [{ ...CORRECTION, at: 'yesterday' }], DIFFERENCE],
+    ['not a list', { ...CORRECTION }, DIFFERENCE],
+    [
+      'a text difference',
+      [CORRECTION],
+      { ...DIFFERENCE, differenceWithCorrectionsCents: '0' },
+    ],
+  ])('fails closed on %s', (_case, corrections, difference) => {
+    expect(() =>
+      parseCashClosingReceipt(correctedDocument(corrections, difference)),
+    ).toThrow(CashClosingSnapshotParseError);
+  });
+
+  it('prints «Correcciones después del corte» with each row and the informative difference', () => {
+    const text = renderText(parseCashClosingReceipt(correctedDocument()));
+    expect(text).toContain('Correcciones después del corte');
+    expect(text).toContain('A-202612-000030');
+    expect(text).toContain('Norte');
+    expect(text).toContain('A-202612-000045');
+    expect(text).toContain('Ana Mover');
+    expect(text).toContain('Se registró en Centro por error');
+    expect(text).toContain('Diferencia con correcciones');
+    expect(text).toContain('informativa');
+    // Never an id.
+    expect(text).not.toContain(RECEIVER_ID);
+  });
+
+  it('prints nothing about corrections when there are none', () => {
+    const text = renderText(makeReceipt());
+    expect(text).not.toContain('Correcciones después del corte');
+    expect(text).not.toContain('Diferencia con correcciones');
+  });
+
+  it('renders a real PDF with corrections', async () => {
+    const buffer = await renderToBuffer(
+      createElement(CashClosingA4Document, {
+        receipt: parseCashClosingReceipt(correctedDocument()),
+      }) as unknown as Parameters<typeof renderToBuffer>[0],
+    );
+    expect(buffer.subarray(0, 4).equals(PDF_MAGIC)).toBe(true);
+  });
+});

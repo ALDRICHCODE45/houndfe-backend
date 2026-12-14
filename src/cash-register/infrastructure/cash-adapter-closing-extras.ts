@@ -23,6 +23,10 @@
  *
  * All values are plain JSON (ISO strings, integer cents) so the frozen
  * snapshot never points back to mutable rows.
+ *
+ * move-sale / T3 — a post-close correction (`afterClose`, booked after the
+ * session was frozen) is never part of the cut: it is read beside it
+ * (cash-adapter-post-close.ts), like the expected cash frozen at START_COUNT.
  */
 import type { CashCount, CashMovement, SaleStatus } from '@prisma/client';
 import type { TenantClient } from './cash-adapter-client';
@@ -153,7 +157,9 @@ export async function buildClosingExtras(
   );
   const movements: CashMovement[] = (
     await tx.cashMovement.findMany({ where: { tenantId, sessionId } })
-  ).sort(byTimeThenId);
+  )
+    .filter((movement) => movement.afterClose !== true)
+    .sort(byTimeThenId);
   const manual = movements.filter(
     (movement) => movement.kind === 'CASH_IN' || movement.kind === 'CASH_OUT',
   );

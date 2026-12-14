@@ -11,12 +11,14 @@ import type { CashSession } from '@prisma/client';
 import {
   CASH_RULE_CODES,
   addCents,
+  assertAfterCloseSession,
   assertNonEmptyText,
   assertOperationalWriteAllowed,
   assertStorageRangeCents,
   assertValidCashMovement,
   cashRuleViolation,
   expectedCashCents,
+  isFrozen,
   planDriverHandoverMovement,
   POOLED_CASH_CHANNEL,
   resolveCashChannel,
@@ -179,19 +181,24 @@ export async function recordDriverHandover(
 }
 
 /**
- * move-sale / T2 (doc 79 §6; S2, S3) — the money of a moved sale:
+ * move-sale / T2-T3 (doc 79 §6; S2, S3) — the money of a moved sale:
  *
  *   OUT — out of the ORIGIN session (one negative SALE_MOVED_OUT per
  *         payment). Same session row lock and active-membership check as
- *         every POS path; the session must still take operational movements
- *         (OPEN, not frozen). The owner may be another cashier: the person
+ *         every POS path. The owner may be another cashier: the person
  *         moving corrects a sale someone else charged (the move permission
- *         was checked by the caller in that branch).
+ *         was checked by the caller in that branch). T3: decided under the
+ *         session lock — an operational session (OPEN, not frozen) takes
+ *         normal rows (part of its expected cash); a frozen (counting /
+ *         submitted) or CLOSED one takes them as a post-close correction
+ *         (`afterClose: true`): the session row, its frozen expected
+ *         snapshot and its closing snapshot are never touched, and the
+ *         expected cash of that cut never counts them. A CLOSE / START_COUNT
+ *         takes the same row lock, so a move and a close serialize.
  *   IN  — into the chosen TARGET session (one positive SALE_MOVED_IN per
  *         target payment): exactly the POS ledger rule (owner + OPEN).
  *
- * The caller's ambient transaction is required (facade). A post-close
- * correction (afterClose) is phase 3 and never written here.
+ * The caller's ambient transaction is required (facade).
  */
 export async function recordSaleMove(
   tx: TenantClient,
@@ -207,6 +214,7 @@ export async function recordSaleMove(
 ): Promise<void> {
   assertNonEmptyText(input.reason, 'reason');
   let session: CashSession;
+  let afterClose = false;
   if (input.direction === 'IN') {
     session = await requireSessionForLedger(
       tx,
@@ -217,9 +225,9 @@ export async function recordSaleMove(
   } else {
     session = await requireSessionLocked(tx, tenantId, input.sessionId);
     await assertActiveMember(tx, tenantId, input.actorId);
-    assertOperationalWriteAllowed(toDomainSession(session));
+    afterClose = isFrozen(toDomainSession(session));
   }
-  const planned = planSaleMoveMovements(session.id, input);
+  const planned = planSaleMoveMovements(session.id, { ...input, afterClose });
   if (planned.length === 0) return;
   await persistLedgerMovements(tx, tenantId, session, input.actorId, {
     movements: planned,
@@ -237,7 +245,14 @@ async function persistLedgerMovements(
     occurredAt: Date;
   },
 ): Promise<void> {
-  // Bound the physical money sum before any write.
+  // Where each movement may go (T3: a post-close correction only into a
+  // frozen / closed session, everything else only into an operational one).
+  const domainSession = toDomainSession(session);
+  for (const movement of input.movements) {
+    assertAfterCloseSession(movement, domainSession);
+  }
+  // Bound the physical money sum before any write (a post-close correction
+  // is never part of the expected cash).
   const existing = await loadSessionMovements(tx, tenantId, session.id);
   let expected = expectedCashCents({
     openingCents: session.openingCents,
@@ -245,7 +260,7 @@ async function persistLedgerMovements(
   });
   for (const movement of input.movements) {
     assertValidCashMovement(movement);
-    if (movement.method === 'CASH') {
+    if (movement.method === 'CASH' && movement.afterClose !== true) {
       expected = addCents(expected, movement.deltaCents, 'expectedCashCents');
     }
   }
@@ -283,6 +298,7 @@ async function persistLedgerMovements(
         sourceId: movement.sourceId,
         actorUserId: actorId,
         reason: movement.reason ?? null,
+        afterClose: movement.afterClose === true,
         occurredAt: input.occurredAt,
       })),
     });

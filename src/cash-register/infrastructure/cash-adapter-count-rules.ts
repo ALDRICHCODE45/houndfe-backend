@@ -47,7 +47,11 @@ export function buildExpectedSnapshot(
     expectedCents: number;
   }>;
 } {
-  const grouped = groupMovementsByChannel(movements);
+  // move-sale / T3 — a post-close correction is never expected money (it
+  // only exists in an already frozen session; filtered for safety).
+  const grouped = groupMovementsByChannel(
+    movements.filter((movement) => movement.afterClose !== true),
+  );
   const channels = grouped.map((group) => ({
     channelKey: group.channelKey,
     channelLabel: group.channelLabel,

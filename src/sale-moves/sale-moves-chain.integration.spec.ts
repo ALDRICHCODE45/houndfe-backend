@@ -616,6 +616,115 @@ describeIfDb(
       ).toBeNull();
     });
 
+    /** A till already counted and closed (as CLOSE leaves it). */
+    const closeTill = (sessionId: string) =>
+      prisma.cashSession.update({
+        where: { id: sessionId },
+        data: {
+          status: 'CLOSED',
+          frozenAt: new Date(),
+          submittedAt: new Date(),
+          closedAt: new Date(),
+          drawerReleasedAt: new Date(),
+        },
+      });
+
+    it("T3 — re-move from a CLOSED middle till: the money leaves Norte as a post-close correction of the till it entered (from its SALE_MOVED_IN rows), Norte's expected stays as closed, Sur gets it", async () => {
+      const s = await seed();
+      const first = await toNorte(s);
+      expect(await expected(s.norte, s.tills.norte.id)).toBe(39000);
+      await closeTill(s.tills.norte.id);
+      const sessionBefore = JSON.stringify(
+        await prisma.cashSession.findUniqueOrThrow({
+          where: { id: s.tills.norte.id },
+        }),
+      );
+
+      const second = await moveSale(s.tokens.norte, first.targetSaleId, {
+        tenantId: s.sur,
+        tillId: s.tills.sur.id,
+        methodId: s.methods.sur.id,
+      });
+
+      const bPayments = await prisma.salePayment.findMany({
+        where: { tenantId: s.norte, saleId: first.targetSaleId },
+      });
+      const bCard = bPayments.find((p) => p.method === 'CARD_DEBIT')!;
+      const bCash = bPayments.find((p) => p.method === 'CASH')!;
+      const outs = await prisma.cashMovement.findMany({
+        where: {
+          tenantId: s.norte,
+          sessionId: s.tills.norte.id,
+          kind: 'SALE_MOVED_OUT',
+        },
+        orderBy: { deltaCents: 'asc' },
+      });
+      expect(
+        outs.map((m) => [m.method, m.deltaCents, m.sourceId, m.afterClose]),
+      ).toEqual([
+        ['CARD_DEBIT', -50000, bCard.id, true],
+        ['CASH', -39000, bCash.id, true],
+      ]);
+      // Norte's cut stays as closed; the session row is untouched.
+      expect(await expected(s.norte, s.tills.norte.id)).toBe(39000);
+      expect(
+        JSON.stringify(
+          await prisma.cashSession.findUniqueOrThrow({
+            where: { id: s.tills.norte.id },
+          }),
+        ),
+      ).toBe(sessionBefore);
+      expect(await expected(s.sur, s.tills.sur.id)).toBe(39000);
+      expect(await expected(s.centro, s.tills.centro.id)).toBe(0);
+      expect(await qty(s.croq.norte.id)).toBe(5);
+      expect(await qty(s.croq.sur.id)).toBe(2);
+      expect(
+        await prisma.saleMove.findUniqueOrThrow({
+          where: { originSaleId: first.targetSaleId },
+        }),
+      ).toMatchObject({
+        targetSaleId: second.targetSaleId,
+        originCashSessionId: s.tills.norte.id,
+        originSessionClosed: true,
+      });
+    });
+
+    it('T3 — a sale moved out of a CLOSED till can still be cancelled at the destination: stock and refund there, the origin correction untouched', async () => {
+      const s = await seed();
+      await closeTill(s.tills.centro.id);
+      const moved = await toNorte(s);
+      const centroRows = await prisma.cashMovement.findMany({
+        where: { tenantId: s.centro },
+        orderBy: { id: 'asc' },
+      });
+      expect(
+        centroRows
+          .filter((m) => m.kind === 'SALE_MOVED_OUT')
+          .map((m) => m.afterClose),
+      ).toEqual([true, true]);
+      expect(await expected(s.centro, s.tills.centro.id)).toBe(39000);
+
+      const res = await cancel(s.tokens.norte, moved.targetSaleId);
+      expect(res.status).toBe(200);
+      expect(await qty(s.croq.norte.id)).toBe(5);
+      const refunds = await prisma.saleRefund.findMany({
+        where: { saleId: moved.targetSaleId },
+      });
+      expect(refunds.map((r) => [r.tenantId, r.amountCents])).toEqual([
+        [s.norte, 89000],
+      ]);
+      expect(
+        await prisma.cashMovement.findMany({
+          where: { tenantId: s.centro },
+          orderBy: { id: 'asc' },
+        }),
+      ).toEqual(centroRows);
+      expect(
+        (await prisma.sale.findUniqueOrThrow({ where: { id: s.sale.id } }))
+          .status,
+      ).toBe('MOVED');
+    });
+
     it('H2 — moving the moved-in sale again: stock back at Norte, money out of Norte from its SALE_MOVED_IN rows and into Sur, each kardex row with its own move', async () => {
       const s = await seed();
       const first = await toNorte(s);

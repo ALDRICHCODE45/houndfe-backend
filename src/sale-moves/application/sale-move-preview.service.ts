@@ -17,6 +17,9 @@
  *      ACTIVE target catalog methods of its type, one suggested (S8).
  *   5. Origin till (the session of the sale's cash movements; OPEN/CLOSED),
  *      the person's writable target tills, the next target folio (peek).
+ *      T3: a till holding the money already counted / closed is never a
+ *      blocker: warning POST_CLOSE_CORRECTION (the move books a post-close
+ *      correction there, doc 79 §6).
  *   6. `token` (move-token.ts): per-section hashes (SALE, STOCK, LINKS,
  *      CUSTOMER, TILLS, METHODS) of everything shown, except the folio peek
  *      (another sale may take it meanwhile; the move allocates its own) and
@@ -57,6 +60,8 @@ import {
 import { SaleMoveEligibility } from './sale-move-eligibility.service';
 
 export const MOVE_BLOCKED = 'MOVE_BLOCKED';
+
+export type MovePreviewWarning = 'NEGATIVE_STOCK' | 'POST_CLOSE_CORRECTION';
 
 export type MoveLineTarget =
   | {
@@ -99,7 +104,8 @@ export interface MovePreviewView {
   targetName: string | null;
   nextFolio: string;
   blockers: MoveBlocker[];
-  warnings: 'NEGATIVE_STOCK'[];
+  /** Sorted: NEGATIVE_STOCK (S6), POST_CLOSE_CORRECTION (T3, doc 79 §6). */
+  warnings: MovePreviewWarning[];
   lines: MoveLineView[];
   customer: CustomerTargetView;
   payments: MovePaymentView[];
@@ -232,6 +238,7 @@ export class SaleMovePreview {
       view: eligibility,
       targetTills,
       targetAbility,
+      originTill,
     } = await this.eligibility.assess(
       userId,
       originTenantId,
@@ -251,22 +258,20 @@ export class SaleMovePreview {
     const canReadProducts = targetAbility?.can('read', 'Product') ?? false;
     const canReadMethods = targetAbility?.can('read', 'Sale') ?? false;
 
-    const [links, catalog, originTill, folioLast, linkedCustomer] =
-      await Promise.all([
-        this.reader.lineLinks(sale, targetTenantId),
-        canReadMethods
-          ? this.reader.activeCatalog(targetTenantId)
-          : Promise.resolve([]),
-        this.reader.originTill(sale),
-        this.reader.folioLastNumber(targetTenantId, salePeriod(now)),
-        sale.customerId
-          ? this.reader.linkedCustomer(
-              originTenantId,
-              sale.customerId,
-              targetTenantId,
-            )
-          : Promise.resolve(null),
-      ]);
+    const [links, catalog, folioLast, linkedCustomer] = await Promise.all([
+      this.reader.lineLinks(sale, targetTenantId),
+      canReadMethods
+        ? this.reader.activeCatalog(targetTenantId)
+        : Promise.resolve([]),
+      this.reader.folioLastNumber(targetTenantId, salePeriod(now)),
+      sale.customerId
+        ? this.reader.linkedCustomer(
+            originTenantId,
+            sale.customerId,
+            targetTenantId,
+          )
+        : Promise.resolve(null),
+    ]);
 
     // verify M3 — a linked target product that cannot take the line
     // (archived, lots, bulk) blocks the move, in words.
@@ -358,6 +363,8 @@ export class SaleMovePreview {
       };
     });
 
+    // T3 — money in a till already counted / closed (any of them: mixed).
+    const postClose = originTill?.anyClosed === true;
     const view: Unsigned = {
       saleId: sale.id,
       folio: sale.folio,
@@ -365,11 +372,14 @@ export class SaleMovePreview {
       targetName: eligibility.target?.name ?? null,
       nextFolio: nextFolioPeek(folioLast, now),
       blockers: [],
-      warnings: lines.some(
-        (l) => l.target.status === 'LINKED' && l.target.negativeWarning,
-      )
-        ? ['NEGATIVE_STOCK']
-        : [],
+      warnings: [
+        ...(lines.some(
+          (l) => l.target.status === 'LINKED' && l.target.negativeWarning,
+        )
+          ? (['NEGATIVE_STOCK'] as const)
+          : []),
+        ...(postClose ? (['POST_CLOSE_CORRECTION'] as const) : []),
+      ],
       lines,
       customer,
       payments,
@@ -459,7 +469,13 @@ export class SaleMovePreview {
           decision: c.decision,
         })),
       },
-      TILLS: { origin: view.originTill, targets: view.targetTills },
+      TILLS: {
+        origin: view.originTill,
+        targets: view.targetTills,
+        // T3 — only when true (the hash of every other case is unchanged):
+        // another till of the money closing changes what the move does.
+        ...(postClose ? { postClose: true } : {}),
+      },
       METHODS: payments.map((p) => ({
         paymentId: p.paymentId,
         options: p.targetMethodOptions ?? null,

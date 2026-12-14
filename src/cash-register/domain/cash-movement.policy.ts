@@ -14,6 +14,11 @@
  *                       (move-sale doc 79 §6: unlike CASH_IN / CASH_OUT they
  *                       are not cash-only; CREDIT never reaches a CashMethod)
  *
+ * move-sale / T3 — `afterClose` (a correction booked after the cut was
+ * frozen or closed) only on a SALE_MOVED_OUT (`assertValidCashMovement`,
+ * mirrored by the DB CHECK "cash_movements_after_close_kind") and only into a
+ * frozen / closed session (`assertAfterCloseSession`).
+ *
  * This blocks arbitrary credit/source injection through manual endpoints and
  * gives `sourceType` + `sourceId` as the replay/idempotency key (the adapter
  * scopes it per tenant; `kind` is derived, never part of the key).
@@ -29,9 +34,11 @@ import type {
   CashMethod,
   CashMovement,
   CashMovementKind,
+  CashSession,
   CashSourceType,
 } from './cash-register.types';
 import { assertNonEmptyText, isNonEmptyText } from './cash-guards';
+import { assertOperationalWriteAllowed, isFrozen } from './cash-session.policy';
 
 export type CashMovementSign = 'POSITIVE' | 'NEGATIVE';
 
@@ -96,6 +103,13 @@ export function assertValidCashMovement(movement: CashMovement): void {
       },
     );
   }
+  if (movement.afterClose === true && movement.kind !== 'SALE_MOVED_OUT') {
+    throw cashRuleViolation(
+      CASH_RULE_CODES.AFTER_CLOSE_NOT_ALLOWED,
+      'only a moved sale leaving a closed till is a post-close correction',
+      { kind: movement.kind },
+    );
+  }
   if (movement.kind === 'SALE_CHANGE' && movement.method !== 'CASH') {
     throw cashRuleViolation(
       CASH_RULE_CODES.CHANGE_NOT_CASH,
@@ -125,6 +139,34 @@ export function assertValidCashMovement(movement: CashMovement): void {
         { kind: movement.kind },
       );
     }
+  }
+}
+
+/**
+ * move-sale / T3 (doc 79 §6) — where a movement may be written: a post-close
+ * correction (`afterClose`) only into a frozen (counting / submitted) or
+ * closed session, never an operational one; any other movement only into an
+ * operational session (OPEN, not frozen). The closing snapshot of that
+ * session is never rewritten: the correction is read beside it.
+ */
+export function assertAfterCloseSession(
+  movement: CashMovement,
+  session: CashSession,
+): void {
+  if (movement.afterClose !== true) {
+    assertOperationalWriteAllowed(session);
+    return;
+  }
+  if (movement.kind !== 'SALE_MOVED_OUT' || !isFrozen(session)) {
+    throw cashRuleViolation(
+      CASH_RULE_CODES.AFTER_CLOSE_NOT_ALLOWED,
+      'a post-close correction goes only into a counted or closed till',
+      {
+        kind: movement.kind,
+        sessionId: session.id,
+        status: session.status,
+      },
+    );
   }
 }
 

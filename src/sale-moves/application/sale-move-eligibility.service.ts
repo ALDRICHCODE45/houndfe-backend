@@ -14,6 +14,9 @@
  *              of (or that does not exist) is NOT_A_MEMBER with no name.
  *   canMove  — no sale blocker and: the requested target is clear, or
  *              (no target asked) at least one listed target is clear.
+ *   warnings — never blocking (T3, doc 79 §6): POST_CLOSE_CORRECTION when a
+ *              till holding the sale's money is already counted or closed
+ *              (the move books a post-close correction there).
  *
  * Permissions are always per branch through BranchAuthority (membership +
  * the CASL ability built for that branch), never by role.
@@ -31,6 +34,7 @@ import {
 import {
   SaleMoveReader,
   type MoveSale,
+  type OriginTill,
   type WritableTill,
 } from '../infrastructure/sale-move.reader';
 
@@ -41,9 +45,22 @@ export interface MoveTargetView {
   blockers: MoveBlocker<TargetMoveBlockerCode>[];
 }
 
+/** move-sale / T3 — informative, never blocks (same shape as a blocker). */
+export interface MoveWarningNotice {
+  code: 'POST_CLOSE_CORRECTION';
+  message: string;
+}
+
+export const POST_CLOSE_CORRECTION_WARNING: MoveWarningNotice = {
+  code: 'POST_CLOSE_CORRECTION',
+  message:
+    'La caja donde se cobró ya está en arqueo o con el corte cerrado: el dinero saldrá como corrección posterior al corte (el corte no cambia).',
+};
+
 export interface MoveEligibilityView {
   canMove: boolean;
   blockers: MoveBlocker<SaleMoveBlockerCode>[];
+  warnings: MoveWarningNotice[];
   targets: MoveTargetView[];
   target?: MoveTargetView;
 }
@@ -59,6 +76,8 @@ export interface MoveAssessment {
    * of it (verify L1).
    */
   targetAbility: AppAbility | null;
+  /** The sale's origin till (T3: read once, the preview shows it). */
+  originTill: OriginTill | null;
 }
 
 export const SALE_NOT_FOUND = 'SALE_NOT_FOUND';
@@ -97,10 +116,14 @@ export class SaleMoveEligibility {
   ): Promise<MoveAssessment> {
     const sale = await this.reader.loadSale(originTenantId, saleId);
     if (!sale) throw saleNotFound();
-    const [facts, originAbility] = await Promise.all([
+    const [facts, originAbility, originTill] = await Promise.all([
       this.reader.saleFacts(sale),
       this.authority.abilityIn(userId, originTenantId),
+      this.reader.originTill(sale),
     ]);
+    const warnings = originTill?.anyClosed
+      ? [POST_CLOSE_CORRECTION_WARNING]
+      : [];
     const blockers = computeSaleBlockers({
       ...facts,
       canMoveInOrigin: originAbility.can('move', 'Sale'),
@@ -143,9 +166,16 @@ export class SaleMoveEligibility {
       (target ? target.canMoveHere : targets.some((t) => t.canMoveHere));
     return {
       sale,
-      view: { canMove, blockers, targets, ...(target ? { target } : {}) },
+      view: {
+        canMove,
+        blockers,
+        warnings,
+        targets,
+        ...(target ? { target } : {}),
+      },
       targetTills,
       targetAbility,
+      originTill,
     };
   }
 

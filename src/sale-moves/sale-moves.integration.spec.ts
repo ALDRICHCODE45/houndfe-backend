@@ -449,6 +449,8 @@ describeIfDb(
       expect(elig(res)).toEqual({
         canMove: true,
         blockers: [],
+        // T3 — the till is open: no POST_CLOSE_CORRECTION.
+        warnings: [],
         targets: [
           { tenantId: s.norte, name: 'Norte', canMoveHere: true, blockers: [] },
         ],

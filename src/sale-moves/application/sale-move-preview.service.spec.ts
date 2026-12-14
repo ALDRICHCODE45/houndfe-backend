@@ -59,6 +59,7 @@ function setup(over: Partial<FakeWorld> = {}) {
       status: 'OPEN',
       frozenAt: null,
       registerName: 'Caja 1',
+      anyClosed: false,
     },
     ...over,
   });
@@ -344,6 +345,7 @@ describe('SaleMovePreview (doc 79 §3)', () => {
         status: 'COUNTING',
         frozenAt: new Date('2026-12-14T17:30:00Z'),
         registerName: 'Caja 2',
+        anyClosed: true,
       },
     }).preview.preview(USER, ORIGIN, 'sale-1', NORTE, NOW);
     expect(closed.originTill).toEqual({
@@ -359,6 +361,63 @@ describe('SaleMovePreview (doc 79 §3)', () => {
       NOW,
     );
     expect(none.originTill).toBeNull();
+  });
+
+  describe('T3 — a closed origin till is a warning, never a blocker (doc 79 §6)', () => {
+    it('CLOSED (or frozen) origin till → POST_CLOSE_CORRECTION, the preview still answers', async () => {
+      const view = await setup({
+        originTill: {
+          cashSessionId: 'cs-old',
+          status: 'CLOSED',
+          frozenAt: new Date('2026-12-14T17:30:00Z'),
+          registerName: 'Caja 2',
+          anyClosed: true,
+        },
+      }).preview.preview(USER, ORIGIN, 'sale-1', NORTE, NOW);
+      expect(view.blockers).toEqual([]);
+      expect(view.warnings).toEqual([
+        'NEGATIVE_STOCK',
+        'POST_CLOSE_CORRECTION',
+      ]);
+      expect(view.originTill?.status).toBe('CLOSED');
+    });
+
+    it('mixed: the first till is open but another one holding part of the money closed → the warning too', async () => {
+      const view = await setup({
+        lineLinks: new Map([
+          ['line-1', { ...linked.get('line-1')!, stockOnHand: 9 } as LineLink],
+          ['line-2', linked.get('line-2')!],
+        ]),
+        originTill: {
+          cashSessionId: 'cs-centro',
+          status: 'OPEN',
+          frozenAt: null,
+          registerName: 'Caja 1',
+          anyClosed: true,
+        },
+      }).preview.preview(USER, ORIGIN, 'sale-1', NORTE, NOW);
+      expect(view.originTill?.status).toBe('OPEN');
+      expect(view.warnings).toEqual(['POST_CLOSE_CORRECTION']);
+    });
+
+    it('open till (or no till money) → no warning', async () => {
+      const open = await setup().preview.preview(
+        USER,
+        ORIGIN,
+        'sale-1',
+        NORTE,
+        NOW,
+      );
+      expect(open.warnings).not.toContain('POST_CLOSE_CORRECTION');
+      const none = await setup({ originTill: null }).preview.preview(
+        USER,
+        ORIGIN,
+        'sale-1',
+        NORTE,
+        NOW,
+      );
+      expect(none.warnings).not.toContain('POST_CLOSE_CORRECTION');
+    });
   });
 
   it('peeks the folio of the current UTC period without allocating it', async () => {
@@ -446,6 +505,20 @@ describe('SaleMovePreview (doc 79 §3)', () => {
               status: 'CLOSED',
               frozenAt: new Date(),
               registerName: 'Caja 1',
+              anyClosed: true,
+            },
+          },
+          ['TILLS'],
+        ],
+        // T3 — another till holding part of the money closed (mixed).
+        [
+          {
+            originTill: {
+              cashSessionId: 'cs-centro',
+              status: 'OPEN',
+              frozenAt: null,
+              registerName: 'Caja 1',
+              anyClosed: true,
             },
           },
           ['TILLS'],
