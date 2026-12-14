@@ -271,3 +271,122 @@ describe('TenantRunnerService.runWithTenant (D.1)', () => {
     });
   });
 });
+
+/**
+ * linked-products / T3 (S9) — `runAsUser` seeds a TARGET branch for a real
+ * person (cross-branch copies): same keys as the request path, with the
+ * person's id as the actor, in a fresh scope that inherits nothing from the
+ * caller (no tenant, no open transaction client).
+ */
+describe('TenantRunnerService.runAsUser (linked-products T3)', () => {
+  /** CLS stub honouring nestjs-cls `run(options, cb)` / `ifNested`. */
+  function makeNestedCls(parent: Record<string, unknown>) {
+    let active: Record<string, unknown> = parent;
+    const run = jest.fn(
+      async (
+        optionsOrCb: { ifNested?: string } | (() => Promise<unknown>),
+        maybeCb?: () => Promise<unknown>,
+      ) => {
+        const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!;
+        const options = typeof optionsOrCb === 'function' ? {} : optionsOrCb;
+        const previous = active;
+        // nestjs-cls default is `inherit` (a shallow copy of the parent).
+        active = options.ifNested === 'override' ? {} : { ...previous };
+        try {
+          return await cb();
+        } finally {
+          active = previous;
+        }
+      },
+    );
+    const cls = {
+      set: jest.fn((key: string, value: unknown) => {
+        active[key] = value;
+      }),
+      get: jest.fn((key: string) => active[key]),
+      run,
+    } as unknown as jest.Mocked<ClsService<TenantClsStore>>;
+    return { cls, run, store: () => active };
+  }
+
+  it('seeds the target tenant and the REAL user, not the system actor', async () => {
+    const { cls, store } = makeNestedCls({});
+    const runner = new TenantRunnerService(cls);
+    let seen: Record<string, unknown> = {};
+    await runner.runAsUser('tenant-norte', 'user-ana', () => {
+      seen = { ...store() };
+      return Promise.resolve();
+    });
+    expect(seen).toEqual({
+      tenantId: 'tenant-norte',
+      userId: 'user-ana',
+      isSuperAdmin: false,
+      tenantSlug: null,
+    });
+  });
+
+  it('opens a fresh scope: no parent tenant, super-admin flag or open transaction leaks in', async () => {
+    const parent = {
+      tenantId: 'tenant-centro',
+      userId: 'user-ana',
+      isSuperAdmin: true,
+      tenantSlug: 'centro',
+      prismaTxClient: { tx: 'parent' },
+    };
+    const { cls, store } = makeNestedCls(parent);
+    const runner = new TenantRunnerService(cls);
+    let seen: Record<string, unknown> = {};
+    await runner.runAsUser('tenant-norte', 'user-ana', () => {
+      seen = { ...store() };
+      return Promise.resolve();
+    });
+    expect(seen.prismaTxClient).toBeUndefined();
+    expect(seen.tenantId).toBe('tenant-norte');
+    expect(seen.isSuperAdmin).toBe(false);
+    // The caller's scope is untouched afterwards.
+    expect(store()).toBe(parent);
+    expect(parent.tenantId).toBe('tenant-centro');
+  });
+
+  it('returns the callback value and propagates its rejection', async () => {
+    const { cls } = makeNestedCls({});
+    const runner = new TenantRunnerService(cls);
+    await expect(
+      runner.runAsUser('t', 'u', () => Promise.resolve(42)),
+    ).resolves.toBe(42);
+    await expect(
+      runner.runAsUser('t', 'u', () => Promise.reject(new Error('boom'))),
+    ).rejects.toThrow('boom');
+  });
+
+  it.each([
+    ['', 'user-ana', /tenantId is required/],
+    ['   ', 'user-ana', /tenantId is required/],
+    ['tenant-norte', '', /userId is required/],
+    ['tenant-norte', SYSTEM_ACTOR_ID, /real user/],
+  ])(
+    'refuses tenant %p / user %p before opening a scope',
+    async (tenantId, userId, error) => {
+      const { cls, run } = makeNestedCls({});
+      const runner = new TenantRunnerService(cls);
+      const fn = jest.fn();
+      await expect(runner.runAsUser(tenantId, userId, fn)).rejects.toThrow(
+        error,
+      );
+      expect(fn).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves runWithTenant unchanged (system actor, plain run(cb))', async () => {
+    const { cls, store, run } = makeNestedCls({});
+    const runner = new TenantRunnerService(cls);
+    let seen: Record<string, unknown> = {};
+    await runner.runWithTenant('tenant-norte', () => {
+      seen = { ...store() };
+      return Promise.resolve();
+    });
+    expect(seen.userId).toBe(SYSTEM_ACTOR_ID);
+    expect(run.mock.calls[0]).toHaveLength(1);
+  });
+});

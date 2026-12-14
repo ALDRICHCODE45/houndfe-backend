@@ -18,6 +18,14 @@
  * - Shared OutboxModule for OutboxWriterService (the in-tx outbox write).
  *
  * Exports ProductsService so other modules (Orders, Sales) can use it.
+ *
+ * linked-products / T3 — the copy to other branches (ProductLinkCopies +
+ * ProductLinkCopyStore, src/product-links/copies) is provided HERE because
+ * POST /products `alsoCreateIn` and POST /product-links/copies
+ * (ProductLinkCopiesModule, which imports this module) both run it on
+ * ProductsService.create. BranchAuthority is stateless (PrismaService +
+ * CaslAbilityFactory from AuthModule), so it is provided here too instead of
+ * importing ProductLinksModule (keeps the module graph acyclic).
  */
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -37,6 +45,10 @@ import { ProductBarcodeRepository } from './barcode/product-barcode.repository';
 import { ProductBulkController } from './bulk/product-bulk.controller';
 import { ProductBulkService } from './bulk/product-bulk.service';
 import { BulkPresentationsService } from './bulk/bulk-presentations.service';
+import { TenantModule } from '../shared/tenant/tenant.module';
+import { BranchAuthority } from '../product-links/branch-authority';
+import { ProductLinkCopies } from '../product-links/copies/product-link-copies.service';
+import { ProductLinkCopyStore } from '../product-links/copies/product-link-copy.store';
 
 @Module({
   imports: [
@@ -46,6 +58,7 @@ import { BulkPresentationsService } from './bulk/bulk-presentations.service';
     StockAlertsModule,
     OutboxModule,
     InventoryModule,
+    TenantModule,
   ],
   // barcode-assignment — ProductBarcodeController FIRST: its static
   // `GET /products/barcode-queue` must win over `GET /products/:id`.
@@ -63,11 +76,14 @@ import { BulkPresentationsService } from './bulk/bulk-presentations.service';
     ProductStockJournal,
     ProductBulkService,
     BulkPresentationsService,
+    BranchAuthority,
+    ProductLinkCopyStore,
+    ProductLinkCopies,
     {
       provide: PRODUCT_REPOSITORY,
       useClass: PrismaProductRepository,
     },
   ],
-  exports: [ProductsService],
+  exports: [ProductsService, ProductLinkCopies],
 })
 export class ProductsModule {}

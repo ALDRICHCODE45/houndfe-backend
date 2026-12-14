@@ -12,6 +12,7 @@ import { FileObject } from './domain/file-object.entity';
 import {
   FileNotFoundError,
   FileTooLargeError,
+  StorageCopyFailedError,
   UnsupportedMediaTypeError,
 } from './domain/errors';
 import { FileUploadedEvent } from './domain/events/file-uploaded.event';
@@ -26,6 +27,7 @@ describe('FilesService', () => {
   beforeEach(() => {
     mockStoragePort = {
       upload: jest.fn(),
+      copy: jest.fn(),
       delete: jest.fn(),
       getPublicUrl: jest.fn(),
     };
@@ -255,6 +257,68 @@ describe('FilesService', () => {
 
       // Assert
       expect(result.id).toBe('file-img-1');
+    });
+  });
+
+  describe('copyAndRegister (linked-products T3b — copy a stored file for another owner)', () => {
+    const input = {
+      sourceStorageKey: 'Product/src-1/old-uuid.png',
+      mimeType: 'image/png',
+      sizeBytes: 2048,
+      ownerType: 'Product',
+      ownerId: 'copy-1',
+      uploadedBy: 'user-ana',
+    };
+
+    it('copies the object to a NEW key of the new owner, saves a new File row (current tenant, via the repository) and emits file.uploaded like an upload', async () => {
+      mockStoragePort.copy.mockImplementation(({ key }) =>
+        Promise.resolve({ key, url: `https://cdn.example.com/${key}` }),
+      );
+      mockFileRepository.save.mockImplementation((file) =>
+        Promise.resolve(file),
+      );
+
+      const saved = await service.copyAndRegister(input);
+
+      const { sourceKey, key } = mockStoragePort.copy.mock.calls[0][0];
+      expect(sourceKey).toBe('Product/src-1/old-uuid.png');
+      expect(key).toMatch(/^Product\/copy-1\/[0-9a-f-]{36}\.png$/);
+      expect(saved).toMatchObject({
+        storageKey: key,
+        url: `https://cdn.example.com/${key}`,
+        mimeType: 'image/png',
+        sizeBytes: 2048,
+        ownerType: 'Product',
+        ownerId: 'copy-1',
+        uploadedBy: 'user-ana',
+      });
+      expect(saved.id).not.toBe('');
+      expect(mockFileRepository.save.mock.calls).toHaveLength(1);
+      expect(mockEventEmitter.emit.mock.calls).toEqual([
+        ['file.uploaded', expect.any(FileUploadedEvent)],
+      ]);
+    });
+
+    it('deletes the copied object when the File row cannot be saved', async () => {
+      mockStoragePort.copy.mockResolvedValueOnce({
+        key: 'Product/copy-1/x.png',
+        url: 'https://cdn.example.com/Product/copy-1/x.png',
+      });
+      mockFileRepository.save.mockRejectedValueOnce(new Error('db down'));
+
+      await expect(service.copyAndRegister(input)).rejects.toThrow('db down');
+      expect(mockStoragePort.delete.mock.calls).toEqual([
+        ['Product/copy-1/x.png'],
+      ]);
+    });
+
+    it('propagates a storage copy failure without saving anything', async () => {
+      mockStoragePort.copy.mockRejectedValueOnce(new StorageCopyFailedError());
+
+      await expect(service.copyAndRegister(input)).rejects.toThrow(
+        StorageCopyFailedError,
+      );
+      expect(mockFileRepository.save.mock.calls).toHaveLength(0);
     });
   });
 

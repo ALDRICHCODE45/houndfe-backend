@@ -178,6 +178,27 @@ function variantOptions(
 }
 
 /**
+ * linked-products / T8 (S7, doc 75 §3.3) — the variant's `variantLinkKey` in
+ * its own branch from the detail's `linkRows` include; null when unlinked,
+ * when its group has <= 1 member (reads as unlinked), or when the row was
+ * read without the relation.
+ */
+function variantLinkKeyOf(variant: unknown): string | null {
+  const rows = (
+    variant as {
+      linkRows?: Array<{
+        variantLinkKey: string;
+        member?: { group?: { _count?: { members?: number } } } | null;
+      }>;
+    }
+  ).linkRows;
+  const link = rows?.[0];
+  if (!link) return null;
+  const members = link.member?.group?._count?.members ?? 0;
+  return members > 1 ? link.variantLinkKey : null;
+}
+
+/**
  * S6 — response shape of a variant row: internal multi-axis columns out,
  * `options` in (additive).
  */
@@ -1036,6 +1057,15 @@ export class ProductsService {
         // F1.WU4c4 — unfiltered allowlist load so the list response can
         // report exact supported IDs and the narrowed all-public flag.
         catalogPriceLists: { select: { globalPriceListId: true } },
+        // linked-products / T2 (S6, doc 75 §3.2) — the group's member count
+        // for `linkedBranchCount`, loaded with the page (no per-row query).
+        // The relation goes through the composite (tenantId, productId) FK,
+        // so only this branch's own member rows are read.
+        linkMember: {
+          select: {
+            group: { select: { _count: { select: { members: true } } } },
+          },
+        },
       },
       ...(skip !== undefined ? { skip } : {}),
       ...(take !== undefined ? { take } : {}),
@@ -1098,9 +1128,13 @@ export class ProductsService {
       const publicoPriceCents = product.priceLists?.[0]?.priceCents ?? 0;
       // bulk-selling / T1 (S6) — flags + `*Display` strings (additive).
       const bulk = bulkFields(product);
+      // linked-products / T2 — OTHER branches of the group; a group left
+      // with one member reads as unlinked.
+      const groupMembers = product.linkMember?.group._count.members ?? 0;
       const responseWithPublicPrice = {
         ...baseResponse,
         ...bulk,
+        linkedBranchCount: groupMembers > 1 ? groupMembers - 1 : 0,
         // audit-fixes PRODUCTOS-08.
         archivedAt: product.archivedAt?.toISOString() ?? null,
         archivedBy: product.archivedBy ?? null,
@@ -1146,7 +1180,9 @@ export class ProductsService {
   }
 
   async findOne(id: string) {
-    return this.buildFullResponse(id);
+    // linked-products / T8 (S7, doc 75 §3.3) — only the detail carries
+    // `variantLinkKey` on its variants.
+    return this.buildFullResponse(id, { variantLinkKeys: true });
   }
 
   async update(id: string, dto: UpdateProductDto) {
@@ -3406,11 +3442,15 @@ export class ProductsService {
     );
   }
 
-  private async buildFullResponse(productId: string) {
+  private async buildFullResponse(
+    productId: string,
+    options: { variantLinkKeys?: boolean } = {},
+  ) {
     const product = await this.productRepo.findById(productId);
     if (!product) throw new EntityNotFoundError('Product', productId);
 
     const tenantClient = this.tenantPrisma.getClient();
+    const withLinkKeys = options.variantLinkKeys === true;
 
     const [relations, priceLists, variants, images, lots, reserved, satKey] =
       await Promise.all([
@@ -3458,6 +3498,27 @@ export class ProductsService {
                     tierPrices: { orderBy: { minQuantity: 'asc' } },
                   },
                 },
+                // linked-products / T8 (S7) — the variant's link key in THIS
+                // branch (explicit tenant filter) and its group size, in the
+                // same query (no read per variant).
+                // Other detail reads (update, archive…) skip it (false).
+                linkRows: withLinkKeys
+                  ? {
+                      where: { tenantId: this.tenantPrisma.getTenantId() },
+                      select: {
+                        variantLinkKey: true,
+                        member: {
+                          select: {
+                            group: {
+                              select: {
+                                _count: { select: { members: true } },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    }
+                  : false,
               },
               orderBy: { createdAt: 'asc' },
             })
@@ -3515,8 +3576,8 @@ export class ProductsService {
         priceLists: priceLists.map((pl) =>
           this.enrichPriceListResponse(pl, product),
         ),
-        variants: variants.map((variant) =>
-          this.enrichVariantResponse(
+        variants: variants.map((variant) => {
+          const enriched = this.enrichVariantResponse(
             variant,
             product,
             reservedBreakdown(
@@ -3525,8 +3586,11 @@ export class ProductsService {
               (variant as { id: string }).id,
             ),
             bulk,
-          ),
-        ),
+          );
+          return withLinkKeys
+            ? { ...enriched, variantLinkKey: variantLinkKeyOf(variant) }
+            : enriched;
+        }),
         images,
         lots: (lots as Array<{ quantity: number }>).map((lot) =>
           withQuantityDisplays(lot, bulk.quantityScale),

@@ -727,6 +727,12 @@ model Tenant {
   // owned by this sucursal as destination, and the links naming it as source.
   branchTransferProductLinks      BranchTransferProductLink[] @relation("BranchTransferLinkDestination")
   branchTransferProductLinksFrom  BranchTransferProductLink[] @relation("BranchTransferLinkSource")
+  // linked-products / T1 (doc 75 §2) — cross-branch link rows naming this
+  // sucursal (NOT tenant-scoped: see src/product-links/product-link-groups.repository.ts).
+  productLinkMembers              ProductLinkMember[]
+  productVariantLinks             ProductVariantLink[]
+  productLinkEventsSource         ProductLinkEvent[] @relation("ProductLinkEventSource")
+  productLinkEventsTarget         ProductLinkEvent[] @relation("ProductLinkEventTarget")
 
   @@index([isActive, catalogPublished, name])
       @@map("tenants")
@@ -872,6 +878,12 @@ model Product {
   backorders     Backorder[]
   // bulk-selling / T1 (S5).
   bulkPresentations BulkPresentation[]
+  // linked-products / T1 — its cross-branch link group membership (0..1).
+  linkMember ProductLinkMember?
+  // linked-products / T9 (doc 75 §6.5) — «No son el mismo» pairs, as side A
+  // or side B of the canonical order (deleting the product deletes them).
+  linkDismissalsA ProductLinkDismissal[] @relation("ProductLinkDismissalA")
+  linkDismissalsB ProductLinkDismissal[] @relation("ProductLinkDismissalB")
 
   @@unique([tenantId, id])
   @@index([tenantId])
@@ -1830,6 +1842,9 @@ model Variant {
   optionValues   VariantOptionValue[]
   // bulk-selling / T1 (S5).
   bulkPresentations BulkPresentation[]
+  // linked-products / T1 — its variant link inside the product's group (0..1,
+  // unique (tenantId, variantId)).
+  linkRows ProductVariantLink[]
 
   @@index([tenantId])
   @@index([productId, catalogPublishMode])
@@ -3013,6 +3028,14 @@ model User {
   // the sale audit).
   quotationManualPriceAuditsActed    QuotationManualPriceAudit[] @relation("QuotationManualPriceAuditActor")
   quotationManualPriceAuditsApproved QuotationManualPriceAudit[] @relation("QuotationManualPriceAuditApprover")
+  // linked-products / T1 (doc 75 §2, §7, §8) — link attribution (SetNull),
+  // link audit actor (Restrict) and per-person preferences (Cascade).
+  productLinkGroupsCreated    ProductLinkGroup[]
+  productLinkMembersLinked    ProductLinkMember[]
+  productLinkEvents           ProductLinkEvent[]
+  preferences                 UserPreference[]
+  // linked-products / T9 — who dismissed a pair (SetNull, attribution only).
+  productLinkDismissals       ProductLinkDismissal[]
 
   @@map("users")
 }
@@ -6883,4 +6906,157 @@ model SearchRecent {
   @@index([tenantId, userId, at(sort: Desc), id(sort: Desc)])
   @@index([userId])
   @@map("search_recents")
+}
+
+// ============================================================================
+// LINKED PRODUCTS (linked-products / T1 — doc 75 §1, §2, §7, §8)
+// ============================================================================
+// A link group joins "the same product" across sucursales of one client. Each
+// product stays its own per-sucursal record (price, cost, stock, any field may
+// differ); the stock never propagates. These rows name several tenants, so the
+// models are deliberately NOT in TENANT_SCOPED_MODELS: every query filters the
+// tenants explicitly (src/product-links/). Invariants:
+//   - at most one product per sucursal in a group  → unique (groupId, tenantId)
+//   - a product belongs to zero or one group       → unique (tenantId, productId)
+//   - a group left with ≤ 1 member is dissolved    → dissolveIfSingleton()
+
+enum ProductLinkOrigin {
+  COPY
+  LINK_EXISTING
+  IMPORT
+}
+
+model ProductLinkGroup {
+  id          String   @id @default(uuid())
+  createdAt   DateTime @default(now())
+  // Attribution only (SetNull): deleting a person never deletes nor blocks a
+  // group that other sucursales still share.
+  createdById String?
+
+  createdBy    User?                @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  members      ProductLinkMember[]
+  variantLinks ProductVariantLink[]
+  events       ProductLinkEvent[]
+
+  @@map("product_link_groups")
+}
+
+model ProductLinkMember {
+  id         String            @id @default(uuid())
+  groupId    String
+  tenantId   String
+  productId  String
+  origin     ProductLinkOrigin
+  linkedAt   DateTime          @default(now())
+  linkedById String?
+
+  group    ProductLinkGroup     @relation(fields: [groupId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  tenant   Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  // Composite FK: the product must live in `tenantId`. Deleting the product
+  // deletes its membership (doc 75 §2).
+  product  Product              @relation(fields: [tenantId, productId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  linkedBy User?                @relation(fields: [linkedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  variants ProductVariantLink[]
+
+  @@unique([tenantId, productId])
+  // Also serves every groupId lookup (leading column): no separate index.
+  @@unique([groupId, tenantId])
+  @@map("product_link_members")
+}
+
+model ProductVariantLink {
+  id             String @id @default(uuid())
+  groupId        String
+  variantLinkKey String @db.Uuid
+  tenantId       String
+  variantId      String
+
+  group   ProductLinkGroup  @relation(fields: [groupId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  tenant  Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  // The sucursal must be a member of the group: unlinking the product (or
+  // deleting it) removes its variant links too.
+  member  ProductLinkMember @relation(fields: [groupId, tenantId], references: [groupId, tenantId], onDelete: Cascade, onUpdate: Cascade)
+  variant Variant           @relation(fields: [variantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([tenantId, variantId])
+  // Also serves every groupId lookup (leading column).
+  @@unique([groupId, variantLinkKey, tenantId])
+  @@map("product_variant_links")
+}
+
+// One row per target sucursal per copy / apply / link / unlink (doc 75 §8).
+// `op` and `status` are text (validated in code) so later phases add values
+// without an enum migration. Audit evidence: the actor and the tenants are
+// Restrict; the group is SetNull so the history survives a dissolve.
+model ProductLinkEvent {
+  id             String   @id @default(uuid())
+  groupId        String?
+  actorId        String
+  sourceTenantId String
+  targetTenantId String?
+  op             String
+  fields         String[] @default([])
+  status         String
+  reason         String?
+  createdAt      DateTime @default(now())
+  // T12 (doc 75 §8.1) — plain ids, NO foreign key: the history of a
+  // product survives the deletion of the other one. Null on rows written
+  // before phase 4 (no backfill) and on a side without a product.
+  sourceProductId String?
+  targetProductId String?
+  excludedKeys    String[] @default([])
+  warnings        String[] @default([])
+  code            String?
+
+  group        ProductLinkGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  actor        User              @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  sourceTenant Tenant            @relation("ProductLinkEventSource", fields: [sourceTenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  targetTenant Tenant?           @relation("ProductLinkEventTarget", fields: [targetTenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([groupId, createdAt])
+  // T12 — GET /products/:id/link-history, newest first per side.
+  @@index([sourceTenantId, sourceProductId, createdAt(sort: Desc), id(sort: Desc)], map: "product_link_events_source_history_idx")
+  @@index([targetTenantId, targetProductId, createdAt(sort: Desc), id(sort: Desc)], map: "product_link_events_target_history_idx")
+  @@map("product_link_events")
+}
+
+// Per-person preferences that follow the person across sucursales and
+// devices (doc 75 §7: key `linked-products` → {applyMode}). No row = default.
+model UserPreference {
+  userId    String
+  key       String
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([userId, key])
+  @@map("user_preferences")
+}
+
+// linked-products / T9 (doc 75 §6.5) — «No son el mismo»: two products of
+// different sucursales that a person decided are NOT the same product; the
+// pair stops appearing in GET /product-links/suggestions. Stored once per
+// unordered pair in canonical order: side A has the smaller tenant id (byte
+// order). Migration-only CHECK "tenantAId" < "tenantBId" (COLLATE "C")
+// enforces the order and that both sides are in different sucursales. Names
+// two tenants, so NOT in TENANT_SCOPED_MODELS: every query names its tenants.
+model ProductLinkDismissal {
+  id          String   @id @default(uuid())
+  tenantAId   String
+  productAId  String
+  tenantBId   String
+  productBId  String
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  // Composite FKs: each product lives in its sucursal; deleting either one
+  // deletes the dismissal.
+  productA  Product @relation("ProductLinkDismissalA", fields: [tenantAId, productAId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  productB  Product @relation("ProductLinkDismissalB", fields: [tenantBId, productBId], references: [tenantId, id], onDelete: Cascade, onUpdate: Cascade)
+  createdBy User?   @relation(fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([tenantAId, productAId, tenantBId, productBId], map: "product_link_dismissals_pair_key")
+  @@index([tenantBId, productBId])
+  @@map("product_link_dismissals")
 }

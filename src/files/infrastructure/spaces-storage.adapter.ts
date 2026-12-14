@@ -8,13 +8,18 @@ import {
   S3Client,
   PutObjectCommand,
   DeleteObjectCommand,
+  CopyObjectCommand,
 } from '@aws-sdk/client-s3';
 import {
+  CopyInput,
   IStoragePort,
   UploadInput,
   UploadResult,
 } from '../domain/storage.port';
-import { StorageUploadFailedError } from '../domain/errors';
+import {
+  StorageCopyFailedError,
+  StorageUploadFailedError,
+} from '../domain/errors';
 
 @Injectable()
 export class SpacesStorageAdapter implements IStoragePort {
@@ -48,6 +53,39 @@ export class SpacesStorageAdapter implements IStoragePort {
         error.stack,
       );
       throw new StorageUploadFailedError();
+    }
+  }
+
+  /**
+   * linked-products / T3b — server-side CopyObject inside the bucket (DO
+   * Spaces and the dev MinIO both implement it; the client's addressing style
+   * does not matter: `CopySource` is always `bucket/key`, each key segment
+   * URL-encoded). The content type travels with the object
+   * (`MetadataDirective: COPY`); the ACL does not, so it is set again.
+   */
+  async copy(input: CopyInput): Promise<UploadResult> {
+    try {
+      const encodedKey = input.sourceKey
+        .split('/')
+        .map((segment) => encodeURIComponent(segment))
+        .join('/');
+      await this.s3Client.send(
+        new CopyObjectCommand({
+          Bucket: this.bucket,
+          Key: input.key,
+          CopySource: `${this.bucket}/${encodedKey}`,
+          MetadataDirective: 'COPY',
+          ACL: 'public-read',
+        }),
+      );
+      return { key: input.key, url: this.getPublicUrl(input.key) };
+    } catch (error: unknown) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.logger.error(
+        `Failed to copy file in Spaces: ${input.sourceKey} -> ${input.key}: ${err.message}`,
+        err.stack,
+      );
+      throw new StorageCopyFailedError();
     }
   }
 

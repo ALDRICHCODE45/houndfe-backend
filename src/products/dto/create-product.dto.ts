@@ -6,6 +6,7 @@ import {
   IsEnum,
   IsArray,
   ArrayUnique,
+  ArrayMaxSize,
   IsUUID,
   ValidateIf,
   IsInt,
@@ -25,6 +26,7 @@ import {
   OnlineStockCustomQtyRequiredConstraint,
 } from './catalog-stock-custom-quantity.validator';
 import { VariantOptionValueDto } from './variant.dto';
+import { AlsoCreateInTargetDto } from './also-create-in.dto';
 
 class PurchaseCostDto {
   @IsEnum(['NET', 'GROSS'])
@@ -416,4 +418,20 @@ export class CreateProductDto {
   @ValidateNested()
   @Type(() => ServiceDetailDto)
   serviceDetail?: ServiceDetailDto;
+
+  /**
+   * linked-products / T3 (doc 75 §4.1) — also create this product in other
+   * branches. Create-only: `ProductsController` strips it, creates the source
+   * as usual and then copies it per branch (`linkedCopies` in the response).
+   * Omitted from UpdateProductDto.
+   *
+   * Undefined-only on purpose (`ValidateIf`, not `@IsOptional`): `null` must
+   * reach `@IsArray` and answer 400, never slip through to the copy.
+   */
+  @ValidateIf((o: CreateProductDto) => o.alsoCreateIn !== undefined)
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => AlsoCreateInTargetDto)
+  alsoCreateIn?: AlsoCreateInTargetDto[];
 }

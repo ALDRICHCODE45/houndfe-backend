@@ -39,6 +39,8 @@ export class UpdateProductDto extends PartialType(
     'quantity',
     // multi-axis-variants — axes are set on create; editing them is S5.
     'axes',
+    // linked-products / T3 — copying to other branches is create-only.
+    'alsoCreateIn',
   ] as const),
 ) {
   @ValidateIf(
