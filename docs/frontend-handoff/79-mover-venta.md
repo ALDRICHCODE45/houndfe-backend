@@ -118,7 +118,7 @@ Respuestas del FE (2026-12-14) incorporadas: folios en el kardex, `expiresAt`, `
 | HTTP | `code` | Cuándo |
 |---|---|---|
 | 400 | `INVALID_ARGUMENT` | `q` vacío (tras recortar) o de más de 100, `limit` fuera de 1–50 o no entero, `cursor` inválido |
-| 400 | (validación) | falta `targetTenantId` |
+| 400 | (validación) | falta `targetTenantId`, o valores crudos muy largos (`q` > 500, `cursor` > 2048, `limit` > 8 caracteres) |
 | 400 | `SAME_BRANCH` | `targetTenantId` es la sucursal de la sesión |
 | 403 | — | falta `move:Sale` en la sucursal de la sesión (guard) |
 | 403 | `NOT_A_MEMBER` | la persona no es miembro del destino (o no existe; no se revela) |
