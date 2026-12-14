@@ -136,6 +136,17 @@ export function toDomainSession(row: CashSession): DomainCashSession {
   };
 }
 
+/**
+ * move-sale / verify H2 — rows written before the per-direction source types
+ * carry the former shared `SALE_MOVE`; they read by their kind.
+ */
+function domainSourceType(row: CashMovement): DomainCashMovement['sourceType'] {
+  if (row.sourceType === 'SALE_MOVE') {
+    return row.kind === 'SALE_MOVED_IN' ? 'SALE_MOVE_IN' : 'SALE_MOVE_OUT';
+  }
+  return row.sourceType as DomainCashMovement['sourceType'];
+}
+
 export function toDomainMovement(row: CashMovement): DomainCashMovement {
   return {
     sessionId: row.sessionId,
@@ -144,7 +155,7 @@ export function toDomainMovement(row: CashMovement): DomainCashMovement {
     channelKey: row.channelKey,
     channelLabel: row.channelLabel,
     kind: row.kind,
-    sourceType: row.sourceType as DomainCashMovement['sourceType'],
+    sourceType: domainSourceType(row),
     sourceId: row.sourceId,
     reason: row.reason,
     // move-sale / T2 — only a post-close correction carries the flag.

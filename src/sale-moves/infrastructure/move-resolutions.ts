@@ -6,6 +6,9 @@
  *   product COPY           ProductLinkCopies.copyForMove (target scope): the
  *                          «Copiar a» use cases on the ambient transaction,
  *                          a linked copy without stock and without images.
+ *                          Like POST /product-links/copies: `read:Product`
+ *                          in the session (origin) branch, `create:Product`
+ *                          in the target (verify COPY rules).
  *   product LINK_EXISTING  the linking core of POST /product-links (doc 75
  *                          §6.2): ProductLinkStore locks, state and writes +
  *                          link-planner, on the move's client without tenant
@@ -15,6 +18,9 @@
  *                          (doc 79 §3 «que la persona pueda leer»); the target
  *                          product active, without lots, not bulk (M3).
  *   customer COPY          CustomerLinkCopies.copyForMove (target scope).
+ *                          Like POST /customer-links/copies: `read:Customer`
+ *                          in the session (origin) branch, `create:Customer`
+ *                          in the target.
  *   customer LINK_EXISTING CustomerLinkCopies.linkForMove (target scope),
  *                          the customer chosen or sealed in a duplicate-check
  *                          match token of (person, origin, target).
@@ -73,11 +79,33 @@ export class MoveResolutions {
     private readonly tenantPrisma: TenantPrismaService,
   ) {}
 
+  /**
+   * The session-branch read the normal copy endpoint requires (its route
+   * guard: `read:Product` / `read:Customer` in the session branch).
+   */
+  private async requireOriginRead(
+    parties: MoveParties,
+    subject: 'Product' | 'Customer',
+    field: 'productResolutions' | 'customerResolution',
+  ): Promise<void> {
+    const ability = await this.authority.abilityIn(
+      parties.actorId,
+      parties.originTenantId,
+    );
+    if (!ability.can('read', subject))
+      throw resolutionInvalid(
+        field,
+        'NO_PERMISSION',
+        `copying needs read:${subject} in this branch`,
+      );
+  }
+
   /** COPY of one origin product: the copy and its variant pairs. */
   async copyProduct(
     parties: MoveParties,
     originProductId: string,
   ): Promise<{ productId: string; variantOf: Map<string, string> }> {
+    await this.requireOriginRead(parties, 'Product', 'productResolutions');
     try {
       const copy = await this.scope.run(
         parties.targetTenantId,
@@ -227,6 +255,7 @@ export class MoveResolutions {
     parties: MoveParties,
     originCustomerId: string,
   ): Promise<string> {
+    await this.requireOriginRead(parties, 'Customer', 'customerResolution');
     try {
       const { customerId } = await this.scope.run(
         parties.targetTenantId,

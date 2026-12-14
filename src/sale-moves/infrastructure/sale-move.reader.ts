@@ -28,6 +28,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { ClsService } from 'nestjs-cls';
 import { barcodeTwins } from '../../products/barcode/barcode-format';
 import {
   matchReasons,
@@ -35,6 +36,8 @@ import {
   type SuggestionReason,
 } from '../../product-links/suggestions/suggestion-matching';
 import { PrismaService } from '../../shared/prisma/prisma.service';
+import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import type { TenantClsStore } from '../../shared/tenant/tenant-cls-store.interface';
 import { isWritableTillFor, type SaleMoveFacts } from '../domain/move-blockers';
 import type { CatalogMethod } from '../domain/move-preview';
 
@@ -191,10 +194,35 @@ const codesOf = (barcode: string | null | undefined): string[] => {
 
 @Injectable()
 export class SaleMoveReader {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly tenantPrisma: TenantPrismaService,
+    private readonly cls: ClsService<TenantClsStore>,
+  ) {}
+
+  /**
+   * move-sale verify L1 — the client of every read: the root client for the
+   * eligibility / preview endpoints; inside the MOVE transaction, its own
+   * transaction client (the re-checks under the move's locks read on the
+   * connection the move holds: no second pool connection, one view). There
+   * the caller must be unscoped (MoveTenantScope.runUnscoped): these queries
+   * name both tenants, and a tenant-scoped context would rewrite their
+   * `tenantId` to the session branch.
+   */
+  private db(): PrismaService {
+    if (!this.tenantPrisma.isInTransaction()) return this.prisma;
+    if (
+      this.cls.get('tenantId') !== null ||
+      this.cls.get('isSuperAdmin') !== true
+    )
+      throw new Error(
+        'SaleMoveReader inside a transaction runs only unscoped (MoveTenantScope.runUnscoped)',
+      );
+    return this.tenantPrisma.getClient() as unknown as PrismaService;
+  }
 
   loadSale(tenantId: string, saleId: string): Promise<MoveSale | null> {
-    return this.prisma.sale.findFirst({
+    return this.db().sale.findFirst({
       where: { id: saleId, tenantId },
       select: saleSelect(tenantId),
     });
@@ -218,21 +246,21 @@ export class SaleMoveReader {
       cancellations,
       lotMovements,
     ] = await Promise.all([
-      this.prisma.saleMove.count({
+      this.db().saleMove.count({
         where: { originTenantId: tenantId, originSaleId: saleId },
       }),
-      this.prisma.saleRefund.count({ where: { tenantId, saleId } }),
-      this.prisma.saleIdempotency.count({
+      this.db().saleRefund.count({ where: { tenantId, saleId } }),
+      this.db().saleIdempotency.count({
         where: { tenantId, operation: 'sale_payment', saleId },
       }),
-      this.prisma.shipment.count({ where: { tenantId, saleId } }),
-      this.prisma.deliveryRouteStop.count({ where: { tenantId, saleId } }),
-      this.prisma.driverCashCustody.count({ where: { tenantId, saleId } }),
-      this.prisma.backorder.count({ where: { tenantId, saleId } }),
-      this.prisma.receiptEvidence.count({
+      this.db().shipment.count({ where: { tenantId, saleId } }),
+      this.db().deliveryRouteStop.count({ where: { tenantId, saleId } }),
+      this.db().driverCashCustody.count({ where: { tenantId, saleId } }),
+      this.db().backorder.count({ where: { tenantId, saleId } }),
+      this.db().receiptEvidence.count({
         where: { tenantId, saleId, status: 'PENDING' },
       }),
-      this.prisma.saleCancellationRequest.count({
+      this.db().saleCancellationRequest.count({
         where: {
           tenantId,
           saleId,
@@ -241,7 +269,7 @@ export class SaleMoveReader {
           },
         },
       }),
-      this.prisma.stockMovement.count({
+      this.db().stockMovement.count({
         where: {
           tenantId,
           groupType: 'SALE',
@@ -291,7 +319,7 @@ export class SaleMoveReader {
   }
 
   async tenantName(tenantId: string): Promise<string | null> {
-    const row = await this.prisma.tenant.findFirst({
+    const row = await this.db().tenant.findFirst({
       where: { id: tenantId },
       select: { name: true },
     });
@@ -307,7 +335,7 @@ export class SaleMoveReader {
     tenantId: string,
     actorId: string,
   ): Promise<WritableTill[]> {
-    const rows = await this.prisma.cashSession.findMany({
+    const rows = await this.db().cashSession.findMany({
       where: {
         tenantId,
         status: 'OPEN',
@@ -337,19 +365,19 @@ export class SaleMoveReader {
 
   /**
    * The session the sale's money was registered in: the session of its
-   * PAYMENT / SALE (change) cash movements. Null when the sale wrote no
-   * till movement. Several sessions (never for a sale without later
-   * payments) → the earliest movement's.
+   * PAYMENT / SALE (change) cash movements, or — a sale that arrived by a
+   * move (verify H2) — the SALE_MOVED_IN rows of its payments. Null when the
+   * sale wrote no till movement. Several sessions (never for a sale without
+   * later payments) → the earliest movement's.
    */
   async originTill(sale: MoveSale): Promise<OriginTill | null> {
-    const movement = await this.prisma.cashMovement.findFirst({
+    const paymentIds = sale.payments.map((p) => p.id);
+    const movement = await this.db().cashMovement.findFirst({
       where: {
         tenantId: sale.tenantId,
         OR: [
-          {
-            sourceType: 'PAYMENT',
-            sourceId: { in: sale.payments.map((p) => p.id) },
-          },
+          { sourceType: 'PAYMENT', sourceId: { in: paymentIds } },
+          { kind: 'SALE_MOVED_IN', sourceId: { in: paymentIds } },
           { sourceType: 'SALE', sourceId: sale.id },
         ],
       },
@@ -357,7 +385,7 @@ export class SaleMoveReader {
       select: { sessionId: true },
     });
     if (!movement) return null;
-    const session = await this.prisma.cashSession.findFirst({
+    const session = await this.db().cashSession.findFirst({
       where: { tenantId: sale.tenantId, id: movement.sessionId },
       select: {
         id: true,
@@ -391,14 +419,14 @@ export class SaleMoveReader {
         sale.items.map((i) => i.variantId).filter((v): v is string => !!v),
       ),
     ];
-    const members = await this.prisma.productLinkMember.findMany({
+    const members = await this.db().productLinkMember.findMany({
       where: { tenantId: origin, productId: { in: productIds } },
       select: { productId: true, groupId: true },
     });
     const groupOf = new Map(members.map((m) => [m.productId, m.groupId]));
     const groupIds = [...new Set(members.map((m) => m.groupId))];
     const targetMembers = groupIds.length
-      ? await this.prisma.productLinkMember.findMany({
+      ? await this.db().productLinkMember.findMany({
           where: { tenantId: targetTenantId, groupId: { in: groupIds } },
           select: { groupId: true, productId: true },
         })
@@ -407,7 +435,7 @@ export class SaleMoveReader {
       targetMembers.map((m) => [m.groupId, m.productId]),
     );
     const originVariantLinks = variantIds.length
-      ? await this.prisma.productVariantLink.findMany({
+      ? await this.db().productVariantLink.findMany({
           where: { tenantId: origin, variantId: { in: variantIds } },
           select: { variantId: true, groupId: true, variantLinkKey: true },
         })
@@ -419,7 +447,7 @@ export class SaleMoveReader {
       ]),
     );
     const targetVariantLinks = originVariantLinks.length
-      ? await this.prisma.productVariantLink.findMany({
+      ? await this.db().productVariantLink.findMany({
           where: {
             tenantId: targetTenantId,
             groupId: {
@@ -446,7 +474,7 @@ export class SaleMoveReader {
     ];
     // An empty `in` list matches nothing (no query error).
     const [products, variants] = await Promise.all([
-      this.prisma.product.findMany({
+      this.db().product.findMany({
         where: { tenantId: targetTenantId, id: { in: targetProductIds } },
         select: {
           id: true,
@@ -459,7 +487,7 @@ export class SaleMoveReader {
           soldInBulk: true,
         },
       }),
-      this.prisma.variant.findMany({
+      this.db().variant.findMany({
         where: { tenantId: targetTenantId, id: { in: targetVariantIds } },
         select: { id: true, productId: true, quantity: true },
       }),
@@ -557,7 +585,7 @@ export class SaleMoveReader {
       linked: boolean;
     };
     const rows = item.variantId
-      ? await this.prisma.$queryRaw<Row[]>`
+      ? await this.db().$queryRaw<Row[]>`
           SELECT v."productId" AS "productId", v."id" AS "variantId",
                  p."name" || ' · ' || v."name" AS "name",
                  v."sku" AS "sku", v."barcode" AS "barcode",
@@ -572,7 +600,7 @@ export class SaleMoveReader {
             AND (${skuSql('v."sku"')} OR ${codeSql('v."barcode"')})
           ORDER BY p."name", v."name", v."id"
           LIMIT ${MAX_LINE_CANDIDATES * 2}`
-      : await this.prisma.$queryRaw<Row[]>`
+      : await this.db().$queryRaw<Row[]>`
           SELECT p."id" AS "productId", NULL::text AS "variantId", p."name" AS "name",
                  p."sku" AS "sku", p."barcode" AS "barcode",
                  EXISTS (SELECT 1 FROM "product_link_members" m
@@ -606,12 +634,12 @@ export class SaleMoveReader {
     customerId: string,
     targetTenantId: string,
   ): Promise<{ customerId: string; groupId: string } | null> {
-    const member = await this.prisma.customerLinkMember.findFirst({
+    const member = await this.db().customerLinkMember.findFirst({
       where: { tenantId: originTenantId, customerId },
       select: { groupId: true },
     });
     if (!member) return null;
-    const target = await this.prisma.customerLinkMember.findFirst({
+    const target = await this.db().customerLinkMember.findFirst({
       where: { tenantId: targetTenantId, groupId: member.groupId },
       select: { customerId: true },
     });
@@ -622,7 +650,7 @@ export class SaleMoveReader {
 
   /** The target's ACTIVE payment-method catalog. */
   async activeCatalog(targetTenantId: string): Promise<CatalogMethod[]> {
-    return this.prisma.paymentMethod.findMany({
+    return this.db().paymentMethod.findMany({
       where: { tenantId: targetTenantId, isActive: true },
       orderBy: [{ name: 'asc' }, { id: 'asc' }],
       select: { id: true, name: true, category: true },
@@ -634,7 +662,7 @@ export class SaleMoveReader {
     targetTenantId: string,
     period: string,
   ): Promise<number | null> {
-    const row = await this.prisma.saleFolioCounter.findUnique({
+    const row = await this.db().saleFolioCounter.findUnique({
       where: { tenantId_period: { tenantId: targetTenantId, period } },
       select: { lastNumber: true },
     });

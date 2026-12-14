@@ -34,6 +34,7 @@ function setup(failure?: unknown) {
     {} as never,
     {} as never,
     {} as never,
+    {} as never,
   );
   const run = (
     over: Partial<{ key: string | undefined; reason: string }> = {},
@@ -122,6 +123,24 @@ describe('SaleMoveCommand — edge', () => {
         clientVersion: 'x',
       }),
     ],
+    [
+      'a connection pool timeout (verify L1)',
+      new Prisma.PrismaClientKnownRequestError(
+        'Timed out fetching a new connection',
+        {
+          code: 'P2024',
+          clientVersion: 'x',
+        },
+      ),
+    ],
+    [
+      'a concurrent record of the same sale',
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: 'x',
+        meta: { modelName: 'SaleMove', target: ['originSaleId'] },
+      }),
+    ],
   ])('%s → 409 CONCURRENT_UPDATE_CONFLICT', async (_case, failure) => {
     const { run } = setup(failure);
     expect(await statusAndCode(run())).toEqual([
@@ -129,6 +148,32 @@ describe('SaleMoveCommand — edge', () => {
       'CONCURRENT_UPDATE_CONFLICT',
     ]);
   });
+
+  it.each([
+    [
+      'the field list',
+      { modelName: 'SaleMove', target: ['originTenantId', 'idempotencyKey'] },
+    ],
+    [
+      'the index name',
+      { target: 'sale_moves_originTenantId_idempotencyKey_key' },
+    ],
+  ])(
+    'verify L2 — the same Idempotency-Key recorded at once for another sale (P2002 on %s) → 409 IDEMPOTENCY_KEY_REUSED',
+    async (_case, meta) => {
+      const { run } = setup(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'x',
+          meta,
+        }),
+      );
+      expect(await statusAndCode(run())).toEqual([
+        409,
+        'IDEMPOTENCY_KEY_REUSED',
+      ]);
+    },
+  );
 
   it('anything else is not disguised', async () => {
     const boom = new Error('boom');

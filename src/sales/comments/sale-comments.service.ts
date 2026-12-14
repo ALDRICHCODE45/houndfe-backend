@@ -10,6 +10,7 @@ import {
   SaleCommentNotFoundError,
 } from './domain/sale-comment.errors';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
+import { SaleMovedError } from '../domain/sale.errors';
 import { CreateSaleCommentDto } from './dto/create-sale-comment.dto';
 import { UpdateSaleCommentDto } from './dto/update-sale-comment.dto';
 
@@ -56,6 +57,7 @@ export class SaleCommentsService {
     if (!comment || comment.saleId !== saleId || comment.deletedAt !== null) {
       throw new SaleCommentNotFoundError(commentId);
     }
+    await this.ensureSaleExists(saleId);
 
     comment.updateBody(authorUserId, dto.body);
     return this.commentsRepository.save(comment);
@@ -70,6 +72,7 @@ export class SaleCommentsService {
     if (!comment || comment.saleId !== saleId || comment.deletedAt !== null) {
       throw new SaleCommentNotFoundError(commentId);
     }
+    await this.ensureSaleExists(saleId);
 
     if (comment.authorUserId !== authorUserId) {
       throw new CommentAuthorForbiddenError();
@@ -78,14 +81,20 @@ export class SaleCommentsService {
     await this.commentsRepository.save(comment);
   }
 
+  /**
+   * The sale exists in the session branch and is not the origin of a move:
+   * move-sale verify L3 (doc 79 §7) — a MOVED sale is read-only, its
+   * comments included (422 `SALE_MOVED`). A CANCELED sale keeps them.
+   */
   private async ensureSaleExists(saleId: string): Promise<void> {
     const sale = await this.tenantPrisma.getClient().sale.findUnique({
       where: { id: saleId },
-      select: { id: true },
+      select: { id: true, status: true },
     });
 
     if (!sale) {
       throw new BusinessRuleViolationError('SALE_NOT_FOUND', 'SALE_NOT_FOUND');
     }
+    if (sale.status === 'MOVED') throw new SaleMovedError();
   }
 }

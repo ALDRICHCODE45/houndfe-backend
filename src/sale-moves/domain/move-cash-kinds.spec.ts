@@ -20,7 +20,7 @@ const movement = (over: Partial<CashMovement>): CashMovement => ({
   channelKey: 'CASH',
   channelLabel: 'Efectivo',
   kind: 'SALE_MOVED_OUT',
-  sourceType: 'SALE_MOVE',
+  sourceType: 'SALE_MOVE_OUT',
   sourceId: 'payment-1',
   ...over,
 });
@@ -29,8 +29,10 @@ describe('cash kinds of a moved sale', () => {
   it('signs and sources', () => {
     expect(CASH_MOVEMENT_SIGNS.SALE_MOVED_OUT).toBe('NEGATIVE');
     expect(CASH_MOVEMENT_SIGNS.SALE_MOVED_IN).toBe('POSITIVE');
-    expect(CASH_MOVEMENT_SOURCES.SALE_MOVED_OUT).toBe('SALE_MOVE');
-    expect(CASH_MOVEMENT_SOURCES.SALE_MOVED_IN).toBe('SALE_MOVE');
+    // verify H2 — one source type per direction: a re-moved sale's payment
+    // has both an IN row (it arrived) and an OUT row (it left).
+    expect(CASH_MOVEMENT_SOURCES.SALE_MOVED_OUT).toBe('SALE_MOVE_OUT');
+    expect(CASH_MOVEMENT_SOURCES.SALE_MOVED_IN).toBe('SALE_MOVE_IN');
     // existing kinds untouched
     expect(CASH_MOVEMENT_SIGNS.CASH_OUT).toBe('NEGATIVE');
     expect(CASH_MOVEMENT_SOURCES.DRIVER_HANDOVER).toBe('DRIVER_HANDOVER');
@@ -42,7 +44,12 @@ describe('cash kinds of a moved sale', () => {
       expect(() => assertValidCashMovement(movement({ method }))).not.toThrow();
       expect(() =>
         assertValidCashMovement(
-          movement({ method, kind: 'SALE_MOVED_IN', deltaCents: 100 }),
+          movement({
+            method,
+            kind: 'SALE_MOVED_IN',
+            deltaCents: 100,
+            sourceType: 'SALE_MOVE_IN',
+          }),
         ),
       ).not.toThrow();
     },
@@ -51,8 +58,22 @@ describe('cash kinds of a moved sale', () => {
   it.each([
     [{ deltaCents: 0 }],
     [{ deltaCents: 100 }],
-    [{ kind: 'SALE_MOVED_IN' as const, deltaCents: -100 }],
+    [
+      {
+        kind: 'SALE_MOVED_IN' as const,
+        deltaCents: -100,
+        sourceType: 'SALE_MOVE_IN' as const,
+      },
+    ],
     [{ sourceType: 'PAYMENT' as const }],
+    [{ sourceType: 'SALE_MOVE_IN' as const }],
+    [
+      {
+        kind: 'SALE_MOVED_IN' as const,
+        deltaCents: 100,
+        sourceType: 'SALE_MOVE_OUT' as const,
+      },
+    ],
     [
       {
         kind: 'SALE_MOVED_IN' as const,

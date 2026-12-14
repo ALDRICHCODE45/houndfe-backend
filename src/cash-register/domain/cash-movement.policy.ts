@@ -9,8 +9,8 @@
  *   - CASH_OUT          negative CASH, source MANUAL, reason required
  *   - DRIVER_HANDOVER   positive CASH, source DRIVER_HANDOVER (one per
  *                       received driver handover; audit-decisions-r2 S9)
- *   - SALE_MOVED_OUT    negative, any non-CREDIT method, source SALE_MOVE
- *   - SALE_MOVED_IN     positive, any non-CREDIT method, source SALE_MOVE
+ *   - SALE_MOVED_OUT    negative, any non-CREDIT method, source SALE_MOVE_OUT
+ *   - SALE_MOVED_IN     positive, any non-CREDIT method, source SALE_MOVE_IN
  *                       (move-sale doc 79 §6: unlike CASH_IN / CASH_OUT they
  *                       are not cash-only; CREDIT never reaches a CashMethod)
  *
@@ -57,8 +57,8 @@ export const CASH_MOVEMENT_SOURCES: Readonly<
   CASH_IN: 'MANUAL',
   CASH_OUT: 'MANUAL',
   DRIVER_HANDOVER: 'DRIVER_HANDOVER',
-  SALE_MOVED_OUT: 'SALE_MOVE',
-  SALE_MOVED_IN: 'SALE_MOVE',
+  SALE_MOVED_OUT: 'SALE_MOVE_OUT',
+  SALE_MOVED_IN: 'SALE_MOVE_IN',
 };
 
 export function assertValidCashMovement(movement: CashMovement): void {

@@ -65,8 +65,9 @@ export function planLedgerPayments(
 /**
  * move-sale / T2 (doc 79 §6) — the moved money of one side of a move: one
  * row per payment, on the payment's own channel (catalog snapshot), source
- * SALE_MOVE + the payment id (origin payment for OUT, target payment for IN;
- * a replay fails closed on source uniqueness). `amountCents` is what the
+ * SALE_MOVE_OUT / SALE_MOVE_IN + the payment id (origin payment for OUT,
+ * target payment for IN; a replay fails closed on source uniqueness, and a
+ * payment that arrived by a move can still leave by the next one). `amountCents` is what the
  * payment left in the till (cash: net of the change); zero is skipped.
  */
 export function planSaleMoveMovements(
@@ -93,7 +94,7 @@ export function planSaleMoveMovements(
       channelKey: channel.channelKey,
       channelLabel: channel.channelLabel,
       kind: input.direction === 'OUT' ? 'SALE_MOVED_OUT' : 'SALE_MOVED_IN',
-      sourceType: 'SALE_MOVE',
+      sourceType: input.direction === 'OUT' ? 'SALE_MOVE_OUT' : 'SALE_MOVE_IN',
       sourceId: payment.paymentId,
       reason: input.reason,
     };

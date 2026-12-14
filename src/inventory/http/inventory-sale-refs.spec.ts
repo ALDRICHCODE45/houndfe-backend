@@ -170,7 +170,42 @@ describe('loadSaleMoveRefs (move-sale T2, doc 79 §5)', () => {
         { targetTenantId: 'norte', targetSaleId: { in: ['sale-t'] } },
       ],
     });
-    expect(refs.get('sale-t')).toEqual(ref);
+    // verify H2 — keyed by the kardex row (a sale may be the target of one
+    // move and the origin of the next).
+    expect(refs.get('m-1')).toEqual(ref);
+    expect(refs.has('sale-t')).toBe(false);
+    expect(refs.has('m-2')).toBe(false);
+  });
+
+  it('a re-moved sale (target of move 1, origin of move 2): each row gets its own move', async () => {
+    const second = {
+      originTenantId: 'norte',
+      originSaleId: 'sale-t',
+      targetTenantId: 'sur',
+      targetSaleId: 'sale-s',
+      originTenant: { name: 'Norte' },
+      targetTenant: { name: 'Sur' },
+      originSale: { folio: 'A-202612-000045' },
+      targetSale: { folio: 'A-202612-000003' },
+    };
+    const findMany = jest.fn().mockResolvedValue([second, move]);
+    const refs = await loadSaleMoveRefs(
+      { saleMove: { findMany } } as never,
+      'norte',
+      [
+        saleRow('m-return', 'sale-t', 'SALE_MOVE_RETURN'),
+        saleRow('m-sale', 'sale-t', 'SALE_MOVE_SALE'),
+      ],
+    );
+    expect(refs.get('m-sale')).toEqual(ref);
+    expect(refs.get('m-return')).toEqual({
+      originTenantId: 'norte',
+      originBranchName: 'Norte',
+      originFolio: 'A-202612-000045',
+      targetTenantId: 'sur',
+      targetBranchName: 'Sur',
+      targetFolio: 'A-202612-000003',
+    });
   });
 
   it('no move row on the page → no query', async () => {
@@ -184,7 +219,10 @@ describe('loadSaleMoveRefs (move-sale T2, doc 79 §5)', () => {
   });
 
   it('the view carries `move` only on the moved rows', () => {
-    const refs = new Map([['sale-t', ref]]);
+    const refs = new Map([
+      ['m-1', ref],
+      ['m-2', ref],
+    ]);
     expect(
       toMovementView(
         saleRow('m-1', 'sale-t', 'SALE_MOVE_SALE'),

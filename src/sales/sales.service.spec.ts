@@ -2376,6 +2376,60 @@ describe('SalesService', () => {
         }),
       ).rejects.toThrow(EntityNotFoundError);
     });
+
+    const withStatus = (status: 'MOVED' | 'CANCELED') =>
+      Sale.fromPersistence({
+        id: 'sale-1',
+        userId: 'u1',
+        status,
+        items: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      } as never);
+
+    it('move-sale verify M1 — a MOVED sale is read-only: 422 SALE_MOVED, nothing written', async () => {
+      saleRepo.findByIdForUpdate.mockResolvedValue(withStatus('MOVED'));
+
+      await expect(
+        service.updatePaymentReference('sale-1', paymentId, {
+          reference: 'REF-1',
+        }),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+      expect(saleRepo.updatePaymentReference.mock.calls).toHaveLength(0);
+    });
+
+    it('a CANCELED sale keeps its editable reference (unchanged behavior)', async () => {
+      saleRepo.findByIdForUpdate.mockResolvedValue(withStatus('CANCELED'));
+      saleRepo.updatePaymentReference.mockResolvedValue(updatedPayment);
+
+      await expect(
+        service.updatePaymentReference('sale-1', paymentId, {
+          reference: 'REF-1',
+        }),
+      ).resolves.toEqual(updatedPayment);
+    });
+  });
+
+  describe('reReserveSaleStock (move-sale verify L3)', () => {
+    it('refuses a MOVED sale with 422 SALE_MOVED before touching the stock', async () => {
+      (
+        tenantPrisma as unknown as { runInTransaction: unknown }
+      ).runInTransaction = jest.fn((work: () => Promise<unknown>) => work());
+      saleRepo.findByIdForUpdate.mockResolvedValue(
+        Sale.fromPersistence({
+          id: 'sale-1',
+          userId: 'u1',
+          status: 'MOVED',
+          items: [],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } as never),
+      );
+
+      await expect(
+        service.reReserveSaleStock('sale-1', 'u1'),
+      ).rejects.toMatchObject({ code: 'SALE_MOVED' });
+    });
   });
 
   describe('chargeDraft', () => {

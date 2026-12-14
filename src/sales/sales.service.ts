@@ -9539,6 +9539,8 @@ export class SalesService {
           'SALE_NOT_FOUND',
         );
       }
+      // move-sale verify L3 (doc 79 §7) — the origin of a move is read-only.
+      if (sale.status === 'MOVED') throw new SaleMovedError();
       const stock = this.requireSaleStock();
       const actor: SaleStockActor = { kind: 'user', userId: actorId };
       const reReserved = await stock.reReserveShortage({ saleId, actor });
@@ -10233,6 +10235,10 @@ export class SalesService {
    * string is normalized to null so the stored value stays nullable. The
    * update is scoped to the sale via the repository port, so a payment that
    * does not belong to the sale (or does not exist) yields a 404.
+   *
+   * move-sale verify M1 (doc 79 §7) — a MOVED sale (the origin of a move) is
+   * read-only: 422 `SALE_MOVED`, checked under the sale row lock (the move
+   * takes the same lock). A CANCELED sale keeps its editable reference.
    */
   async updatePaymentReference(
     saleId: string,
@@ -10241,10 +10247,14 @@ export class SalesService {
   ) {
     const normalized = dto.reference?.trim() ? dto.reference : null;
 
-    const updated = await this.saleRepo.updatePaymentReference({
-      saleId,
-      paymentId,
-      reference: normalized,
+    const updated = await this.saleRepo.runInTransaction(async () => {
+      const sale = await this.saleRepo.findByIdForUpdate(saleId);
+      if (sale?.status === 'MOVED') throw new SaleMovedError();
+      return this.saleRepo.updatePaymentReference({
+        saleId,
+        paymentId,
+        reference: normalized,
+      });
     });
 
     if (!updated) {

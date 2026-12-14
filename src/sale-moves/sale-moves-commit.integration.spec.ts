@@ -235,7 +235,12 @@ describeIfDb(
     }
 
     async function seed(
-      opts: { customerLinked?: boolean; customerPhone?: boolean } = {},
+      opts: {
+        customerLinked?: boolean;
+        customerPhone?: boolean;
+        /** verify COPY rules — the session-branch reads of the copies. */
+        originReads?: boolean;
+      } = {},
     ) {
       const centro = await world.tenant('Centro');
       const norte = await world.tenant('Norte');
@@ -246,6 +251,9 @@ describeIfDb(
         'Product:update',
         'Customer:update',
         'InventoryJournal:read',
+        ...(opts.originReads === false
+          ? []
+          : ['Product:read', 'Customer:read']),
       ]);
       await grant(person.userId, norte, [
         'Sale:move',
@@ -440,6 +448,7 @@ describeIfDb(
           reference: 'AUTH-77',
           metadataJson: {
             catalog: { paymentMethodId: randomUUID(), name: 'Terminal EVO' },
+            terminal: { lastFour: '4242' },
           },
           createdAt: new Date(confirmedAt.getTime() + 1),
         },
@@ -623,6 +632,7 @@ describeIfDb(
         debtCents: 0,
         paymentStatus: 'PAID',
         confirmedAt: new Date('2026-12-10T17:00:00.000Z'),
+        channel: 'POS',
       });
       const copy = await prisma.productLinkMember.findFirstOrThrow({
         where: {
@@ -656,7 +666,11 @@ describeIfDb(
         [
           'CARD_DEBIT',
           50000,
-          { catalog: { paymentMethodId: s.clip.id, name: 'Clip' } },
+          // verify L3 — the origin keys stay; the catalog is the target's.
+          {
+            catalog: { paymentMethodId: s.clip.id, name: 'Clip' },
+            terminal: { lastFour: '4242' },
+          },
         ],
         ['CASH', 40000, null],
       ]);
@@ -688,7 +702,7 @@ describeIfDb(
         [
           'CARD_DEBIT',
           -50000,
-          'SALE_MOVE',
+          'SALE_MOVE_OUT',
           s.card.id,
           'Se registró en Centro por error',
           false,
@@ -696,7 +710,7 @@ describeIfDb(
         [
           'CASH',
           -39000,
-          'SALE_MOVE',
+          'SALE_MOVE_OUT',
           s.cash.id,
           'Se registró en Centro por error',
           false,
@@ -999,7 +1013,7 @@ describeIfDb(
       expect(
         await prisma.cashMovement.count({
           where: {
-            sourceType: 'SALE_MOVE',
+            kind: { in: ['SALE_MOVED_OUT', 'SALE_MOVED_IN'] },
             tenantId: { in: [s.centro, s.norte] },
           },
         }),
@@ -1079,7 +1093,7 @@ describeIfDb(
         await prisma.cashMovement.count({
           where: {
             tenantId: { in: [s.centro, s.norte] },
-            sourceType: 'SALE_MOVE',
+            kind: { in: ['SALE_MOVED_OUT', 'SALE_MOVED_IN'] },
           },
         }),
       ).toBe(0);
@@ -1148,6 +1162,198 @@ describeIfDb(
       expect([a.status, b.status]).toEqual([201, 201]);
       expect(a.body).toEqual(b.body);
       expect(await prisma.sale.count({ where: { tenantId: s.norte } })).toBe(1);
+    });
+
+    it('verify M2 — the low-stock edge runs on both sides: the origin re-arms, the target flags', async () => {
+      const s = await seed();
+      // Centro: alerted at 10 (min 11); back to 12 re-arms. Norte: 3 (min
+      // 2); the move takes 2 → 1 flags.
+      await prisma.product.update({
+        where: { id: s.croqC.id },
+        data: { minQuantity: 11 },
+      });
+      await prisma.stockAlertState.create({
+        data: {
+          tenantId: s.centro,
+          productId: s.croqC.id,
+          variantKey: '__PRODUCT__',
+          alerted: true,
+          alertEpoch: 1,
+          alertedAt: new Date(),
+        },
+      });
+      await prisma.product.update({
+        where: { id: s.croqN.id },
+        data: { quantity: 3, minQuantity: 2 },
+      });
+      const p = await preview(s);
+      expect((await move(s, body(s, p.token))).status).toBe(201);
+      const state = (tenantId: string, productId: string) =>
+        prisma.stockAlertState.findFirst({ where: { tenantId, productId } });
+      expect((await state(s.centro, s.croqC.id))?.alerted).toBe(false);
+      expect((await state(s.norte, s.croqN.id))?.alerted).toBe(true);
+      const events = await prisma.outboxEvent.findMany({
+        where: { tenantId: s.norte, eventType: 'stock.low.detected' },
+      });
+      expect(events.map((e) => e.aggregateId)).toEqual([
+        `${s.croqN.id}:__PRODUCT__`,
+      ]);
+      expect(events[0].payload).toMatchObject({
+        newQuantity: 1,
+        minQuantity: 2,
+      });
+    });
+
+    it('verify L3 — the target sale keeps the origin channel (ONLINE stays ONLINE)', async () => {
+      const s = await seed();
+      await prisma.sale.update({
+        where: { id: s.sale.id },
+        data: { channel: 'ONLINE' },
+      });
+      const p = await preview(s);
+      const res = await move(s, body(s, p.token));
+      expect(res.status).toBe(201);
+      const target = await prisma.sale.findUniqueOrThrow({
+        where: { id: moved(res).targetSaleId },
+      });
+      expect(target.channel).toBe('ONLINE');
+    });
+
+    it('verify COPY rules — a COPY needs read:Product / read:Customer in the session branch (like the copy endpoints); nothing written', async () => {
+      const s = await seed({ originReads: false, customerLinked: false });
+      const p = await preview(s);
+      const product = await move(
+        s,
+        body(s, p.token, { customerResolution: { mode: 'NO_CUSTOMER' } }),
+      );
+      expect([product.status, err(product).code, err(product).field]).toEqual([
+        400,
+        'RESOLUTION_INVALID',
+        'productResolutions',
+      ]);
+      expect(err(product).reason).toBe('NO_PERMISSION');
+      const customer = await move(
+        s,
+        body(s, p.token, {
+          productResolutions: [
+            {
+              lineId: s.shampooLine.id,
+              mode: 'LINK_EXISTING',
+              targetProductId: s.shampooN.id,
+            },
+          ],
+          customerResolution: { mode: 'COPY' },
+        }),
+      );
+      expect([
+        customer.status,
+        err(customer).code,
+        err(customer).field,
+        err(customer).reason,
+      ]).toEqual([
+        400,
+        'RESOLUTION_INVALID',
+        'customerResolution',
+        'NO_PERMISSION',
+      ]);
+      expect(await prisma.sale.count({ where: { tenantId: s.norte } })).toBe(0);
+      expect(
+        await prisma.productLinkMember.count({
+          where: { productId: s.shampooC.id },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.customer.count({ where: { tenantId: s.norte } }),
+      ).toBe(1);
+    });
+
+    it('verify L2 — the same Idempotency-Key sent at once for two different sales: one moves, the other 409 IDEMPOTENCY_KEY_REUSED', async () => {
+      const s = await seed();
+      // A second fully paid cash sale of Centro (one Arena, linked in Norte:
+      // no product shared with the first sale) in its till.
+      const arenaC = await prisma.product.create({
+        data: { tenantId: s.centro, name: 'Arena', quantity: 5 },
+      });
+      const arenaN = await prisma.product.create({
+        data: { tenantId: s.norte, name: 'Arena', quantity: 5 },
+      });
+      await link('product', [
+        { tenantId: s.centro, id: arenaC.id },
+        { tenantId: s.norte, id: arenaN.id },
+      ]);
+      const other = await prisma.sale.create({
+        data: {
+          tenantId: s.centro,
+          userId: s.person.userId,
+          status: 'CONFIRMED',
+          folio: 'A-202612-000011',
+          subtotalCents: 25000,
+          totalCents: 25000,
+          paidCents: 25000,
+          debtCents: 0,
+          paymentStatus: 'PAID',
+          confirmedAt: new Date('2026-12-10T18:00:00.000Z'),
+        },
+      });
+      await prisma.saleItem.create({
+        data: {
+          tenantId: s.centro,
+          saleId: other.id,
+          productId: arenaC.id,
+          productName: 'Arena',
+          quantity: 1,
+          unitPriceCents: 25000,
+        },
+      });
+      const otherCash = await prisma.salePayment.create({
+        data: {
+          tenantId: s.centro,
+          saleId: other.id,
+          method: 'CASH',
+          amountCents: 25000,
+        },
+      });
+      await prisma.cashMovement.create({
+        data: {
+          tenantId: s.centro,
+          sessionId: s.centroTill.id,
+          actorUserId: s.person.userId,
+          occurredAt: new Date(),
+          kind: 'SALE_PAYMENT',
+          deltaCents: 25000,
+          method: 'CASH',
+          channelKey: 'CASH',
+          channelLabel: 'Efectivo',
+          sourceType: 'PAYMENT',
+          sourceId: otherCash.id,
+        },
+      });
+      const p1 = await preview(s);
+      const p2 = await request(server())
+        .post(`/sales/${other.id}/move/preview`)
+        .set(auth(s.person.token))
+        .send({ targetTenantId: s.norte });
+      expect(p2.status).toBe(200);
+      const key = randomUUID();
+      const [a, b] = await Promise.all([
+        move(s, body(s, p1.token), key),
+        request(server())
+          .post(`/sales/${other.id}/move`)
+          .set(auth(s.person.token))
+          .set('Idempotency-Key', key)
+          .send({
+            targetTenantId: s.norte,
+            targetCashSessionId: s.norteTill.id,
+            reason: 'Se registró en Centro por error',
+            token: prev(p2).token,
+          }),
+      ]);
+      const outcomes = [a, b].map((r) => [r.status, err(r).code ?? null]);
+      expect(outcomes).toContainEqual([201, null]);
+      expect(outcomes).toContainEqual([409, 'IDEMPOTENCY_KEY_REUSED']);
+      expect(
+        await prisma.saleMove.count({ where: { originTenantId: s.centro } }),
+      ).toBe(1);
     });
 
     it('the closing receipt of a session holding a moved sale parses and renders', async () => {

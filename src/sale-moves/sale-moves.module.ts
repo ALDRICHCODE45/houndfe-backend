@@ -23,6 +23,7 @@ import { DuplicateCheck } from '../customer-links/duplicates/duplicate-check.ser
 import { DuplicateCheckStore } from '../customer-links/duplicates/duplicate-check.store';
 import { MatchTokenSealer } from '../customer-links/duplicates/match-token';
 import { ProductLinksModule } from '../product-links/product-links.module';
+import { StockAlertsModule } from '../stock-alerts/stock-alerts.module';
 import { TenantContextGuard } from '../shared/tenant/tenant-context.guard';
 import { SaleMoveCommand } from './application/sale-move-command.service';
 import { SaleMoveEligibility } from './application/sale-move-eligibility.service';
@@ -44,6 +45,8 @@ import { SaleMovesController } from './presentation/sale-moves.controller';
     CustomerLinkCopiesModule,
     InventoryModule,
     CashRegisterModule,
+    // verify M2 — the low-stock edge of both branches (LowStockCrossing).
+    StockAlertsModule,
   ],
   controllers: [SaleMovesController],
   providers: [

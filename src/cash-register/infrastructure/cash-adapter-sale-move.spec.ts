@@ -7,7 +7,7 @@
  *   - SALE_MOVED_IN: one positive row per target payment, only into an OPEN
  *     session OWNED by the actor (the POS ledger rule, S3).
  *   - expected cash counts both (OPEN sessions) and never an afterClose row.
- *   - a SALE_MOVE movement resolves to the sale of its payment (closing
+ *   - a SALE_MOVE_OUT / SALE_MOVE_IN movement resolves to the sale of its payment (closing
  *     lines include the moved money).
  */
 import { expectedCashCents } from '../domain';
@@ -67,7 +67,7 @@ describe('planSaleMoveMovements', () => {
         deltaCents: -50000,
         method: 'CARD_DEBIT',
         channelLabel: 'Terminal EVO',
-        sourceType: 'SALE_MOVE',
+        sourceType: 'SALE_MOVE_OUT',
         sourceId: 'p-card',
         reason: 'Se registró en Centro por error',
       }),
@@ -88,6 +88,7 @@ describe('planSaleMoveMovements', () => {
         kind: 'SALE_MOVED_IN',
         deltaCents: 39000,
         sessionId: 's-2',
+        sourceType: 'SALE_MOVE_IN',
       }),
     ]);
   });
@@ -123,7 +124,7 @@ describe('recordSaleMove', () => {
     expect(host.db.movements[0]).toMatchObject({
       kind: 'SALE_MOVED_OUT',
       deltaCents: -700,
-      sourceType: 'SALE_MOVE',
+      sourceType: 'SALE_MOVE_OUT',
       sourceId: 'p-1',
       actorUserId: 'u2',
       reason: 'Se registró en Centro por error',
@@ -201,6 +202,28 @@ describe('recordSaleMove', () => {
       recordSaleMove(tx, host.tenantId, input),
     ).rejects.toMatchObject({ code: 'CASH_MOVEMENT_DUPLICATE_SOURCE' });
   });
+
+  it('verify H2 — a payment that arrived by a move (IN) can leave by the next move (OUT)', async () => {
+    const { host, tenantPrisma } = makeTenantHarness();
+    const tx = tenantPrisma.getClient();
+    seedActors(host, ['u1']);
+    seedSession(host);
+    const base = {
+      sessionId: 's-1',
+      actorId: 'u1',
+      reason: 'x x x',
+      payments: [{ paymentId: 'p-b', method: 'cash' as const, amountCents: 5 }],
+      occurredAt: new Date(),
+    };
+    await recordSaleMove(tx, host.tenantId, { ...base, direction: 'IN' });
+    await recordSaleMove(tx, host.tenantId, { ...base, direction: 'OUT' });
+    expect(
+      host.db.movements.map((m) => [m.kind, m.sourceType, m.sourceId]),
+    ).toEqual([
+      ['SALE_MOVED_IN', 'SALE_MOVE_IN', 'p-b'],
+      ['SALE_MOVED_OUT', 'SALE_MOVE_OUT', 'p-b'],
+    ]);
+  });
 });
 
 describe('expected cash with moved money (doc 79 §6)', () => {
@@ -208,7 +231,7 @@ describe('expected cash with moved money (doc 79 §6)', () => {
     sessionId: 's-1',
     channelKey: 'CASH',
     channelLabel: 'Efectivo',
-    sourceType: 'SALE_MOVE' as const,
+    sourceType: 'SALE_MOVE_OUT' as const,
   };
 
   it('counts SALE_MOVED_OUT / IN cash of an OPEN session and never an afterClose row', () => {
@@ -221,6 +244,7 @@ describe('expected cash with moved money (doc 79 §6)', () => {
             kind: 'SALE_MOVED_IN',
             deltaCents: 500,
             method: 'CASH',
+            sourceType: 'SALE_MOVE_IN' as const,
             sourceId: 'a',
           },
           {
@@ -243,6 +267,7 @@ describe('expected cash with moved money (doc 79 §6)', () => {
             kind: 'SALE_MOVED_IN',
             deltaCents: 900,
             method: 'CARD_DEBIT',
+            sourceType: 'SALE_MOVE_IN' as const,
             sourceId: 'd',
           },
         ],
@@ -260,7 +285,7 @@ describe('expected cash with moved money (doc 79 §6)', () => {
       method: 'CASH',
       channelKey: 'CASH',
       channelLabel: 'Efectivo',
-      sourceType: 'SALE_MOVE',
+      sourceType: 'SALE_MOVE_OUT',
       sourceId: 'p',
       actorUserId: 'u1',
       reason: 'x',
@@ -273,6 +298,32 @@ describe('expected cash with moved money (doc 79 §6)', () => {
     expect(toDomainMovement({ ...row, afterClose: false })).not.toHaveProperty(
       'afterClose',
     );
+  });
+
+  it('verify H2 — a row written with the former shared source SALE_MOVE reads by its direction', () => {
+    const legacy = {
+      id: 'm',
+      tenantId: 't',
+      sessionId: 's-1',
+      deltaCents: 5,
+      method: 'CASH',
+      channelKey: 'CASH',
+      channelLabel: 'Efectivo',
+      sourceType: 'SALE_MOVE',
+      sourceId: 'p',
+      actorUserId: 'u1',
+      reason: 'x',
+      afterClose: false,
+      occurredAt: new Date(),
+      createdAt: new Date(),
+    } as const;
+    expect(
+      toDomainMovement({ ...legacy, kind: 'SALE_MOVED_IN' }).sourceType,
+    ).toBe('SALE_MOVE_IN');
+    expect(
+      toDomainMovement({ ...legacy, kind: 'SALE_MOVED_OUT', deltaCents: -5 })
+        .sourceType,
+    ).toBe('SALE_MOVE_OUT');
   });
 });
 
@@ -293,8 +344,8 @@ describe('resolveMovementSales (M1)', () => {
       tenantPrisma.getClient(),
       host.tenantId,
       [
-        { id: 'm-1', sourceType: 'SALE_MOVE', sourceId: 'p-1' },
-        { id: 'm-2', sourceType: 'SALE_MOVE', sourceId: 'p-unknown' },
+        { id: 'm-1', sourceType: 'SALE_MOVE_OUT', sourceId: 'p-1' },
+        { id: 'm-2', sourceType: 'SALE_MOVE_IN', sourceId: 'p-unknown' },
       ],
     );
     expect(refs.get('m-1')).toEqual({
@@ -355,14 +406,14 @@ describe('closing sale lines with moved money (M1, H2)', () => {
       movement({
         kind: 'SALE_MOVED_OUT',
         deltaCents: -700,
-        sourceType: 'SALE_MOVE',
+        sourceType: 'SALE_MOVE_OUT',
         sourceId: 'p-o',
         occurredAt: at(2),
       }),
       movement({
         kind: 'SALE_MOVED_IN',
         deltaCents: 300,
-        sourceType: 'SALE_MOVE',
+        sourceType: 'SALE_MOVE_IN',
         sourceId: 'p-t',
         occurredAt: at(3),
       }),

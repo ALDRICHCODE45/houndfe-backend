@@ -5,46 +5,67 @@
  * same transaction through a nested CLS scope). Any failure → nothing changes
  * on either side.
  *
- * Lock order (consistent with the other writers):
+ * Lock order, as the code takes them (verify L2):
  *   1. advisory `sale-move:<origin>:<sale>` (one move of a sale at a time;
  *      a concurrent replay waits here and then finds the recorded move),
  *      then the POS / bot cancel key `sale-cancel:<origin>:<sale>` (a cancel
- *      and a move of the same sale serialize; the cancel takes the customer
- *      before that key, but FOR NO KEY UPDATE, which never conflicts with
- *      the FOR KEY SHARE of step 4);
+ *      and a move of the same sale serialize);
  *   2. the origin sale FOR UPDATE (cancel, abono and receipts take it after
  *      their own keys / sessions; a fully paid, unfulfilled sale has no
  *      other writer);
  *   3. the origin cash session(s), then the target session, FOR UPDATE (the
  *      POS ledger locks a session before a sale; the only writer that could
  *      hold the origin session and want THIS sale is an abono of it, refused
- *      anyway for a paid sale — a deadlock there is detected by PostgreSQL
- *      and answered 409 CONCURRENT_UPDATE_CONFLICT);
+ *      anyway for a paid sale);
  *   4. the customer rows FOR KEY SHARE, sorted by (tenant, id);
  *   5. the stock rows through the journal (products → lots → variants),
- *      origin and target tenant in (tenant, id) order, all taken BEFORE any
- *      stock write; the product-link advisory keys of a LINK_EXISTING come
- *      after (the link store never takes product rows).
+ *      tenant by tenant in tenant-id order, all taken BEFORE any stock
+ *      write; then, while writing: the product-link advisory keys and
+ *      product rows of a LINK_EXISTING (doc 75 link store), the rows of the
+ *      product / customer copies, the folio counter, the sessions again
+ *      (ledger, already held) and the backorder rows of the origin's
+ *      allocator (after the stock, journal order).
+ * Known inversions (PostgreSQL detects the deadlock and aborts one side;
+ * both sides answer 409 CONCURRENT_UPDATE_CONFLICT, retryable):
+ *   - customer DELETE takes the customer row FOR UPDATE and then, through
+ *     `sales.customerId ON DELETE SET NULL`, the sale rows: the opposite of
+ *     steps 2 → 4. The POS cancel takes the customer FOR NO KEY UPDATE
+ *     before the sale, which never conflicts with the FOR KEY SHARE of 4.
+ * Reads under the locks (verify L1): the sale, its facts, links, tills,
+ * catalog and folio peek are read on the MOVE's transaction client
+ * (SaleMoveReader through MoveTenantScope.runUnscoped). The membership /
+ * permission checks (BranchAuthority + the CASL factory) and the customer
+ * duplicate check (DuplicateCheck) read through their own root client (a
+ * separate pool connection): they live outside this module and take no
+ * client; their answers only gate the move (membership and grants are not
+ * locked by any writer of a move either).
  * Then, under the locks: membership + `move:Sale` in both branches and every
  * blocker of doc 79 §2 (SaleMovePreview.current → 422 MOVE_BLOCKED), the
  * token (409 CONFLICT with the changed sections), the resolutions (400).
- * Deadlocks, serialization failures and lock / transaction timeouts → 409
- * CONCURRENT_UPDATE_CONFLICT (retry).
+ * Deadlocks, serialization failures, lock / transaction timeouts and a
+ * connection-pool timeout (P2024) → 409 CONCURRENT_UPDATE_CONFLICT (retry).
+ * The same Idempotency-Key recorded at the same time for another sale
+ * (unique (originTenantId, idempotencyKey)) → 409 IDEMPOTENCY_KEY_REUSED.
  *
  * Writes (doc 79 §4-§6):
  *   - resolutions: product COPY / LINK_EXISTING, customer COPY /
  *     LINK_EXISTING (MoveResolutions, same transaction);
  *   - origin stock back as SALE_MOVE_RETURN (journal.reverseSale semantics,
- *     backorder allocation included);
+ *     backorder allocation included; a sale that itself arrived by a move
+ *     returns its SALE_MOVE_SALE rows, verify H2), then the low-stock edge
+ *     of that branch (verify M2);
  *   - the target folio, the new CONFIRMED sale (same lines, prices,
  *     discounts, totals, change and confirmedAt; payments on the chosen
  *     target methods), its stock out as SALE_MOVE_SALE (may go negative:
- *     the journal's only negative path) → warning NEGATIVE_STOCK;
+ *     the journal's only negative path) → warning NEGATIVE_STOCK, then the
+ *     low-stock edge of the target (verify M2);
  *   - the money: SALE_MOVED_OUT per payment out of the OPEN origin session
  *     (a closed one is phase 3: 409 ORIGIN_TILL_CLOSED_NOT_YET_SUPPORTED),
  *     SALE_MOVED_IN per target payment into the chosen OPEN target session
  *     of the actor; only for money that was in a till (a sale without till
- *     movements moves no till money);
+ *     movements moves no till money). A sale that arrived by a move takes
+ *     its money out of the till it entered (its SALE_MOVED_IN rows, per
+ *     payment, already net of the change: verify H2);
  *   - the origin sale MOVED; the SaleMove row (sessions, resolutions,
  *     idempotency key, the response for replays).
  * The same Idempotency-Key after a success returns the same 201 body.
@@ -63,6 +84,7 @@ import {
   type ICashLedger,
 } from '../../cash-register/cash-ledger.port';
 import { StockJournalWriter } from '../../inventory/infrastructure/stock-journal.writer';
+import { LowStockCrossing } from '../../stock-alerts/infrastructure/low-stock-crossing.service';
 import type { StockActor } from '../../inventory/domain/stock-journal.types';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { BranchAuthority } from '../../product-links/branch-authority';
@@ -134,9 +156,22 @@ const isRewardLine = (item: {
   (item.discountAmountCents ?? 0) > 0 &&
   item.prePriceCentsBeforeDiscount === item.unitPriceCents;
 
+/**
+ * verify L2 — a unique violation of (originTenantId, idempotencyKey): the
+ * same key recorded at the same time for ANOTHER sale (the same sale waits
+ * on lock 1 and replays instead).
+ */
+function isIdempotencyKeyRace(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code !== 'P2002') return false;
+  const meta = JSON.stringify(error.meta ?? {});
+  return /idempotencyKey/.test(meta) && /sale_moves|SaleMove/.test(meta);
+}
+
 function isConcurrencyFailure(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
-    if (['P2034', 'P2028'].includes(error.code)) return true;
+    // P2024: no pool connection in time (verify L1).
+    if (['P2034', 'P2028', 'P2024'].includes(error.code)) return true;
     if (
       error.code === 'P2002' &&
       /sale_moves|SaleMove/.test(JSON.stringify(error.meta ?? {}))
@@ -177,6 +212,7 @@ export class SaleMoveCommand {
     private readonly reader: SaleMoveReader,
     private readonly prisma: PrismaService,
     private readonly authority: BranchAuthority,
+    private readonly crossing: LowStockCrossing,
   ) {}
 
   async move(
@@ -211,6 +247,8 @@ export class SaleMoveCommand {
     } catch (error) {
       if (error instanceof MoveRuleError) throw moveHttpError(error);
       if (error instanceof HttpException) throw error;
+      if (isIdempotencyKeyRace(error))
+        throw moveHttpError(idempotencyKeyReused());
       if (isConcurrencyFailure(error)) {
         this.logger.warn(
           `Move of sale ${input.saleId} hit a concurrent update: ${
@@ -282,7 +320,9 @@ export class SaleMoveCommand {
           writableTillCount: 0,
         }),
       );
-    const sale = await this.reader.loadSale(originTenantId, saleId);
+    // The reader runs on the move's transaction client, unscoped (L1).
+    const read = <T>(fn: () => Promise<T>) => this.scope.runUnscoped(fn);
+    const sale = await read(() => this.reader.loadSale(originTenantId, saleId));
     if (!sale) throw saleNotFound();
 
     // 3. The tills: origin session(s) of the sale's money, then the target.
@@ -313,10 +353,12 @@ export class SaleMoveCommand {
 
     // 4. Customers (pinned: they cannot disappear under the move).
     const linkedCustomer = sale.customerId
-      ? await this.reader.linkedCustomer(
-          originTenantId,
-          sale.customerId,
-          targetTenantId,
+      ? await read(() =>
+          this.reader.linkedCustomer(
+            originTenantId,
+            sale.customerId as string,
+            targetTenantId,
+          ),
         )
       : null;
     const chosenCustomer =
@@ -339,7 +381,7 @@ export class SaleMoveCommand {
     ]);
 
     // 5. Stock rows of both sides, tenant by tenant in (tenant, id) order.
-    const links = await this.reader.lineLinks(sale, targetTenantId);
+    const links = await read(() => this.reader.lineLinks(sale, targetTenantId));
     const stockIds = new Map<string, string[]>([
       [originTenantId, sale.items.map((i) => i.productId)],
       [
@@ -365,12 +407,8 @@ export class SaleMoveCommand {
     }
 
     // Under the locks: permissions, blockers, token, resolutions.
-    const current = await this.preview.current(
-      userId,
-      originTenantId,
-      saleId,
-      targetTenantId,
-      now,
+    const current = await read(() =>
+      this.preview.current(userId, originTenantId, saleId, targetTenantId, now),
     );
     const check = this.signer.verify(body.token, current.hashes, now);
     if (check.result === 'MALFORMED')
@@ -432,8 +470,8 @@ export class SaleMoveCommand {
       this.store.originDetail(originTenantId, saleId),
     );
     if (!detail) throw saleNotFound();
-    await inOrigin(() =>
-      this.journal.reverseSale(
+    await inOrigin(async () => {
+      const back = await this.journal.reverseSale(
         {
           saleId,
           actor,
@@ -446,8 +484,11 @@ export class SaleMoveCommand {
           })),
         },
         now,
-      ),
-    );
+      );
+      // The low-stock edge of the origin (re-arm), like a cancellation (M2).
+      if (back.status === 'REVERSED')
+        await this.crossing.record(back.movements);
+    });
 
     // c) The target sale with its folio.
     const folio = await inTarget(() =>
@@ -468,6 +509,8 @@ export class SaleMoveCommand {
         sellerUserId: seller,
         customerId: targetCustomerId,
         register: targetSession.registerName,
+        // The origin's channel (verify L3): an ONLINE sale stays ONLINE.
+        channel: detail.channel,
         folio,
         confirmedAt: sale.confirmedAt,
         subtotalCents: sale.subtotalCents,
@@ -518,22 +561,17 @@ export class SaleMoveCommand {
             method: p.method,
             amountCents: p.amountCents,
             reference: p.reference,
-            metadataJson: method
-              ? {
-                  catalog: {
-                    paymentMethodId: method.paymentMethodId,
-                    name: method.name,
-                  },
-                }
-              : null,
+            // verify L3 — the origin metadata is kept; a card / transfer
+            // takes the target catalog method chosen.
+            metadataJson: targetPaymentMetadata(p.metadataJson, method),
           };
         }),
       }),
     );
 
     // d) Target stock out (SALE_MOVE_SALE; may go negative, S6).
-    const out = await inTarget(() =>
-      this.journal.chargeMovedSale(
+    const out = await inTarget(async () => {
+      const rows = await this.journal.chargeMovedSale(
         detail.items.map((item) => {
           const target = targetOf.get(item.id)!;
           return {
@@ -544,8 +582,11 @@ export class SaleMoveCommand {
         }),
         { saleId: created.saleId, actor },
         now,
-      ),
-    );
+      );
+      // The low-stock edge of the target (flag), like a charge (M2).
+      await this.crossing.record(rows);
+      return rows;
+    });
     if (out.some((row) => row.balanceAfter < 0)) warnings.add('NEGATIVE_STOCK');
 
     // e) The money (only what was in a till).
@@ -557,11 +598,19 @@ export class SaleMoveCommand {
       })),
       detail.changeDueCents,
     );
+    // A payment's till: its PAYMENT row, or — the sale arrived by a move
+    // (verify H2) — its SALE_MOVED_IN row, whose amount is what entered
+    // (already net of the change).
     const sessionOf = new Map(
       movements
-        .filter((m) => m.sourceType === 'PAYMENT')
+        .filter((m) => m.sourceType === 'PAYMENT' || m.kind === 'SALE_MOVED_IN')
         .map((m) => [m.sourceId, m.sessionId]),
     );
+    const movedIn = new Map<string, number>();
+    for (const m of movements)
+      if (m.kind === 'SALE_MOVED_IN')
+        movedIn.set(m.sourceId, (movedIn.get(m.sourceId) ?? 0) + m.deltaCents);
+    for (const [paymentId, cents] of movedIn) amounts.set(paymentId, cents);
     const tilled = detail.payments.filter((p) => sessionOf.has(p.id));
     for (const session of originSessions) {
       const payments = tilled.filter((p) => sessionOf.get(p.id) === session.id);
@@ -693,11 +742,7 @@ export class SaleMoveCommand {
       json.requestHash !== input.requestHash ||
       !json.response
     )
-      throw new MoveRuleError(
-        409,
-        'IDEMPOTENCY_KEY_REUSED',
-        'This Idempotency-Key was already used for another move',
-      );
+      throw idempotencyKeyReused();
     return json.response;
   }
 
@@ -827,6 +872,33 @@ export class SaleMoveCommand {
     }
     return out;
   }
+}
+
+const idempotencyKeyReused = () =>
+  new MoveRuleError(
+    409,
+    'IDEMPOTENCY_KEY_REUSED',
+    'This Idempotency-Key was already used for another move',
+  );
+
+/**
+ * verify L3 — the target payment's metadata: the origin payment's keys kept,
+ * with `catalog` replaced by the target method chosen (card / transfer).
+ * Cash (no method) keeps the origin metadata as it was.
+ */
+export function targetPaymentMetadata(
+  origin: Prisma.JsonValue | null,
+  method: { paymentMethodId: string; name: string } | null,
+): Prisma.InputJsonValue | null {
+  const base =
+    origin !== null && typeof origin === 'object' && !Array.isArray(origin)
+      ? origin
+      : null;
+  if (!method) return (base ?? null) as Prisma.InputJsonValue | null;
+  return {
+    ...(base ?? {}),
+    catalog: { paymentMethodId: method.paymentMethodId, name: method.name },
+  } as Prisma.InputJsonValue;
 }
 
 /** The preview pieces the resolution rules read. */

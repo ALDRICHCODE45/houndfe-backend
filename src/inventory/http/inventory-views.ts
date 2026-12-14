@@ -174,11 +174,12 @@ export function toMovementView(
     group: { type: row.groupType, id: row.groupId },
     saleId,
     saleFolio: saleId === null ? null : (saleFolios.get(saleId) ?? null),
-    // move-sale / T2 (doc 79 §5) — only on the rows of a moved sale.
+    // move-sale / T2 (doc 79 §5) — only on the rows of a moved sale
+    // (keyed by the row: a re-moved sale has one move per side, verify H2).
     ...(saleId !== null &&
     (row.type === 'SALE_MOVE_RETURN' || row.type === 'SALE_MOVE_SALE') &&
-    saleMoves.has(saleId)
-      ? { move: saleMoves.get(saleId) }
+    saleMoves.has(row.id)
+      ? { move: saleMoves.get(row.id) }
       : {}),
     actor: { displayName: row.actorDisplayName },
     quantityScale: scale,

@@ -16,7 +16,11 @@
  *      tenant by tenant in (tenant, id) order.
  */
 import { Injectable } from '@nestjs/common';
-import { Prisma, type SalePaymentMethod } from '@prisma/client';
+import {
+  Prisma,
+  type SaleChannel,
+  type SalePaymentMethod,
+} from '@prisma/client';
 import { lockSaleCancellation } from '../../chatbot-requests/infrastructure/sale-cancellation-requests';
 import { OutboxWriterService } from '../../shared/outbox/outbox-writer.service';
 import type { OutboxPayload } from '../../shared/outbox/outbox.types';
@@ -47,6 +51,8 @@ export interface TargetSaleInput {
   sellerUserId: string | null;
   customerId: string | null;
   register: string;
+  /** The origin sale's channel (verify L3). */
+  channel: SaleChannel;
   folio: string;
   confirmedAt: Date | null;
   subtotalCents: number;
@@ -128,22 +134,40 @@ export class SaleMoveStore {
   }
 
   /**
-   * The till movements of the sale's money in the origin (its payments and
-   * its change): payment id → session id (the change maps to the sale id).
+   * The till movements of the sale's money in the origin: its payments
+   * (`PAYMENT`), its change (`SALE`, sourceId = the sale) and — for a sale
+   * that itself arrived by a move (verify H2) — the `SALE_MOVED_IN` rows of
+   * its payments (the money that entered this branch with it; already net
+   * of the change). A payment's row carries its session and amount.
    */
   async originMovements(
     originTenantId: string,
     saleId: string,
     paymentIds: string[],
   ): Promise<
-    Array<{ sourceType: string; sourceId: string; sessionId: string }>
+    Array<{
+      kind: string;
+      sourceType: string;
+      sourceId: string;
+      sessionId: string;
+      deltaCents: number;
+    }>
   > {
     return this.db().$queryRaw<
-      Array<{ sourceType: string; sourceId: string; sessionId: string }>
+      Array<{
+        kind: string;
+        sourceType: string;
+        sourceId: string;
+        sessionId: string;
+        deltaCents: number;
+      }>
     >(Prisma.sql`
-      SELECT "sourceType", "sourceId", "sessionId" FROM "cash_movements"
+      SELECT "kind"::text AS "kind", "sourceType", "sourceId", "sessionId",
+             "deltaCents"
+        FROM "cash_movements"
        WHERE "tenantId" = ${originTenantId}
          AND (("sourceType" = 'PAYMENT' AND "sourceId" = ANY(${paymentIds}::text[]))
+           OR ("kind" = 'SALE_MOVED_IN' AND "sourceId" = ANY(${paymentIds}::text[]))
            OR ("sourceType" = 'SALE' AND "sourceId" = ${saleId}))
        ORDER BY "occurredAt", "id"`);
   }
@@ -194,6 +218,7 @@ export class SaleMoveStore {
       select: {
         sellerUserId: true,
         changeDueCents: true,
+        channel: true,
         items: {
           where: { tenantId: originTenantId },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -302,7 +327,7 @@ export class SaleMoveStore {
         sellerUserId: input.sellerUserId,
         customerId: input.customerId,
         status: 'CONFIRMED',
-        channel: 'POS',
+        channel: input.channel,
         register: input.register,
         deliveryStatus: 'DELIVERED',
         subtotalCents: input.subtotalCents,

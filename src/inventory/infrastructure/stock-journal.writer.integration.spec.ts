@@ -403,6 +403,74 @@ describeIfDb('StockJournalWriter (PostgreSQL integration)', () => {
     ).toBe(70);
   });
 
+  it('verify H1 — a moved-in sale (SALE_MOVE_SALE rows) is reversed like any sale: cancel restores, then ALREADY_REVERSED', async () => {
+    const product = await db().product.create({
+      data: { name: 'Destino', tenantId: TENANT, quantity: 1 },
+    });
+    await tx(() =>
+      writer.chargeMovedSale(
+        [{ productId: product.id, quantity: 3 }],
+        { saleId: 'sale-in', actor: ACTOR },
+        NOW,
+      ),
+    );
+    const later = new Date(NOW.getTime() + 1000);
+    const back = await tx(() =>
+      writer.reverseSale(
+        {
+          saleId: 'sale-in',
+          actor: ACTOR,
+          // The original confirmation (may predate the journal): never the
+          // legacy path when the journal holds the sale's rows.
+          confirmedAt: new Date('2020-01-01T00:00:00.000Z'),
+          lines: [{ productId: product.id, quantity: 3 }],
+        },
+        later,
+      ),
+    );
+    expect(back.status).toBe('REVERSED');
+    expect(
+      back.status === 'REVERSED' &&
+        back.movements.map((m) => [m.type, m.delta, m.balanceAfter]),
+    ).toEqual([['SALE_CANCELLATION', 3, 1]]);
+    expect(
+      (await db().product.findUniqueOrThrow({ where: { id: product.id } }))
+        .quantity,
+    ).toBe(1);
+    expect(
+      await tx(() =>
+        writer.reverseSale({ saleId: 'sale-in', actor: ACTOR }, later),
+      ),
+    ).toEqual({ status: 'ALREADY_REVERSED', movements: [] });
+
+    // verify H2 — a re-move returns them the same way (SALE_MOVE_RETURN).
+    await tx(() =>
+      writer.chargeMovedSale(
+        [{ productId: product.id, quantity: 2 }],
+        { saleId: 'sale-in-2', actor: ACTOR },
+        later,
+      ),
+    );
+    const moved = await tx(() =>
+      writer.reverseSale(
+        {
+          saleId: 'sale-in-2',
+          actor: ACTOR,
+          reversalType: 'SALE_MOVE_RETURN',
+        },
+        later,
+      ),
+    );
+    expect(
+      moved.status === 'REVERSED' &&
+        moved.movements.map((m) => [m.type, m.delta]),
+    ).toEqual([['SALE_MOVE_RETURN', 2]]);
+    expect(
+      (await db().product.findUniqueOrThrow({ where: { id: product.id } }))
+        .quantity,
+    ).toBe(1);
+  });
+
   it('serialises concurrent charges so exactly one of two oversells fails', async () => {
     const product = await db().product.create({
       data: { name: 'Race', tenantId: TENANT, quantity: 10 },

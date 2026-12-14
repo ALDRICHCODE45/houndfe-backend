@@ -59,7 +59,9 @@ export interface ICashLedger {
    * session (OPEN, not frozen; any owner) as SALE_MOVED_OUT, or IN to the
    * actor's own OPEN target session as SALE_MOVED_IN; one row per payment
    * (`amountCents` = what it left in the till, cash net of change; zero
-   * skipped), source SALE_MOVE + the payment id, `reason` the move reason.
+   * skipped), source SALE_MOVE_OUT / SALE_MOVE_IN + the payment id (one
+   * type per direction: a re-moved sale's payment has both), `reason` the
+   * move reason.
    * Requires the caller's transaction bound to that session's tenant.
    */
   recordSaleMove(input: {

@@ -86,18 +86,20 @@ export interface SaleMoveRefReader {
 
 const MOVE_TYPES = new Set(['SALE_MOVE_RETURN', 'SALE_MOVE_SALE']);
 
+/**
+ * The refs are keyed by the kardex ROW id (verify H2): a re-moved sale is the
+ * target of one move (its `SALE_MOVE_SALE` rows) and the origin of the next
+ * (its `SALE_MOVE_RETURN` rows), so a sale id cannot pick the move.
+ */
 export async function loadSaleMoveRefs(
   db: SaleMoveRefReader,
   tenantId: string,
-  rows: readonly Pick<StockMovement, 'groupType' | 'groupId' | 'type'>[],
+  rows: readonly Pick<StockMovement, 'id' | 'groupType' | 'groupId' | 'type'>[],
 ): Promise<Map<string, SaleMoveRef>> {
-  const ids = [
-    ...new Set(
-      rows
-        .filter((r) => r.groupType === 'SALE' && MOVE_TYPES.has(r.type))
-        .map((r) => r.groupId),
-    ),
-  ];
+  const moved = rows.filter(
+    (r) => r.groupType === 'SALE' && MOVE_TYPES.has(r.type),
+  );
+  const ids = [...new Set(moved.map((r) => r.groupId))];
   if (ids.length === 0) return new Map();
   const moves = await db.saleMove.findMany({
     where: {
@@ -117,7 +119,9 @@ export async function loadSaleMoveRefs(
       targetSale: { select: { folio: true } },
     },
   });
-  const out = new Map<string, SaleMoveRef>();
+  // The move a sale left by (origin) and the one it arrived by (target).
+  const leftBy = new Map<string, SaleMoveRef>();
+  const arrivedBy = new Map<string, SaleMoveRef>();
   for (const m of moves) {
     const ref: SaleMoveRef = {
       originTenantId: m.originTenantId,
@@ -127,9 +131,17 @@ export async function loadSaleMoveRefs(
       targetBranchName: m.targetTenant.name,
       targetFolio: m.targetSale?.folio ?? null,
     };
-    if (m.originTenantId === tenantId) out.set(m.originSaleId, ref);
+    if (m.originTenantId === tenantId) leftBy.set(m.originSaleId, ref);
     if (m.targetTenantId === tenantId && m.targetSaleId)
-      out.set(m.targetSaleId, ref);
+      arrivedBy.set(m.targetSaleId, ref);
+  }
+  const out = new Map<string, SaleMoveRef>();
+  for (const row of moved) {
+    const ref =
+      row.type === 'SALE_MOVE_RETURN'
+        ? leftBy.get(row.groupId)
+        : arrivedBy.get(row.groupId);
+    if (ref) out.set(row.id, ref);
   }
   return out;
 }

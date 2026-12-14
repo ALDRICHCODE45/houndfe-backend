@@ -73,8 +73,11 @@ export type CashHandoverKind = 'WITHDRAWAL' | 'FLOAT';
  *   - REFUND   -> the actual refund settlement id
  *   - MANUAL   -> a caller-generated movement id (requires a reason)
  *   - DRIVER_HANDOVER -> the received driver cash handover id (S9)
- *   - SALE_MOVE -> the sale payment id the moved money belongs to (doc 79
- *                  §6; origin payment for OUT, target payment for IN)
+ *   - SALE_MOVE_OUT / SALE_MOVE_IN -> the sale payment id the moved money
+ *                  belongs to (doc 79 §6; the payment of the sale that left
+ *                  for OUT, the new sale's payment for IN). One type per
+ *                  direction (verify H2): a re-moved sale's payment arrived
+ *                  by one move (IN) and leaves by the next (OUT).
  */
 export type CashSourceType =
   | 'PAYMENT'
@@ -82,7 +85,8 @@ export type CashSourceType =
   | 'REFUND'
   | 'MANUAL'
   | 'DRIVER_HANDOVER'
-  | 'SALE_MOVE';
+  | 'SALE_MOVE_OUT'
+  | 'SALE_MOVE_IN';
 
 /** Physical cash is pooled under one channel; non-cash keeps catalog detail. */
 export interface CashChannel {
