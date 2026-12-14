@@ -65,7 +65,8 @@ Si cualquier paso falla, no cambia nada.
                 "options": ["COPY", "NO_CUSTOMER"] },
   "payments": [
     { "paymentId": "…", "method": "CARD_DEBIT", "amountCents": 50000, "originMethodName": "Terminal EVO",
-      "targetMethodOptions": [ { "paymentMethodId": "…", "name": "Terminal EVO", "suggested": true } ] },
+      "targetMethodOptions": [ { "paymentMethodId": "…", "name": "Terminal EVO", "type": "CARD_DEBIT", "suggested": true },
+                               { "paymentMethodId": "…", "name": "Clip", "type": "CARD_DEBIT", "suggested": false } ] },
     { "paymentId": "…", "method": "CASH", "amountCents": 20000 }
   ],
   "originTill": { "cashSessionId": "…", "status": "OPEN" | "CLOSED", "registerName": "Caja 1" },
@@ -76,7 +77,7 @@ Si cualquier paso falla, no cambia nada.
 - Productos: vinculados por el grupo de productos vinculados (doc 75); si no, `NOT_LINKED` con `COPY` (copia vinculada, **sin stock**, doc 75 §4) o `LINK_EXISTING` (candidatos por SKU y código de barras, §6.1 del doc 75). Variantes: se usa el vínculo de variantes; si la variante no está vinculada, mismo tratamiento.
 - Stock: lo que hay en el destino y cómo queda; si queda negativo, `negativeWarning: true` (se permite).
 - Cliente: el vinculado allá (doc 76), o `COPY` (copia vinculada, doc 76 §4) o `NO_CUSTOMER`.
-- Pagos: el efectivo va al efectivo de la caja destino; cada pago con tarjeta o transferencia necesita un método del catálogo del destino (sugerido por nombre y categoría).
+- Pagos: el efectivo va al efectivo de la caja destino; cada pago con tarjeta o transferencia necesita un método del catálogo del destino. `targetMethodOptions` trae **todos** los métodos activos del destino que se pueden elegir para ese pago (id, nombre, tipo) y marca uno `suggested` (mismo nombre, si no, mismo tipo), para mostrar el selector sin otra llamada.
 - `token`: cambia si cambia algo de lo mostrado (venta, stock, vínculos, cajas). Válido 15 minutos.
 
 ## 4. Mover
@@ -105,12 +106,15 @@ Si cualquier paso falla, no cambia nada.
 - Nunca entra ni sale efectivo físico por esta operación: es una corrección de registro. El efectivo físico ya está donde está.
 
 ## 7. Lecturas
+- **Venta original `MOVED`**: `GET /sales/:id` sigue devolviendo sus líneas y pagos tal como eran, **solo lectura** (no se puede editar, cobrar, cancelar ni volver a mover). Su deuda queda en 0 (solo se mueven ventas pagadas completas).
+- **Reportes que cambian**: las ventas `MOVED` quedan fuera de los totales e indicadores del origen (resumen de ventas de la sucursal, serie de ventas, reporte del vendedor y analíticas que hoy cuentan `CONFIRMED`/`CANCELED`); la venta nueva cuenta en el destino. La lista de ventas las muestra con estado `MOVED` y filtro propio.
+- **Correcciones en el corte**: se leen en el detalle de la caja y del corte existentes (el endpoint exacto y la forma de cada fila — folio de la venta, sucursal destino, monto por método, quién, cuándo, motivo — se fijan en la fase 3 y quedan en este doc).
 - `GET /sales/:id`: `movedTo` (en la original) / `movedFrom` (en la nueva): `{ tenantId, branchName, saleId|null, folio, by: { userId, name }, at, reason }`. `saleId` solo con `read:Sale` en esa sucursal.
 - Estado `MOVED` en la lista de ventas y en el filtro de estado. Las ventas `MOVED` no cuentan en reportes de ventas del origen (como las canceladas, pero aparte); la venta nueva cuenta en el destino con su **fecha original de venta** (`confirmedAt` original) y la fecha de movimiento aparte.
 - Historial: evento en las dos ventas; aviso a gerentes de las dos sucursales (notificación interna).
 
 ## 8. Permisos
-Clave nueva `move:Sale`, en **las dos** sucursales (origen y destino), más ser miembro de ambas.
+Clave nueva `move:Sale` (acción `move`, sujeto `Sale`), en **las dos** sucursales (origen y destino), más ser miembro de ambas. Se asigna de fábrica al rol Gerente.
 
 ## 9. Puntos abiertos (con propuesta)
 1. **Precios y promociones distintos en el destino:** se conservan los precios, descuentos y promociones tal como se cobraron (propuesta del FE, aceptada). El uso de capacidad de una promoción queda en el origen.
