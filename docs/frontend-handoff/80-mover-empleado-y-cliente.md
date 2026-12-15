@@ -386,15 +386,21 @@ Bloqueos, en orden: el cliente del origen con `FOR UPDATE` (se vuelven a revisar
 Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quotationsMoved": [{ "fromId", "toId", "toFolio" }], "quotationsKept": n, "movedAt" }`. Los errores son los mismos que en §3.3: `MOVE_BLOCKED`, `CONFLICT`, idempotencia e `INVALID_ARGUMENT`.
 
 **Fase 3 — aclaraciones y desvíos de la implementación:**
-- Orden: primero la clave advisory `customer-move:<origen>:<cliente>` (una repetición con la misma llave espera y encuentra el rastro), luego el cliente con `FOR UPDATE`, luego sus cotizaciones `DRAFT`/`SENT` con `FOR UPDATE` por id, luego lo del motor de copias y el contador de folios del destino.
+- Orden de bloqueos (corregido después de la verificación):
+  1. la clave advisory `customer-move:<origen>:<cliente>` (una repetición con la misma llave espera y encuentra el rastro);
+  2. las claves advisory de vínculos del doc 76 `customer-link-source:<sucursal>:<cliente>`, ordenadas y en una sola ronda: la del cliente del origen, la del cliente vinculado del destino (`USE_LINKED`) y la del cliente de `LINK_EXISTING`. Es el mismo orden que usan «Copiar a», vincular y desvincular, el crédito compartido y el saldo a favor compartido (primero la clave, después la fila del cliente), así que ya no se cruzan con el movimiento. Con las claves tomadas se vuelve a leer el vínculo: si el cliente vinculado del destino cambió → 409 `CONFLICT` con `changed: ["blockers"]`;
+  3. el cliente del origen con `FOR UPDATE`;
+  4. sus cotizaciones `DRAFT`/`SENT` con `FOR UPDATE` por id;
+  5. las filas de vínculos del motor de copias (vuelve a tomar las mismas claves, sin esperar) y el contador de folios del destino.
+- Los productos vinculados y los del destino no se bloquean: antes de escribir cada cotización se vuelven a traducir sus líneas; si alguna perdió su producto allá (se desvinculó o se archivó después de la revisión) → 409 `CONFLICT` con `changed: ["quotations"]` y no se mueve nada.
 - Deuda o saldo a favor bajo el bloqueo se revisan **antes** que el token: si aparecieron después de la vista previa → 422 `MOVE_BLOCKED` (no 409). Lo demás que cambió (permiso en el destino, otra cotización, otro duplicado, otro vinculado) → 409 `CONFLICT` con `changed`. Token vencido → 409 `MOVE_TOKEN_EXPIRED`; inválido → 400 `MOVE_TOKEN_INVALID`.
 - `onDuplicate` en `MOVE`: obligatorio si la vista previa trajo `targetMatches` (si falta, 400 `INVALID_ARGUMENT`); sin duplicados se puede omitir (= `CREATE_NEW`). `LINK_EXISTING` solo acepta un `customerId` de `targetMatches` (si no, 400). `CREATE_NEW` guarda «Es otro cliente» con cada duplicado mostrado, como «Copiar a» con `CREATE`, para que no se vuelva a preguntar.
 - Permisos: alcanza con `move:Customer` en las dos sucursales (§2). `CREATE_NEW` y `LINK_EXISTING` no piden además `create:Customer` / `update:Customer`, a diferencia de «Copiar a».
 - La copia lleva direcciones y mascotas activas (las mascotas se crean por el mismo camino que `POST /customers/:id/pets`). Si los datos del cliente no caben en el alta del destino, la respuesta es 422 `CUSTOMER_COPY_INVALID` y no se mueve nada.
-- Cotización movida: mismo estado, vigencia, notas, totales y líneas (con el producto y la variante del destino). La lista de precios por producto se traduce a la del producto del destino por su lista global (si no hay, `null`). Las promociones son de cada sucursal: se quita su id y se conservan los montos de descuento. El vendedor se conserva si es miembro del destino; si no, queda quien movió.
+- Cotización movida: mismo estado, vigencia, notas, totales y líneas (con el producto y la variante del destino). La lista de precios por producto se traduce a la del producto del destino con la misma lista global; si el destino no la tiene, o si la lista del origen ya no existe, queda `null` (nunca se toma otra lista del producto). Las promociones son de cada sucursal: se quita su id y se conservan los montos de descuento. El vendedor se conserva si es miembro del destino; si no, queda quien movió.
 - Cotización original: `CANCELLED` con `cancelReason: "OTHER"`, y el texto «Movida a Norte — C-…» se guarda en la columna nueva `quotations.cancelNote`. **Pendiente:** las lecturas de cotizaciones todavía no devuelven `cancelNote`.
 - El paso 6 (aviso `CUSTOMER_MOVED`) es de la fase 4.
-- Si una edición de cotización asigna a este cliente al mismo tiempo, los bloqueos se pueden cruzar: 409 `CONCURRENT_UPDATE_CONFLICT` (se reintenta con la misma llave).
+- Asignar un cliente (cotización nueva o existente, borrador del POS) y convertir una cotización en venta revisan «no se movió» con la fila del cliente bloqueada (`FOR KEY SHARE`) en la misma transacción que escribe: si un movimiento está en curso, esperan a que termine y responden 409 `CUSTOMER_MOVED`. Crear o asignar una cotización bloquea primero al cliente y luego la cotización (el mismo orden que el movimiento). La conversión bloquea primero la cotización, así que con un movimiento al mismo tiempo puede responder 409 `CONCURRENT_UPDATE_CONFLICT` (se reintenta con la misma llave).
 - Modelo `CustomerMove` (`fromTenantId`, `fromCustomerId`, `toTenantId`, `toCustomerId`, `mode`, `reason`, `resultJson`, `movedById`, `movedAt`, `idempotencyKey`; único por `(fromTenantId, idempotencyKey)`) y, en `customers`, las columnas `movedToTenantId`, `movedToCustomerId` y `movedAt`. Migración `20270115000000_customer_move` (solo agrega).
 
 ### 4.4 Lecturas después de mover
@@ -428,6 +434,10 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
 - `CUSTOMER_MOVED` sale en: `PUT /sales/drafts/:id/customer` (también si ya era el cliente de ese borrador), `POST /sales/drafts/:id/charge`, crear cotización con `customerId`, asignar cliente a una cotización y convertir en venta una cotización de un cliente movido (las que se quedaron en el origen). Las rutas del bot no cambian (§7.4).
 - Desarchivar (`POST /customers/:id/restore`) un cliente movido → 409 `CUSTOMER_MOVED` con el mismo cuerpo. Un cliente archivado a mano se restaura como siempre.
 - El evento `MOVED` del historial de vínculos ya se registra en la fase 3 (`op: "MOVED"`, `status: "MOVED"`, origen → destino), en la misma transacción. `GET /customers/:id/linked/:tenantId/sales` y el aviso siguen en la fase 4.
+- **Pendiente** (conocido, fuera de esta fase):
+  - las rutas del bot no revisan `CUSTOMER_MOVED` (decisión del dueño, §7.4): un cobro del bot todavía puede dejar deuda en el cliente archivado del origen;
+  - mover una venta (doc 79) puede asignarla en el destino a un cliente vinculado que está archivado por un movimiento;
+  - devolver saldo a favor al cancelar una venta que lo usó de otra sucursal puede abonarlo a un cliente archivado por un movimiento.
 
 ## 5. Crear usuario con sucursal (S8)
 
