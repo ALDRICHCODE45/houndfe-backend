@@ -285,11 +285,13 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   - Orden: `movedAt` y luego `id`, del más nuevo al más viejo. `name` es el nombre actual de cada sucursal.
   - `reassigned` / `kept`: cuántos ítems se reasignaron y cuántos se quedaron como estaban en ese movimiento.
   - Una persona sin movimientos que toquen la sucursal (o que no existe) responde `{ "items": [] }`, no 404.
+  - Un `:userId` que no es un UUID responde 400 (antes podía dar 500).
 - Aviso `STAFF_MOVED`, enviado a quienes tienen `move:User` en las dos sucursales y a la persona.
 
   **Fase 4 (implementado):**
   - Es un aviso de la bandeja (`GET /notifications`), sin correo, igual que `SALE_MOVED` del doc 79. El mover escribe un aviso por sucursal en su misma transacción: si el mover falla no hay aviso, y una repetición con la misma llave no avisa otra vez.
   - En cada sucursal lo reciben quienes tienen `move:User` allá al momento de entregarlo. En el destino también lo recibe la persona movida, si sigue siendo miembro allá, con su propio texto. Lo ve al entrar a la sucursal nueva.
+  - El texto propio («Te movieron a Norte», `self: true` en el `payload`) sale solo en el destino. Si la persona movida tiene `move:User` en el origen (por ejemplo, con «Se queda en las dos»), allá recibe el aviso de quienes administran, sin `self`.
   - `type: "STAFF_MOVED"`. Textos:
     - quienes administran: título «Empleado movido a otra sucursal» (origen) o «Empleado movido desde otra sucursal» (destino); cuerpo «Ana López: de Centro a Norte, por Luis · Motivo: …», con «· Se queda en las dos sucursales» cuando `keepOrigin` es verdadero;
     - la persona: título «Te movieron a Norte» («Ahora también trabajas en Norte» con `keepOrigin`), cuerpo «Luis te movió de Centro a Norte · Motivo: …».
@@ -365,7 +367,7 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
       "reason": { "code": "PRODUCT_NOT_IN_TARGET", "message": "«Croqueta X 20 kg» no está vinculada en Norte." } }
   ],
   "staysInOrigin": { "sales": 12, "drafts": 1, "openOrders": 0, "backorders": 0, "chatbotRequests": 0 },
-  "warnings": [ { "code": "OPEN_DRAFTS_STAY", "message": "1 borrador de Juan se queda en Centro." } ]
+  "warnings": [ { "code": "OPEN_DRAFTS_STAY", "message": "1 borrador de Juan Pérez se queda en Centro." } ]
 }
 ```
 
@@ -384,8 +386,9 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 - `copies`: los grupos de «Copiar a» con todo incluido (`data`, `fiscal`, `commercial`, `notes` en `true`), más el número de direcciones y de mascotas activas. Con `CREATE_NEW` también se copian los valores propios de crédito del cliente (`creditEnabled`, `creditLimitCents`, `creditDays`, `creditNote`); el saldo a favor y la confianza no.
 - `targetMatches`: la regla de duplicados de «Copiar a» (doc 76): clientes no archivados del destino con el mismo teléfono o correo, que no están en su grupo y que no se marcaron «Es otro cliente». `matchedBy` usa los valores del doc 76 (`"PHONE"`, `"EMAIL"`), no `"phone"` como en el ejemplo. `customerId` sale solo si tienes `read:Customer` en el destino; si no, `null` (nombre y `matchedBy` siempre).
 - Una cotización es `movable: false` (`PRODUCT_NOT_IN_TARGET`, con el nombre de la primera línea que falla) si alguna línea no tiene producto (o variante) vinculado en el destino, si ese producto está archivado allá, si es una línea de paquete (presentación) o si es una línea a granel y el producto de allá no se vende a granel.
+- **Fase 4 — aclaración (2026-12-15):** `DRAFT` y `SENT` siguen la misma regla. No cuentan el estado, la vigencia (una `DRAFT` vencida también pasa), la lista de precios, las promociones ni si no tiene líneas (una cotización sin líneas pasa). `PRODUCT_NOT_IN_TARGET` es el único `reason.code`. El mensaje es «`«<producto de la línea>» no está vinculada en <destino>.`», sea cual sea de las cuatro causas.
 - `staysInOrigin`: `sales` = ventas que no son borrador; `drafts` = borradores; `openOrders` = ventas confirmadas con entrega `PENDING` o `SHIPPED`; `backorders` = `WAITING` o `RESERVED`; `chatbotRequests` = `NEW` o `IN_PROGRESS`.
-- `warnings`: solo `OPEN_DRAFTS_STAY` (cuando hay borradores).
+- `warnings`: solo `OPEN_DRAFTS_STAY` (cuando hay borradores). El mensaje usa el nombre completo del cliente, el mismo que los demás mensajes del movimiento: «1 borrador de Juan Pérez se queda en Centro.» (antes decía solo «Juan»).
 - El `token` vale 10 minutos. Sus secciones para `changed` son `blockers`, `copies`, `targetMatches` y `quotations`.
 
 ### 4.3 Mover
@@ -459,6 +462,22 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
   - requiere ser miembro allá con `read:Sale`; si no, 403 `NOT_A_MEMBER` o `NO_PERMISSION`, y el FE muestra qué acceso falta («Necesitas acceso a ventas de Centro»), sin conteo;
   - sirve para cualquier cliente vinculado, no solo los movidos.
 - El historial de vínculos (doc 76 §7.1) registra el evento `MOVED`.
+
+**Fase 4 — lista de Clientes y cliente movido de solo lectura (implementado, 2026-12-15):**
+- `GET /customers/listing` trae `movedTo` en cada fila, también en la pestaña «Archivados» (`archived=only` o `include`). Tiene la misma forma que `GET /customers?search=`: `{ tenantId, name, customerId }` si un movimiento lo archivó, o `null`. Un cliente archivado a mano trae `null`. `name` es el nombre actual de la sucursal destino. La llave va después de `linkedBranchCount`, y no cambian los filtros, el orden ni `filterSummary`.
+- Un cliente movido es de **solo lectura** en el origen. Se trabaja con el cliente del destino. Estas rutas responden 409 `CUSTOMER_MOVED`, con el mismo cuerpo que arriba (`movedTo { tenantId, name, customerId }`):
+  - `PATCH /customers/:id` (editar). No escribe nada.
+  - `DELETE /customers/:id` (eliminar). Se revisa con la fila bloqueada, antes que la deuda, el saldo a favor y los backorders. No borra nada.
+  - `POST /customers/:id/restore` (desarchivar), como ya estaba.
+  - «Copiar a» (`POST /customer-links/copies`): si **cualquier** `sourceCustomerId` del pedido es un cliente movido, todo el pedido responde 409 y no copia nada. `movedTo` es el del primero en el orden del pedido.
+  - «¿Aplicar también en…?» desde el cliente movido (`POST /customers/:id/linked/preview` y `/linked/apply`): 409.
+- «¿Aplicar también en…?» desde otro cliente del grupo, por ejemplo desde el de Norte hacia el archivado de Centro:
+  - la vista previa marca esa sucursal con `skipReason: "CUSTOMER_MOVED"` (gana sobre `NO_PERMISSION`);
+  - aplicar la salta con `{ "tenantId", "status": "SKIPPED", "reason": "CUSTOMER_MOVED" }` (se revisa con la fila bloqueada y queda en el historial de vínculos). Nunca se escribe sobre el cliente movido.
+  - Es un valor nuevo de `skipReason` / `reason` (doc 76 §6).
+- Las lecturas siguen igual: el detalle, la lista, el historial de vínculos, las direcciones y las ventas del cliente archivado.
+- El FE oculta Editar, Copiar, Restaurar y Eliminar cuando `movedTo` no es `null`. El 409 es la red de seguridad.
+- **Pendiente** (fuera de esta fase): agregar, editar o borrar direcciones (`/customers/:id/addresses…`) y mascotas de un cliente movido no responde 409. Tampoco desvincularlo (`DELETE /customers/:id/link`). «Copiar a» revisa antes de copiar, sin bloqueo: un movimiento que termina justo en medio de la copia no se detecta.
 
 **Fase 4 — `GET /customers/:id/linked/:tenantId/sales` (implementado):**
 - `:id` es el cliente de la sucursal actual. Se pide `read:Customer` aquí (en el guard) y además, en `:tenantId`, ser miembro con `read:Sale`. Se revisa la habilidad de **esa** sucursal, nunca la de la sesión: tener `read:Sale` aquí no alcanza.
