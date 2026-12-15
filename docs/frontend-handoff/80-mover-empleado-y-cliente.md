@@ -1,6 +1,6 @@
 # 80 — Mover un empleado o un cliente a otra sucursal
 
-Estado: **diseño propuesto, sin implementar**. Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
+Estado: **diseño acordado, sin implementar** (decisiones del dueño sobre los puntos abiertos en §7). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
 
 Sirve para corregir a una persona que quedó registrada en la sucursal equivocada. Reusa el patrón del doc 79 (mover venta): **elegibilidad → vista previa con token → mover** en una sola operación de todo o nada, con `Idempotency-Key`, un motivo obligatorio y un rastro visible en las dos sucursales. Además, «Crear usuario» deja elegir la sucursal (o varias) para que el error no vuelva a ocurrir.
 
@@ -334,17 +334,17 @@ Entran las sucursales activas donde tenés `create:TenantMembership`. La actual 
 - Avisos que nunca bloquean: `ORPHANED_WORK`, `LIVE_CHAT_WILL_END` y `OPEN_DRAFTS_STAY`.
 - Los demás códigos se reusan de los docs 76 y 79.
 
-## 7. Puntos abiertos (con propuesta)
+## 7. Decisiones del dueño (2026-12-15)
 
-1. **Moverse a uno mismo.** Propuesta: se bloquea con `SELF`, para no quedarse sin permisos a mitad del movimiento.
-2. **`ACCOUNT_MANAGED_ELSEWHERE` después de «Se queda en las dos».** Hoy, en cuanto la persona está en dos sucursales, un gerente de una sola ya no puede editarla ni quitarla. Propuesta: que la regla cuente solo las sucursales donde quien edita **no** tiene `update:TenantMembership`. Es un cambio a una regla de seguridad y necesita el visto bueno del dueño.
-3. **Efectivo de reparto en mano como bloqueo.** Propuesta: sí, por la misma lógica que la caja abierta.
-4. **El chatbot y el cliente movido.** Hoy el bot identifica al cliente por teléfono en cada sucursal. Si escribe al número de Centro, lo vería como cliente archivado. Propuesta: que lo trate como nuevo en Centro y avise «Este cliente se movió a Norte». Depende de la sesión del chatbot.
-5. **Permiso `manage`.** Los roles personalizados con `manage:User` o `manage:Customer` reciben «Mover» sin que nadie se los dé. Propuesta: aceptarlo y explicarlo en la pantalla de roles.
+1. **Moverse a uno mismo:** se bloquea con `SELF` (aceptado).
+2. **`ACCOUNT_MANAGED_ELSEWHERE`:** «Sí: puede quien tenga permiso en todas (Recomendado)». La regla cuenta solo las sucursales donde quien edita **no** tiene `update:TenantMembership`. Se aplica a la edición y al borrado de membresías (`PATCH`/`DELETE /tenants/:tenantId/members/:membershipId`) y al bloqueo de §3.1, donde la condición es no tener `move:User`. Se implementa en la fase 2.
+3. **Efectivo de reparto en mano:** bloquea con `CASH_IN_HANDS` (aceptado).
+4. **El chatbot y el cliente movido:** «Aqui hay algo que aun no se decide, dejemoslo pendiente por favor.» Queda **fuera de alcance**: no se implementa nada para el bot.
+5. **Permiso `manage`:** «Sí, y se aclara en la pantalla de roles». `manage:User` y `manage:Customer` incluyen «Mover»; el FE agrega la aclaración.
 
 ## 8. Fases
 
 1. Claves `move:User` y `move:Customer` (seed, script para las bases existentes y defaults de Manager), más `create-options` y `POST /admin/users` con `memberships` en una transacción.
-2. Mover empleado: elegibilidad, vista previa, mover, `StaffMove` y `MEMBERSHIP_MOVED` en el guard, el refresh y `/auth/me`.
+2. Mover empleado: elegibilidad, vista previa, mover, `StaffMove`, `MEMBERSHIP_MOVED` en el guard, el refresh y `/auth/me`, y la regla nueva de `ACCOUNT_MANAGED_ELSEWHERE` (§7.2).
 3. Mover cliente: elegibilidad, vista previa, mover, cotizaciones con folio nuevo, archivado con `movedTo` y `CustomerMove`.
 4. Lecturas: `GET /customers/:id/linked/:tenantId/sales`, `GET /users/:userId/moves`, avisos `STAFF_MOVED` y `CUSTOMER_MOVED`, y el evento `MOVED` en el historial de vínculos.
