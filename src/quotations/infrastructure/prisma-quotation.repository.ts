@@ -510,6 +510,8 @@ export class PrismaQuotationRepository implements IQuotationRepository {
       expiresAt: data.expiresAt,
       cancelReason: data.cancelReason as QuotationCancelReason | null,
       canceledAt: data.canceledAt,
+      // move-user-customer / T10 — read-only (written by the customer move).
+      cancelNote: data.cancelNote ?? null,
       // T9 / S14 — the stored root totals are not mapped: the aggregate
       // derives them from the lines (`Quotation.recomputeTotals`).
       manuallyEnded: data.manuallyEnded,

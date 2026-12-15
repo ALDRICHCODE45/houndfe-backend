@@ -95,6 +95,12 @@ export interface QuotationFromPersistenceProps {
   cancelReason: QuotationCancelReason | null;
   canceledAt?: Date | null;
   /**
+   * move-user-customer / T10 (doc 80 §4.3) — free-text note of the
+   * cancellation, written only by the customer move («Movida a Norte —
+   * C-…»). Read-only here: `save` never writes it. Null otherwise.
+   */
+  cancelNote?: string | null;
+  /**
    * audit-decisions-r2 T9 / S14 — the stored root totals are a projection of
    * the lines (written by every save for the list filter / sort / search).
    * They are accepted for row-shape compatibility but IGNORED: the aggregate
@@ -185,6 +191,9 @@ export class Quotation {
     folio: string | null = null,
     sentAt: Date | null = null,
     appliedOrderPromotion: QuotationAppliedOrderPromotion | null = null,
+    // move-user-customer / T10 — appended last so every positional call
+    // keeps its meaning; status copies carry it through.
+    public readonly cancelNote: string | null = null,
   ) {
     this._sentAt = sentAt;
     this._appliedOrderPromotion = appliedOrderPromotion
@@ -259,6 +268,7 @@ export class Quotation {
       props.folio ?? null,
       props.sentAt ?? null,
       props.appliedOrderPromotion ?? null,
+      props.cancelNote ?? null,
     );
   }
 
@@ -693,6 +703,7 @@ export class Quotation {
       // audit-fixes COT-16.
       sentAt,
       this._appliedOrderPromotion,
+      this.cancelNote,
     );
   }
 
@@ -743,6 +754,7 @@ export class Quotation {
       this._folio,
       this._sentAt,
       this._appliedOrderPromotion,
+      this.cancelNote,
     );
   }
 
@@ -813,6 +825,7 @@ export class Quotation {
       // becomes a sale.
       this._sentAt ?? convertedAt,
       this._appliedOrderPromotion,
+      this.cancelNote,
     );
   }
 
@@ -928,6 +941,9 @@ export class Quotation {
       expiresAt: this._expiresAt,
       cancelReason: this.cancelReason,
       canceledAt: this.canceledAt,
+      // move-user-customer / T10 (doc 80 §4.3) — «Movida a Norte — C-…» on
+      // the original of a moved quotation; null otherwise.
+      cancelNote: this.cancelNote,
       subtotalCents: totals.subtotalCents,
       discountCents: totals.discountCents,
       totalCents: totals.totalCents,
