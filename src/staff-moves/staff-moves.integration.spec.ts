@@ -266,6 +266,12 @@ describeDb('staff move (PostgreSQL)', () => {
       const view = await service.eligibility(w.luis, w.a, w.ana);
       expect(codes(view.blockers)).toContain('NO_PERMISSION');
       expect(view.canMove).toBe(false);
+      // FE request 2026-12-15: server messages in neutral Mexican «tú».
+      expect(view.blockers).toContainEqual(
+        expect.objectContaining({
+          message: 'No tienes permiso para mover empleados en esta sucursal.',
+        }),
+      );
     });
 
     it('NOT_IN_BRANCH for a person who is not a member (no name / email shown)', async () => {
@@ -280,6 +286,9 @@ describeDb('staff move (PostgreSQL)', () => {
       const w = await world();
       const view = await service.eligibility(w.actor, w.a, w.actor);
       expect(codes(view.blockers)).toContain('SELF');
+      expect(view.blockers).toContainEqual(
+        expect.objectContaining({ message: 'No puedes mover tu propia cuenta.' }),
+      );
     });
 
     it('SUPER_ADMIN', async () => {
