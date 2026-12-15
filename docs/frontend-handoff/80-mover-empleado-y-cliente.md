@@ -69,6 +69,8 @@ Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION`
 
 **Fase 2 — aclaraciones de la implementación:**
 - `targets`: sin `targetTenantId` trae las sucursales activas donde tenés `move:User`, sin la actual, por nombre (como en el doc 79). Con `targetTenantId` trae una sola entrada con el veredicto de esa sucursal; si no sos miembro allá, `name` es `null` e `isMemberAlready` es `false` (no se revela nada de una sucursal ajena).
+- Las dos formas dan el mismo veredicto por sucursal: la lista también trae `INSUFFICIENT_RANK` (y `canMoveHere: false`) cuando ya es miembro allá con permisos que vos no tenés allá.
+- `isMemberAlready` viene `false` (y sin `INSUFFICIENT_RANK` del destino) cuando la persona no es miembro del origen (`NOT_IN_BRANCH`) o cuando el destino está bloqueado por `NO_PERMISSION` o `TARGET_INACTIVE`. Así la elegibilidad no sirve para averiguar en qué sucursales está alguien.
 - `otherBranches`: todas las demás sucursales de la persona. El bloqueo `ACCOUNT_MANAGED_ELSEWHERE` dice cuáles bloquean en `ref.tenantIds` (las que no te dejan mover, §7.2). Una sucursal desactivada cuenta como «no te deja».
 - `NOT_IN_BRANCH`: `user` viene con `name` y `email` en `null` (no se muestran datos de alguien que no es de la sucursal).
 - `OPEN_TILL` sale una vez por caja, cada una con su `ref.cashSessionId`. `CASH_IN_HANDS` trae `ref: { inHandsCents, pendingHandovers }`.
@@ -165,7 +167,10 @@ En una transacción:
 - Reasignar una solicitud del bot escribe lo mismo que el `reassign` de hoy: asignado, `claimedAt` = ahora, `version` + 1 y el evento `REASSIGNED` (con `staffMove: true` en `data`). No se envía el aviso «te reasignaron» ni se pasa la sesión en vivo a la otra persona.
 - `targetRoleIds` repetidos se toman una vez. Una entrada de `resolutions` repetida o mal formada da 400 `INVALID_ARGUMENT`.
 
-Orden de bloqueos: clave advisory `staff-move:<userId>`, luego el usuario con `FOR UPDATE` (el mismo bloqueo que usa la edición de membresías, para no cruzarse con un PATCH o DELETE simultáneo), luego sus cajas (se vuelve a revisar `OPEN_TILL`) y luego las filas de trabajo ordenadas por id.
+Orden de bloqueos: clave advisory `staff-move:<userId>`, luego el usuario con `FOR UPDATE` (el mismo bloqueo que usa la edición de membresías, para no cruzarse con un PATCH o DELETE simultáneo), luego sus cajas (se vuelve a revisar `OPEN_TILL`), luego las filas de trabajo ordenadas por id y al final las personas elegidas en `toUserId` (`FOR SHARE`, ordenadas por id).
+
+- **Personas que reciben el trabajo:** después de bloquearlas se revisa otra vez que cada una siga siendo candidata de su grupo (miembro activa del origen con el permiso). Si a alguna la quitaron de la sucursal o le quitaron el permiso mientras tanto, la respuesta es 409 `CONFLICT` con `changed: ["openWork"]`, igual que si hubiera pasado antes de mover. Una vista previa nueva trae los candidatos de ahora. Si dos movimientos se eligen mutuamente como receptor, uno puede dar 409 `CONCURRENT_UPDATE_CONFLICT` (se reintenta con la misma llave).
+- **Límite conocido:** abrir una caja no usa el bloqueo del usuario. Una caja que se abre justo mientras se mueve a la persona no lo frena (la ventana es de milisegundos). Esa caja queda a nombre de alguien que ya no es de la sucursal y se cierra a mano.
 
 Respuesta 201:
 
@@ -202,8 +207,21 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 - Si una petición llega con un JWT cuya sucursal ya no tiene membresía, y existe un `StaffMove` que la sacó de ahí, la respuesta es **403 `MEMBERSHIP_MOVED`**:
 
   ```json
-  { "code": "MEMBERSHIP_MOVED", "message": "Te movieron a Norte.", "movedTo": { "tenantId": "norte", "name": "Norte" }, "movedAt": "…", "movedBy": { "name": "Luis" } }
+  {
+    "statusCode": 403,
+    "error": "MEMBERSHIP_MOVED",
+    "code": "MEMBERSHIP_MOVED",
+    "message": "Te movieron a Norte.",
+    "movedTo": { "tenantId": "norte", "name": "Norte", "roleNames": ["Cajero"] },
+    "movedAt": "2026-12-15T19:40:00.000Z",
+    "movedBy": { "name": "Luis" }
+  }
   ```
+
+  - `movedTo` es la sucursal donde la persona **es miembro ahora**. Si después la movieron otra vez (Centro → Norte → Sur, cada vez saliendo), `movedTo` es Sur. Se sigue la cadena de movimientos que la sacaron de cada destino.
+  - `movedTo.roleNames`: los nombres de sus roles en esa sucursal, por nombre.
+  - `movedTo: null` cuando no hay una sucursal activa donde siga siendo miembro por esa cadena (por ejemplo, la quitaron de Norte con un DELETE normal). El mensaje es entonces «Te movieron de esta sucursal.» y el FE la manda a elegir sucursal o a iniciar sesión.
+  - `movedAt` y `movedBy` son del movimiento que la sacó de la sucursal de su sesión.
 
   Sale en estos lugares:
   - el guard de permisos (todas las rutas con permisos);
@@ -220,6 +238,12 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   1. muestra «Te movieron a Norte»;
   2. llama `POST /auth/switch-tenant { "tenantId": "norte" }` (ya es miembro allá) y guarda los tokens nuevos;
   3. recarga la vista.
+- **Si el access token ya venció** (no se puede llamar a switch-tenant), el FE se recupera con el refresh:
+  1. `POST /auth/refresh { "refreshToken": "…" }` responde 403 `MEMBERSHIP_MOVED` (el cuerpo de arriba);
+  2. `POST /auth/refresh { "refreshToken": "…", "targetTenantId": "norte" }` (el `movedTo.tenantId`) responde **200** con el mismo cuerpo que switch-tenant, `{ "accessToken": "…", "refreshToken": "…" }`, para esa sucursal, y rota el refresh token;
+  3. si la persona no es miembro de esa sucursal, o la sucursal está desactivada, responde 403 `TENANT_ACCESS_DENIED` y no rota nada.
+
+  `targetTenantId` es opcional y debe ser un uuid (si no, 400). Solo se usa cuando el refresh iba a responder `MEMBERSHIP_MOVED`. En un refresh normal se ignora: se firma de nuevo la sucursal del token como siempre, con la respuesta de siempre (con `user` y `permissions`). Para cambiar de sucursal sin haber sido movida se sigue usando switch-tenant.
 
   No se pierde trabajo: lo del origen se reasignó o se quedó como estaba, y lo que la persona tenía sin guardar en el navegador se queda en el navegador.
 - Con «Se queda en las dos» no pasa nada con su sesión.
@@ -231,10 +255,33 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   - campos: `id`, `userId`, `fromTenantId`, `toTenantId`, `keepOrigin`, `fromRoleNames[]`, `toRoleNames[]`, `reason`, `resolutionsJson`, `movedById`, `movedAt` e `idempotencyKey`;
   - es único por `(fromTenantId, idempotencyKey)`.
   - **Fase 2:** migración `20270114000000_staff_move` (solo agrega la tabla `staff_moves`). `fromRoleNames` / `toRoleNames` son los nombres al momento de mover. `resolutionsJson` guarda lo reasignado, lo que se quedó, la huella del pedido y la respuesta 201 para repetirla. Las referencias a la persona y a quien movió son `Restrict` (rastro de auditoría); borrar una sucursal borra sus movimientos.
-- `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha.
+- `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha. **Fase 4** (forma acordada el 2026-12-15, todavía no implementada):
+
+  ```json
+  {
+    "items": [
+      {
+        "id": "…",
+        "from": { "tenantId": "centro", "name": "Centro" },
+        "to": { "tenantId": "norte", "name": "Norte" },
+        "keepOrigin": false,
+        "fromRoleNames": ["Cajero"],
+        "toRoleNames": ["Cajero"],
+        "reason": "Se dio de alta en Centro por error",
+        "reassigned": 3,
+        "kept": 1,
+        "movedAt": "…",
+        "movedBy": { "id": "…", "name": "Luis" }
+      }
+    ]
+  }
+  ```
+
+  No se expone la `idempotencyKey`. Si se perdió la respuesta del mover, se repite `POST /users/:userId/move` con la misma `Idempotency-Key` y el mismo cuerpo, y vuelve el mismo 201 (§3.3).
 - Aviso `STAFF_MOVED`, enviado a quienes tienen `move:User` en las dos sucursales y a la persona.
 - En el origen, la lista de miembros no muestra a la persona si salió. Su nombre en ventas y cortes viejos sigue igual.
 - **Filtro «Movidos a otra sucursal»** (cambio del 2026-12-15): `GET /admin/users?moved=out` lista a quienes salieron de la sucursal actual por un movimiento (`keepOrigin: false`) y no volvieron a ser miembros. Cada fila agrega `movedTo { tenantId, name }`, `movedAt` y `movedBy { id, name }` (el movimiento más reciente). Sin `moved`, la lista sigue como hoy.
+  - **Fase 4** (forma acordada el 2026-12-15, todavía no implementada): cada fila es la de hoy más `moveId`, `movedTo { tenantId, name }`, `movedAt`, `movedBy { id, name }` y `readOnly: true`.
 - `GET /admin/users/:id` de una persona de esa lista responde en **solo lectura** (`readOnly: true`, con `movedTo`, `movedAt` y `movedBy`). Editarla desde el origen sigue respondiendo como hoy (no es miembro).
 
 ## 4. Mover cliente
