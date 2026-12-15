@@ -252,8 +252,9 @@ const idempotencyKeyReused = () =>
     'This Idempotency-Key was already used for another move',
   );
 
-const firstName = (c: { firstName: string }) =>
-  c.firstName.trim().split(/\s+/)[0] || 'el cliente';
+/** T8 — the full display name (the one the other move messages use). */
+const displayName = (c: { firstName: string; lastName: string | null }) =>
+  customerName(c) || 'el cliente';
 
 @Injectable()
 export class CustomerMoveService {
@@ -1005,7 +1006,7 @@ export class CustomerMoveService {
       const n = staysInOrigin.drafts;
       warnings.push({
         code: 'OPEN_DRAFTS_STAY',
-        message: `${n} borrador${n === 1 ? '' : 'es'} de ${firstName(customer)} se ${n === 1 ? 'queda' : 'quedan'} en ${origin}.`,
+        message: `${n} borrador${n === 1 ? '' : 'es'} de ${displayName(customer)} se ${n === 1 ? 'queda' : 'quedan'} en ${origin}.`,
       });
     }
 

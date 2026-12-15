@@ -59,6 +59,11 @@ export interface CustomerListingRow {
    */
   linkedBranchCount: number;
   /**
+   * move-user-customer / T8 (doc 80 §4.4) — where a customer archived by a
+   * move went (same shape as `GET /customers`); null when it was not moved.
+   */
+  movedTo: { tenantId: string; name: string; customerId: string } | null;
+  /**
    * Present only when a §4.4 location filter is active: the customer's
    * oldest address that matches every active location filter.
    */

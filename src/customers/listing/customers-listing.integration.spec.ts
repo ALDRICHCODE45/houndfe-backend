@@ -73,6 +73,7 @@ const ROW_KEYS = [
   'petSpecies',
   'matchedPetName',
   'linkedBranchCount', // linked-customers / T2 (doc 76 §3.2)
+  'movedTo', // move-user-customer / T8 (doc 80 §4.4)
   'metrics',
   'credit', // customer-credit / T1 (S3)
 ];

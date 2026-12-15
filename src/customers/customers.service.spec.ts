@@ -803,6 +803,38 @@ describe('CustomersService D14 — archive / restore', () => {
     },
   );
 
+  it('move-user-customer / T8: PATCH of a customer archived by a move → 409 CUSTOMER_MOVED, nothing saved', async () => {
+    const { service, customerRepo, tenantClient } = makeService();
+    customerRepo.findById.mockResolvedValue(
+      Customer.fromPersistence({
+        ...makeCustomerRecord('cust-1'),
+        preferredPaymentMethod: null,
+      }),
+    );
+    tenantClient.customer.findFirst.mockResolvedValue({
+      movedToTenantId: 'norte',
+      movedToCustomerId: 'c-norte',
+    });
+    (tenantClient.tenant as unknown as Record<string, unknown>).findUnique =
+      jest.fn().mockResolvedValue({ name: 'Norte' });
+
+    await expect(
+      service.update('cust-1', { firstName: 'Otro' }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        error: 'CUSTOMER_MOVED',
+        message: 'Este cliente se movió a Norte.',
+        movedTo: { tenantId: 'norte', name: 'Norte', customerId: 'c-norte' },
+      },
+    });
+    expect(tenantClient.customer.findFirst).toHaveBeenCalledWith({
+      where: { id: 'cust-1', tenantId: 'tenant-1' },
+      select: { movedToTenantId: true, movedToCustomerId: true },
+    });
+    expect(customerRepo.save).not.toHaveBeenCalled();
+  });
+
   it('GET /customers/:id exposes archivedAt/archivedBy (null when active)', async () => {
     const { service, tenantClient } = makeService();
     tenantClient.customer.findUnique.mockResolvedValue(

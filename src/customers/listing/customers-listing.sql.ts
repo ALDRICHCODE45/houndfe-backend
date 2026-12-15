@@ -400,6 +400,9 @@ const CUSTOMER_COLUMNS = [
   'archivedAt',
   // bot-sale-cancel / T4 (S11, doc 74 §7) — the store credit balance.
   'storeCreditBalanceCents',
+  // move-user-customer / T8 (doc 80 §4.4) — the row's `movedTo`.
+  'movedToTenantId',
+  'movedToCustomerId',
 ] as const;
 
 const METRIC_COLUMNS = [
@@ -584,6 +587,7 @@ export function buildListingPageSql(
       pt."activePetsCount",
       pt."petSpecies",
       lk."linkedBranchCount",
+      mt."name" AS "movedToTenantName",
       ${matchedPetName} AS "matchedPetName"
       ${matchedAddressSelect}
       ${metricsSelect}
@@ -609,6 +613,7 @@ export function buildListingPageSql(
       WHERE lm."tenantId" = ${tenantId} AND lm."customerId" = pg."id"
     ) lk ON true
     LEFT JOIN "global_price_lists" gpl ON gpl."id" = pg."globalPriceListId"
+    LEFT JOIN "tenants" mt ON mt."id" = pg."movedToTenantId"
     ${matchedAddressJoin}
     ${orderBy(input, 'pg')}`;
 }

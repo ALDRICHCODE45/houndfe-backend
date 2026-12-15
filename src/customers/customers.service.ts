@@ -355,6 +355,13 @@ export class CustomersService {
   ) {
     const customer = await this.customerRepo.findById(id);
     if (!customer) throw new EntityNotFoundError('Customer', id);
+    // move-user-customer / T8 (doc 80 §4.4) — a moved customer is read-only
+    // here: one works with the target's customer.
+    await assertCustomerNotMoved(
+      this.tenantPrisma.getClient(),
+      id,
+      this.tenantPrisma.getTenantId(),
+    );
 
     if (dto.firstName !== undefined) {
       const trimmed = dto.firstName.trim();
@@ -429,6 +436,10 @@ export class CustomersService {
    * D14, checked inside the repository's delete transaction), then 409
    * `CUSTOMER_HAS_STORE_CREDIT` {balanceCents} while it has store credit
    * (bot-sale-cancel / S11, owner 2026-12-10).
+   * move-user-customer / T8 (doc 80 §4.4) — before those, a customer
+   * archived by a move answers 409 CUSTOMER_MOVED (checked on the locked
+   * row in the repository's delete transaction, so it serializes with a
+   * move).
    */
   async remove(id: string): Promise<void> {
     const customer = await this.customerRepo.findById(id);

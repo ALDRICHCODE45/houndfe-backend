@@ -38,6 +38,7 @@ import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface';
 import { CustomerMoveService } from './application/customer-move.service';
 import { CustomerMovesModule } from './customer-moves.module';
+import { CustomerLinkApplyModule } from '../customer-links/apply/customer-link-apply.module';
 import { CustomerMoveReader } from './infrastructure/customer-move.reader';
 import { ChatbotRequestNotifyConsumer } from '../notifications/outbox/chatbot-request-notify.consumer';
 import type { PrismaService } from '../shared/prisma/prisma.service';
@@ -75,6 +76,8 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
         EventEmitterModule.forRoot(),
         CustomersModule,
         CustomerMovesModule,
+        // T8 — the linked edits (doc 76 §6) of a moved customer.
+        CustomerLinkApplyModule,
       ],
       controllers: [SalesController],
       providers: [
@@ -565,7 +568,9 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
         warnings: [
           expect.objectContaining({
             code: 'OPEN_DRAFTS_STAY',
-            message: expect.stringContaining('1 borrador de Juan'),
+            message: expect.stringMatching(
+              /^1 borrador de Juan Pérez se queda en Centro /,
+            ),
           }),
         ],
       });
@@ -1490,6 +1495,285 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
     });
   });
 
+  // ── T8 (FE 2026-12-15) — a DRAFT moves like a SENT ────────────────────
+  describe('DRAFT and SENT quotations with every product linked (T8)', () => {
+    /** A variant product linked with its variant «M» in both branches. */
+    async function linkedVariant(a: string, b: string, name: string) {
+      const pa = await prisma.product.create({
+        data: { tenantId: a, name, hasVariants: true },
+      });
+      const pb = await prisma.product.create({
+        data: { tenantId: b, name, hasVariants: true },
+      });
+      const va = await prisma.variant.create({
+        data: { tenantId: a, productId: pa.id, name: 'M' },
+      });
+      const vb = await prisma.variant.create({
+        data: { tenantId: b, productId: pb.id, name: 'M' },
+      });
+      const g = await prisma.productLinkGroup.create({ data: {} });
+      for (const m of [
+        { tenantId: a, productId: pa.id },
+        { tenantId: b, productId: pb.id },
+      ])
+        await prisma.productLinkMember.create({
+          data: { groupId: g.id, origin: 'COPY', ...m },
+        });
+      const key = randomUUID();
+      for (const v of [
+        { tenantId: a, variantId: va.id },
+        { tenantId: b, variantId: vb.id },
+      ])
+        await prisma.productVariantLink.create({
+          data: { groupId: g.id, variantLinkKey: key, ...v },
+        });
+      return { origin: pa.id, target: pb.id, va: va.id, vb: vb.id };
+    }
+
+    /**
+     * One quotation of each status with the same lines: a plain line with a
+     * per-product price list, a variant line with a line promotion, an
+     * order promotion; the DRAFT already past its validity date.
+     */
+    async function richQuotation(
+      w: { a: string; mover: { userId: string } },
+      customerId: string,
+      status: 'DRAFT' | 'SENT',
+      refs: {
+        croq: { origin: string };
+        collar: { origin: string; va: string };
+        listId: string;
+        promotionId: string;
+      },
+    ) {
+      const q = await quotation(
+        w.a,
+        w.mover.userId,
+        customerId,
+        [
+          { productId: refs.croq.origin, name: 'Croqueta 2 kg', cents: 800 },
+          { productId: refs.collar.origin, name: 'Collar', cents: 2000 },
+        ],
+        status,
+      );
+      await prisma.quotation.update({
+        where: { id: q.id },
+        data: {
+          expiresAt:
+            status === 'DRAFT'
+              ? new Date(Date.now() - 86_400_000)
+              : new Date(Date.now() + 86_400_000),
+          ...(status === 'SENT' ? { sentAt: new Date() } : {}),
+        },
+      });
+      const lines = await prisma.quotationItem.findMany({
+        where: { quotationId: q.id },
+      });
+      for (const l of lines)
+        await prisma.quotationItem.update({
+          where: { id: l.id },
+          data:
+            l.productId === refs.croq.origin
+              ? { appliedPriceListId: refs.listId }
+              : {
+                  variantId: refs.collar.va,
+                  variantName: 'M',
+                  promotionId: refs.promotionId,
+                },
+        });
+      await prisma.quotationPromotionApplied.create({
+        data: {
+          tenantId: w.a,
+          quotationId: q.id,
+          promotionId: refs.promotionId,
+          discountAmountCents: 100,
+          discountTitle: '10% en collares',
+        },
+      });
+      return q;
+    }
+
+    it('both a DRAFT (even expired) and a SENT move with a new folio; an empty DRAFT moves too', async () => {
+      const w = await world2();
+      const croq = await linkedProduct(w.a, w.b, 'Croqueta 2 kg');
+      const collar = await linkedVariant(w.a, w.b, 'Collar');
+      const global = await prisma.globalPriceList.create({
+        data: { name: `Mayoreo ${randomUUID()}` },
+      });
+      try {
+        const originList = await prisma.priceList.create({
+          data: {
+            tenantId: w.a,
+            productId: croq.origin,
+            globalPriceListId: global.id,
+            priceCents: 400,
+          },
+        });
+        const targetList = await prisma.priceList.create({
+          data: {
+            tenantId: w.b,
+            productId: croq.target,
+            globalPriceListId: global.id,
+            priceCents: 450,
+          },
+        });
+        const promo = await prisma.promotion.create({
+          data: {
+            tenantId: w.a,
+            title: '10% en collares',
+            type: 'PRODUCT_DISCOUNT',
+            method: 'AUTOMATIC',
+          },
+        });
+        const refs = {
+          croq,
+          collar,
+          listId: originList.id,
+          promotionId: promo.id,
+        };
+        const sent = await richQuotation(w, w.juan.id, 'SENT', refs);
+        const draft = await richQuotation(w, w.juan.id, 'DRAFT', refs);
+        const empty = await quotation(
+          w.a,
+          w.mover.userId,
+          w.juan.id,
+          [],
+          'DRAFT',
+        );
+
+        const { preview: p, res } = await previewAndMove(w, w.juan.id);
+        expect(p.quotations).toEqual([
+          expect.objectContaining({
+            id: sent.id,
+            status: 'SENT',
+            movable: true,
+          }),
+          expect.objectContaining({
+            id: draft.id,
+            status: 'DRAFT',
+            movable: true,
+          }),
+          expect.objectContaining({
+            id: empty.id,
+            status: 'DRAFT',
+            movable: true,
+          }),
+        ]);
+        expect(p.quotations.some((q: Body) => 'reason' in q)).toBe(false);
+        expect(res.status).toBe(201);
+        expect(res.body.quotationsKept).toBe(0);
+        expect(res.body.quotationsMoved.map((m: Body) => m.fromId)).toEqual([
+          sent.id,
+          draft.id,
+          empty.id,
+        ]);
+
+        const toIds = res.body.quotationsMoved.map((m: Body) => m.toId);
+        const moved = await prisma.quotation.findMany({
+          where: { id: { in: toIds } },
+          include: { items: true, appliedOrderPromotion: true },
+        });
+        const byId = new Map(moved.map((q) => [q.id, q]));
+        const [toSent, toDraft, toEmpty] = toIds.map((id: string) =>
+          byId.get(id),
+        );
+        expect(toSent).toEqual(
+          expect.objectContaining({ tenantId: w.b, status: 'SENT' }),
+        );
+        expect(toDraft).toEqual(
+          expect.objectContaining({
+            tenantId: w.b,
+            status: 'DRAFT',
+            customerId: res.body.toCustomerId,
+          }),
+        );
+        expect(toEmpty?.items).toEqual([]);
+        for (const q of [toSent!, toDraft!]) {
+          expect(q.folio).not.toBe(sent.folio);
+          expect(q.items).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                productId: croq.target,
+                variantId: null,
+                appliedPriceListId: targetList.id,
+              }),
+              expect.objectContaining({
+                productId: collar.target,
+                variantId: collar.vb,
+                promotionId: null,
+              }),
+            ]),
+          );
+          expect(q.appliedOrderPromotion).toEqual(
+            expect.objectContaining({
+              promotionId: null,
+              discountAmountCents: 100,
+            }),
+          );
+        }
+        const originals = await prisma.quotation.findMany({
+          where: { id: { in: [sent.id, draft.id, empty.id] } },
+        });
+        expect(originals.map((q) => q.status)).toEqual([
+          'CANCELLED',
+          'CANCELLED',
+          'CANCELLED',
+        ]);
+      } finally {
+        await prisma.priceList.deleteMany({
+          where: { globalPriceListId: global.id },
+        });
+        await prisma.globalPriceList.delete({ where: { id: global.id } });
+      }
+    });
+
+    it('a pack (presentation) line keeps a DRAFT in the origin; the SENT without it moves', async () => {
+      const w = await world2();
+      const croq = await linkedProduct(w.a, w.b, 'Croqueta 2 kg');
+      const sent = await quotation(w.a, w.mover.userId, w.juan.id, [
+        { productId: croq.origin, name: 'Croqueta 2 kg', cents: 800 },
+      ]);
+      const draft = await quotation(
+        w.a,
+        w.mover.userId,
+        w.juan.id,
+        [{ productId: croq.origin, name: 'Croqueta 2 kg', cents: 800 }],
+        'DRAFT',
+      );
+      const pack = await prisma.bulkPresentation.create({
+        data: {
+          tenantId: w.a,
+          productId: croq.origin,
+          name: 'Bulto 6',
+          baseQuantity: 6,
+        },
+      });
+      await prisma.quotationItem.updateMany({
+        where: { quotationId: draft.id },
+        data: {
+          presentationId: pack.id,
+          presentationName: 'Bulto 6',
+          presentationBaseQuantity: 6,
+          quantityUnit: 'kg',
+        },
+      });
+      const { preview: p, res } = await previewAndMove(w, w.juan.id);
+      expect(p.quotations).toEqual([
+        expect.objectContaining({ id: sent.id, movable: true }),
+        expect.objectContaining({
+          id: draft.id,
+          movable: false,
+          reason: {
+            code: 'PRODUCT_NOT_IN_TARGET',
+            message: expect.stringContaining('«Croqueta 2 kg»'),
+          },
+        }),
+      ]);
+      expect(res.status).toBe(201);
+      expect(res.body.quotationsKept).toBe(1);
+    });
+  });
+
   // ── §4.4 reads and refusals after a move ────────────────────────────────
   describe('after a move (§4.4)', () => {
     async function movedWorld() {
@@ -1590,6 +1874,166 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
         .get('/customers')
         .set(auth(w.mover.token));
       expect((all.body as Body[]).map((r) => r.id)).toEqual([active.id]);
+    });
+
+    // ── T8 (FE 2026-12-15): listing movedTo and the edit refusals ────────────
+    const movedBody = (w: { b: string; toCustomerId: string }) =>
+      expect.objectContaining({
+        statusCode: 409,
+        error: 'CUSTOMER_MOVED',
+        message: expect.stringMatching(/^Este cliente se movió a Norte/),
+        movedTo: {
+          tenantId: w.b,
+          name: expect.stringContaining('Norte'),
+          customerId: w.toCustomerId,
+        },
+      });
+
+    it('GET /customers/listing: movedTo on every row (archived tab: the moved one, null for one archived by hand)', async () => {
+      const w = await movedWorld();
+      const manual = await customer(w.a, { archivedAt: new Date() });
+      const active = await customer(w.a);
+      const archivedTab = await request(server())
+        .get('/customers/listing')
+        .query({ archived: 'only' })
+        .set(auth(w.mover.token));
+      expect(archivedTab.status).toBe(200);
+      const byId = new Map(
+        (archivedTab.body.data as Body[]).map((r) => [r.id, r]),
+      );
+      expect(byId.get(w.juan.id)?.movedTo).toEqual({
+        tenantId: w.b,
+        name: expect.stringContaining('Norte'),
+        customerId: w.toCustomerId,
+      });
+      expect(byId.get(manual.id)?.movedTo).toBeNull();
+      const activeTab = await request(server())
+        .get('/customers/listing')
+        .set(auth(w.mover.token));
+      expect(activeTab.status).toBe(200);
+      expect(
+        (activeTab.body.data as Body[]).map((r) => [r.id, r.movedTo]),
+      ).toEqual([[active.id, null]]);
+    });
+
+    it('PATCH /customers/:id of a moved customer → 409 CUSTOMER_MOVED, nothing written; one archived by hand is edited as before', async () => {
+      const w = await movedWorld();
+      const res = await request(server())
+        .patch(`/customers/${w.juan.id}`)
+        .set(auth(w.mover.token))
+        .send({ firstName: 'Juanito', comments: 'no' });
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual(movedBody(w));
+      const row = await prisma.customer.findUniqueOrThrow({
+        where: { id: w.juan.id },
+      });
+      expect(row.firstName).toBe('Juan');
+      expect(row.comments).toBeNull();
+
+      const manual = await customer(w.a, { archivedAt: new Date() });
+      const ok = await request(server())
+        .patch(`/customers/${manual.id}`)
+        .set(auth(w.mover.token))
+        .send({ firstName: 'Pedro' });
+      expect(ok.status).toBe(200);
+      expect(ok.body.firstName).toBe('Pedro');
+      expect(ok.body.archivedAt).toEqual(expect.any(String));
+    });
+
+    it('DELETE /customers/:id of a moved customer → 409 CUSTOMER_MOVED, the row stays; one archived by hand is deleted as before', async () => {
+      const w = await movedWorld();
+      const admin = await world.member(w.a, 'Admin', [
+        ...ORIGIN_GRANTS,
+        'Customer:delete',
+      ]);
+      const res = await request(server())
+        .delete(`/customers/${w.juan.id}`)
+        .set(auth(admin.token));
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual(movedBody(w));
+      expect(await prisma.customer.count({ where: { id: w.juan.id } })).toBe(1);
+
+      const manual = await customer(w.a, { archivedAt: new Date() });
+      await request(server())
+        .delete(`/customers/${manual.id}`)
+        .set(auth(admin.token))
+        .expect(204);
+      expect(await prisma.customer.count({ where: { id: manual.id } })).toBe(0);
+    });
+
+    it('«Copiar a» (POST /customer-links/copies) of a moved customer → 409 CUSTOMER_MOVED, nothing copied; one archived by hand answers 200 as before', async () => {
+      const w = await movedWorld();
+      const sur = await branch('Sur');
+      await grant(w.mover.userId, sur, ['Customer:read', 'Customer:create']);
+      const copy = (sourceCustomerId: string) =>
+        request(server())
+          .post('/customer-links/copies')
+          .set(auth(w.mover.token))
+          .send({
+            items: [
+              {
+                sourceCustomerId,
+                targets: [{ tenantId: sur, onDuplicate: 'CREATE' }],
+              },
+            ],
+          });
+      const res = await copy(w.juan.id);
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual(movedBody(w));
+      expect(await prisma.customer.count({ where: { tenantId: sur } })).toBe(0);
+
+      const manual = await customer(w.a, { archivedAt: new Date() });
+      const ok = await copy(manual.id);
+      expect(ok.status).toBe(200);
+      expect(ok.body.items[0].results[0]).toEqual(
+        expect.objectContaining({ tenantId: sur, status: 'CREATED' }),
+      );
+    });
+
+    it('linked edits: from the moved customer → 409 CUSTOMER_MOVED; from the target, the moved one is skipped (CUSTOMER_MOVED) and never written', async () => {
+      const w = await movedWorld();
+      const fromOrigin = await request(server())
+        .post(`/customers/${w.juan.id}/linked/preview`)
+        .set(auth(w.mover.token))
+        .send({ changes: ['firstName'] });
+      expect(fromOrigin.status).toBe(409);
+      expect(fromOrigin.body).toEqual(movedBody(w));
+      const applyOrigin = await request(server())
+        .post(`/customers/${w.juan.id}/linked/apply`)
+        .set(auth(w.mover.token))
+        .send({ changes: ['firstName'], targets: [{ tenantId: w.b }] });
+      expect(applyOrigin.status).toBe(409);
+      expect(applyOrigin.body).toEqual(movedBody(w));
+
+      const norte = tokenFor(w.mover.userId, w.b);
+      await prisma.customer.update({
+        where: { id: w.toCustomerId },
+        data: { firstName: 'Juan Carlos' },
+      });
+      const preview = await request(server())
+        .post(`/customers/${w.toCustomerId}/linked/preview`)
+        .set(auth(norte))
+        .send({ changes: ['firstName'] });
+      expect(preview.status).toBe(200);
+      expect(preview.body.branches).toEqual([
+        expect.objectContaining({
+          tenantId: w.a,
+          customerId: w.juan.id,
+          skipReason: 'CUSTOMER_MOVED',
+        }),
+      ]);
+      const apply = await request(server())
+        .post(`/customers/${w.toCustomerId}/linked/apply`)
+        .set(auth(norte))
+        .send({ changes: ['firstName'], targets: [{ tenantId: w.a }] });
+      expect(apply.status).toBe(200);
+      expect(apply.body.results).toEqual([
+        { tenantId: w.a, status: 'SKIPPED', reason: 'CUSTOMER_MOVED' },
+      ]);
+      expect(
+        (await prisma.customer.findUniqueOrThrow({ where: { id: w.juan.id } }))
+          .firstName,
+      ).toBe('Juan');
     });
 
     it('assigning the moved customer to a POS draft → 409 CUSTOMER_MOVED', async () => {
@@ -1797,6 +2241,98 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
           },
         }),
       ).toBe(2);
+    });
+
+    it('phase 4 polish — a STAFF_MOVED / CUSTOMER_MOVED row written in the wrong branch notifies nobody and fails (row-tenant guard)', async () => {
+      const w = await world2();
+      // Holders of both grants in both branches: a wrong row would reach them.
+      await world.member(w.a, 'Gerente Centro', ['User:move', 'Customer:move']);
+      await world.member(w.b, 'Gerente Norte', ['User:move', 'Customer:move']);
+      const moveId = randomUUID();
+      const staff = {
+        type: 'STAFF_MOVED',
+        side: 'ORIGIN', // names Centro, but written in Norte
+        moveId,
+        userId: w.mover.userId,
+        userName: 'Gerente',
+        fromTenantId: w.a,
+        toTenantId: w.b,
+        keepOrigin: false,
+        movedByUserId: w.mover.userId,
+        movedByName: 'Gerente',
+        reason: 'Prueba',
+        dedupKey: `staff-moved:${moveId}`,
+      };
+      const customerNotice = {
+        type: 'CUSTOMER_MOVED',
+        side: 'TARGET', // names Norte, but written in Centro
+        moveId,
+        customerId: w.juan.id,
+        customerName: 'Juan Pérez',
+        fromTenantId: w.a,
+        fromCustomerId: w.juan.id,
+        toTenantId: w.b,
+        toCustomerId: w.juan.id,
+        quotationsMoved: 0,
+        movedByUserId: w.mover.userId,
+        movedByName: 'Gerente',
+        reason: 'Prueba',
+        dedupKey: `customer-moved:${moveId}`,
+      };
+      const rows = await Promise.all(
+        (
+          [
+            [w.b, 'StaffMove', staff],
+            [w.a, 'CustomerMove', customerNotice],
+          ] as const
+        ).map(([tenantId, aggregateType, payload]) =>
+          prisma.outboxEvent.create({
+            data: {
+              tenantId,
+              aggregateType,
+              aggregateId: moveId,
+              eventType: 'chatbot_request.notify',
+              payload,
+            },
+          }),
+        ),
+      );
+      const consumer = new ChatbotRequestNotifyConsumer(
+        prisma as unknown as PrismaService,
+        { publishCreated: async () => undefined },
+        () => new Date(),
+        25,
+        1, // one attempt: the guard failure ends the row FAILED
+      );
+      for (let i = 0; i < 50; i++) {
+        const pending = await prisma.outboxEvent.count({
+          where: { id: { in: rows.map((r) => r.id) }, status: 'PENDING' },
+        });
+        if (pending === 0 || !(await consumer.processOne())) break;
+      }
+      const after = await prisma.outboxEvent.findMany({
+        where: { id: { in: rows.map((r) => r.id) } },
+        orderBy: { aggregateType: 'asc' },
+      });
+      expect(
+        after.map((r) => [r.aggregateType, r.status, r.lastError]),
+      ).toEqual([
+        [
+          'CustomerMove',
+          'FAILED',
+          'customer moved notice written for another branch',
+        ],
+        [
+          'StaffMove',
+          'FAILED',
+          'staff moved notice written for another branch',
+        ],
+      ]);
+      expect(
+        await prisma.notification.count({
+          where: { tenantId: { in: [w.a, w.b] } },
+        }),
+      ).toBe(0);
     });
   });
 });
