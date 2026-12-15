@@ -27,6 +27,10 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { CreateAddressDto } from '../../customers/dto/address.dto';
+import {
+  readCustomerMovedTo,
+  type CustomerMovedTo,
+} from '../../customers/domain/customer-moved.error';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import type { MatchKeys } from '../duplicates/customer-match';
@@ -185,6 +189,21 @@ export class CustomerApplyStore {
         WHERE "tenantId" = ${tenantId} AND "id" = ${customerId} FOR UPDATE
     `);
     return rows.length === 1;
+  }
+
+  /**
+   * move-user-customer / T8 (doc 80 §4.4) — where the customer went when a
+   * move archived it, else null. `inTx`: on the target transaction, after
+   * `lockCustomerInTx` (the move takes the same row FOR UPDATE, so the
+   * answer is the committed one).
+   */
+  async movedTo(
+    tenantId: string,
+    customerId: string,
+    inTx = false,
+  ): Promise<CustomerMovedTo | null> {
+    const client = inTx ? this.txClient() : this.prisma;
+    return readCustomerMovedTo(client, customerId, tenantId);
   }
 
   /** `preferredPaymentMethod` (no PATCH field), as the copies write it. */

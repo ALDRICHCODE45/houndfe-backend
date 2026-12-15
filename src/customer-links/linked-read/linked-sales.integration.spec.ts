@@ -272,6 +272,27 @@ describeIfDb('linked customer sales (PostgreSQL, doc 80 §4.4)', () => {
     expect(res.body).not.toHaveProperty('total');
   });
 
+  it('403 TENANT_INACTIVE when that branch is deactivated, even with read:Sale there (nothing counted)', async () => {
+    const s = await seed();
+    await sale(s.centro, s.person.userId, s.there.id, 'CONFIRMED');
+    await prisma.tenant.update({
+      where: { id: s.centro },
+      data: { isActive: false },
+    });
+    const res = await salesOf(s.person.token, s.here.id, s.centro);
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual(
+      expect.objectContaining({
+        statusCode: 403,
+        error: 'TENANT_INACTIVE',
+        code: 'TENANT_INACTIVE',
+        message: 'Esa sucursal está desactivada.',
+      }),
+    );
+    expect(res.body).not.toHaveProperty('total');
+    expect(res.body).not.toHaveProperty('items');
+  });
+
   it('403 NO_PERMISSION without read:Sale THERE, even with read:Sale in the session branch', async () => {
     const s = await seed();
     const noSales = await world.member(s.norte, 'Sin ventas allá', [

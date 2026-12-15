@@ -12,6 +12,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import type { CustomerMovedTo } from '../../customers/domain/customer-moved.error';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { Customer } from '../../customers/domain/customer.entity';
@@ -206,6 +207,39 @@ export class CustomerLinkCopyStore {
     return {
       ...c,
       pets: c.pets.map((p) => ({ ...p, birthDate: ymd(p.birthDate) })),
+    };
+  }
+
+  /**
+   * move-user-customer / T8 (doc 80 §4.4) — the `movedTo` of the first of
+   * `customerIds` (in that order) archived by a move in `tenantId`, or null.
+   * «Copiar a» refuses such a source with 409 CUSTOMER_MOVED.
+   */
+  async movedSource(
+    tenantId: string,
+    customerIds: readonly string[],
+  ): Promise<CustomerMovedTo | null> {
+    if (!customerIds.length) return null;
+    const rows = await this.prisma.customer.findMany({
+      where: {
+        tenantId,
+        id: { in: [...new Set(customerIds)] },
+        movedToTenantId: { not: null },
+        movedToCustomerId: { not: null },
+      },
+      select: { id: true, movedToTenantId: true, movedToCustomerId: true },
+    });
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const first = customerIds.map((id) => byId.get(id)).find((r) => !!r);
+    if (!first?.movedToTenantId || !first.movedToCustomerId) return null;
+    const target = await this.prisma.tenant.findUnique({
+      where: { id: first.movedToTenantId },
+      select: { name: true },
+    });
+    return {
+      tenantId: first.movedToTenantId,
+      name: target?.name ?? '',
+      customerId: first.movedToCustomerId,
     };
   }
 

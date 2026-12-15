@@ -36,8 +36,12 @@ export type PreviewBranch =
       customerId: string;
       customerName: string;
       archived: boolean;
-      /** The keys need a permission it lacks there: apply would skip it. */
-      skipReason?: 'NO_PERMISSION';
+      /**
+       * Apply would skip it: the keys need a permission it lacks there
+       * (NO_PERMISSION), or that customer was archived by a move
+       * (CUSTOMER_MOVED, move-user-customer / T8; wins over NO_PERMISSION).
+       */
+      skipReason?: 'NO_PERMISSION' | 'CUSTOMER_MOVED';
       token: string;
       fields: Record<string, PreviewField>;
     };
@@ -71,7 +75,9 @@ export type ApplySkipReason =
   | 'NOT_LINKED'
   | 'NO_PERMISSION'
   | 'CONFLICT'
-  | 'VALIDATION';
+  | 'VALIDATION'
+  /** move-user-customer / T8 — that customer was archived by a move. */
+  | 'CUSTOMER_MOVED';
 
 export type CustomerApplyWarning = 'POSSIBLE_DUPLICATE_THERE';
 

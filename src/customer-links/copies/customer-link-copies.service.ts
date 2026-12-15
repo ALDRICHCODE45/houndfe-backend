@@ -47,6 +47,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { CustomerPetsService } from '../../customer-pets/application/customer-pets.service';
 import { CustomersService } from '../../customers/customers.service';
+import { customerMovedError } from '../../customers/domain/customer-moved.error';
 import { BranchAuthority } from '../../product-links/branch-authority';
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
 import { TenantRunnerService } from '../../shared/tenant/tenant-runner.service';
@@ -179,6 +180,14 @@ export class CustomerLinkCopies {
     items: readonly CustomerCopyItem[],
   ): Promise<{ items: CustomerCopyItemResult[] }> {
     this.assertItems(sourceTenantId, items);
+    // move-user-customer / T8 (doc 80 §4.4) — a customer archived by a move
+    // is never copied: the whole request answers 409 CUSTOMER_MOVED before
+    // anything is written (one works with the target's customer).
+    const moved = await this.store.movedSource(
+      sourceTenantId,
+      items.map((i) => i.sourceCustomerId),
+    );
+    if (moved) throw customerMovedError(moved);
     const request = this.newRequest(actorId, sourceTenantId);
     const out: CustomerCopyItemResult[] = [];
     for (const item of items) {

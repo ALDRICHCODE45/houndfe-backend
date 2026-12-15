@@ -28,7 +28,8 @@
  *        a. the link locks of the target customer (advisory, then the group
  *           row) and the re-check that it is still the member there, else
  *           SKIPPED NOT_LINKED; then the customer row `FOR UPDATE` (gone →
- *           NOT_LINKED) — CustomerApplyStore;
+ *           NOT_LINKED; archived by a move → CUSTOMER_MOVED,
+ *           move-user-customer / T8) — CustomerApplyStore;
  *        b. the target re-read on that transaction;
  *        c. `token` given and different from the token of the current values
  *           → SKIPPED CONFLICT with `fields` (current values, phone redacted
@@ -329,6 +330,10 @@ export class LinkedCustomerChangesApply {
       return notLinked;
     if (!(await this.store.lockCustomerInTx(tenantId, customerId)))
       return notLinked;
+    // move-user-customer / T8 (doc 80 §4.4) — a customer archived by a move
+    // is never written (read on the locked row: the move locks it too).
+    if (await this.store.movedTo(tenantId, customerId, true))
+      return { tenantId, status: 'SKIPPED', reason: 'CUSTOMER_MOVED' };
     const target = await this.store.snapshot(
       tenantId,
       customerId,

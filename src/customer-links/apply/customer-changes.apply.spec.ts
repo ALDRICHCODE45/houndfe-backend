@@ -89,12 +89,21 @@ describe('LinkedCustomerChangesApply', () => {
       ),
     ),
   };
+  const moved = new Set<string>();
   const store = {
     snapshot: jest.fn((tenantId: string) =>
       Promise.resolve(snapshots[tenantId] ?? null),
     ),
     lockMembershipInTx: jest.fn(() => Promise.resolve(memberStill)),
     lockCustomerInTx: jest.fn(() => Promise.resolve(true)),
+    // move-user-customer / T8 — the customers archived by a move.
+    movedTo: jest.fn((tenantId: string, customerId: string) =>
+      Promise.resolve(
+        moved.has(`${tenantId}|${customerId}`)
+          ? { tenantId: 'otra', name: 'Otra', customerId: 'c-otra' }
+          : null,
+      ),
+    ),
     possibleDuplicateInTx: jest.fn(() => Promise.resolve(duplicateThere)),
     recordEventInTx: jest.fn((e: CustomerApplyEvent) => {
       events.push({ ...e, inTx: true });
@@ -159,6 +168,7 @@ describe('LinkedCustomerChangesApply', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    moved.clear();
     events.length = 0;
     writes.length = 0;
     failWith = null;
@@ -188,6 +198,43 @@ describe('LinkedCustomerChangesApply', () => {
         comments: 'Nuevo',
       }),
     };
+  });
+
+  describe('move-user-customer / T8 — customers archived by a move', () => {
+    it('the source was moved → 409 CUSTOMER_MOVED, nothing read in a target', async () => {
+      moved.add(`${SESSION}|${SRC}`);
+      await expect(
+        apply({ changes: ['firstName'], targets: [{ tenantId: NORTE }] }),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: { error: 'CUSTOMER_MOVED' },
+      });
+      expect(authority.accessIn).not.toHaveBeenCalled();
+      expect(executor.run).not.toHaveBeenCalled();
+    });
+
+    it('a target customer moved away → SKIPPED CUSTOMER_MOVED (read under the row lock), audited; the others still apply', async () => {
+      moved.add(`${NORTE}|c-norte`);
+      const out = await apply({
+        changes: ['firstName'],
+        targets: [{ tenantId: NORTE }, { tenantId: SUR }],
+      });
+      expect(out.results[0]).toEqual({
+        tenantId: NORTE,
+        status: 'SKIPPED',
+        reason: 'CUSTOMER_MOVED',
+      });
+      expect(store.movedTo).toHaveBeenCalledWith(NORTE, 'c-norte', true);
+      expect(store.lockCustomerInTx).toHaveBeenCalledWith(NORTE, 'c-norte');
+      expect(writes.filter((w) => w.tenantId === NORTE)).toEqual([]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          targetTenantId: NORTE,
+          status: 'SKIPPED',
+          reason: 'CUSTOMER_MOVED',
+        }),
+      );
+    });
   });
 
   describe('request level (nothing read in a target, nothing written)', () => {
