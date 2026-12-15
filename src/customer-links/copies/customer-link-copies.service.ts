@@ -106,6 +106,19 @@ const MOVE_COPY_INCLUDE = Object.freeze({
   pets: false,
 });
 
+/**
+ * move-user-customer / T7 (doc 80 §4.2) — a customer MOVE copies everything
+ * «Copiar a» can carry («con todo incluido»), pets included.
+ */
+export const CUSTOMER_MOVE_COPY_INCLUDE = Object.freeze({
+  data: true,
+  fiscal: true,
+  commercial: true,
+  notes: true,
+  addresses: true,
+  pets: true,
+});
+
 export interface CustomerCopyInput {
   actorId: string;
   sourceTenantId: string;
@@ -456,6 +469,146 @@ export class CustomerLinkCopies {
       }
       throw error;
     }
+  }
+
+  /**
+   * move-user-customer / T7 (doc 80 §4.3 step 1-2, onDuplicate CREATE_NEW) —
+   * the linked copy of a moved customer, inside the CALLER'S transaction
+   * (the customer move's) with the CLS tenant set to the target. What
+   * «Copiar a» does with every include group (CUSTOMER_MOVE_COPY_INCLUDE):
+   * the row and its address copies (createCopyCustomerInTx), every active
+   * pet through CustomerPetsService.create (POST /customers/:id/pets, which
+   * joins the ambient transaction), then the link + DISTINCT decisions for
+   * the matches the person passed over + CREATED audit row
+   * (finishCopyInTx). Permissions are the move's (`move:Customer` in both
+   * branches, doc 80 §2), checked by the caller. Throws
+   * MoveCustomerRefusedError (NOT_FOUND / ALREADY_LINKED / VALIDATION).
+   */
+  async copyForCustomerMove(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceCustomerId: string;
+    targetTenantId: string;
+    distinctFrom: Array<{
+      customerId: string;
+      matchedBy: DuplicateCandidate['matchedBy'];
+    }>;
+  }): Promise<{ customerId: string }> {
+    this.assertMoveScope(input.targetTenantId);
+    const source = await this.store.loadSource(
+      input.sourceTenantId,
+      input.sourceCustomerId,
+    );
+    if (!source) {
+      throw new MoveCustomerRefusedError('NOT_FOUND', 'Customer not found');
+    }
+    const group = await this.store.findGroup(source.tenantId, source.id);
+    if (group?.members.some((m) => m.tenantId === input.targetTenantId)) {
+      throw new MoveCustomerRefusedError(
+        'ALREADY_LINKED',
+        'The customer is already linked in the target branch',
+      );
+    }
+    let plan: CustomerCopyPlan;
+    try {
+      plan = buildCustomerCopy(source, { ...CUSTOMER_MOVE_COPY_INCLUDE });
+    } catch (error) {
+      const kind = classifyCustomerCopyError(error);
+      if (kind.kind === 'VALIDATION') {
+        throw new MoveCustomerRefusedError('VALIDATION', kind.message);
+      }
+      throw error;
+    }
+    const customerId = await this.store.createCopyCustomerInTx(
+      input.targetTenantId,
+      plan.dto,
+    );
+    try {
+      for (const pet of plan.pets) {
+        await this.pets.create(customerId, pet.input, 'POS');
+      }
+    } catch (error) {
+      const kind = classifyCustomerCopyError(error);
+      if (kind.kind === 'VALIDATION') {
+        throw new MoveCustomerRefusedError('VALIDATION', kind.message);
+      }
+      throw error;
+    }
+    await this.store.finishCopyInTx({
+      actorId: input.actorId,
+      source: { tenantId: source.tenantId, id: source.id },
+      targetTenantId: input.targetTenantId,
+      targetCustomerId: customerId,
+      preferredPaymentMethod: plan.preferredPaymentMethod,
+      distinctFrom: input.distinctFrom,
+      fields: plan.fields,
+    });
+    return { customerId };
+  }
+
+  /**
+   * move-user-customer / T7 (doc 80 §4.3, onDuplicate LINK_EXISTING) — links
+   * the moved customer with an existing, unarchived (and not moved) customer
+   * of the target, in the CALLER'S transaction (target tenant scope). The
+   * group rules of CustomerLinkCopyStore.linkExistingInTx (ALREADY_LINKED,
+   * GROUP_CONFLICT) and its LINKED audit row. Permissions are the move's
+   * (`move:Customer` in both branches), checked by the caller.
+   */
+  async linkForCustomerMove(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceCustomerId: string;
+    targetTenantId: string;
+    targetCustomerId: string;
+  }): Promise<void> {
+    this.assertMoveScope(input.targetTenantId);
+    const exists = await this.tenantPrisma.getClient().customer.findFirst({
+      where: {
+        tenantId: input.targetTenantId,
+        id: input.targetCustomerId,
+        archivedAt: null,
+        movedToTenantId: null,
+      },
+      select: { id: true },
+    });
+    if (!exists) {
+      throw new MoveCustomerRefusedError(
+        'NOT_FOUND',
+        'The customer does not exist in the target branch',
+      );
+    }
+    try {
+      await this.store.linkExistingInTx({
+        actorId: input.actorId,
+        source: { tenantId: input.sourceTenantId, id: input.sourceCustomerId },
+        targetTenantId: input.targetTenantId,
+        targetCustomerId: input.targetCustomerId,
+      });
+    } catch (error) {
+      if (error instanceof GroupConflictError) {
+        throw new MoveCustomerRefusedError('GROUP_CONFLICT', error.message);
+      }
+      if (error instanceof AlreadyLinkedError) {
+        throw new MoveCustomerRefusedError('ALREADY_LINKED', error.message);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * move-user-customer / T7 (doc 80 §4.4, doc 76 §7.1) — the MOVED event of
+   * the link history (op MOVED, status MOVED): origin customer → target
+   * customer, in the caller's (move) transaction, after the link exists.
+   */
+  async recordMovedForCustomerMove(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceCustomerId: string;
+    targetTenantId: string;
+    targetCustomerId: string;
+  }): Promise<void> {
+    this.assertMoveScope(input.targetTenantId);
+    await this.store.recordMovedInTx(input);
   }
 
   private assertMoveScope(targetTenantId: string): void {

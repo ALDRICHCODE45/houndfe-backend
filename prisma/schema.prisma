@@ -578,6 +578,9 @@ model Tenant {
   // move-user-customer / T6 (doc 80 §3.5) — staff moved out of / into here.
   staffMovesOut                    StaffMove[] @relation("StaffMoveFromTenant")
   staffMovesIn                     StaffMove[] @relation("StaffMoveToTenant")
+  // move-user-customer / T7 (doc 80 §4) — customers moved out of / into here.
+  customerMovesOut                 CustomerMove[] @relation("CustomerMoveFromTenant")
+  customerMovesIn                  CustomerMove[] @relation("CustomerMoveToTenant")
   saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
@@ -3093,6 +3096,8 @@ model User {
   // moves this person made (Restrict: audit).
   staffMoves                      StaffMove[] @relation("StaffMoveUser")
   staffMovesMade                  StaffMove[] @relation("StaffMoveMovedBy")
+  // move-user-customer / T7 (doc 80 §4) — customer moves this person made.
+  customerMovesMade               CustomerMove[] @relation("CustomerMoveMovedBy")
 
   @@map("users")
 }
@@ -3234,6 +3239,14 @@ model Customer {
   // the acting user's id (plain text, no FK).
   archivedAt DateTime?
   archivedBy String?
+
+  // move-user-customer / T7 (doc 80 §4) — set (with `archivedAt`) when the
+  // customer was moved to another sucursal: it continues as
+  // `movedToCustomerId` there and can no longer be sold to (409
+  // CUSTOMER_MOVED). Plain text, no FK (the trail is CustomerMove).
+  movedToTenantId   String?
+  movedToCustomerId String?
+  movedAt           DateTime?
 
   // customer-credit / T1 (S2) — per-customer credit override; null = follow
   // the branch (TenantPosSettings). `creditEnabled` false = never leave debt.
@@ -3772,6 +3785,10 @@ model Quotation {
   expiresAt              DateTime?
   cancelReason           QuotationCancelReason?
   canceledAt             DateTime?
+  // move-user-customer / T7 (doc 80 §4.2) — free-text detail of a
+  // cancellation (e.g. «Movida a Norte — C-202612-000003» when the customer
+  // move took the quotation to another sucursal). Null otherwise.
+  cancelNote             String?
   // Persisted totals — recomputed by the engine on every draft mutation
   // (WU3) and surfaced verbatim on the wire (WU2).
   subtotalCents          Int                    @default(0)
@@ -7466,4 +7483,35 @@ model StaffMove {
   @@index([toTenantId, movedAt])
   @@index([movedById])
   @@map("staff_moves")
+}
+
+// move-user-customer / T7 (doc 80 §4.3) — the trail of a customer move: the
+// customer `fromCustomerId` of `fromTenantId` (the session branch of the
+// mover) was archived as moved and continues as `toCustomerId` of
+// `toTenantId` (created by the copy engine, chosen with LINK_EXISTING or the
+// linked one: `mode` MOVE / USE_LINKED). Customer ids are plain text (an
+// audit trail outlives the rows). `resultJson` holds the request hash, the
+// moved / kept quotations and the 201 body for an idempotent replay.
+model CustomerMove {
+  id             String   @id @default(uuid())
+  fromTenantId   String
+  fromCustomerId String
+  toTenantId     String
+  toCustomerId   String
+  mode           String
+  reason         String
+  resultJson     Json
+  movedById      String
+  movedAt        DateTime @default(now())
+  idempotencyKey String
+
+  fromTenant Tenant @relation("CustomerMoveFromTenant", fields: [fromTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  toTenant   Tenant @relation("CustomerMoveToTenant", fields: [toTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  movedBy    User   @relation("CustomerMoveMovedBy", fields: [movedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([fromTenantId, idempotencyKey])
+  @@index([fromTenantId, fromCustomerId, movedAt])
+  @@index([toTenantId, toCustomerId, movedAt])
+  @@index([movedById])
+  @@map("customer_moves")
 }

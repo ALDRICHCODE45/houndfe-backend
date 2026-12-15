@@ -617,6 +617,43 @@ export class CustomerLinkCopyStore {
     return customer.id;
   }
 
+  /**
+   * move-user-customer / T7 (doc 80 §4.4) — the MOVED row of the link
+   * history, in the move's transaction (after the link): the source's group,
+   * the origin customer as source and the target customer as target.
+   */
+  async recordMovedInTx(input: {
+    actorId: string;
+    sourceTenantId: string;
+    sourceCustomerId: string;
+    targetTenantId: string;
+    targetCustomerId: string;
+  }): Promise<void> {
+    const tx = this.txClient();
+    const groupId = await this.groupOf(
+      tx,
+      input.sourceTenantId,
+      input.sourceCustomerId,
+    );
+    await tx.customerLinkEvent.create({
+      data: {
+        op: 'MOVED',
+        groupId,
+        actorId: input.actorId,
+        sourceTenantId: input.sourceTenantId,
+        targetTenantId: input.targetTenantId,
+        sourceCustomerId: input.sourceCustomerId,
+        targetCustomerId: input.targetCustomerId,
+        fields: [],
+        excludedKeys: [],
+        warnings: [],
+        status: 'MOVED',
+        reason: null,
+        code: null,
+      },
+    });
+  }
+
   /** Audit row of a target that was not created / linked (doc 76 §7). */
   async recordEvent(event: CustomerCopyEvent): Promise<void> {
     await this.prisma.customerLinkEvent.create({

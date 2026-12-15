@@ -17,6 +17,47 @@ const TERMINAL_BACKORDER_STATUSES = [
   'CANCELLED',
 ] as const;
 
+/**
+ * audit-fixes D14 — a customer's open debt: Σ `openDebtCents` of its
+ * CONFIRMED sales (the listing metrics definition). The ONE place of that
+ * rule: the DELETE refusal below and the customer move (doc 80 §4.1,
+ * CUSTOMER_HAS_OPEN_DEBT) both read it here. `tenantId` is required on an
+ * unscoped client (the move); a tenant-scoped client already filters.
+ */
+export async function customerOpenDebtCents(
+  db: {
+    sale: {
+      aggregate(args: {
+        where: Prisma.SaleWhereInput;
+        _sum: { openDebtCents: true };
+      }): PromiseLike<{ _sum: { openDebtCents: number | null } }>;
+    };
+  },
+  customerId: string,
+  tenantId?: string,
+): Promise<number> {
+  const debt = await db.sale.aggregate({
+    where: {
+      ...(tenantId ? { tenantId } : {}),
+      customerId,
+      status: 'CONFIRMED',
+    },
+    _sum: { openDebtCents: true },
+  });
+  return debt._sum.openDebtCents ?? 0;
+}
+
+/**
+ * bot-sale-cancel / S11 — the customer's store credit («saldo a favor»):
+ * the balance column of its row, read under the row lock by whoever must
+ * not race the ledger (DELETE, the customer move).
+ */
+export function customerStoreCreditCents(
+  row: { storeCreditBalanceCents: number | bigint | null } | undefined,
+): number {
+  return Number(row?.storeCreditBalanceCents ?? 0);
+}
+
 @Injectable()
 export class PrismaCustomerRepository implements ICustomerRepository {
   constructor(private readonly tenantPrisma: TenantPrismaService) {}
@@ -160,16 +201,10 @@ export class PrismaCustomerRepository implements ICustomerRepository {
         await tx.$queryRaw`
         SELECT id FROM customer_pets WHERE "customerId" = ${id} AND "tenantId" = ${tenantId} ORDER BY id FOR UPDATE
       `;
-        const debt = await tx.sale.aggregate({
-          where: { customerId: id, status: 'CONFIRMED' },
-          _sum: { openDebtCents: true },
-        });
-        if ((debt._sum.openDebtCents ?? 0) > 0) {
+        if ((await customerOpenDebtCents(tx, id)) > 0) {
           throw new CustomerHasOpenDebtError();
         }
-        const storeCreditCents = Number(
-          locked?.[0]?.storeCreditBalanceCents ?? 0,
-        );
+        const storeCreditCents = customerStoreCreditCents(locked?.[0]);
         if (storeCreditCents > 0) {
           throw new CustomerHasStoreCreditError(storeCreditCents);
         }

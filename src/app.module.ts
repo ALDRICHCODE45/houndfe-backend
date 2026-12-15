@@ -128,6 +128,7 @@ import { BusinessSettingsModule } from './business-settings/business-settings.mo
 import { InterBranchModule } from './inter-branch/inter-branch.module';
 import { SaleMovesModule } from './sale-moves/sale-moves.module';
 import { StaffMovesModule } from './staff-moves/staff-moves.module';
+import { CustomerMovesModule } from './customer-moves/customer-moves.module';
 import { ChatbotRequestInngestRegistrar } from './notifications/inngest/chatbot-request-inngest-registrar';
 // branch-analytics-summary / bas-3a — read-only branch sales summary
 // bounded context. Imports DatabaseModule + AuthModule only.
@@ -318,6 +319,9 @@ import { TransfersModule } from './transfers/transfers.module';
     // move-user-customer (doc 80) / T6 — move a staff member to another
     // sucursal (eligibility, preview, move).
     StaffMovesModule,
+    // move-user-customer (doc 80) / T7 — move a customer to another
+    // sucursal (eligibility, preview, move).
+    CustomerMovesModule,
   ],
   // Slice F.2 — the Inngest function registrar. Declared as a top-level
   // provider (not a module) so its dep graph (InngestService + MAILER +
