@@ -1493,6 +1493,10 @@ async function main() {
       // move-sale / T1 (doc 79 §8, S7, S8) — move a sale to another
       // sucursal (needed in both), Manager only.
       permissionKey('Sale', 'move'),
+      // move-user-customer / T5 (doc 80 §2, S6) — move a staff user or a
+      // customer to another sucursal (needed in both), Manager only.
+      permissionKey('User', 'move'),
+      permissionKey('Customer', 'move'),
     ];
 
     // customers-bulk-actions / T1 (owner L3): `export:Customer` is a special

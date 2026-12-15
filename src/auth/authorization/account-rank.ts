@@ -86,16 +86,28 @@ export async function assertAccountManageable(
   }
 }
 
+/**
+ * The grant rule as a predicate: true when the actor holds every grant (a
+ * super admin holds them all). move-user-customer / T5 uses it for the
+ * per-role `grantable` flag of GET /admin/users/create-options.
+ */
+export function grantsHeld(
+  actor: RankActor,
+  ability: AppAbility,
+  grants: Grant[],
+): boolean {
+  if (actor.isSuperAdmin) return true;
+  return grants.every((g) =>
+    ability.can(g.action as AppActions, g.subject as AppSubjects),
+  );
+}
+
 export function assertGrantsHeld(
   actor: RankActor,
   ability: AppAbility,
   grants: Grant[],
 ): void {
-  if (actor.isSuperAdmin) return;
-  const lacking = grants.some(
-    (g) => !ability.can(g.action as AppActions, g.subject as AppSubjects),
-  );
-  if (lacking) throw insufficientRank();
+  if (!grantsHeld(actor, ability, grants)) throw insufficientRank();
 }
 
 export async function assertRolesGrantable(

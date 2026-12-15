@@ -12,6 +12,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Inject,
   Injectable,
 } from '@nestjs/common';
@@ -37,6 +38,11 @@ import {
   assertRolesGrantable,
 } from '../auth/authorization/account-rank';
 import {
+  TenantsMembershipService,
+  type MembershipGate,
+} from '../tenants/tenants-membership.service';
+import type { MemberCreateOptionsDto } from '../tenants/dto/member-create-options.dto';
+import {
   PaginationQueryDto,
   type UserSortField,
   type UserSortOrder,
@@ -55,6 +61,48 @@ type AdminUserListResponse = {
   >;
   meta: { total: number; page: number; limit: number; totalPages: number };
 };
+
+/**
+ * move-user-customer / T5 (doc 80 §5.2) — per-sucursal error codes of
+ * POST /admin/users `memberships`, keyed by the code the shared membership
+ * check throws. The grant rule's INSUFFICIENT_RANK reads ROLE_NOT_GRANTABLE
+ * here (doc 80 §6).
+ */
+const PER_TENANT_CODES: Readonly<Record<string, string>> = {
+  TENANT_ACCESS_DENIED: 'TENANT_ACCESS_DENIED',
+  INSUFFICIENT_PERMISSIONS_IN_TARGET_TENANT:
+    'INSUFFICIENT_PERMISSIONS_IN_TARGET_TENANT',
+  ROLE_TENANT_MISMATCH: 'ROLE_TENANT_MISMATCH',
+  INSUFFICIENT_RANK: 'ROLE_NOT_GRANTABLE',
+};
+
+/** `{ statusCode, error, code, message, tenantId }`; message = code (compat). */
+function tenantError(
+  status: number,
+  code: string,
+  tenantId: string,
+): HttpException {
+  return new HttpException(
+    { statusCode: status, error: code, code, message: code, tenantId },
+    status,
+  );
+}
+
+/** Runs one sucursal's check and tags its known errors with `tenantId`. */
+async function forTenant<T>(
+  tenantId: string,
+  check: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    if (error instanceof HttpException) {
+      const code = PER_TENANT_CODES[error.message];
+      if (code) throw tenantError(error.getStatus(), code, tenantId);
+    }
+    throw error;
+  }
+}
 
 /**
  * Aggregates the roles of a user's memberships into a single array,
@@ -83,7 +131,13 @@ export class AdminUserService {
     private readonly prisma: PrismaService,
     private readonly tenantPrisma: TenantPrismaService,
     private readonly cls: ClsService<TenantClsStore>,
+    private readonly membershipService: TenantsMembershipService,
   ) {}
+
+  /** move-user-customer / T5 (S8; doc 80 §5.1) — «Crear usuario» options. */
+  createOptions(): Promise<MemberCreateOptionsDto> {
+    return this.membershipService.createOptions();
+  }
 
   async findAll(query: PaginationQueryDto): Promise<AdminUserListResponse> {
     const { tenantId, isSuperAdmin } = this.cls.get();
@@ -262,25 +316,44 @@ export class AdminUserService {
    * ADMIN-SISTEMA-01 — creates a NEW user. An email that already exists is a
    * 409 `EMAIL_ALREADY_EXISTS` (never a silent role attach to someone else);
    * adding an existing person to a sucursal is
-   * POST /tenants/:tenantId/members. The role must belong to the current
-   * tenant (a global or foreign role would grant privileges cross-tenant).
+   * POST /tenants/:tenantId/members.
+   *
+   * move-user-customer / T5 (S8; doc 80 §5.2) — `memberships` creates the
+   * person in one or more sucursales; the legacy `roleId` keeps today's
+   * checks and errors for the session sucursal. Either way the user and its
+   * memberships are written in ONE transaction: any failure writes nothing.
    */
   async create(
     dto: CreateUserDto,
     ability: AppAbility,
   ): Promise<ReturnType<User['toResponse']>> {
+    if (dto.memberships !== undefined) {
+      if (dto.roleId !== undefined) {
+        throw new BadRequestException('INVALID_TENANT_ROLE_SET');
+      }
+      return this.createInSucursales(dto, dto.memberships);
+    }
+    return this.createLegacy(dto, ability);
+  }
+
+  /**
+   * Legacy single `roleId`: the role must belong to the session tenant (a
+   * global or foreign role would grant privileges cross-tenant), and only
+   * carry permissions the actor holds. A super admin without a sucursal
+   * creates the account only, as before.
+   */
+  private async createLegacy(
+    dto: CreateUserDto,
+    ability: AppAbility,
+  ): Promise<ReturnType<User['toResponse']>> {
     const { tenantId, userId: actorId, isSuperAdmin } = this.cls.get();
-    const tenantPrisma = this.tenantPrisma.getClient();
     const email = Email.create(dto.email);
 
     if (!dto.roleId) {
       throw new EntityNotFoundError('Role', 'roleId');
     }
 
-    const existing = await this.prisma.user.findUnique({
-      where: { email: email.value },
-    });
-    if (existing) throw new ConflictException('EMAIL_ALREADY_EXISTS');
+    await this.assertEmailFree(email);
 
     const role = await this.prisma.role.findUnique({
       where: { id: dto.roleId },
@@ -298,17 +371,125 @@ export class AdminUserService {
       [dto.roleId],
     );
 
-    const userId = crypto.randomUUID();
+    const user = await this.newUser(dto, email);
+    const roleId = dto.roleId;
+    return this.writeUser(user, async (tx) => {
+      if (tenantId) {
+        await tx.tenantMembership.create({
+          data: { userId: user.id, tenantId, roleId },
+        });
+      }
+    });
+  }
+
+  /**
+   * doc 80 §5.2 — every sucursal is gated with the membership service's own
+   * checks (membership + `create:TenantMembership` there; active sucursal),
+   * then, inside the transaction and after the user row, each role set is
+   * checked (roles of that sucursal, grantable there) and written.
+   */
+  private async createInSucursales(
+    dto: CreateUserDto,
+    memberships: Array<{ tenantId: string; roleIds: string[] }>,
+  ): Promise<ReturnType<User['toResponse']>> {
+    const tenantIds = Array.isArray(memberships)
+      ? memberships.map((entry) => entry?.tenantId)
+      : [];
+    if (
+      tenantIds.length === 0 ||
+      new Set(tenantIds).size !== tenantIds.length ||
+      memberships.some(
+        (entry) =>
+          !Array.isArray(entry.roleIds) ||
+          entry.roleIds.length === 0 ||
+          new Set(entry.roleIds).size !== entry.roleIds.length,
+      )
+    ) {
+      throw new BadRequestException('INVALID_TENANT_ROLE_SET');
+    }
+    const email = Email.create(dto.email);
+    await this.assertEmailFree(email);
+
+    const active = new Set(
+      (
+        await this.prisma.tenant.findMany({
+          where: { id: { in: tenantIds }, isActive: true },
+          select: { id: true },
+        })
+      ).map((tenant) => tenant.id),
+    );
+    const gates = new Map<string, MembershipGate>();
+    for (const { tenantId } of memberships) {
+      if (!active.has(tenantId)) {
+        throw tenantError(403, 'TENANT_ACCESS_DENIED', tenantId);
+      }
+      gates.set(
+        tenantId,
+        await forTenant(tenantId, () =>
+          this.membershipService.assertCanManageTenant(
+            tenantId,
+            'create',
+            'TenantMembership',
+          ),
+        ),
+      );
+    }
+
+    const user = await this.newUser(dto, email);
+    return this.writeUser(user, async (tx) => {
+      for (const { tenantId, roleIds } of memberships) {
+        await forTenant(tenantId, () =>
+          this.membershipService.assertRolesAssignable(
+            tx,
+            tenantId,
+            gates.get(tenantId)!,
+            roleIds,
+          ),
+        );
+        await tx.tenantMembership.createMany({
+          data: roleIds.map((roleId) => ({
+            userId: user.id,
+            tenantId,
+            roleId,
+          })),
+        });
+      }
+    });
+  }
+
+  private async assertEmailFree(email: Email): Promise<void> {
+    const existing = await this.prisma.user.findUnique({
+      where: { email: email.value },
+      select: { id: true },
+    });
+    if (existing) throw new ConflictException('EMAIL_ALREADY_EXISTS');
+  }
+
+  private async newUser(dto: CreateUserDto, email: Email): Promise<User> {
     const hashedPassword = await HashedPassword.fromPlain(dto.password);
-    const user = User.create({
-      id: userId,
+    return User.create({
+      id: crypto.randomUUID(),
       email,
       hashedPassword,
       name: dto.name,
     });
+  }
 
+  /**
+   * The user row and its memberships in ONE transaction; a racing duplicate
+   * email (P2002 on the user insert) is 409 EMAIL_ALREADY_EXISTS.
+   */
+  private async writeUser(
+    user: User,
+    memberships: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<ReturnType<User['toResponse']>> {
     try {
-      await this.userRepo.save(user);
+      const created = await this.prisma.$transaction(async (tx) => {
+        const row = await tx.user.create({ data: user.toPersistence() });
+        await memberships(tx);
+        return row;
+      });
+      return User.fromPersistence(created).toResponse();
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -318,21 +499,6 @@ export class AdminUserService {
       }
       throw error;
     }
-
-    if (tenantId) {
-      await tenantPrisma.tenantMembership.create({
-        data: {
-          userId,
-          tenantId,
-          roleId: dto.roleId,
-        },
-      });
-    }
-
-    const finalUser = await this.userRepo.findById(userId);
-    if (!finalUser) throw new EntityNotFoundError('User', userId);
-
-    return finalUser.toResponse();
   }
 
   async update(

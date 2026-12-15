@@ -129,6 +129,13 @@ describeDb('admin account & role escalation guards (PostgreSQL)', () => {
     const tenantPrisma = {
       getClient: () => db,
     } as unknown as TenantPrismaService;
+    const members = new TenantsMembershipService(
+      new PrismaTenantMembershipRepository(prisma),
+      cls as never,
+      casl,
+      tenantPrisma,
+      prisma,
+    );
     return {
       actor,
       ability,
@@ -138,6 +145,7 @@ describeDb('admin account & role escalation guards (PostgreSQL)', () => {
         prisma,
         tenantPrisma,
         cls as never,
+        members,
       ),
       roles: new AdminRoleService(
         new PrismaRoleRepository(prisma),
@@ -145,13 +153,7 @@ describeDb('admin account & role escalation guards (PostgreSQL)', () => {
         tenantPrisma,
         cls as never,
       ),
-      members: new TenantsMembershipService(
-        new PrismaTenantMembershipRepository(prisma),
-        cls as never,
-        casl,
-        tenantPrisma,
-        prisma,
-      ),
+      members,
     };
   }
 

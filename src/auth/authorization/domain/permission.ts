@@ -43,6 +43,8 @@ export type AppActions =
   | 'resolve'
   // move-sale / T1 (S7, S8; doc 79 §8) — `move:Sale`: move a sale to another
   // sucursal. Needed in BOTH sucursales (origin and target).
+  // move-user-customer / T5 (S6; doc 80 §2) — also `move:User` and
+  // `move:Customer`, same both-sucursales rule.
   | 'move'
   | 'manage';
 
@@ -1442,5 +1444,23 @@ export const PERMISSION_REGISTRY: readonly PermissionDefinition[] = [
     action: 'move',
     description:
       'Mover una venta a otra sucursal (corrige stock, dinero, folio y cliente)',
+  },
+
+  // move-user-customer / T5 (S6; doc 80 §2). Same action `move`, on User and
+  // Customer, no new manage rows (manage:User / manage:Customer imply them in
+  // CASL). Needed in BOTH sucursales (origin and target). Default role:
+  // factory Manager only (default-roles.ts MOVE_USER_CUSTOMER_GRANTS);
+  // existing databases: scripts/ops/grant-move-user-customer-permissions.cjs.
+  {
+    subject: 'User',
+    action: 'move',
+    description:
+      'Mover empleado (a otra sucursal, con sus roles y su trabajo pendiente)',
+  },
+  {
+    subject: 'Customer',
+    action: 'move',
+    description:
+      'Mover cliente (a otra sucursal, con sus datos, direcciones y mascotas)',
   },
 ];

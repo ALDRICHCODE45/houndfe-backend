@@ -51,6 +51,7 @@ function createService(opts: {
       ),
     } as any,
     { get: jest.fn().mockReturnValue(opts.clsValue) } as any,
+    {} as any,
   );
 }
 
@@ -80,6 +81,7 @@ describe('AdminUserService', () => {
           .fn()
           .mockReturnValue({ tenantId: 'tenant-1', isSuperAdmin: false }),
       } as any,
+      {} as any,
     );
 
     await expect(service.findOne('u1')).rejects.toThrow(
@@ -119,6 +121,7 @@ describe('AdminUserService', () => {
           .fn()
           .mockReturnValue({ tenantId: 'tenant-1', isSuperAdmin: false }),
       } as any,
+      {} as any,
     );
 
     const result = await service.findOne('u1');
@@ -457,24 +460,18 @@ describe('AdminUserService', () => {
     );
   });
 
-  it('create should create tenant membership for current tenant', async () => {
-    const tenantPrismaClient = {
-      tenantMembership: {
-        findMany: jest.fn(),
-        count: jest.fn(),
-        findFirst: jest.fn().mockResolvedValue(null),
-        create: jest.fn().mockResolvedValue({ id: 'tm-1' }),
+  it('create should create tenant membership for current tenant, in the same transaction as the user', async () => {
+    const tx = {
+      user: {
+        create: jest.fn(({ data }: { data: { id: string } }) =>
+          Promise.resolve(userFixture(data.id, 'u1@test.com', 'User 1')),
+        ),
       },
-    } as any;
-
+      tenantMembership: { create: jest.fn().mockResolvedValue({ id: 'tm-1' }) },
+    };
     const service = new AdminUserService(
-      {
-        save: jest.fn(),
-        findById: jest
-          .fn()
-          .mockResolvedValue({ toResponse: () => ({ id: 'u1' }) }),
-      } as any,
-      { findById: jest.fn().mockResolvedValue({ id: 'r1' }) } as any,
+      {} as any,
+      {} as any,
       {
         user: {
           findUnique: jest.fn().mockResolvedValue(null),
@@ -485,16 +482,20 @@ describe('AdminUserService', () => {
             .mockResolvedValue({ id: 'r1', tenantId: 'tenant-1' }),
         },
         rolePermission: { findMany: jest.fn().mockResolvedValue([]) },
+        $transaction: jest.fn((work: (client: typeof tx) => unknown) =>
+          work(tx),
+        ),
       } as any,
-      { getClient: jest.fn().mockReturnValue(tenantPrismaClient) } as any,
+      { getClient: jest.fn() } as any,
       {
         get: jest
           .fn()
           .mockReturnValue({ tenantId: 'tenant-1', isSuperAdmin: false }),
       } as any,
+      {} as any,
     );
 
-    await service.create(
+    const created = await service.create(
       {
         email: 'u1@test.com',
         password: 'password123',
@@ -504,11 +505,11 @@ describe('AdminUserService', () => {
       { can: () => true } as unknown as AppAbility,
     );
 
-    expect(tenantPrismaClient.tenantMembership.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ tenantId: 'tenant-1', roleId: 'r1' }),
-      }),
-    );
+    expect(created).toMatchObject({ email: 'u1@test.com', name: 'User 1' });
+    const userId = tx.user.create.mock.calls[0][0].data.id;
+    expect(tx.tenantMembership.create).toHaveBeenCalledWith({
+      data: { userId, tenantId: 'tenant-1', roleId: 'r1' },
+    });
   });
 });
 
@@ -522,14 +523,15 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
     const membershipCreate = jest.fn().mockResolvedValue({ id: 'tm-1' });
     const save = opts.saveError
       ? jest.fn().mockRejectedValue(opts.saveError)
-      : jest.fn().mockResolvedValue(undefined);
+      : jest.fn(({ data }: { data: { id: string } }) =>
+          Promise.resolve(userFixture(data.id, 'nuevo@test.com', 'Nuevo')),
+        );
+    const tx = {
+      user: { create: save },
+      tenantMembership: { create: membershipCreate },
+    };
     const service = new AdminUserService(
-      {
-        save,
-        findById: jest
-          .fn()
-          .mockResolvedValue({ toResponse: () => ({ id: 'new' }) }),
-      } as any,
+      {} as any,
       { findById: jest.fn() } as any,
       {
         user: {
@@ -551,20 +553,17 @@ describe('AdminUserService.create — ADMIN-SISTEMA-01', () => {
               (opts.roleGrants ?? []).map((permission) => ({ permission })),
             ),
         },
+        $transaction: jest.fn((work: (client: typeof tx) => unknown) =>
+          work(tx),
+        ),
       } as any,
-      {
-        getClient: jest.fn().mockReturnValue({
-          tenantMembership: {
-            findFirst: jest.fn().mockResolvedValue(null),
-            create: membershipCreate,
-          },
-        }),
-      } as any,
+      { getClient: jest.fn() } as any,
       {
         get: jest
           .fn()
           .mockReturnValue({ tenantId: 'tenant-1', isSuperAdmin: false }),
       } as any,
+      {} as any,
     );
     return { service, save, membershipCreate };
   }
@@ -704,6 +703,7 @@ describe('AdminUserService.deactivate — tenant scoping, rank and self (D-1, D-
       } as any,
       { getClient: jest.fn() } as any,
       { get: jest.fn().mockReturnValue(actor) } as any,
+      {} as any,
     );
     const run = (id = 'u1') => service.deactivate(id, actor, ability);
     return { run, user, save, membershipFindFirst };
@@ -1003,6 +1003,7 @@ describe('AdminUserService atomic profile and role editing', () => {
       prisma as unknown as PrismaService,
       {} as Dependencies[3],
       { get: () => actor } as unknown as Dependencies[4],
+      {} as any,
     );
     const update = (dto: UpdateUserDto = { name: 'New' }) =>
       service.update('u1', dto, actor, ability as unknown as AppAbility);

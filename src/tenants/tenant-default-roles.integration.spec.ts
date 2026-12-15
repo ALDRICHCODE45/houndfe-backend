@@ -161,14 +161,18 @@ describeDb('default tenant roles (PostgreSQL)', () => {
       prisma,
       { getClient: () => db } as unknown as TenantPrismaService,
       { get: () => ({ tenantId: tenant.id, isSuperAdmin: false }) } as never,
+      {} as never,
     );
     await expect(
-      service.create({
-        email: email.toUpperCase(),
-        password: 'Otra12345!',
-        name: 'Duplicado',
-        roleId: seller.id,
-      }),
+      service.create(
+        {
+          email: email.toUpperCase(),
+          password: 'Otra12345!',
+          name: 'Duplicado',
+          roleId: seller.id,
+        },
+        { can: () => true } as never,
+      ),
     ).rejects.toMatchObject({ status: 409, message: 'EMAIL_ALREADY_EXISTS' });
     const memberships = await db.tenantMembership.findMany({
       where: { userId: existingId },
@@ -210,6 +214,7 @@ describeDb('default tenant roles (PostgreSQL)', () => {
         prisma,
         { getClient: () => db } as unknown as TenantPrismaService,
         { get: () => ({ tenantId, isSuperAdmin: false }) } as never,
+        {} as never,
       );
     }
 

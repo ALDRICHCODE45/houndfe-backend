@@ -112,7 +112,10 @@ describe('PERMISSION_REGISTRY — audit-decisions-r2', () => {
         String(p.subject) !== 'InterBranchBalance' &&
         String(p.subject) !== 'InterBranchSettlement' &&
         // move-sale / T1 (S7, S8): additive move:Sale row only.
-        !(String(p.subject) === 'Sale' && String(p.action) === 'move'),
+        !(String(p.subject) === 'Sale' && String(p.action) === 'move') &&
+        // move-user-customer / T5 (S6): additive move:User / move:Customer.
+        !(String(p.subject) === 'User' && String(p.action) === 'move') &&
+        !(String(p.subject) === 'Customer' && String(p.action) === 'move'),
     );
     expect(
       createHash('sha256').update(JSON.stringify(prior)).digest('hex'),

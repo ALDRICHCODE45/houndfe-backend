@@ -29,6 +29,7 @@ import { UpdateUserDto } from './dto/update-user.dto';
 import { PaginationQueryDto } from './dto/pagination-query.dto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import type { AppAbility } from '../auth/authorization/domain/permission';
+import type { MemberCreateOptionsDto } from '../tenants/dto/member-create-options.dto';
 
 @Controller('admin/users')
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
@@ -39,6 +40,17 @@ export class AdminUserController {
   @RequirePermissions(['read', 'User'])
   findAll(@Query() query: PaginationQueryDto) {
     return this.adminUserService.findAll(query);
+  }
+
+  /**
+   * move-user-customer / T5 (S8; doc 80 §5.1) — sucursales (and their roles,
+   * with `grantable`) where the caller can create the new user. Same guard
+   * as POST /admin/users; declared before `:id` so the literal path wins.
+   */
+  @Get('create-options')
+  @RequirePermissions(['create', 'User'])
+  createOptions(): Promise<MemberCreateOptionsDto> {
+    return this.adminUserService.createOptions();
   }
 
   @Get(':id')

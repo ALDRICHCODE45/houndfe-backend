@@ -1,6 +1,6 @@
 # 80 — Mover un empleado o un cliente a otra sucursal
 
-Estado: **diseño aprobado por el dueño (2026-12-15), sin implementar**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
+Estado: **diseño aprobado por el dueño (2026-12-15); fase 1 implementada (§8.1: claves `move:User` / `move:Customer`, `create-options` y `POST /admin/users` con `memberships`), fases 2-4 sin implementar**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
 
 Sirve para corregir a una persona que quedó registrada en la sucursal equivocada. Reusa el patrón del doc 79 (mover venta): **elegibilidad → vista previa con token → mover** en una sola operación de todo o nada, con `Idempotency-Key`, un motivo obligatorio y un rastro visible en las dos sucursales. Además, «Crear usuario» deja elegir la sucursal (o varias) para que el error no vuelva a ocurrir.
 
@@ -311,7 +311,11 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
                   "roles": [ { "id": "…", "name": "Cajero", "grantable": true } ] } ] }
 ```
 
-Entran las sucursales activas donde tenés `create:TenantMembership`. La actual va primero con `isCurrent: true`, para que el FE la preseleccione.
+Entran las sucursales activas donde tenés `create:TenantMembership`. La actual va primero con `isCurrent: true`, para que el FE la preseleccione; las demás, por nombre.
+
+- Pide `create:User` en la sucursal actual, el mismo permiso que `POST /admin/users` (implementado en la fase 1).
+- Cada sucursal trae **todos** sus roles, ordenados por nombre. `grantable: false` marca los que tienen algún permiso que no tenés allá; mandarlos da `ROLE_NOT_GRANTABLE`.
+- Un super admin ve todas las sucursales activas, con todos los roles otorgables.
 
 ### 5.2 Crear
 
@@ -323,13 +327,16 @@ Entran las sucursales activas donde tenés `create:TenantMembership`. La actual 
 ```
 
 - `memberships` necesita al menos una entrada, sin sucursales repetidas, y cada una con al menos un rol de esa sucursal que puedas otorgar.
-- Si llega `roleId`, como hoy, equivale a `memberships: [{ tenantId: <actual>, roleIds: [roleId] }]`. Mandar las dos formas a la vez da 400.
-- **Todo en una transacción** (hoy son dos escrituras separadas): si falla una sucursal, no se crea nada.
-- Errores por sucursal, que traen `tenantId`:
-  - `TENANT_ACCESS_DENIED`;
-  - `INSUFFICIENT_PERMISSIONS_IN_TARGET_TENANT`;
-  - `ROLE_TENANT_MISMATCH`;
-  - `ROLE_NOT_GRANTABLE`.
+- Si llega `roleId`, como hoy, equivale a `memberships: [{ tenantId: <actual>, roleIds: [roleId] }]`. Mandar las dos formas a la vez da 400 `INVALID_TENANT_ROLE_SET`.
+  - **Ajuste de la fase 1:** con `roleId` se conservan los errores de hoy, para no romper al FE actual: rol de otra sucursal → 400 `INVALID_TENANT_ROLE_SET`, rol más fuerte → 403 `INSUFFICIENT_RANK`, rol inexistente → 404. Los códigos por sucursal de abajo son solo para `memberships`. Un super admin sin sucursal que manda `roleId` crea solo la cuenta, como hoy.
+- `memberships` vacío, una sucursal repetida o una entrada sin roles dan 400 `INVALID_TENANT_ROLE_SET`, sin `tenantId`.
+- **Todo en una transacción** (antes eran dos escrituras separadas; ahora también con `roleId`): si falla una sucursal, no se crea nada.
+- Errores por sucursal, que traen `tenantId`. El cuerpo es `{ "statusCode": 403, "error": "ROLE_NOT_GRANTABLE", "code": "ROLE_NOT_GRANTABLE", "message": "ROLE_NOT_GRANTABLE", "tenantId": "norte" }`:
+  - `TENANT_ACCESS_DENIED` (403): no sos miembro de esa sucursal, o está inactiva;
+  - `INSUFFICIENT_PERMISSIONS_IN_TARGET_TENANT` (403): allá no tenés `create:TenantMembership`;
+  - `ROLE_TENANT_MISMATCH` (400): un rol no existe o no es de esa sucursal;
+  - `ROLE_NOT_GRANTABLE` (403): un rol con permisos que no tenés allá.
+- La respuesta 201 es la misma de hoy: el usuario creado.
 - Si el correo ya existe, se mantiene el error de hoy. El FE puede sugerir agregarla como miembro desde la sucursal.
 
 ## 6. Errores y avisos nuevos
