@@ -314,6 +314,14 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 
 - Bloqueos del destino: `NOT_A_MEMBER`, `NO_PERMISSION`, `TARGET_INACTIVE` y `SAME_BRANCH`. Ya estar vinculado en el destino no bloquea: es el modo `USE_LINKED` (por destino: `targets[].mode`).
 
+**Fase 3 — aclaraciones de la implementación:**
+- Cada entrada de `targets` trae también `mode` (el modo de ese destino). Sin `targetTenantId`, `targets` trae las sucursales activas donde tienes `move:Customer`, sin la actual, por nombre, y el `mode` de arriba es `MOVE` o `COPY_AND_LINK` (nunca `USE_LINKED`). Con `targetTenantId`, una sola entrada, y el `mode` de arriba es el de ese destino.
+- `NOT_A_MEMBER`: `name` es `null`. `linkedCustomerId` (y el modo `USE_LINKED`) solo salen para un destino donde puedes mover (miembro de una sucursal activa con `move:Customer`); en los demás viene `null`.
+- Un cliente de otra sucursal (o que no existe) responde 404.
+- Un cliente ya movido trae solo `ALREADY_MOVED` (no también `ARCHIVED`), con `ref: { movedTo: { tenantId, name, customerId } }`. `CUSTOMER_HAS_OPEN_DEBT` / `CUSTOMER_HAS_STORE_CREDIT` traen `ref: { cents }`.
+- **Desvío:** bloqueo de destino nuevo `LINKED_CUSTOMER_ARCHIVED` (`ref: { customerId }`): el cliente vinculado del destino está archivado. Sin él, las cotizaciones pasarían a un cliente archivado; se restaura allá y se vuelve a intentar.
+- Los mensajes de los bloqueos van en español neutro de México, con «tú» (por ejemplo «No tienes permiso para mover clientes en esta sucursal.»).
+
 ### 4.2 Vista previa
 
 `POST /customers/:id/move/preview` `{ "targetTenantId": "norte" }`:
@@ -342,6 +350,17 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   - la cotización original se marca `CANCELLED` con el motivo «Movida a Norte — C-…».
 - `staysInOrigin` es informativo. Las ventas pendientes de entrega, los backorders y las solicitudes del bot siguen su curso en el origen, a nombre del cliente archivado.
 
+**Fase 3 — aclaraciones de la implementación:**
+- La vista previa pide `read:Customer` en el guard (como la elegibilidad) y no tiene efectos. Con bloqueos responde 422 `MOVE_BLOCKED` con `blockers`.
+- La respuesta agrega `mode` (`MOVE` o `USE_LINKED`) y `linkedCustomerId` (el cliente del destino en `USE_LINKED`; si no, `null`).
+- En `USE_LINKED`, `copies` viene con todo en `false` / `0` y `targetMatches` como `[]`.
+- `copies`: los grupos de «Copiar a» con todo incluido (`data`, `fiscal`, `commercial`, `notes` en `true`), más el número de direcciones y de mascotas activas. Con `CREATE_NEW` también se copian los valores propios de crédito del cliente (`creditEnabled`, `creditLimitCents`, `creditDays`, `creditNote`); el saldo a favor y la confianza no.
+- `targetMatches`: la regla de duplicados de «Copiar a» (doc 76): clientes no archivados del destino con el mismo teléfono o correo, que no están en su grupo y que no se marcaron «Es otro cliente». `matchedBy` usa los valores del doc 76 (`"PHONE"`, `"EMAIL"`), no `"phone"` como en el ejemplo. `customerId` sale solo si tienes `read:Customer` en el destino; si no, `null` (nombre y `matchedBy` siempre).
+- Una cotización es `movable: false` (`PRODUCT_NOT_IN_TARGET`, con el nombre de la primera línea que falla) si alguna línea no tiene producto (o variante) vinculado en el destino, si ese producto está archivado allá, si es una línea de paquete (presentación) o si es una línea a granel y el producto de allá no se vende a granel.
+- `staysInOrigin`: `sales` = ventas que no son borrador; `drafts` = borradores; `openOrders` = ventas confirmadas con entrega `PENDING` o `SHIPPED`; `backorders` = `WAITING` o `RESERVED`; `chatbotRequests` = `NEW` o `IN_PROGRESS`.
+- `warnings`: solo `OPEN_DRAFTS_STAY` (cuando hay borradores).
+- El `token` vale 10 minutos. Sus secciones para `changed` son `blockers`, `copies`, `targetMatches` y `quotations`.
+
 ### 4.3 Mover
 
 `POST /customers/:id/move` (`move:Customer`, 201). Encabezado: `Idempotency-Key`.
@@ -366,12 +385,24 @@ Bloqueos, en orden: el cliente del origen con `FOR UPDATE` (se vuelven a revisar
 
 Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quotationsMoved": [{ "fromId", "toId", "toFolio" }], "quotationsKept": n, "movedAt" }`. Los errores son los mismos que en §3.3: `MOVE_BLOCKED`, `CONFLICT`, idempotencia e `INVALID_ARGUMENT`.
 
+**Fase 3 — aclaraciones y desvíos de la implementación:**
+- Orden: primero la clave advisory `customer-move:<origen>:<cliente>` (una repetición con la misma llave espera y encuentra el rastro), luego el cliente con `FOR UPDATE`, luego sus cotizaciones `DRAFT`/`SENT` con `FOR UPDATE` por id, luego lo del motor de copias y el contador de folios del destino.
+- Deuda o saldo a favor bajo el bloqueo se revisan **antes** que el token: si aparecieron después de la vista previa → 422 `MOVE_BLOCKED` (no 409). Lo demás que cambió (permiso en el destino, otra cotización, otro duplicado, otro vinculado) → 409 `CONFLICT` con `changed`. Token vencido → 409 `MOVE_TOKEN_EXPIRED`; inválido → 400 `MOVE_TOKEN_INVALID`.
+- `onDuplicate` en `MOVE`: obligatorio si la vista previa trajo `targetMatches` (si falta, 400 `INVALID_ARGUMENT`); sin duplicados se puede omitir (= `CREATE_NEW`). `LINK_EXISTING` solo acepta un `customerId` de `targetMatches` (si no, 400). `CREATE_NEW` guarda «Es otro cliente» con cada duplicado mostrado, como «Copiar a» con `CREATE`, para que no se vuelva a preguntar.
+- Permisos: alcanza con `move:Customer` en las dos sucursales (§2). `CREATE_NEW` y `LINK_EXISTING` no piden además `create:Customer` / `update:Customer`, a diferencia de «Copiar a».
+- La copia lleva direcciones y mascotas activas (las mascotas se crean por el mismo camino que `POST /customers/:id/pets`). Si los datos del cliente no caben en el alta del destino, la respuesta es 422 `CUSTOMER_COPY_INVALID` y no se mueve nada.
+- Cotización movida: mismo estado, vigencia, notas, totales y líneas (con el producto y la variante del destino). La lista de precios por producto se traduce a la del producto del destino por su lista global (si no hay, `null`). Las promociones son de cada sucursal: se quita su id y se conservan los montos de descuento. El vendedor se conserva si es miembro del destino; si no, queda quien movió.
+- Cotización original: `CANCELLED` con `cancelReason: "OTHER"`, y el texto «Movida a Norte — C-…» se guarda en la columna nueva `quotations.cancelNote`. **Pendiente:** las lecturas de cotizaciones todavía no devuelven `cancelNote`.
+- El paso 6 (aviso `CUSTOMER_MOVED`) es de la fase 4.
+- Si una edición de cotización asigna a este cliente al mismo tiempo, los bloqueos se pueden cruzar: 409 `CONCURRENT_UPDATE_CONFLICT` (se reintenta con la misma llave).
+- Modelo `CustomerMove` (`fromTenantId`, `fromCustomerId`, `toTenantId`, `toCustomerId`, `mode`, `reason`, `resultJson`, `movedById`, `movedAt`, `idempotencyKey`; único por `(fromTenantId, idempotencyKey)`) y, en `customers`, las columnas `movedToTenantId`, `movedToCustomerId` y `movedAt`. Migración `20270115000000_customer_move` (solo agrega).
+
 ### 4.4 Lecturas después de mover
 
 - `GET /customers/:id` del origen (archivado) agrega `movedTo { tenantId, tenantName, customerId, movedAt, reason, movedBy }`. El destino agrega `movedFrom` con la misma forma.
 - Desarchivar un cliente movido responde 409 `CUSTOMER_MOVED`, porque se trabaja con el del destino.
 - **Búsqueda del POS** (cambio del 2026-12-15): `GET /customers?search=` (el buscador del POS) del origen sí devuelve a los clientes archivados **por un movimiento** cuando hay `search` (los archivados a mano siguen ocultos). Cada fila trae `movedTo { tenantId, name, customerId }` o `null`, para mostrar «Se movió a Norte» y evitar darlo de alta otra vez.
-- **No se le puede vender:** asignarlo a una venta, cotización o borrador **y cobrar un borrador que ya lo tenía** antes del movimiento responden 409 `CUSTOMER_MOVED`; el FE ofrece cambiar o quitar el cliente del borrador. Cuerpo (formato de errores de dominio):
+- **No se le puede vender:** asignarlo a una venta, cotización o borrador **y cobrar un borrador que ya lo tenía** antes del movimiento responden 409 `CUSTOMER_MOVED`; el FE ofrece cambiar o quitar el cliente del borrador. Cuerpo (formato de errores de dominio, sin `code`):
 
   ```json
   { "statusCode": 409, "error": "CUSTOMER_MOVED", "message": "Este cliente se movió a Norte.",
@@ -387,9 +418,16 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
       "nextCursor": "…", "total": 12 }
     ```
     `nextCursor` es `null` en la última página; `confirmedAt` es `null` si nunca se confirmó (por ejemplo una cancelada antes de confirmar);
-  - requiere ser miembro allá con `read:Sale`; si no, 403 `NOT_A_MEMBER` o `NO_PERMISSION`, y el FE muestra qué acceso falta («Necesitás acceso a ventas de Centro»), sin conteo;
+  - requiere ser miembro allá con `read:Sale`; si no, 403 `NOT_A_MEMBER` o `NO_PERMISSION`, y el FE muestra qué acceso falta («Necesitas acceso a ventas de Centro»), sin conteo;
   - sirve para cualquier cliente vinculado, no solo los movidos.
 - El historial de vínculos (doc 76 §7.1) registra el evento `MOVED`.
+
+**Fase 3 — aclaraciones de la implementación:**
+- `GET /customers/:id` siempre trae `movedTo` y `movedFrom` (`null` si no hay). `movedBy` es `{ id, name }`. Si un cliente recibió más de un movimiento, `movedFrom` es el más reciente.
+- `GET /customers` (con o sin `search`) trae `movedTo` en cada fila (`null` si no se movió). Sin `search` los movidos siguen ocultos, como todos los archivados.
+- `CUSTOMER_MOVED` sale en: `PUT /sales/drafts/:id/customer` (también si ya era el cliente de ese borrador), `POST /sales/drafts/:id/charge`, crear cotización con `customerId`, asignar cliente a una cotización y convertir en venta una cotización de un cliente movido (las que se quedaron en el origen). Las rutas del bot no cambian (§7.4).
+- Desarchivar (`POST /customers/:id/restore`) un cliente movido → 409 `CUSTOMER_MOVED` con el mismo cuerpo. Un cliente archivado a mano se restaura como siempre.
+- El evento `MOVED` del historial de vínculos ya se registra en la fase 3 (`op: "MOVED"`, `status: "MOVED"`, origen → destino), en la misma transacción. `GET /customers/:id/linked/:tenantId/sales` y el aviso siguen en la fase 4.
 
 ## 5. Crear usuario con sucursal (S8)
 
