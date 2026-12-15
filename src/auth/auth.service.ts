@@ -19,7 +19,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import * as bcrypt from 'bcrypt';
+import { hashRefreshToken, verifyRefreshToken } from './refresh-token-hash';
 import type { IUserRepository } from './domain/user.repository';
 import { USER_REPOSITORY } from './domain/user.repository';
 import { User } from './domain/user.entity';
@@ -121,9 +121,6 @@ function uniqueByTenant<T extends { tenant: { id: string } }>(rows: T[]): T[] {
     return true;
   });
 }
-
-/** Bcrypt salt rounds for refresh token hashing. */
-const REFRESH_TOKEN_SALT_ROUNDS = 10;
 
 @Injectable()
 export class AuthService {
@@ -470,7 +467,10 @@ export class AuthService {
       throw new InvalidCredentialsError();
     }
 
-    const isValid = await bcrypt.compare(refreshToken, user.hashedRefreshToken);
+    const isValid = await verifyRefreshToken(
+      refreshToken,
+      user.hashedRefreshToken,
+    );
     if (!isValid) throw new InvalidCredentialsError();
 
     // move-user-customer / T6 (doc 80 §3.4) — moved out of the token's
@@ -715,7 +715,7 @@ export class AuthService {
     userId: string,
     refreshToken: string,
   ): Promise<void> {
-    const hash = await bcrypt.hash(refreshToken, REFRESH_TOKEN_SALT_ROUNDS);
+    const hash = await hashRefreshToken(refreshToken);
     const user = await this.userRepo.findById(userId);
     if (!user) throw new EntityNotFoundError('User', userId);
 

@@ -38,6 +38,7 @@ import { CaslAbilityFactory } from './authorization/casl-ability.factory';
 import { PERMISSIONS_KEY } from './authorization/decorators/require-permissions.decorator';
 import { PermissionsGuard } from './authorization/guards/permissions.guard';
 import { MembershipMoves } from './authorization/membership-moved';
+import { verifyRefreshToken } from './refresh-token-hash';
 import { AuthService } from './auth.service';
 import { PrismaUserRepository } from './infrastructure/prisma-user.repository';
 import type { LoginOtpService } from './login-otp.service';
@@ -222,7 +223,10 @@ describeDb('MEMBERSHIP_MOVED (PostgreSQL)', () => {
     // The refresh token was not rotated by the refused refresh.
     const user = await db.user.findUniqueOrThrow({ where: { id: s.ana } });
     expect(
-      await bcrypt.compare(s.session.refreshToken, user.hashedRefreshToken!),
+      await verifyRefreshToken(
+        s.session.refreshToken,
+        user.hashedRefreshToken!,
+      ),
     ).toBe(true);
   });
 
@@ -400,7 +404,10 @@ describeDb('MEMBERSHIP_MOVED (PostgreSQL)', () => {
     });
     const before = await db.user.findUniqueOrThrow({ where: { id: s.ana } });
     expect(
-      await bcrypt.compare(s.session.refreshToken, before.hashedRefreshToken!),
+      await verifyRefreshToken(
+        s.session.refreshToken,
+        before.hashedRefreshToken!,
+      ),
     ).toBe(true);
 
     const tokens = await auth.refreshTokens(s.session.refreshToken, s.norte.id);
@@ -416,7 +423,7 @@ describeDb('MEMBERSHIP_MOVED (PostgreSQL)', () => {
     // The refresh hash rotated to the new token.
     const after = await db.user.findUniqueOrThrow({ where: { id: s.ana } });
     expect(
-      await bcrypt.compare(tokens.refreshToken, after.hashedRefreshToken!),
+      await verifyRefreshToken(tokens.refreshToken, after.hashedRefreshToken!),
     ).toBe(true);
     await expect(
       guardFor({ ...s.principal, tenantId: s.norte.id }),
