@@ -23,11 +23,20 @@
  *
  * The response is JSON-normalized before it is returned so the first call
  * and every replay are byte-identical (dates are ISO strings in both).
+ *
+ * move-user-customer / T8 (doc 80 §4.3): `convertToSale` holds the
+ * quotation root first and then the customer row (FOR KEY SHARE, the
+ * CUSTOMER_MOVED re-check), while a customer move takes the customer row
+ * and then its quotations, so the two can deadlock. The victim rolled back
+ * (no sale, slot released): a deadlock (P2034, or a raw query's P2010 /
+ * SQLSTATE 40P01) answers the retryable 409 CONCURRENT_UPDATE_CONFLICT,
+ * never a 500.
  */
 import { Inject, Injectable } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 
 import { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { mapDeadlockToConflict } from '../../customers/domain/concurrent-lock-conflict.error';
 import {
   BusinessRuleViolationError,
   EntityNotFoundError,
@@ -305,6 +314,25 @@ export class QuotationSaleConversionService {
       honorExpiredPromotions: honorExpired,
     });
 
+    return mapDeadlockToConflict(() =>
+      this.convertToSaleInTransaction(
+        quotationId,
+        actorUserId,
+        idempotencyKey,
+        approvalInput,
+        requestHash,
+      ),
+    );
+  }
+
+  private convertToSaleInTransaction(
+    quotationId: string,
+    actorUserId: string,
+    idempotencyKey: string,
+    approvalInput: ConvertQuotationApprovalInput,
+    requestHash: string,
+  ): Promise<ConvertQuotationToSaleResult> {
+    const honorExpired = approvalInput.honorExpiredPromotions;
     return this.tenantPrisma.runInTransaction(async () => {
       const slot = await this.acquire(
         'quotation_to_sale',

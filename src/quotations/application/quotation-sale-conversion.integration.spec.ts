@@ -1407,17 +1407,20 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
   // ── Races between draft writes and the conversion (verifier M1, M2) ─
 
   describe('races with a concurrent conversion', () => {
-    it('move-user-customer / T7 — a customer move that holds the customer row and commits while the conversion waits → 409 CUSTOMER_MOVED, no sale', async () => {
-      const f = await fixture();
-      const quotationId = await quotation(f);
-      // The customer move (doc 80 §4.3) without the quotation lock: the
-      // conversion's CUSTOMER_MOVED check must wait for the customer row.
+    /**
+     * The customer move (doc 80 §4.3) as far as these writers see it: the
+     * customer row FOR UPDATE, archived with movedTo, committed only on
+     * `release()`. `held` resolves with the holder's backend pid.
+     */
+    function holdCustomerAsMove(f: Fixture) {
       let release!: () => void;
       const released = new Promise<void>((r) => (release = r));
-      let ready!: () => void;
-      const held = new Promise<void>((r) => (ready = r));
-      const moving = db.$transaction(
+      let ready!: (pid: number) => void;
+      const held = new Promise<number>((r) => (ready = r));
+      const done = db.$transaction(
         async (tx) => {
+          const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`
+            SELECT pg_backend_pid()::int AS pid`;
           await tx.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${f.customerId} FOR UPDATE`;
           await tx.customer.update({
             where: { id: f.customerId },
@@ -1428,27 +1431,107 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
               movedAt: new Date(),
             },
           });
-          ready();
+          ready(pid);
           await released;
         },
         { maxWait: 10_000, timeout: 30_000 },
       );
-      await held;
+      return { held, release, done };
+    }
+
+    /**
+     * Whether some session waits on a row lock held by backend `pid`
+     * (bounded poll). Scoped to the holder so an unrelated lock wait on the
+     * shared test database never counts.
+     */
+    async function waitsOn(pid: number): Promise<boolean> {
+      for (let i = 0; i < 200; i += 1) {
+        const [row] = await db.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_locks l
+           WHERE NOT l.granted AND l.locktype IN ('tuple', 'transactionid')
+             AND ${pid}::int = ANY(pg_blocking_pids(l.pid))`;
+        if (row.n > 0) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    }
+
+    it('move-user-customer / T8 — creating a quotation for a customer whose move holds the row waits, then 409 CUSTOMER_MOVED; nothing saved', async () => {
+      const f = await fixture();
+      const move = holdCustomerAsMove(f);
+      const pid = await move.held;
+      const creating = f
+        .run(() =>
+          quotations.openDraft(f.sellerId, { customerId: f.customerId }),
+        )
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      const waited = await waitsOn(pid);
+      move.release();
+      await move.done;
+      const error = await creating;
+      expect(waited).toBe(true);
+      expect(error).toEqual(
+        expect.objectContaining({
+          response: expect.objectContaining({ error: 'CUSTOMER_MOVED' }),
+        }),
+      );
+      expect(
+        await db.quotation.count({ where: { tenantId: f.tenantId } }),
+      ).toBe(0);
+    });
+
+    it('move-user-customer / T8 — assigning a customer whose move holds the row to a quotation waits, then 409 CUSTOMER_MOVED; the quotation keeps no customer', async () => {
+      const f = await fixture();
+      const quotationId = await quotation(f, {
+        status: 'DRAFT',
+        customerId: null,
+      });
+      const move = holdCustomerAsMove(f);
+      const pid = await move.held;
+      const assigning = f
+        .run(() =>
+          quotations.assignCustomer(quotationId, { customerId: f.customerId }),
+        )
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      const waited = await waitsOn(pid);
+      move.release();
+      await move.done;
+      const error = await assigning;
+      expect(waited).toBe(true);
+      expect(error).toEqual(
+        expect.objectContaining({
+          response: expect.objectContaining({ error: 'CUSTOMER_MOVED' }),
+        }),
+      );
+      const after = await db.quotation.findUniqueOrThrow({
+        where: { id: quotationId },
+      });
+      expect(after.customerId).toBeNull();
+      expect(after.status).toBe('DRAFT');
+    });
+
+    it('move-user-customer / T7 — a customer move that holds the customer row and commits while the conversion waits → 409 CUSTOMER_MOVED, no sale', async () => {
+      const f = await fixture();
+      const quotationId = await quotation(f);
+      // The customer move (doc 80 §4.3) without the quotation lock: the
+      // conversion's CUSTOMER_MOVED check must wait for the customer row.
+      const move = holdCustomerAsMove(f);
+      const pid = await move.held;
       const converting = f
         .run(() => conversion.convertToSale(quotationId, f.cashierId, 'k'))
         .then(
           () => null,
           (e: unknown) => e,
         );
-      let waited = false;
-      for (let i = 0; i < 200 && !waited; i += 1) {
-        const [row] = await db.$queryRaw<Array<{ n: number }>>`
-          SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`;
-        waited = row.n > 0;
-        if (!waited) await new Promise((r) => setTimeout(r, 25));
-      }
-      release();
-      await moving;
+      const waited = await waitsOn(pid);
+      move.release();
+      await move.done;
       const error = await converting;
       expect(waited).toBe(true);
       expect(error).toEqual(

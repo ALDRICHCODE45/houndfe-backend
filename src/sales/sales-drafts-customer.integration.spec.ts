@@ -310,10 +310,12 @@ describeIfDb(
       // movedTo, committed only after the PUT is waiting.
       let release!: () => void;
       const released = new Promise<void>((r) => (release = r));
-      let ready!: () => void;
-      const held = new Promise<void>((r) => (ready = r));
+      let ready!: (pid: number) => void;
+      const held = new Promise<number>((r) => (ready = r));
       const moving = prisma.$transaction(
         async (tx) => {
+          const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`
+            SELECT pg_backend_pid()::int AS pid`;
           await tx.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${b.customerId} FOR UPDATE`;
           await tx.customer.update({
             where: { id: b.customerId },
@@ -324,21 +326,25 @@ describeIfDb(
               movedAt: new Date(),
             },
           });
-          ready();
+          ready(pid);
           await released;
         },
         { maxWait: 10_000, timeout: 30_000 },
       );
-      await held;
+      const holderPid = await held;
       const put = request(server())
         .put(`/sales/drafts/${saleId}/customer`)
         .set(auth(b.member))
         .send({ customerId: b.customerId })
         .then((r) => r);
       let waited = false;
+      // Only a waiter on the move's customer row lock counts (the holder's
+      // backend pid), never an unrelated lock on the shared test database.
       for (let i = 0; i < 200 && !waited; i += 1) {
         const [row] = await prisma.$queryRaw<Array<{ n: number }>>`
-          SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`;
+          SELECT count(*)::int AS n FROM pg_locks l
+           WHERE NOT l.granted AND l.locktype IN ('tuple', 'transactionid')
+             AND ${holderPid}::int = ANY(pg_blocking_pids(l.pid))`;
         waited = row.n > 0;
         if (!waited) await new Promise((r) => setTimeout(r, 25));
       }
