@@ -44,13 +44,16 @@
  * MEMBERSHIP_MOVED instead of INSUFFICIENT_PERMISSIONS. `MembershipMoves` is
  * exported by AuthModule (every module using this guard imports it); it is
  * optional so test modules that build the guard with a mocked factory keep
- * today's answer.
+ * today's answer. If that lookup itself throws (anything but the
+ * MEMBERSHIP_MOVED 403), the guard logs a warning and answers
+ * INSUFFICIENT_PERMISSIONS (L6): the request was denied either way.
  */
 
 import {
   Injectable,
   CanActivate,
   ExecutionContext,
+  Logger,
   Optional,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -60,13 +63,15 @@ import { CaslAbilityFactory } from '../casl-ability.factory';
 import { PERMISSIONS_KEY } from '../decorators/require-permissions.decorator';
 import { ANY_PERMISSIONS_KEY } from '../decorators/require-any-permission.decorator';
 import { SubjectInstanceResolverRegistry } from '../subject-instance-resolver';
-import { MembershipMoves } from '../membership-moved';
+import { isMembershipMovedError, MembershipMoves } from '../membership-moved';
 import { InsufficientPermissionsError } from '../../../shared/domain/domain-error';
 import type { AuthenticatedUser } from '../../interfaces/jwt-payload.interface';
 import type { AppActions, AppSubjects } from '../domain/permission';
 
 @Injectable()
 export class PermissionsGuard implements CanActivate {
+  private readonly logger = new Logger(PermissionsGuard.name);
+
   constructor(
     private readonly reflector: Reflector,
     private readonly caslAbilityFactory: CaslAbilityFactory,
@@ -78,8 +83,22 @@ export class PermissionsGuard implements CanActivate {
    * out of the JWT branch (doc 80 §3.4), INSUFFICIENT_PERMISSIONS otherwise.
    */
   private async deny(user: AuthenticatedUser): Promise<never> {
-    if (this.membershipMoves && user.tenantId && !user.isSuperAdmin)
-      await this.membershipMoves.assertNotMovedOut(user.userId, user.tenantId);
+    if (this.membershipMoves && user.tenantId && !user.isSuperAdmin) {
+      try {
+        await this.membershipMoves.assertNotMovedOut(
+          user.userId,
+          user.tenantId,
+        );
+      } catch (error) {
+        if (isMembershipMovedError(error)) throw error;
+        // L6 — the extra lookup failing must not turn a denial into a 500.
+        this.logger.warn(
+          `MEMBERSHIP_MOVED lookup failed for user ${user.userId} in tenant ${user.tenantId}; answering INSUFFICIENT_PERMISSIONS: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
     throw new InsufficientPermissionsError();
   }
 

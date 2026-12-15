@@ -414,6 +414,74 @@ describeDb('staff move (PostgreSQL)', () => {
     });
   });
 
+  describe('L6 follow-ups: rank in the listing, no membership oracle', () => {
+    it('the listing (no targetTenantId) applies the destination INSUFFICIENT_RANK rule, like the single-target form', async () => {
+      const w = await world();
+      await grant(w.ana, w.b, 'Manager');
+      const listed = await service.eligibility(w.actor, w.a, w.ana);
+      const single = await service.eligibility(w.actor, w.a, w.ana, w.b);
+      expect(listed.targets).toEqual([
+        expect.objectContaining({
+          tenantId: w.b,
+          canMoveHere: false,
+          isMemberAlready: true,
+          blockers: [expect.objectContaining({ code: 'INSUFFICIENT_RANK' })],
+        }),
+      ]);
+      expect(listed.targets).toEqual(single.targets);
+      expect(listed.canMove).toBe(false);
+      expect(single.canMove).toBe(false);
+    });
+
+    it('a person outside the origin: isMemberAlready false and no rank verdict in the target (both forms)', async () => {
+      const w = await world();
+      const outsider = await person('Fuera', [[w.b, 'Manager']]);
+      const single = await service.eligibility(w.actor, w.a, outsider, w.b);
+      const listed = await service.eligibility(w.actor, w.a, outsider);
+      for (const view of [single, listed])
+        expect(view.targets).toEqual([
+          expect.objectContaining({
+            tenantId: w.b,
+            isMemberAlready: false,
+            blockers: [],
+          }),
+        ]);
+      expect(codes(single.blockers)).toEqual(['NOT_IN_BRANCH']);
+    });
+
+    it('a target where the mover lacks move:User (or that is inactive): isMemberAlready false', async () => {
+      const w = await world();
+      const cashierOnly = await branch('Solo cajero');
+      await grant(w.actor, cashierOnly, 'Cashier');
+      await grant(w.ana, cashierOnly, 'Cashier');
+      const [noPermission] = (
+        await service.eligibility(w.actor, w.a, w.ana, cashierOnly)
+      ).targets;
+      expect(noPermission).toEqual(
+        expect.objectContaining({
+          isMemberAlready: false,
+          blockers: [expect.objectContaining({ code: 'NO_PERMISSION' })],
+        }),
+      );
+      const closed = await branch('Cerrada');
+      await grant(w.actor, closed, 'Manager');
+      await grant(w.ana, closed, 'Cashier');
+      await db.tenant.update({
+        where: { id: closed },
+        data: { isActive: false },
+      });
+      const [inactive] = (
+        await service.eligibility(w.actor, w.a, w.ana, closed)
+      ).targets;
+      expect(inactive).toEqual(
+        expect.objectContaining({
+          isMemberAlready: false,
+          blockers: [expect.objectContaining({ code: 'TARGET_INACTIVE' })],
+        }),
+      );
+    });
+  });
+
   // ── §3.2 preview ────────────────────────────────────────────────────────
   describe('preview (§3.2)', () => {
     it('422 MOVE_BLOCKED with the blockers', async () => {
@@ -1043,6 +1111,64 @@ describeDb('staff move (PostgreSQL)', () => {
           changed: expect.arrayContaining(['blockers']),
         }),
       });
+      expect(await rolesOf(w.ana, w.b)).toEqual([]);
+    });
+
+    it('a reassignee removed from the origin while the move runs: 409 CONFLICT openWork, nothing written', async () => {
+      const w = await world();
+      const draft = await draftSale(w.a, w.ana);
+      const preview = await service.preview(w.actor, w.a, w.ana, {
+        targetTenantId: w.b,
+        keepOrigin: false,
+      });
+      const cashier = (await roleOf(w.b, 'Cashier')).id;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      let locked!: () => void;
+      const isLocked = new Promise<void>((resolve) => (locked = resolve));
+      // Luis's membership removal (the membership service's lock on HIS row),
+      // still uncommitted when the move reads the candidates.
+      const removal = db.$transaction(async (tx) => {
+        await tx.$queryRaw(
+          Prisma.sql`SELECT "id" FROM "users" WHERE "id" = ${w.luis} FOR UPDATE`,
+        );
+        await tx.tenantMembership.deleteMany({
+          where: { userId: w.luis, tenantId: w.a },
+        });
+        locked();
+        await held;
+      });
+      await isLocked;
+      const move = service.move({
+        actorId: w.actor,
+        originTenantId: w.a,
+        userId: w.ana,
+        idempotencyKey: randomUUID(),
+        body: body(preview.token, w.b, [cashier], {
+          resolutions: [
+            {
+              kind: 'DRAFT_SALE',
+              id: draft.id,
+              action: 'REASSIGN',
+              toUserId: w.luis,
+            },
+          ],
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      release();
+      await removal;
+      await expect(move).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({
+          code: 'CONFLICT',
+          changed: ['openWork'],
+        }),
+      });
+      expect(
+        (await db.sale.findUniqueOrThrow({ where: { id: draft.id } })).userId,
+      ).toBe(w.ana);
+      expect(await rolesOf(w.ana, w.a)).toEqual(['Cashier']);
       expect(await rolesOf(w.ana, w.b)).toEqual([]);
     });
   });

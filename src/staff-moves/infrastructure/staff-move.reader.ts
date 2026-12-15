@@ -177,8 +177,11 @@ export class StaffMoveReader {
     }));
   }
 
-  /** §3.2 candidates: active origin members, the person excluded. */
-  private async candidates(
+  /**
+   * §3.2 candidates: active origin members, the person excluded. Also the
+   * move's re-check of the chosen reassignees after locking their rows.
+   */
+  async candidates(
     db: Db,
     tenantId: string,
     userId: string,

@@ -18,7 +18,7 @@
  * `SubjectInstanceResolverRegistry` is the static seam so the spec
  * resets it between tests via the `__resetForTests` hook.
  */
-import { ExecutionContext, ForbiddenException } from '@nestjs/common';
+import { ExecutionContext, ForbiddenException, Logger } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { subject as caslSubject } from '@casl/ability';
 import { CaslAbilityFactory } from '../../casl-ability.factory';
@@ -62,9 +62,7 @@ function makeReflectorWith(
   } as unknown as jest.Mocked<Reflector>;
 }
 
-function makeFactoryWith(
-  ability: unknown,
-): jest.Mocked<CaslAbilityFactory> {
+function makeFactoryWith(ability: unknown): jest.Mocked<CaslAbilityFactory> {
   return {
     createForUser: jest.fn().mockResolvedValue(ability),
   } as unknown as jest.Mocked<CaslAbilityFactory>;
@@ -85,7 +83,9 @@ describe('PermissionsGuard (delivery-routes / WU3 — subject-instance condition
     const guard = new PermissionsGuard(reflector, factory);
 
     const result = await guard.canActivate(
-      makeContext({ user: { userId: 'u1', tenantId: 't1', isSuperAdmin: false } }),
+      makeContext({
+        user: { userId: 'u1', tenantId: 't1', isSuperAdmin: false },
+      }),
     );
 
     expect(result).toBe(true);
@@ -99,7 +99,9 @@ describe('PermissionsGuard (delivery-routes / WU3 — subject-instance condition
 
     await expect(
       guard.canActivate(makeContext({ params: {} })),
-    ).rejects.toMatchObject({ message: expect.stringMatching(/not authenticated/i) });
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(/not authenticated/i),
+    });
   });
 
   it('Given a coarse ability denial (no driver condition), when canActivate runs, then it throws InsufficientPermissionsError and never evaluates the resolver', async () => {
@@ -163,7 +165,9 @@ describe('PermissionsGuard (delivery-routes / WU3 — subject-instance condition
     // The guard consulted the resolver and re-checked against a tagged
     // subject with driverUserId = driver-1.
     expect(lastTaggedSubject).toBeDefined();
-    expect((lastTaggedSubject as { driverUserId: string }).driverUserId).toBe('driver-1');
+    expect((lastTaggedSubject as { driverUserId: string }).driverUserId).toBe(
+      'driver-1',
+    );
   });
 
   it('Given a driver-only caller and a route owned by another driver, when canActivate runs, then the guard throws InsufficientPermissionsError', async () => {
@@ -388,5 +392,33 @@ describe('PermissionsGuard — MEMBERSHIP_MOVED (doc 80 §3.4)', () => {
     await expect(
       guard.canActivate(makeContext({ user })),
     ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+  });
+});
+
+/**
+ * move-user-customer / L6 — the extra MEMBERSHIP_MOVED lookup failing must not
+ * turn a plain denial into a 500: INSUFFICIENT_PERMISSIONS and a warning.
+ */
+describe('PermissionsGuard — MEMBERSHIP_MOVED lookup failure (L6)', () => {
+  const user = { userId: 'ana', tenantId: 'centro', isSuperAdmin: false };
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('falls back to INSUFFICIENT_PERMISSIONS and logs a warning', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const moves = {
+      assertNotMovedOut: jest.fn().mockRejectedValue(new Error('db down')),
+    };
+    const guard = new PermissionsGuard(
+      makeReflectorWith([['read', 'Product']]),
+      makeFactoryWith({ can: () => false }),
+      moves as never,
+    );
+    await expect(
+      guard.canActivate(makeContext({ user })),
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('db down'));
   });
 });

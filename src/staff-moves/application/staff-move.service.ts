@@ -18,9 +18,20 @@
  *      takes for PATCH / DELETE / POST of a membership, so a membership edit
  *      and a move serialize (the second one re-checks what the first wrote);
  *   3. the person's tills and driver cash are re-read (OPEN_TILL /
- *      CASH_IN_HANDS) — nothing else writes them for her under this lock;
+ *      CASH_IN_HANDS). Opening a till does NOT take this user lock, so a
+ *      till opened after this re-read and before the commit is not blocked
+ *      (known window, review F2: the move ends in milliseconds; that till
+ *      then belongs to someone outside the branch and is closed by hand);
  *   4. the open-work rows FOR UPDATE, table by table (sales, quotations,
- *      delivery_routes, chatbot_requests), each ordered by id.
+ *      delivery_routes, chatbot_requests), each ordered by id;
+ *   5. the chosen reassignees' `users` rows FOR SHARE, ordered by id (they
+ *      conflict with the FOR UPDATE of a membership edit of that person),
+ *      then each one is re-checked as a candidate of its group: one removed
+ *      or stripped of the permission meanwhile → 409 CONFLICT
+ *      `changed: ["openWork"]` (the same answer as when that happened before
+ *      the move started; a new preview lists the candidates of now). Two
+ *      moves that pick each other as reassignee can deadlock here → 409
+ *      CONCURRENT_UPDATE_CONFLICT (retryable).
  * The membership / ability checks of BranchAuthority and CaslAbilityFactory
  * read through the root client (their own connection), like the doc 79 move.
  *
@@ -245,10 +256,16 @@ export class StaffMoveService {
                 originTenantId,
                 userId,
                 targetTenantId,
+                person.member,
               )
             ).view,
           ]
-        : await this.listTargets(actorId, originTenantId, userId);
+        : await this.listTargets(
+            actorId,
+            originTenantId,
+            userId,
+            person.member,
+          );
     return {
       canMove:
         person.blockers.length === 0 && targets.some((t) => t.canMoveHere),
@@ -457,6 +474,7 @@ export class StaffMoveService {
       );
 
     const plan = planResolutions(current.openWork, body.resolutions);
+    await this.lockReassignees(tx, originTenantId, userId, plan.reassign);
     const actorName = await this.userName(tx, actorId);
 
     // Writes. 1) The target role set (replaced when already a member).
@@ -518,6 +536,32 @@ export class StaffMoveService {
       } as unknown as Prisma.InputJsonValue,
     });
     return result;
+  }
+
+  /**
+   * Lock step 5: the reassignees' rows FOR SHARE (sorted by id), then each
+   * one re-checked as a candidate of its group, read after the lock.
+   */
+  private async lockReassignees(
+    tx: Prisma.TransactionClient,
+    originTenantId: string,
+    userId: string,
+    reassign: PlannedReassign[],
+  ): Promise<void> {
+    const ids = [...new Set(reassign.map((r) => r.toUserId))].sort();
+    if (ids.length === 0) return;
+    await tx.$queryRaw(
+      Prisma.sql`SELECT "id" FROM "users" WHERE "id" IN (${Prisma.join(ids)}) ORDER BY "id" FOR SHARE`,
+    );
+    const candidates = await this.reader.candidates(tx, originTenantId, userId);
+    for (const item of reassign)
+      if (!candidates[item.kind].some((c) => c.userId === item.toUserId))
+        throw new MoveRuleError(
+          409,
+          'CONFLICT',
+          'Something shown in the preview changed; preview again',
+          { changed: ['openWork'] },
+        );
   }
 
   /** The trail row (its own step so a test can fail it after the writes). */
@@ -665,6 +709,7 @@ export class StaffMoveService {
       q.originTenantId,
       q.userId,
       q.targetTenantId,
+      person.member,
     );
     const blockers = [...person.blockers, ...target.view.blockers];
 
@@ -861,38 +906,50 @@ export class StaffMoveService {
     return access.kind === 'OK' && access.ability.can('move', 'User');
   }
 
-  /** §3.1 targets without `targetTenantId`: where the mover may move to. */
+  /**
+   * §3.1 targets without `targetTenantId`: where the mover may move to, each
+   * with the same verdict as the single-target form (L6: the destination
+   * INSUFFICIENT_RANK rule included, so the two forms agree).
+   */
   private async listTargets(
     actorId: string,
     originTenantId: string,
     userId: string,
+    personInOrigin: boolean,
   ): Promise<TargetView[]> {
     const out: TargetView[] = [];
     for (const branch of await this.authority.memberBranches(actorId)) {
       if (branch.tenantId === originTenantId) continue;
       const ability = await this.authority.abilityIn(actorId, branch.tenantId);
       if (!ability.can('move', 'User')) continue;
-      const already = await this.prisma.tenantMembership.count({
-        where: { userId, tenantId: branch.tenantId },
-      });
-      out.push({
-        tenantId: branch.tenantId,
-        name: branch.name,
-        canMoveHere: true,
-        isMemberAlready: already > 0,
-        blockers: [],
-      });
+      const { view } = await this.assessTarget(
+        this.prisma,
+        actorId,
+        originTenantId,
+        userId,
+        branch.tenantId,
+        personInOrigin,
+      );
+      out.push(view);
     }
     return out;
   }
 
-  /** One target's verdict (§3.1) and the mover's ability there. */
+  /**
+   * One target's verdict (§3.1) and the mover's ability there.
+   * `isMemberAlready` (and the rank verdict that depends on it) is only
+   * looked at when the person is a member of the origin and the mover holds
+   * move:User in that active target (L6): otherwise it is reported false, so
+   * eligibility is no membership oracle for a person or a branch the mover
+   * cannot act on. A blocked target cannot be moved to either way.
+   */
   private async assessTarget(
     db: Db,
     actorId: string,
     originTenantId: string,
     userId: string,
     targetTenantId: string,
+    personInOrigin: boolean,
   ): Promise<{ view: TargetView; ability: AppAbility | null }> {
     const view = (
       name: string | null,
@@ -928,33 +985,28 @@ export class StaffMoveService {
         ability: null,
       };
     const name = await tenantName();
-    const already =
-      (await db.tenantMembership.count({
-        where: { userId, tenantId: targetTenantId },
-      })) > 0;
     if (access.kind === 'TENANT_INACTIVE')
       return {
-        view: view(
-          name,
-          [blocker('TARGET_INACTIVE', 'Esa sucursal está desactivada.')],
-          already,
-        ),
+        view: view(name, [
+          blocker('TARGET_INACTIVE', 'Esa sucursal está desactivada.'),
+        ]),
         ability: null,
       };
     if (!access.ability.can('move', 'User'))
       return {
-        view: view(
-          name,
-          [
-            blocker(
-              'NO_PERMISSION',
-              'No tenés permiso para mover empleados en esa sucursal.',
-            ),
-          ],
-          already,
-        ),
+        view: view(name, [
+          blocker(
+            'NO_PERMISSION',
+            'No tenés permiso para mover empleados en esa sucursal.',
+          ),
+        ]),
         ability: null,
       };
+    const already =
+      personInOrigin &&
+      (await db.tenantMembership.count({
+        where: { userId, tenantId: targetTenantId },
+      })) > 0;
     // Her destination roles get replaced: the membership PATCH rank rule there.
     const rank: StaffMoveBlocker<TargetBlockerCode>[] = [];
     if (already && userId !== actorId) {
