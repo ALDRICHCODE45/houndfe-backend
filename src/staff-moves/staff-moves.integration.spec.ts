@@ -611,6 +611,46 @@ describeDb('staff move (PostgreSQL)', () => {
       expect(await rolesOf(w.ana, w.b)).toEqual(['Cashier']);
     });
 
+    it('INSUFFICIENT_RANK in the target when she is a peer Manager there: no demotion', async () => {
+      const w = await world();
+      const stale = await service.preview(w.actor, w.a, w.ana, {
+        targetTenantId: w.b,
+        keepOrigin: false,
+      });
+      await grant(w.ana, w.b, 'Manager');
+      const view = await service.eligibility(w.actor, w.a, w.ana, w.b);
+      expect(view.canMove).toBe(false);
+      expect(view.targets).toEqual([
+        expect.objectContaining({
+          canMoveHere: false,
+          isMemberAlready: true,
+          blockers: [expect.objectContaining({ code: 'INSUFFICIENT_RANK' })],
+        }),
+      ]);
+      await expect(
+        service.preview(w.actor, w.a, w.ana, {
+          targetTenantId: w.b,
+          keepOrigin: false,
+        }),
+      ).rejects.toMatchObject({
+        status: 422,
+        response: expect.objectContaining({ code: 'MOVE_BLOCKED' }),
+      });
+      // A token from before the grant no longer matches (blockers changed).
+      const cashier = await roleOf(w.b, 'Cashier');
+      await expect(
+        service.move({
+          actorId: w.actor,
+          originTenantId: w.a,
+          userId: w.ana,
+          idempotencyKey: randomUUID(),
+          body: body(stale.token, w.b, [cashier.id]),
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(await rolesOf(w.ana, w.b)).toEqual(['Manager']);
+      expect(await rolesOf(w.ana, w.a)).toEqual(['Cashier']);
+    });
+
     it('reassigns each kind; an omitted item is KEEP', async () => {
       const w = await world();
       // No default role edits quotations: the Manager of A gets update:Quotation.

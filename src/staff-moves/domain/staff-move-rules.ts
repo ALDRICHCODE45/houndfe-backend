@@ -31,7 +31,8 @@ export type TargetBlockerCode =
   | 'SAME_BRANCH'
   | 'NOT_A_MEMBER'
   | 'TARGET_INACTIVE'
-  | 'NO_PERMISSION';
+  | 'NO_PERMISSION'
+  | 'INSUFFICIENT_RANK';
 
 export interface StaffMoveBlocker<C extends string = string> {
   code: C;

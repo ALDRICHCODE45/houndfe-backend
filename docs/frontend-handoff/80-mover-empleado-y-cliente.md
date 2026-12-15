@@ -63,7 +63,7 @@ Bloqueos de la persona (no dependen del destino):
 | `OPEN_TILL` | tiene una caja `OPEN`, `COUNTING` o `SUBMITTED` en el origen; `ref.cashSessionId` |
 | `CASH_IN_HANDS` | como repartidor tiene efectivo en mano (`IN_HANDS`) o una entrega de efectivo pendiente (`PENDING`) |
 
-Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION` (te falta `move:User` allá), `TARGET_INACTIVE` y `SAME_BRANCH`.
+Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION` (te falta `move:User` allá), `TARGET_INACTIVE` y `SAME_BRANCH`, e `INSUFFICIENT_RANK` cuando ya es miembro allá con permisos que vos no tenés allá.
 
 `isMemberAlready: true` no es un bloqueo. Significa que la persona ya está en el destino, así que se reemplaza su juego de roles allá por el que elijas (§3.3).
 

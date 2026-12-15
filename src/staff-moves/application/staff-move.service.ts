@@ -955,6 +955,31 @@ export class StaffMoveService {
         ),
         ability: null,
       };
-    return { view: view(name, [], already), ability: access.ability };
+    // Her destination roles get replaced: the membership PATCH rank rule there.
+    const rank: StaffMoveBlocker<TargetBlockerCode>[] = [];
+    if (already && userId !== actorId) {
+      try {
+        await assertAccountManageable(
+          db,
+          { userId: actorId, tenantId: targetTenantId, isSuperAdmin: false },
+          access.ability,
+          userId,
+          { rank: true },
+        );
+      } catch (error) {
+        if (
+          !(error instanceof ForbiddenException) ||
+          error.message !== 'INSUFFICIENT_RANK'
+        )
+          throw error;
+        rank.push(
+          blocker(
+            'INSUFFICIENT_RANK',
+            'En esa sucursal tiene permisos que vos no tenés.',
+          ),
+        );
+      }
+    }
+    return { view: view(name, rank, already), ability: access.ability };
   }
 }
