@@ -37,12 +37,21 @@
  * The guard also attaches `request.ability` (backward-compatible
  * addition) so the service layer can perform list-scope filtering
  * (driver-only vs route-manager discriminator).
+ *
+ * move-user-customer / T6 (doc 80 §3.4) — on the DENIAL path only (no extra
+ * query for an allowed request): when the JWT branch has no membership for
+ * the person and a staff move took them out of it, the answer is 403
+ * MEMBERSHIP_MOVED instead of INSUFFICIENT_PERMISSIONS. `MembershipMoves` is
+ * exported by AuthModule (every module using this guard imports it); it is
+ * optional so test modules that build the guard with a mocked factory keep
+ * today's answer.
  */
 
 import {
   Injectable,
   CanActivate,
   ExecutionContext,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -51,6 +60,7 @@ import { CaslAbilityFactory } from '../casl-ability.factory';
 import { PERMISSIONS_KEY } from '../decorators/require-permissions.decorator';
 import { ANY_PERMISSIONS_KEY } from '../decorators/require-any-permission.decorator';
 import { SubjectInstanceResolverRegistry } from '../subject-instance-resolver';
+import { MembershipMoves } from '../membership-moved';
 import { InsufficientPermissionsError } from '../../../shared/domain/domain-error';
 import type { AuthenticatedUser } from '../../interfaces/jwt-payload.interface';
 import type { AppActions, AppSubjects } from '../domain/permission';
@@ -60,7 +70,18 @@ export class PermissionsGuard implements CanActivate {
   constructor(
     private readonly reflector: Reflector,
     private readonly caslAbilityFactory: CaslAbilityFactory,
+    @Optional() private readonly membershipMoves?: MembershipMoves,
   ) {}
+
+  /**
+   * The 403 of a denied request: MEMBERSHIP_MOVED when the person was moved
+   * out of the JWT branch (doc 80 §3.4), INSUFFICIENT_PERMISSIONS otherwise.
+   */
+  private async deny(user: AuthenticatedUser): Promise<never> {
+    if (this.membershipMoves && user.tenantId && !user.isSuperAdmin)
+      await this.membershipMoves.assertNotMovedOut(user.userId, user.tenantId);
+    throw new InsufficientPermissionsError();
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     // 1. Get required permissions from decorator metadata
@@ -113,7 +134,7 @@ export class PermissionsGuard implements CanActivate {
       //     is exactly the gap ADR-5 fixes in the next step).
       if (!ability.can(action, subject)) {
         // User lacks this permission → 403
-        throw new InsufficientPermissionsError();
+        return this.deny(user);
       }
 
       // 6b. delivery-routes / WU2 — instance-scoped subject condition
@@ -146,7 +167,7 @@ export class PermissionsGuard implements CanActivate {
       // `detectSubjectType` and the conditions matcher evaluates the
       // `{ driverUserId }` mongo query against the instance).
       if (!ability.can(action, typedSubject as unknown as AppSubjects)) {
-        throw new InsufficientPermissionsError();
+        return this.deny(user);
       }
     }
 
@@ -157,7 +178,7 @@ export class PermissionsGuard implements CanActivate {
         ability.can(action, subject),
       )
     ) {
-      throw new InsufficientPermissionsError();
+      return this.deny(user);
     }
 
     // 7. All permissions present → allow

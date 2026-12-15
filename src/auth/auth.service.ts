@@ -45,6 +45,10 @@ import type { SelectTenantDto } from './dto/select-tenant.dto';
 import type { SwitchTenantDto } from './dto/switch-tenant.dto';
 import { LoginOtpService, type LoginOtpEnvelope } from './login-otp.service';
 import { isFinalJwtPayload } from './infrastructure/strategies/jwt.strategy';
+import {
+  findMembershipMove,
+  membershipMovedError,
+} from './authorization/membership-moved';
 import type { VerifyLoginOtpDto } from './dto/verify-login-otp.dto';
 import type { ResendLoginOtpDto } from './dto/resend-login-otp.dto';
 
@@ -449,6 +453,19 @@ export class AuthService {
     const isValid = await bcrypt.compare(refreshToken, user.hashedRefreshToken);
     if (!isValid) throw new InvalidCredentialsError();
 
+    // move-user-customer / T6 (doc 80 §3.4) — moved out of the token's
+    // branch: 403 MEMBERSHIP_MOVED instead of re-signing the stale branch
+    // (the refresh token is not rotated; the FE switches tenant). A removal
+    // without a move keeps the pre-existing behaviour below.
+    if (payload.tenantId && !payload.isSuperAdmin) {
+      const move = await findMembershipMove(
+        this.prisma,
+        user.id,
+        payload.tenantId,
+      );
+      if (move) throw membershipMovedError(move);
+    }
+
     const authContext: AuthContext = {
       tenantId: payload.tenantId,
       tenantSlug: payload.tenantSlug,
@@ -529,6 +546,17 @@ export class AuthService {
       name: membership.tenant.name,
       slug: membership.tenant.slug,
     }));
+
+    // move-user-customer / T6 (doc 80 §3.4) — the session's branch has no
+    // membership (only then: no extra query for a member) and a staff move
+    // took the person out of it: 403 MEMBERSHIP_MOVED.
+    if (
+      tenantId != null &&
+      !memberships.some((membership) => membership.tenant.id === tenantId)
+    ) {
+      const move = await findMembershipMove(this.prisma, userId, tenantId);
+      if (move) throw membershipMovedError(move);
+    }
 
     const currentTenant =
       tenantId == null

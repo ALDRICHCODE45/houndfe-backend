@@ -18,7 +18,7 @@
  * `SubjectInstanceResolverRegistry` is the static seam so the spec
  * resets it between tests via the `__resetForTests` hook.
  */
-import { ExecutionContext } from '@nestjs/common';
+import { ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { subject as caslSubject } from '@casl/ability';
 import { CaslAbilityFactory } from '../../casl-ability.factory';
@@ -345,5 +345,48 @@ describe('PermissionsGuard — @RequireAnyPermission (barcode-assignment S1)', (
     await expect(run('queue', 'read:Product')).rejects.toBeInstanceOf(
       InsufficientPermissionsError,
     );
+  });
+});
+
+/**
+ * move-user-customer / T6 (doc 80 §3.4) — MEMBERSHIP_MOVED is looked up only
+ * on the denial path; an allowed request makes no extra query.
+ */
+describe('PermissionsGuard — MEMBERSHIP_MOVED (doc 80 §3.4)', () => {
+  const user = { userId: 'ana', tenantId: 'centro', isSuperAdmin: false };
+  const moved = new ForbiddenException({ code: 'MEMBERSHIP_MOVED' });
+
+  it('an allowed request never asks about moves', async () => {
+    const moves = { assertNotMovedOut: jest.fn() };
+    const guard = new PermissionsGuard(
+      makeReflectorWith([['read', 'Product']]),
+      makeFactoryWith({ can: () => true }),
+      moves as never,
+    );
+    await expect(guard.canActivate(makeContext({ user }))).resolves.toBe(true);
+    expect(moves.assertNotMovedOut).not.toHaveBeenCalled();
+  });
+
+  it('a denied request of someone moved out answers MEMBERSHIP_MOVED', async () => {
+    const moves = { assertNotMovedOut: jest.fn().mockRejectedValue(moved) };
+    const guard = new PermissionsGuard(
+      makeReflectorWith([['read', 'Product']]),
+      makeFactoryWith({ can: () => false }),
+      moves as never,
+    );
+    await expect(guard.canActivate(makeContext({ user }))).rejects.toBe(moved);
+    expect(moves.assertNotMovedOut).toHaveBeenCalledWith('ana', 'centro');
+  });
+
+  it('a denied request without a move stays INSUFFICIENT_PERMISSIONS', async () => {
+    const moves = { assertNotMovedOut: jest.fn().mockResolvedValue(undefined) };
+    const guard = new PermissionsGuard(
+      makeReflectorWith([['read', 'Product']]),
+      makeFactoryWith({ can: () => false }),
+      moves as never,
+    );
+    await expect(
+      guard.canActivate(makeContext({ user })),
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
   });
 });

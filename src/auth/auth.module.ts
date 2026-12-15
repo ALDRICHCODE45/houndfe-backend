@@ -22,6 +22,7 @@ import { USER_REPOSITORY } from './domain/user.repository';
 import { DatabaseModule } from '../shared/prisma/prisma.module';
 import { CaslAbilityFactory } from './authorization/casl-ability.factory';
 import { PermissionsGuard } from './authorization/guards/permissions.guard';
+import { MembershipMoves } from './authorization/membership-moved';
 import { PermissionSeeder } from './authorization/infrastructure/permission.seeder';
 import { PrismaRoleRepository } from './authorization/infrastructure/prisma-role.repository';
 import { ROLE_REPOSITORY } from './authorization/domain/role.repository';
@@ -63,6 +64,8 @@ import { PasswordService } from './password.service';
       useClass: PrismaUserRepository,
     },
     CaslAbilityFactory,
+    // move-user-customer / T6 (doc 80 §3.4) — 403 MEMBERSHIP_MOVED.
+    MembershipMoves,
     PermissionsGuard,
     PermissionSeeder,
     {
@@ -78,6 +81,7 @@ import { PasswordService } from './password.service';
     AuthService,
     JwtAuthGuard,
     CaslAbilityFactory,
+    MembershipMoves,
     PermissionsGuard,
     USER_REPOSITORY,
     ROLE_REPOSITORY,
