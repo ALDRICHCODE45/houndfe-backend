@@ -1,0 +1,350 @@
+# 80 — Mover un empleado o un cliente a otra sucursal
+
+Estado: **diseño propuesto, sin implementar**. Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
+
+Sirve para corregir a una persona que quedó registrada en la sucursal equivocada. Reusa el patrón del doc 79 (mover venta): **elegibilidad → vista previa con token → mover** en una sola operación de todo o nada, con `Idempotency-Key`, un motivo obligatorio y un rastro visible en las dos sucursales. Además, «Crear usuario» deja elegir la sucursal (o varias) para que el error no vuelva a ocurrir.
+
+En todo el documento, **origen** es la sucursal actual (la del JWT) y **destino** es `targetTenantId`.
+
+## 1. Conceptos
+
+- **Mover empleado** cambia sus **membresías**, no la cuenta: el usuario es global y lo que pertenece a una sucursal son sus filas `TenantMembership` (una por rol). Al mover:
+  - se crean los roles del destino, elegidos a mano (S3);
+  - según la opción elegida en el diálogo (S2), se quitan los del origen («Sale de Centro», la opción por omisión) o se conservan («Se queda en las dos»).
+- **Trabajo abierto del empleado en el origen** (S4):
+  - una **caja abierta bloquea** el movimiento, y también tener efectivo de reparto en mano;
+  - los borradores, las cotizaciones, las rutas de reparto y las solicitudes del bot se listan, y cada uno se **reasigna** a otra persona del origen o **se queda como está**.
+- **Mover cliente** (S5, afinado por el dueño): «Historial queda en Centro, visible en Norte»:
+  - Sin deuda ni saldo a favor:
+    - se **crea el cliente en el destino** con sus datos, direcciones y mascotas, **vinculado** al de origen (doc 76);
+    - el del origen queda **archivado como «Movido a Norte»** y ya no se le puede vender;
+    - sus ventas, cobros y reembolsos **se quedan en el origen** (folios, cajas y stock son de allá) y se ven en solo lectura desde la ficha del destino;
+    - las **cotizaciones abiertas** pasan al destino con folio nuevo.
+  - Con deuda o saldo a favor: no se mueve. Se ofrece **«Copiar a Norte y vincular»** (doc 76, `POST /customer-links/copies`) y el dinero se queda en el origen.
+
+## 2. Permisos (S6)
+
+- Se agregan dos claves nuevas, **`move:User`** («Mover empleado») y **`move:Customer`** («Mover cliente»). Se requieren **en el origen y en el destino**. Por omisión solo las tiene Manager, en el seed y con un script para las bases existentes, igual que `move:Sale`.
+- El origen se valida en el guard de la ruta. El destino se valida con la membresía y la habilidad de allá, y se vuelve a validar dentro de la transacción.
+- Advertencia: un rol personalizado con `manage:User` o `manage:Customer` recibe `move` implícitamente, porque en CASL `manage` incluye todas las acciones. Los roles por omisión no usan `manage`.
+- Para mover un empleado siguen valiendo las reglas de rango de membresías:
+  - `INSUFFICIENT_RANK`: no se puede mover a alguien con más permisos que uno;
+  - `assertRolesGrantable`: solo se pueden dar roles que uno puede otorgar.
+
+## 3. Mover empleado
+
+### 3.1 Elegibilidad
+
+`GET /users/:userId/move/eligibility?targetTenantId=` (`read:TenantMembership`, `Cache-Control: no-store`). Sin `targetTenantId` devuelve solo los bloqueos propios de la persona y la lista de destinos.
+
+```json
+{
+  "canMove": false,
+  "user": { "id": "…", "name": "Ana López", "email": "ana@…" },
+  "originRoles": [ { "id": "…", "name": "Cajero" } ],
+  "otherBranches": [ { "tenantId": "sur", "name": "Sur" } ],
+  "blockers": [ { "code": "OPEN_TILL", "message": "Ana tiene la caja «Caja 1» abierta. Ciérrenla antes de moverla.", "ref": { "cashSessionId": "…" } } ],
+  "targets": [
+    { "tenantId": "norte", "name": "Norte", "canMoveHere": true, "isMemberAlready": false, "blockers": [] }
+  ]
+}
+```
+
+Bloqueos de la persona (no dependen del destino):
+
+| Código | Motivo |
+|---|---|
+| `NO_PERMISSION` | falta `move:User` en el origen |
+| `NOT_IN_BRANCH` | la persona no es miembro del origen |
+| `SELF` | no te podés mover a vos (propuesta, §7) |
+| `SUPER_ADMIN` | las cuentas globales no se mueven |
+| `INSUFFICIENT_RANK` | tiene permisos que vos no tenés |
+| `ACCOUNT_MANAGED_ELSEWHERE` | también es miembro de una sucursal donde no tenés `move:User` (`otherBranches` dice cuáles) |
+| `OPEN_TILL` | tiene una caja `OPEN`, `COUNTING` o `SUBMITTED` en el origen; `ref.cashSessionId` |
+| `CASH_IN_HANDS` | como repartidor tiene efectivo en mano (`IN_HANDS`) o una entrega de efectivo pendiente (`PENDING`) |
+
+Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION` (te falta `move:User` allá), `TARGET_INACTIVE` y `SAME_BRANCH`.
+
+`isMemberAlready: true` no es un bloqueo. Significa que la persona ya está en el destino, así que se reemplaza su juego de roles allá por el que elijas (§3.3).
+
+### 3.2 Vista previa
+
+`POST /users/:userId/move/preview` `{ "targetTenantId": "norte", "keepOrigin": false }` no tiene efectos. Si hay bloqueos responde 422 `MOVE_BLOCKED` con `blockers`.
+
+```json
+{
+  "token": "…",
+  "expiresAt": "2026-12-15T20:10:00.000Z",
+  "keepOrigin": false,
+  "targetRoles": [
+    { "id": "…", "name": "Cajero", "grantable": true },
+    { "id": "…", "name": "Manager", "grantable": false, "reason": "INSUFFICIENT_RANK" }
+  ],
+  "currentTargetRoleIds": [],
+  "openWork": [
+    {
+      "kind": "DRAFT_SALE",
+      "label": "Borradores",
+      "items": [ { "id": "…", "title": "Borrador de Juan Pérez", "subtitle": "3 productos · $1,250.00", "updatedAt": "…" } ],
+      "candidates": [ { "userId": "…", "name": "Luis" } ]
+    },
+    { "kind": "QUOTATION", "label": "Cotizaciones", "items": [ { "id": "…", "title": "C-202612-000013", "subtitle": "Enviada · $3,400.00" } ], "candidates": [] },
+    { "kind": "DELIVERY_ROUTE", "label": "Rutas de reparto", "items": [], "candidates": [] },
+    { "kind": "CHATBOT_REQUEST", "label": "Solicitudes del bot", "items": [], "candidates": [] }
+  ],
+  "warnings": [ { "code": "LIVE_CHAT_WILL_END", "message": "Ana atiende 1 chat en vivo; se cerrará al moverla." } ]
+}
+```
+
+- `targetRoles`: todos los roles del destino. Nada viene preseleccionado (S3). `currentTargetRoleIds` trae los roles que ya tiene allá cuando `isMemberAlready` es verdadero.
+- `openWork`: los cuatro grupos siempre vienen, aunque estén vacíos, en este orden. Qué se cuenta como abierto en cada uno:
+
+| `kind` | Qué entra | Se reasigna | Candidatos (miembros activos del origen, sin contar a la persona) |
+|---|---|---|---|
+| `DRAFT_SALE` | ventas `DRAFT` donde es cajero (`userId`) o vendedor (`sellerUserId`) | el campo que la apunta | con `create:Sale` |
+| `QUOTATION` | cotizaciones `DRAFT` o `SENT` donde es vendedor | `sellerUserId` | con `update:Quotation` |
+| `DELIVERY_ROUTE` | rutas `DRAFT` o `ACTIVE` donde es repartidor | `driverUserId` | los que pueden ser repartidores (mismo criterio que el selector de repartidor de hoy) |
+| `CHATBOT_REQUEST` | solicitudes `NEW` o `IN_PROGRESS` asignadas a ella | asignado; `claimedAt` se reinicia | con permiso para atender solicitudes |
+
+- Con `keepOrigin: true` el trabajo abierto se lista igual (puede quedarse como está). Con `false`, lo que quede como está queda a nombre de alguien que ya no es miembro, y la vista previa lo avisa con `warnings: ORPHANED_WORK`.
+- El `token` vale 10 minutos y resume el estado. Si al mover algo cambió (otra caja abierta, un borrador nuevo, un rol que ya no se puede otorgar), la respuesta es 409 `CONFLICT` con `changed: ["blockers" | "openWork" | "targetRoles"]`, igual que en el doc 79.
+
+### 3.3 Mover
+
+`POST /users/:userId/move` (`move:User`, 201). Encabezado: `Idempotency-Key` (obligatorio, hasta 200 caracteres).
+
+```json
+{
+  "token": "…",
+  "targetTenantId": "norte",
+  "keepOrigin": false,
+  "targetRoleIds": ["…"],
+  "reason": "Se dio de alta en Centro por error",
+  "resolutions": [
+    { "kind": "DRAFT_SALE", "id": "…", "action": "REASSIGN", "toUserId": "…" },
+    { "kind": "QUOTATION", "id": "…", "action": "KEEP" }
+  ]
+}
+```
+
+- `reason` es obligatorio: se recorta y debe quedar entre 3 y 500 caracteres; si no, 400 `INVALID_ARGUMENT`.
+- `targetRoleIds` necesita al menos un rol; todos deben ser del destino y poder otorgarse.
+- Un ítem de `openWork` que no aparece en `resolutions` se toma como `KEEP`. Un `id` que no estaba en la vista previa da `CONFLICT`.
+
+En una transacción:
+1. crea los roles del destino (o reemplaza los que ya tenía allá);
+2. si `keepOrigin` es falso, borra sus membresías del origen;
+3. aplica las reasignaciones;
+4. si deja el origen, cierra sus chats en vivo allá;
+5. guarda el rastro `StaffMove` (§3.5);
+6. avisa a quienes tienen `move:User` en las dos sucursales y a la persona movida.
+
+Orden de bloqueos: clave advisory `staff-move:<userId>`, luego el usuario con `FOR UPDATE` (el mismo bloqueo que usa la edición de membresías, para no cruzarse con un PATCH o DELETE simultáneo), luego sus cajas (se vuelve a revisar `OPEN_TILL`) y luego las filas de trabajo ordenadas por id.
+
+Respuesta 201:
+
+```json
+{ "moveId": "…", "userId": "…", "fromTenantId": "centro", "toTenantId": "norte", "keepOrigin": false,
+  "targetRoleIds": ["…"], "reassigned": 3, "kept": 1, "movedAt": "…", "movedBy": { "id": "…", "name": "…" } }
+```
+
+Errores:
+
+| Código | HTTP | Motivo |
+|---|---|---|
+| `MOVE_BLOCKED` | 422 | trae `blockers` |
+| `CONFLICT` | 409 | trae `changed` |
+| `CONCURRENT_UPDATE_CONFLICT` | 409 | se puede reintentar con la misma llave |
+| `IDEMPOTENCY_KEY_REQUIRED` / `IDEMPOTENCY_KEY_TOO_LONG` | 400 | |
+| `IDEMPOTENCY_KEY_REUSED` | 409 | la misma llave con otro cuerpo |
+| `INVALID_ARGUMENT` | 400 | motivo inválido |
+| `TARGET_ROLES_REQUIRED` | 400 | sin roles de destino |
+| `ROLE_TENANT_MISMATCH` | 400 | un rol no es del destino |
+| `ROLE_NOT_GRANTABLE` | 403 | un rol que no podés otorgar |
+| `INVALID_REASSIGNEE` | 400 | `toUserId` no figura en los candidatos de su grupo; trae `{kind, id}` |
+
+Repetir la misma llave con el mismo cuerpo devuelve el mismo 201.
+
+### 3.4 Sesión activa de la persona movida (S7)
+
+Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**. El servidor no cambia la sucursal por su cuenta, por dos motivos:
+- hay un solo refresh token por usuario, así que reemitirlo desde el servidor cerraría la sesión en sus otros dispositivos;
+- las peticiones que ya estaban en curso fallarían a la mitad.
+
+- Si una petición llega con un JWT cuya sucursal ya no tiene membresía, y existe un `StaffMove` que la sacó de ahí, la respuesta es **403 `MEMBERSHIP_MOVED`**:
+
+  ```json
+  { "code": "MEMBERSHIP_MOVED", "message": "Te movieron a Norte.", "movedTo": { "tenantId": "norte", "name": "Norte" }, "movedAt": "…", "movedBy": { "name": "Luis" } }
+  ```
+
+  Sale en estos lugares:
+  - el guard de permisos (todas las rutas con permisos);
+  - `POST /auth/refresh`, que hoy firma de nuevo con la sucursal vieja y pasaría a responder este 403;
+  - `GET /auth/me`.
+
+  Si se quitó la membresía sin un movimiento (un DELETE normal), todo sigue como hoy (`INSUFFICIENT_PERMISSIONS`).
+- El FE, ante `MEMBERSHIP_MOVED`:
+  1. muestra «Te movieron a Norte»;
+  2. llama `POST /auth/switch-tenant { "tenantId": "norte" }` (ya es miembro allá) y guarda los tokens nuevos;
+  3. recarga la vista.
+
+  No se pierde trabajo: lo del origen se reasignó o se quedó como estaba, y lo que la persona tenía sin guardar en el navegador se queda en el navegador.
+- Con «Se queda en las dos» no pasa nada con su sesión.
+- Si se mueve a alguien con otra sesión abierta en el destino, esa sesión ve sus roles nuevos en la petición siguiente, porque los permisos se leen en cada petición.
+
+### 3.5 Rastro y lecturas
+
+- Modelo nuevo `StaffMove`:
+  - campos: `id`, `userId`, `fromTenantId`, `toTenantId`, `keepOrigin`, `fromRoleNames[]`, `toRoleNames[]`, `reason`, `resolutionsJson`, `movedById`, `movedAt` e `idempotencyKey`;
+  - es único por `(fromTenantId, idempotencyKey)`.
+- `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha.
+- Aviso `STAFF_MOVED`, enviado a quienes tienen `move:User` en las dos sucursales y a la persona.
+- En el origen, la lista de miembros no muestra a la persona si salió. Su nombre en ventas y cortes viejos sigue igual.
+
+## 4. Mover cliente
+
+### 4.1 Elegibilidad
+
+`GET /customers/:id/move/eligibility?targetTenantId=` (`read:Customer`, `no-store`).
+
+```json
+{
+  "mode": "MOVE",
+  "canMove": true,
+  "money": { "openDebtCents": 0, "storeCreditCents": 0 },
+  "blockers": [],
+  "targets": [ { "tenantId": "norte", "name": "Norte", "canMoveHere": true, "blockers": [], "linkedCustomerId": null } ]
+}
+```
+
+- `mode` vale `MOVE` o `COPY_AND_LINK`:
+  - `COPY_AND_LINK` cuando `openDebtCents > 0` o `storeCreditCents > 0`, calculados igual que al borrar un cliente;
+  - en ese caso `canMove` es falso, `blockers` trae `CUSTOMER_HAS_OPEN_DEBT {cents}` y/o `CUSTOMER_HAS_STORE_CREDIT {cents}`, y el FE ofrece «Copiar a Norte y vincular» con `POST /customer-links/copies` (doc 76 §4.1). No hay un endpoint nuevo para eso.
+- Bloqueos del cliente:
+
+| Código | Motivo |
+|---|---|
+| `NO_PERMISSION` | falta `move:Customer` en el origen |
+| `ARCHIVED` | ya está archivado |
+| `ALREADY_MOVED` | ya se movió; trae `movedTo` |
+
+- Bloqueos del destino: `NOT_A_MEMBER`, `NO_PERMISSION`, `TARGET_INACTIVE`, `SAME_BRANCH` y `ALREADY_LINKED_IN_TARGET`:
+  - `ALREADY_LINKED_IN_TARGET` aparece cuando el cliente ya está vinculado a un cliente del destino; `linkedCustomerId` dice cuál;
+  - en ese caso no hay nada que crear: el FE puede ofrecer «Archivar aquí» (`archive` de hoy) y abrir el del destino.
+
+### 4.2 Vista previa
+
+`POST /customers/:id/move/preview` `{ "targetTenantId": "norte" }`:
+
+```json
+{
+  "token": "…",
+  "expiresAt": "…",
+  "copies": { "data": true, "fiscal": true, "commercial": true, "notes": true, "addresses": 2, "pets": 1 },
+  "targetMatches": [ { "customerId": "…", "name": "Juan Pérez", "matchedBy": ["phone"] } ],
+  "quotations": [
+    { "id": "…", "folio": "C-202612-000013", "status": "SENT", "totalCents": 340000, "movable": true },
+    { "id": "…", "folio": "C-202612-000020", "status": "DRAFT", "totalCents": 90000, "movable": false,
+      "reason": { "code": "PRODUCT_NOT_IN_TARGET", "message": "«Croqueta X 20 kg» no está vinculada en Norte." } }
+  ],
+  "staysInOrigin": { "sales": 12, "drafts": 1, "openOrders": 0, "backorders": 0, "chatbotRequests": 0 },
+  "warnings": [ { "code": "OPEN_DRAFTS_STAY", "message": "1 borrador de Juan se queda en Centro." } ]
+}
+```
+
+- `copies`: lo mismo que «Copiar a» del doc 76 con todo incluido. El crédito (límite y días) se copia porque no tiene saldo.
+- `targetMatches`: posibles duplicados en el destino por teléfono o correo, con las mismas reglas de visibilidad del doc 76 §5.1. Si hay alguno, la persona elige «Crear nuevo» o «Usar este».
+- `quotations`: solo las `DRAFT` y `SENT`:
+  - pasan al destino con **folio nuevo de allá**, los mismos precios y las mismas líneas, usando el producto vinculado del destino (doc 75);
+  - si alguna línea no tiene producto vinculado allá, esa cotización queda `movable: false` y se queda en el origen;
+  - la cotización original se marca `CANCELLED` con el motivo «Movida a Norte — C-…».
+- `staysInOrigin` es informativo. Las ventas pendientes de entrega, los backorders y las solicitudes del bot siguen su curso en el origen, a nombre del cliente archivado.
+
+### 4.3 Mover
+
+`POST /customers/:id/move` (`move:Customer`, 201). Encabezado: `Idempotency-Key`.
+
+```json
+{ "token": "…", "targetTenantId": "norte", "reason": "…", "onDuplicate": { "action": "CREATE_NEW" } }
+```
+
+- `onDuplicate` acepta `{ "action": "CREATE_NEW" }` o `{ "action": "LINK_EXISTING", "customerId": "…" }`. `LINK_EXISTING` no copia datos: vincula, pasa las cotizaciones y archiva en el origen.
+- El motivo sigue la misma regla de 3 a 500 caracteres.
+
+En una transacción:
+1. crea (o usa) el cliente del destino con el motor de copias del doc 76;
+2. crea o une el grupo de vinculados;
+3. pasa las cotizaciones movibles;
+4. archiva el cliente del origen con `movedTo`;
+5. guarda el rastro `CustomerMove`;
+6. avisa a quienes tienen `move:Customer` en las dos sucursales.
+
+Bloqueos, en orden: el cliente del origen con `FOR UPDATE` (se vuelven a revisar deuda y saldo; si cambiaron, la respuesta es 422 `MOVE_BLOCKED` con `CUSTOMER_HAS_…`), luego las cotizaciones y luego el contador de folios del destino.
+
+Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quotationsMoved": [{ "fromId", "toId", "toFolio" }], "quotationsKept": n, "movedAt" }`. Los errores son los mismos que en §3.3: `MOVE_BLOCKED`, `CONFLICT`, idempotencia e `INVALID_ARGUMENT`.
+
+### 4.4 Lecturas después de mover
+
+- `GET /customers/:id` del origen (archivado) agrega `movedTo { tenantId, tenantName, customerId, movedAt, reason, movedBy }`. El destino agrega `movedFrom` con la misma forma.
+- Desarchivar un cliente movido responde 409 `CUSTOMER_MOVED`, porque se trabaja con el del destino.
+- En la ficha del destino, «Ventas en Centro» se lee con `GET /customers/:id/linked/:tenantId/sales?cursor=`:
+  - es solo lectura y sale paginado;
+  - devuelve las ventas del cliente vinculado en esa sucursal;
+  - requiere ser miembro allá con `read:Sale`; si no, 403 `NOT_A_MEMBER` o `NO_PERMISSION`, y el FE muestra solo el conteo de `GET /customers/:id/linked`;
+  - sirve para cualquier cliente vinculado, no solo los movidos.
+- El historial de vínculos (doc 76 §7.1) registra el evento `MOVED`.
+
+## 5. Crear usuario con sucursal (S8)
+
+### 5.1 Opciones
+
+`GET /admin/users/create-options` devuelve las sucursales donde podés crear miembros, con sus roles:
+
+```json
+{ "branches": [ { "tenantId": "centro", "name": "Centro", "isCurrent": true,
+                  "roles": [ { "id": "…", "name": "Cajero", "grantable": true } ] } ] }
+```
+
+Entran las sucursales activas donde tenés `create:TenantMembership`. La actual va primero con `isCurrent: true`, para que el FE la preseleccione.
+
+### 5.2 Crear
+
+`POST /admin/users` acepta una forma nueva y sigue aceptando la de hoy:
+
+```json
+{ "email": "ana@…", "name": "Ana López", "password": "…",
+  "memberships": [ { "tenantId": "centro", "roleIds": ["…"] }, { "tenantId": "norte", "roleIds": ["…"] } ] }
+```
+
+- `memberships` necesita al menos una entrada, sin sucursales repetidas, y cada una con al menos un rol de esa sucursal que puedas otorgar.
+- Si llega `roleId`, como hoy, equivale a `memberships: [{ tenantId: <actual>, roleIds: [roleId] }]`. Mandar las dos formas a la vez da 400.
+- **Todo en una transacción** (hoy son dos escrituras separadas): si falla una sucursal, no se crea nada.
+- Errores por sucursal, que traen `tenantId`:
+  - `TENANT_ACCESS_DENIED`;
+  - `INSUFFICIENT_PERMISSIONS_IN_TARGET_TENANT`;
+  - `ROLE_TENANT_MISMATCH`;
+  - `ROLE_NOT_GRANTABLE`.
+- Si el correo ya existe, se mantiene el error de hoy. El FE puede sugerir agregarla como miembro desde la sucursal.
+
+## 6. Errores y avisos nuevos
+
+- Códigos de error nuevos:
+  - de bloqueo: `SELF`, `SUPER_ADMIN`, `NOT_IN_BRANCH`, `OPEN_TILL`, `CASH_IN_HANDS`, `ALREADY_LINKED_IN_TARGET`, `ALREADY_MOVED`;
+  - de respuesta: `TARGET_ROLES_REQUIRED`, `ROLE_NOT_GRANTABLE`, `INVALID_REASSIGNEE`, `MEMBERSHIP_MOVED`, `CUSTOMER_MOVED`.
+- Avisos que nunca bloquean: `ORPHANED_WORK`, `LIVE_CHAT_WILL_END` y `OPEN_DRAFTS_STAY`.
+- Los demás códigos se reusan de los docs 76 y 79.
+
+## 7. Puntos abiertos (con propuesta)
+
+1. **Moverse a uno mismo.** Propuesta: se bloquea con `SELF`, para no quedarse sin permisos a mitad del movimiento.
+2. **`ACCOUNT_MANAGED_ELSEWHERE` después de «Se queda en las dos».** Hoy, en cuanto la persona está en dos sucursales, un gerente de una sola ya no puede editarla ni quitarla. Propuesta: que la regla cuente solo las sucursales donde quien edita **no** tiene `update:TenantMembership`. Es un cambio a una regla de seguridad y necesita el visto bueno del dueño.
+3. **Efectivo de reparto en mano como bloqueo.** Propuesta: sí, por la misma lógica que la caja abierta.
+4. **El chatbot y el cliente movido.** Hoy el bot identifica al cliente por teléfono en cada sucursal. Si escribe al número de Centro, lo vería como cliente archivado. Propuesta: que lo trate como nuevo en Centro y avise «Este cliente se movió a Norte». Depende de la sesión del chatbot.
+5. **Permiso `manage`.** Los roles personalizados con `manage:User` o `manage:Customer` reciben «Mover» sin que nadie se los dé. Propuesta: aceptarlo y explicarlo en la pantalla de roles.
+
+## 8. Fases
+
+1. Claves `move:User` y `move:Customer` (seed, script para las bases existentes y defaults de Manager), más `create-options` y `POST /admin/users` con `memberships` en una transacción.
+2. Mover empleado: elegibilidad, vista previa, mover, `StaffMove` y `MEMBERSHIP_MOVED` en el guard, el refresh y `/auth/me`.
+3. Mover cliente: elegibilidad, vista previa, mover, cotizaciones con folio nuevo, archivado con `movedTo` y `CustomerMove`.
+4. Lecturas: `GET /customers/:id/linked/:tenantId/sales`, `GET /users/:userId/moves`, avisos `STAFF_MOVED` y `CUSTOMER_MOVED`, y el evento `MOVED` en el historial de vínculos.
