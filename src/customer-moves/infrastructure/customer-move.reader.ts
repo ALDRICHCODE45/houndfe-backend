@@ -6,6 +6,7 @@
  * that holds the move's locks.
  */
 import { Prisma } from '@prisma/client';
+import { customerLockKey } from '../../customer-links/link/customer-link.store';
 import {
   customerOpenDebtCents,
   customerStoreCreditCents,
@@ -94,7 +95,29 @@ export class CustomerMoveReader {
   }
 
   /**
-   * The move's lock 2 (§4.3): the origin customer FOR UPDATE, then its row
+   * The move's lock 2 (§4.3): the doc 76 per-customer advisory keys
+   * (`customer-link-source:<tenant>:<customer>`, customerLockKey), sorted,
+   * in one round — the keys linking, unlinking, copies, shared credit and
+   * shared store credit take BEFORE any customer row, so the move takes
+   * them before its customer row too (no lock-order inversion). The copy
+   * engine re-takes the same keys later (advisory locks are re-entrant in
+   * a session: no wait).
+   */
+  async lockLinkKeys(
+    db: Db,
+    refs: ReadonlyArray<{ tenantId: string; customerId: string }>,
+  ): Promise<void> {
+    const keys = [
+      ...new Set(refs.map((r) => customerLockKey(r.tenantId, r.customerId))),
+    ].sort();
+    for (const key of keys)
+      await db.$queryRaw(
+        Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`,
+      );
+  }
+
+  /**
+   * The move's lock 3 (§4.3): the origin customer FOR UPDATE, then its row
    * re-read on the same connection. The store-credit ledger and the POS
    * charge lock this row first (FOR NO KEY UPDATE), so no credit or debt can
    * land between this check and the commit.

@@ -38,6 +38,7 @@ import { TenantPrismaService } from '../shared/prisma/tenant-prisma.service';
 import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface';
 import { CustomerMoveService } from './application/customer-move.service';
 import { CustomerMovesModule } from './customer-moves.module';
+import { CustomerMoveReader } from './infrastructure/customer-move.reader';
 
 const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
 const jwt = new JwtService({
@@ -1087,6 +1088,381 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
           changed: expect.arrayContaining(['blockers']),
         }),
       );
+    });
+  });
+
+  // ── §4.3 lock order and changes under the move's transaction ────────────
+  describe('concurrency (§4.3)', () => {
+    const linkKey = (tenantId: string, customerId: string) =>
+      `customer-link-source:${tenantId}:${customerId}`;
+
+    /**
+     * Another transaction (a doc 76 link / unlink, a shared-credit charge)
+     * that holds the advisory key(s) first, runs `work` and then waits for
+     * `release()` before committing.
+     */
+    function holdLinkKeys(
+      keys: string[],
+      work: (
+        tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+      ) => Promise<void> = async () => undefined,
+    ) {
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let ready!: () => void;
+      const held = new Promise<void>((r) => (ready = r));
+      const done = prisma.$transaction(
+        async (tx) => {
+          for (const key of [...keys].sort())
+            await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`;
+          await work(tx);
+          ready();
+          await released;
+        },
+        { maxWait: 10_000, timeout: 30_000 },
+      );
+      return { held, release, done };
+    }
+
+    /** Whether some session waits for an advisory lock (bounded poll). */
+    async function advisoryWaiter(ms = 5_000): Promise<boolean> {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        const [row] = await prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_locks
+           WHERE locktype = 'advisory' AND NOT granted`;
+        if (row.n > 0) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    }
+
+    /** Whether the customer row can be locked FOR UPDATE right now. */
+    async function rowFree(customerId: string): Promise<boolean> {
+      try {
+        await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${customerId} FOR UPDATE NOWAIT`;
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it('CREATE_NEW waits for the source link key BEFORE locking the customer row (same order as copies / shared credit)', async () => {
+      const w = await world2();
+      const p = await preview(w.mover.token, w.juan.id, w.b);
+      const holder = holdLinkKeys([linkKey(w.a, w.juan.id)]);
+      await holder.held;
+      const moving = move(w.mover.token, w.juan.id, {
+        token: p.body.token,
+        targetTenantId: w.b,
+      }).then((r) => r);
+      const waited = await advisoryWaiter();
+      // While the move waits for the key, the customer row is not locked.
+      const free = await rowFree(w.juan.id);
+      holder.release();
+      await holder.done;
+      expect({ waited, free }).toEqual({ waited: true, free: true });
+      expect((await moving).status).toBe(201);
+    });
+
+    it('LINK_EXISTING waits for both link keys BEFORE locking the customer row', async () => {
+      const w = await world2();
+      const twin = await customer(w.b, { phone: w.juan.phone as string });
+      const p = await preview(w.mover.token, w.juan.id, w.b);
+      const holder = holdLinkKeys([linkKey(w.b, twin.id)]);
+      await holder.held;
+      const moving = move(w.mover.token, w.juan.id, {
+        token: p.body.token,
+        targetTenantId: w.b,
+        onDuplicate: { action: 'LINK_EXISTING', customerId: twin.id },
+      }).then((r) => r);
+      const waited = await advisoryWaiter();
+      const free = await rowFree(w.juan.id);
+      holder.release();
+      await holder.done;
+      expect({ waited, free }).toEqual({ waited: true, free: true });
+      const res = await moving;
+      expect(res.status).toBe(201);
+      expect(res.body.toCustomerId).toBe(twin.id);
+    });
+
+    it('USE_LINKED: the linked customer unlinked while the move waits for its key → 409 CONFLICT blockers, nothing written', async () => {
+      const w = await world2();
+      const there = await customer(w.b);
+      await linkCustomers([
+        { tenantId: w.a, id: w.juan.id },
+        { tenantId: w.b, id: there.id },
+      ]);
+      const p = await preview(w.mover.token, w.juan.id, w.b);
+      expect(p.body.mode).toBe('USE_LINKED');
+      // A doc 76 unlink of the linked customer: its key, then the member row.
+      const holder = holdLinkKeys([linkKey(w.b, there.id)], async (tx) => {
+        await tx.customerLinkMember.deleteMany({
+          where: { tenantId: w.b, customerId: there.id },
+        });
+      });
+      await holder.held;
+      const moving = move(w.mover.token, w.juan.id, {
+        token: p.body.token,
+        targetTenantId: w.b,
+      }).then((r) => r);
+      const waited = await advisoryWaiter();
+      const free = await rowFree(w.juan.id);
+      holder.release();
+      await holder.done;
+      expect({ waited, free }).toEqual({ waited: true, free: true });
+      const res = await moving;
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual(
+        expect.objectContaining({
+          code: 'CONFLICT',
+          changed: expect.arrayContaining(['blockers']),
+        }),
+      );
+      const origin = await prisma.customer.findUniqueOrThrow({
+        where: { id: w.juan.id },
+      });
+      expect(origin.movedToTenantId).toBeNull();
+      expect(
+        await prisma.customerMove.count({ where: { fromTenantId: w.a } }),
+      ).toBe(0);
+    });
+
+    /** Preview, then `change` runs (committed) right before the write. */
+    async function moveWithChangeBeforeWrite(
+      w: Awaited<ReturnType<typeof world2>>,
+      change: () => Promise<unknown>,
+    ) {
+      const p = await preview(w.mover.token, w.juan.id, w.b);
+      expect(p.body.quotations[0].movable).toBe(true);
+      const original = CustomerMoveReader.prototype.lineTargets;
+      let calls = 0;
+      jest
+        .spyOn(CustomerMoveReader.prototype, 'lineTargets')
+        .mockImplementation(async function (
+          this: CustomerMoveReader,
+          ...args: Parameters<CustomerMoveReader['lineTargets']>
+        ) {
+          calls += 1;
+          // 1 = the assessment under the locks; 2 = the quotation write.
+          if (calls === 2) await change();
+          return original.apply(this, args);
+        });
+      return move(w.mover.token, w.juan.id, {
+        token: p.body.token,
+        targetTenantId: w.b,
+      });
+    }
+
+    it.each([
+      ['unlinked', 'unlink'],
+      ['archived', 'archive'],
+    ] as const)(
+      'a target product %s between the assessment and the write → 409 CONFLICT quotations, nothing written',
+      async (_label, kind) => {
+        const w = await world2();
+        const croq = await linkedProduct(w.a, w.b, 'Croqueta 2 kg');
+        const q = await quotation(w.a, w.mover.userId, w.juan.id, [
+          { productId: croq.origin, name: 'Croqueta 2 kg', cents: 1000 },
+        ]);
+        const res = await moveWithChangeBeforeWrite(w, () =>
+          kind === 'unlink'
+            ? prisma.productLinkMember.deleteMany({
+                where: { tenantId: w.b, productId: croq.target },
+              })
+            : prisma.product.update({
+                where: { id: croq.target },
+                data: { archivedAt: new Date() },
+              }),
+        );
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual(
+          expect.objectContaining({
+            code: 'CONFLICT',
+            changed: ['quotations'],
+          }),
+        );
+        expect(
+          (await prisma.quotation.findUniqueOrThrow({ where: { id: q.id } }))
+            .status,
+        ).toBe('SENT');
+        expect(await prisma.quotation.count({ where: { tenantId: w.b } })).toBe(
+          0,
+        );
+        expect(
+          (
+            await prisma.customer.findUniqueOrThrow({
+              where: { id: w.juan.id },
+            })
+          ).movedToTenantId,
+        ).toBeNull();
+      },
+    );
+  });
+
+  // ── §4.3 quotation line mapping ─────────────────────────────────────────
+  describe('moved quotation lines (§4.3)', () => {
+    it('a variant line goes to the linked variant of the target product', async () => {
+      const w = await world2();
+      const pa = await prisma.product.create({
+        data: { tenantId: w.a, name: 'Collar', hasVariants: true },
+      });
+      const pb = await prisma.product.create({
+        data: { tenantId: w.b, name: 'Collar', hasVariants: true },
+      });
+      const va = await prisma.variant.create({
+        data: { tenantId: w.a, productId: pa.id, name: 'M' },
+      });
+      const vb = await prisma.variant.create({
+        data: { tenantId: w.b, productId: pb.id, name: 'M' },
+      });
+      const g = await prisma.productLinkGroup.create({ data: {} });
+      for (const m of [
+        { tenantId: w.a, productId: pa.id },
+        { tenantId: w.b, productId: pb.id },
+      ])
+        await prisma.productLinkMember.create({
+          data: { groupId: g.id, origin: 'COPY', ...m },
+        });
+      const key = randomUUID();
+      for (const v of [
+        { tenantId: w.a, variantId: va.id },
+        { tenantId: w.b, variantId: vb.id },
+      ])
+        await prisma.productVariantLink.create({
+          data: { groupId: g.id, variantLinkKey: key, ...v },
+        });
+      const q = await quotation(w.a, w.mover.userId, w.juan.id, [
+        { productId: pa.id, name: 'Collar', cents: 2000 },
+      ]);
+      await prisma.quotationItem.updateMany({
+        where: { quotationId: q.id },
+        data: { variantId: va.id, variantName: 'M' },
+      });
+      const { preview: p, res } = await previewAndMove(w, w.juan.id);
+      expect(p.quotations[0].movable).toBe(true);
+      expect(res.status).toBe(201);
+      const items = await prisma.quotationItem.findMany({
+        where: { quotationId: res.body.quotationsMoved[0].toId },
+      });
+      expect(items).toEqual([
+        expect.objectContaining({
+          tenantId: w.b,
+          productId: pb.id,
+          variantId: vb.id,
+          variantName: 'M',
+        }),
+      ]);
+    });
+
+    it('a variant line whose variant is not linked in the target is not movable', async () => {
+      const w = await world2();
+      const croq = await linkedProduct(w.a, w.b, 'Collar');
+      const va = await prisma.variant.create({
+        data: { tenantId: w.a, productId: croq.origin, name: 'M' },
+      });
+      const q = await quotation(w.a, w.mover.userId, w.juan.id, [
+        { productId: croq.origin, name: 'Collar', cents: 2000 },
+      ]);
+      await prisma.quotationItem.updateMany({
+        where: { quotationId: q.id },
+        data: { variantId: va.id },
+      });
+      const res = await preview(w.mover.token, w.juan.id, w.b);
+      expect(res.body.quotations[0]).toEqual(
+        expect.objectContaining({
+          movable: false,
+          reason: expect.objectContaining({ code: 'PRODUCT_NOT_IN_TARGET' }),
+        }),
+      );
+    });
+
+    it('the per-product price list maps by its global list; none there (or an unknown origin list) → null', async () => {
+      const w = await world2();
+      const croq = await linkedProduct(w.a, w.b, 'Croqueta 2 kg');
+      const otra = await linkedProduct(w.a, w.b, 'Arena 5 kg');
+      const globals = await Promise.all(
+        ['Mayoreo', 'Distribuidor'].map((name) =>
+          prisma.globalPriceList.create({
+            data: { name: `${name} ${randomUUID()}` },
+          }),
+        ),
+      );
+      const [mayoreo, distribuidor] = globals;
+      try {
+        const originList = await prisma.priceList.create({
+          data: {
+            tenantId: w.a,
+            productId: croq.origin,
+            globalPriceListId: mayoreo.id,
+            priceCents: 400,
+          },
+        });
+        const targetList = await prisma.priceList.create({
+          data: {
+            tenantId: w.b,
+            productId: croq.target,
+            globalPriceListId: mayoreo.id,
+            priceCents: 450,
+          },
+        });
+        // Another list of the target product: never picked for Mayoreo.
+        await prisma.priceList.create({
+          data: {
+            tenantId: w.b,
+            productId: croq.target,
+            globalPriceListId: distribuidor.id,
+            priceCents: 300,
+          },
+        });
+        // The second product has a list only in the target.
+        await prisma.priceList.create({
+          data: {
+            tenantId: w.b,
+            productId: otra.target,
+            globalPriceListId: distribuidor.id,
+            priceCents: 300,
+          },
+        });
+        const q = await quotation(w.a, w.mover.userId, w.juan.id, [
+          { productId: croq.origin, name: 'Croqueta 2 kg', cents: 800 },
+          { productId: otra.origin, name: 'Arena 5 kg', cents: 600 },
+        ]);
+        const lines = await prisma.quotationItem.findMany({
+          where: { quotationId: q.id },
+          orderBy: { productName: 'asc' },
+        });
+        const arena = lines.find((l) => l.productId === otra.origin)!;
+        const croqLine = lines.find((l) => l.productId === croq.origin)!;
+        await prisma.quotationItem.update({
+          where: { id: croqLine.id },
+          data: { appliedPriceListId: originList.id },
+        });
+        // An origin list id that no longer exists (no global list known).
+        await prisma.quotationItem.update({
+          where: { id: arena.id },
+          data: { appliedPriceListId: randomUUID() },
+        });
+        const { res } = await previewAndMove(w, w.juan.id);
+        expect(res.status).toBe(201);
+        const moved = await prisma.quotationItem.findMany({
+          where: { quotationId: res.body.quotationsMoved[0].toId },
+        });
+        const byProduct = new Map(moved.map((i) => [i.productId, i]));
+        expect(byProduct.get(croq.target)?.appliedPriceListId).toBe(
+          targetList.id,
+        );
+        expect(byProduct.get(otra.target)?.appliedPriceListId).toBeNull();
+      } finally {
+        await prisma.priceList.deleteMany({
+          where: { globalPriceListId: { in: globals.map((g) => g.id) } },
+        });
+        await prisma.globalPriceList.deleteMany({
+          where: { id: { in: globals.map((g) => g.id) } },
+        });
+      }
     });
   });
 

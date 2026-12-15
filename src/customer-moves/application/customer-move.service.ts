@@ -19,18 +19,34 @@
  *   1. advisory `customer-move:<origin>:<customerId>` (one move of a
  *      customer at a time; a replay with the same key waits here and then
  *      finds the trail);
- *   2. the origin customer FOR UPDATE — the store-credit ledger and the POS
+ *   2. the doc 76 link advisory keys `customer-link-source:<t>:<c>`,
+ *      sorted, in one round: the origin customer, the customer it is
+ *      linked to in the target (read first; USE_LINKED) and the
+ *      LINK_EXISTING customer of `onDuplicate`. Copies / links / unlinks,
+ *      shared credit and shared store credit take these keys BEFORE the
+ *      customer rows, so the move does too. The link is re-read under the
+ *      keys: a different linked customer than the one read before → 409
+ *      CONFLICT `changed: ["blockers"]`. The copy engine re-takes the same
+ *      keys in step 5 (re-entrant: no wait);
+ *   3. the origin customer FOR UPDATE — the store-credit ledger and the POS
  *      charge lock it first (FOR NO KEY UPDATE), so debt / store credit are
  *      re-read under it: any > 0 now → 422 MOVE_BLOCKED with CUSTOMER_HAS_…
  *      (checked BEFORE the token: a money change is a block, not a conflict);
- *   3. its DRAFT / SENT quotations FOR UPDATE, ordered by id (the quotation
+ *   4. its DRAFT / SENT quotations FOR UPDATE, ordered by id (the quotation
  *      writers' root lock);
- *   4. the copy engine's per-source link advisory keys and rows (doc 76),
- *      then the target folio counter (one row per tenant and month).
- * Known inversion: a quotation write that assigns this customer holds the
- * quotation root and then key-shares the customer; with steps 2 → 3 the two
- * can deadlock → 409 CONCURRENT_UPDATE_CONFLICT (retryable), like every
- * deadlock, serialization failure or lock / transaction / pool timeout.
+ *   5. the copy engine's link rows (doc 76), then the target folio counter
+ *      (one row per tenant and month).
+ * Writers that put a customer on a quotation / draft / sale (create, assign,
+ * conversion) re-check CUSTOMER_MOVED under FOR KEY SHARE on the customer
+ * row in their transaction (lockCustomerNotMoved), so they wait for step 3
+ * and then see the move. Quotation create / assign take the customer before
+ * the quotation root (same order as steps 3 → 4); the conversion holds the
+ * quotation root first, so it can still deadlock with a move →
+ * 409 CONCURRENT_UPDATE_CONFLICT (retryable), like every deadlock,
+ * serialization failure or lock / transaction / pool timeout.
+ * Product links and target products are not locked: each moved quotation's
+ * lines are re-mapped and re-checked right before its write; a line that
+ * lost its target meanwhile → 409 CONFLICT `changed: ["quotations"]`.
  * The membership / ability checks read through the root client (their own
  * connection), like the doc 79 and staff moves.
  *
@@ -215,6 +231,15 @@ function isIdempotencyKeyRace(error: unknown): boolean {
     /idempotencyKey/.test(meta) && /customer_moves|CustomerMove/.test(meta)
   );
 }
+
+/** 409 CONFLICT `changed`: something the preview showed changed. */
+const previewChanged = (changed: readonly string[]) =>
+  new MoveRuleError(
+    409,
+    'CONFLICT',
+    'Something shown in the preview changed; preview again',
+    { changed: [...changed] },
+  );
 
 const idempotencyKeyReused = () =>
   new MoveRuleError(
@@ -415,7 +440,38 @@ export class CustomerMoveService {
     });
     if (recorded) return this.replay(recorded, input);
 
-    // 2-3. The customer FOR UPDATE, then its quotations; all re-read.
+    // 2. The doc 76 link keys before the customer row; the link re-read.
+    const linkedBefore = await this.reader.linkedIn(
+      db,
+      originTenantId,
+      customerId,
+      targetTenantId,
+    );
+    const linkRefs = [{ tenantId: originTenantId, customerId }];
+    if (linkedBefore)
+      linkRefs.push({
+        tenantId: targetTenantId,
+        customerId: linkedBefore.customerId,
+      });
+    if (
+      body.onDuplicate?.action === 'LINK_EXISTING' &&
+      body.onDuplicate.customerId
+    )
+      linkRefs.push({
+        tenantId: targetTenantId,
+        customerId: body.onDuplicate.customerId,
+      });
+    await this.reader.lockLinkKeys(db, linkRefs);
+    const linkedNow = await this.reader.linkedIn(
+      db,
+      originTenantId,
+      customerId,
+      targetTenantId,
+    );
+    if ((linkedNow?.customerId ?? null) !== (linkedBefore?.customerId ?? null))
+      throw previewChanged(['blockers']);
+
+    // 3-4. The customer FOR UPDATE, then its quotations; all re-read.
     const current = await this.current(db, {
       actorId,
       originTenantId,
@@ -443,13 +499,7 @@ export class CustomerMoveService {
         'MOVE_TOKEN_EXPIRED',
         'The preview expired; preview again',
       );
-    if (check.result === 'MISMATCH')
-      throw new MoveRuleError(
-        409,
-        'CONFLICT',
-        'Something shown in the preview changed; preview again',
-        { changed: check.changed },
-      );
+    if (check.result === 'MISMATCH') throw previewChanged(check.changed);
     if (current.blockers.length) throw moveBlocked(current.blockers);
     const mode = current.mode as 'MOVE' | 'USE_LINKED';
     const plan = planTargetCustomer(
@@ -506,16 +556,8 @@ export class CustomerMoveService {
             'CUSTOMER_COPY_INVALID',
             `The customer cannot be created in the target branch: ${error.message}`,
           );
-        throw new MoveRuleError(
-          409,
-          'CONFLICT',
-          'Something shown in the preview changed; preview again',
-          {
-            changed:
-              plan.action === 'LINK_EXISTING'
-                ? ['targetMatches']
-                : ['blockers'],
-          },
+        throw previewChanged(
+          plan.action === 'LINK_EXISTING' ? ['targetMatches'] : ['blockers'],
         );
       }
       throw error;
@@ -650,7 +692,7 @@ export class CustomerMoveService {
   }
 
   /**
-   * One movable quotation (locked in step 3): the target copy with a folio
+   * One movable quotation (locked in step 4): the target copy with a folio
    * of the target (the quotation folio allocator, in this transaction), the
    * same status, dates, notes, totals and lines (target product / variant
    * ids; the per-product price list mapped by its global list, else null;
@@ -685,6 +727,18 @@ export class CustomerMoveService {
       q.targetTenantId,
       origin.items,
     );
+    // Product links and target products are not locked by the move: a line
+    // whose target was unlinked / archived since the assessment → 409.
+    const verdict = quotationMovability(
+      origin.items.map((i) => ({
+        productName: i.productName,
+        presentationId: i.presentationId,
+        quantityScale: i.quantityScale,
+        target: targets.get(i.id) ?? null,
+      })),
+      q.targetName,
+    );
+    if (!verdict.movable) throw previewChanged(['quotations']);
     const priceListOf = await this.priceListMap(
       db,
       q.originTenantId,
@@ -734,10 +788,8 @@ export class CustomerMoveService {
             updatedAt: _updatedAt,
             ...rest
           } = item;
-          const target = targets.get(item.id);
-          if (!target)
-            // The quotation was movable under the locks: cannot happen.
-            throw new Error(`Line ${item.id} lost its target product`);
+          // Re-checked movable above: every line has a target.
+          const target = targets.get(item.id)!;
           return {
             ...rest,
             quotationId: toId,
@@ -819,6 +871,9 @@ export class CustomerMoveService {
     for (const l of lines) {
       if (!l.appliedPriceListId || !l.targetProductId) continue;
       const global = globalOf.get(l.appliedPriceListId);
+      // An origin list without a known global list maps to null (never to
+      // whatever per-product list of the target lacks one).
+      if (!global) continue;
       const match = target.find(
         (t) =>
           t.productId === l.targetProductId && t.globalPriceListId === global,
