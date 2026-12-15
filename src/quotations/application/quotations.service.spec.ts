@@ -92,6 +92,9 @@ const makeTenantPrisma = (
     getClient: jest.fn(
       () =>
         ({
+          // move-user-customer / T7 — the CUSTOMER_MOVED re-check under
+          // FOR KEY SHARE when a customer is put on a quotation (not moved).
+          $queryRaw: jest.fn(async () => []),
           customer: { findUnique: jest.fn(async () => null) },
           globalPriceList: {
             findFirst: jest.fn(async () => null),
@@ -108,6 +111,7 @@ const makeTenantPrisma = (
         }) as never,
     ),
     getTenantId: jest.fn(() => tenantId),
+    runInTransaction: jest.fn(async <T>(fn: () => Promise<T>) => fn()),
   }) as never;
 
 const makeProductsService = (): jest.Mocked<

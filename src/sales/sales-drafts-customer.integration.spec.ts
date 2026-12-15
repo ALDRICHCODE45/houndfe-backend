@@ -11,7 +11,10 @@
  * - the SQL statement count of one GET is independent of the number of
  *   drafts (no N+1), measured with Prisma `query` events on the client the
  *   repository uses;
- * - user and tenant isolation unchanged.
+ * - user and tenant isolation unchanged;
+ * - move-user-customer / T7 (doc 80 §4.4) — a customer move that commits
+ *   while the PUT is in flight is seen: the CUSTOMER_MOVED check runs under
+ *   `FOR KEY SHARE` on the customer row in the save's transaction.
  */
 import type { INestApplication } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
@@ -298,6 +301,57 @@ describeIfDb(
       expect(foreign.map((r: any) => r.id)).toEqual([foreignDraft]);
       expect(foreign[0].customer.id).toBe(other.customerId);
       expect(foreign[0].shippingAddress.id).toBe(other.addressId);
+    });
+
+    it('move-user-customer / T7 — a move that holds the customer row and commits while the PUT waits → 409 CUSTOMER_MOVED, the draft keeps no customer', async () => {
+      const b = await branch('Movido');
+      const saleId = await http.openDraft(b.member);
+      // The customer move (doc 80 §4.3): the row FOR UPDATE, archived with
+      // movedTo, committed only after the PUT is waiting.
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let ready!: () => void;
+      const held = new Promise<void>((r) => (ready = r));
+      const moving = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${b.customerId} FOR UPDATE`;
+          await tx.customer.update({
+            where: { id: b.customerId },
+            data: {
+              archivedAt: new Date(),
+              movedToTenantId: b.tenantId,
+              movedToCustomerId: randomUUID(),
+              movedAt: new Date(),
+            },
+          });
+          ready();
+          await released;
+        },
+        { maxWait: 10_000, timeout: 30_000 },
+      );
+      await held;
+      const put = request(server())
+        .put(`/sales/drafts/${saleId}/customer`)
+        .set(auth(b.member))
+        .send({ customerId: b.customerId })
+        .then((r) => r);
+      let waited = false;
+      for (let i = 0; i < 200 && !waited; i += 1) {
+        const [row] = await prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`;
+        waited = row.n > 0;
+        if (!waited) await new Promise((r) => setTimeout(r, 25));
+      }
+      release();
+      await moving;
+      const res = await put;
+      expect(waited).toBe(true);
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe('CUSTOMER_MOVED');
+      const sale = await prisma.sale.findUniqueOrThrow({
+        where: { id: saleId },
+      });
+      expect(sale.customerId).toBeNull();
     });
   },
 );

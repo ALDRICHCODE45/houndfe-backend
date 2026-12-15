@@ -301,7 +301,11 @@ import {
 } from '../customers/store-credit/store-credit-ledger';
 import { overdueCutoff } from '../customers/listing/customer-sales-metrics.sql';
 import { SaleCreditService } from './credit/sale-credit.service';
-import { assertCustomerNotMoved } from '../customers/domain/customer-moved.error';
+import {
+  assertCustomerNotMoved,
+  lockCustomerNotMoved,
+  type CustomerMovedLockClient,
+} from '../customers/domain/customer-moved.error';
 import {
   creditPinRequired,
   dueDateWarning,
@@ -3411,9 +3415,12 @@ export class SalesService {
   }): Promise<Sale> {
     // move-user-customer / T7 (doc 80 §4.4) — a quotation of a customer
     // moved to another sucursal cannot open a sale (409 CUSTOMER_MOVED).
+    // In the conversion's transaction, under FOR KEY SHARE on the customer
+    // row (the lock the sale's FK takes anyway): a move holding the row
+    // FOR UPDATE is waited for and then seen.
     if (input.customerId)
-      await assertCustomerNotMoved(
-        this.tenantPrisma.getClient(),
+      await lockCustomerNotMoved(
+        this.tenantPrisma.getClient() as unknown as CustomerMovedLockClient,
         input.customerId,
         this.tenantPrisma.getTenantId(),
       );
@@ -5447,7 +5454,8 @@ export class SalesService {
     }
     // move-user-customer / T7 (doc 80 §4.4) — a customer moved to another
     // sucursal cannot be sold to: 409 CUSTOMER_MOVED with `movedTo`, also
-    // when it is already this draft's customer.
+    // when it is already this draft's customer. Early answer; the save
+    // re-checks under the customer row lock (below).
     if (customer.movedToTenantId)
       await assertCustomerNotMoved(
         prisma,
@@ -5510,7 +5518,19 @@ export class SalesService {
     // eligible after the eligible customer is assigned; removing the customer
     // would re-drop them).
     await this.recomputePricingAndPromotions(sale);
-    await this.saleRepo.save(sale);
+    // move-user-customer / T7 (doc 80 §4.4) — ONE transaction: the customer
+    // row FOR KEY SHARE with the CUSTOMER_MOVED re-check (a move holding it
+    // FOR UPDATE is waited for and then seen), then the save (sale row FOR
+    // UPDATE). KEY SHARE does not conflict with the charge's FOR NO KEY
+    // UPDATE on the customer.
+    await this.tenantPrisma.runInTransaction(async () => {
+      await lockCustomerNotMoved(
+        this.tenantPrisma.getClient() as unknown as CustomerMovedLockClient,
+        dto.customerId,
+        this.tenantPrisma.getTenantId(),
+      );
+      await this.saleRepo.save(sale);
+    });
 
     this.eventEmitter.emit(
       'sale.customer.assigned',

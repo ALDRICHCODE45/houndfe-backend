@@ -1407,6 +1407,62 @@ describeDb('Quotation ↔ sale conversion (PostgreSQL)', () => {
   // ── Races between draft writes and the conversion (verifier M1, M2) ─
 
   describe('races with a concurrent conversion', () => {
+    it('move-user-customer / T7 — a customer move that holds the customer row and commits while the conversion waits → 409 CUSTOMER_MOVED, no sale', async () => {
+      const f = await fixture();
+      const quotationId = await quotation(f);
+      // The customer move (doc 80 §4.3) without the quotation lock: the
+      // conversion's CUSTOMER_MOVED check must wait for the customer row.
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let ready!: () => void;
+      const held = new Promise<void>((r) => (ready = r));
+      const moving = db.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${f.customerId} FOR UPDATE`;
+          await tx.customer.update({
+            where: { id: f.customerId },
+            data: {
+              archivedAt: new Date(),
+              movedToTenantId: f.tenantId,
+              movedToCustomerId: randomUUID(),
+              movedAt: new Date(),
+            },
+          });
+          ready();
+          await released;
+        },
+        { maxWait: 10_000, timeout: 30_000 },
+      );
+      await held;
+      const converting = f
+        .run(() => conversion.convertToSale(quotationId, f.cashierId, 'k'))
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      let waited = false;
+      for (let i = 0; i < 200 && !waited; i += 1) {
+        const [row] = await db.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`;
+        waited = row.n > 0;
+        if (!waited) await new Promise((r) => setTimeout(r, 25));
+      }
+      release();
+      await moving;
+      const error = await converting;
+      expect(waited).toBe(true);
+      expect(error).toEqual(
+        expect.objectContaining({
+          response: expect.objectContaining({ error: 'CUSTOMER_MOVED' }),
+        }),
+      );
+      expect(await db.sale.count({ where: { tenantId: f.tenantId } })).toBe(0);
+      expect(
+        (await db.quotation.findUniqueOrThrow({ where: { id: quotationId } }))
+          .status,
+      ).toBe('SENT');
+    });
+
     it('M1: remove() that read a stale DRAFT never deletes a quotation converted in between', async () => {
       const f = await fixture();
       const quotationId = await quotation(f, { status: 'DRAFT' });

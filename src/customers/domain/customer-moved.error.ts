@@ -11,8 +11,17 @@
  * An HttpException (not a DomainError): the domain filter maps only
  * BusinessRuleViolationError details into the body, and those answer 422.
  * The chatbot paths are out of scope (doc 80 §7.4) and never call this.
+ *
+ * Concurrency (T7 follow-up): the move takes the customer row FOR UPDATE
+ * and archives it with `movedTo` in its transaction. A write that puts the
+ * customer on a quotation / draft / sale re-checks with
+ * `lockCustomerNotMoved` inside ITS transaction, BEFORE the write: `FOR KEY
+ * SHARE` (what the FK insert takes anyway; it conflicts only with FOR
+ * UPDATE, so charges, ledgers and edits that take FOR NO KEY UPDATE are not
+ * blocked) waits for an in-flight move and then reads the committed row.
  */
 import { ConflictException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 
 export const CUSTOMER_MOVED = 'CUSTOMER_MOVED';
 
@@ -81,4 +90,38 @@ export async function assertCustomerNotMoved(
 ): Promise<void> {
   const movedTo = await readCustomerMovedTo(db, customerId, tenantId);
   if (movedTo) throw customerMovedError(movedTo);
+}
+
+/** The raw-SQL surface of `lockCustomerNotMoved` (tenant client or tx). */
+export interface CustomerMovedLockClient extends CustomerMovedClient {
+  $queryRaw<T = unknown>(query: Prisma.Sql): PromiseLike<T>;
+}
+
+/**
+ * 409 CUSTOMER_MOVED under `FOR KEY SHARE` on the customer row (see the
+ * header). Must run in the caller's transaction, before its write; the lock
+ * lives until that transaction ends. A missing row is a no-op (the caller's
+ * own read already answered 404).
+ */
+export async function lockCustomerNotMoved(
+  db: CustomerMovedLockClient,
+  customerId: string,
+  tenantId: string,
+): Promise<void> {
+  const rows = await db.$queryRaw<
+    Array<{ movedToTenantId: string | null; movedToCustomerId: string | null }>
+  >(
+    Prisma.sql`SELECT "movedToTenantId", "movedToCustomerId" FROM "customers" WHERE "id" = ${customerId} AND "tenantId" = ${tenantId} FOR KEY SHARE`,
+  );
+  const row = rows[0];
+  if (!row?.movedToTenantId || !row.movedToCustomerId) return;
+  const tenant = await db.tenant.findUnique({
+    where: { id: row.movedToTenantId },
+    select: { name: true },
+  });
+  throw customerMovedError({
+    tenantId: row.movedToTenantId,
+    name: tenant?.name ?? '',
+    customerId: row.movedToCustomerId,
+  });
 }

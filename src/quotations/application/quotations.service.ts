@@ -108,7 +108,11 @@ import type { QuotationPromotionNoticeDto } from '../dto/quotation-response.dto'
 import { resolveQuotationExpiry } from '../domain/quotation-expiry';
 import { toQuotationPdfView } from '../domain/quotation-pdf-view';
 import { PdfGenerationService } from '../../pdf-generation/pdf-generation.service';
-import { assertCustomerNotMoved } from '../../customers/domain/customer-moved.error';
+import {
+  assertCustomerNotMoved,
+  lockCustomerNotMoved,
+  type CustomerMovedLockClient,
+} from '../../customers/domain/customer-moved.error';
 import {
   QuotationEmail,
   type QuotationEmailProps,
@@ -300,7 +304,9 @@ export class QuotationsService {
       draft.setGlobalPriceList(seededPriceListId, true);
     }
 
-    const persisted = await this.quotationRepo.save(draft);
+    const persisted = seededCustomerId
+      ? await this.saveAssigningCustomer(draft, seededCustomerId)
+      : await this.quotationRepo.save(draft);
     return this.toResponse(persisted);
   }
 
@@ -836,7 +842,12 @@ export class QuotationsService {
     }
     draft.assignCustomer(customer.id, draft.globalPriceListId);
 
-    return this.recomputeSaveAndRespond(draft);
+    return this.recomputeSaveAndRespond(
+      draft,
+      undefined,
+      undefined,
+      customer.id,
+    );
   }
 
   /**
@@ -1541,6 +1552,8 @@ export class QuotationsService {
     taxMetadataCache?: Map<string, ProductTaxMetadata>,
     /** bulk-selling / T2 — the line whose amount (if any) is settled. */
     settleItemId?: string,
+    /** move-user-customer / T7 — the customer being assigned (see below). */
+    assignedCustomerId?: string,
   ): Promise<QuotationResponseDto> {
     let outcome = await this.recomputePricingAndPromotions(
       draft,
@@ -1564,8 +1577,32 @@ export class QuotationsService {
         taxMetadataCache,
       );
     }
-    const persisted = await this.quotationRepo.save(draft);
+    const persisted = assignedCustomerId
+      ? await this.saveAssigningCustomer(draft, assignedCustomerId)
+      : await this.quotationRepo.save(draft);
     return this.toResponse(persisted, null, undefined, outcome);
+  }
+
+  /**
+   * move-user-customer / T7 (doc 80 §4.4) — the save of a quotation that
+   * gets `customerId` (create / assign), in ONE transaction: first the
+   * customer row `FOR KEY SHARE` with the CUSTOMER_MOVED re-check (a move
+   * holds it FOR UPDATE until it commits, so one committed meanwhile is
+   * seen), then the save (root FOR UPDATE). Customer before quotation, the
+   * same order the customer move takes (customer → its quotations).
+   */
+  private saveAssigningCustomer(
+    draft: Quotation,
+    customerId: string,
+  ): Promise<Quotation> {
+    return this.tenantPrisma.runInTransaction(async () => {
+      await lockCustomerNotMoved(
+        this.tenantPrisma.getClient() as unknown as CustomerMovedLockClient,
+        customerId,
+        this.tenantPrisma.getTenantId(),
+      );
+      return this.quotationRepo.save(draft);
+    });
   }
 
   /**
@@ -2100,7 +2137,8 @@ export class QuotationsService {
       throw new EntityNotFoundError('Customer', customerId);
     }
     // move-user-customer / T7 (doc 80 §4.4) — a customer moved to another
-    // sucursal cannot be put on a quotation: 409 CUSTOMER_MOVED.
+    // sucursal cannot be put on a quotation: 409 CUSTOMER_MOVED. Early
+    // answer; the save re-checks under the row lock (saveAssigningCustomer).
     if (row.movedToTenantId)
       await assertCustomerNotMoved(
         prisma,
