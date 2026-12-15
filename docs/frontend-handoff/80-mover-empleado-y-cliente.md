@@ -1,6 +1,6 @@
 # 80 — Mover un empleado o un cliente a otra sucursal
 
-Estado: **diseño aprobado por el dueño (2026-12-15); fase 1 implementada (§8.1: claves `move:User` / `move:Customer`, `create-options` y `POST /admin/users` con `memberships`), fases 2-4 sin implementar**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
+Estado: **diseño aprobado por el dueño (2026-12-15); fase 1 implementada (§8.1: claves `move:User` / `move:Customer`, `create-options` y `POST /admin/users` con `memberships`); fase 2 implementada (§3, §7.2; las aclaraciones y desvíos de la implementación van marcados «Fase 2»); fases 3-4 sin implementar**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
 
 Sirve para corregir a una persona que quedó registrada en la sucursal equivocada. Reusa el patrón del doc 79 (mover venta): **elegibilidad → vista previa con token → mover** en una sola operación de todo o nada, con `Idempotency-Key`, un motivo obligatorio y un rastro visible en las dos sucursales. Además, «Crear usuario» deja elegir la sucursal (o varias) para que el error no vuelva a ocurrir.
 
@@ -67,6 +67,13 @@ Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION`
 
 `isMemberAlready: true` no es un bloqueo. Significa que la persona ya está en el destino, así que se reemplaza su juego de roles allá por el que elijas (§3.3).
 
+**Fase 2 — aclaraciones de la implementación:**
+- `targets`: sin `targetTenantId` trae las sucursales activas donde tenés `move:User`, sin la actual, por nombre (como en el doc 79). Con `targetTenantId` trae una sola entrada con el veredicto de esa sucursal; si no sos miembro allá, `name` es `null` e `isMemberAlready` es `false` (no se revela nada de una sucursal ajena).
+- `otherBranches`: todas las demás sucursales de la persona. El bloqueo `ACCOUNT_MANAGED_ELSEWHERE` dice cuáles bloquean en `ref.tenantIds` (las que no te dejan mover, §7.2). Una sucursal desactivada cuenta como «no te deja».
+- `NOT_IN_BRANCH`: `user` viene con `name` y `email` en `null` (no se muestran datos de alguien que no es de la sucursal).
+- `OPEN_TILL` sale una vez por caja, cada una con su `ref.cashSessionId`. `CASH_IN_HANDS` trae `ref: { inHandsCents, pendingHandovers }`.
+- `INSUFFICIENT_RANK` y `ACCOUNT_MANAGED_ELSEWHERE` no salen para `SELF`.
+
 ### 3.2 Vista previa
 
 `POST /users/:userId/move/preview` `{ "targetTenantId": "norte", "keepOrigin": false }` no tiene efectos. Si hay bloqueos responde 422 `MOVE_BLOCKED` con `blockers`.
@@ -106,9 +113,20 @@ Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION`
 | `DELIVERY_ROUTE` | rutas `DRAFT` o `ACTIVE` donde es repartidor | `driverUserId` | los que pueden ser repartidores (mismo criterio que el selector de repartidor de hoy) |
 | `CHATBOT_REQUEST` | solicitudes `NEW` o `IN_PROGRESS` asignadas a ella | asignado; `claimedAt` se reinicia | con permiso para atender solicitudes |
 
+**Fase 2 — criterio exacto de candidatos** (miembros activos del origen, sin la persona, por nombre; los permisos se suman entre sus roles de esa sucursal y `manage` / `all` cuentan, como en CASL):
+- `DRAFT_SALE`: `create:Sale`. El selector de vendedor de hoy (`GET /users/assignable`) lista a cualquier miembro activo; aquí se pide `create:Sale` porque el borrador se sigue trabajando en el POS.
+- `QUOTATION`: `update:Quotation` (el permiso de las rutas que editan cotizaciones). Ningún rol por omisión lo tiene: sin un rol que lo dé, el grupo viene sin candidatos.
+- `DELIVERY_ROUTE`: la regla de `GET /users/assignable-drivers`: algún rol con `read` + `update:DeliveryRoute` y ninguno con `create` / `delete:DeliveryRoute` ni `manage:all`.
+- `CHATBOT_REQUEST`: `read` + `update:ChatbotRequest`, la misma regla de `GET /chatbot-requests/assignable-users` y del `reassign` de hoy.
+- Una solicitud `NEW` nunca tiene asignado (regla de la base), así que en la práctica el grupo trae solo `IN_PROGRESS`.
+- Cada ítem trae `required` (verdadero o falso).
+
 - **Ruta en curso** (cambio del 2026-12-15): con `keepOrigin: false`, cada ítem de `DELIVERY_ROUTE` en estado `ACTIVE` viene con `"required": true` y solo admite `REASSIGN`. Los demás ítems (y las rutas `DRAFT`) traen `required: false`.
 - Con `keepOrigin: true` el trabajo abierto se lista igual (puede quedarse como está). Con `false`, lo que quede como está queda a nombre de alguien que ya no es miembro, y la vista previa lo avisa con `warnings: ORPHANED_WORK`.
 - El `token` vale 10 minutos y resume el estado. Si al mover algo cambió (otra caja abierta, un borrador nuevo, un rol que ya no se puede otorgar), la respuesta es 409 `CONFLICT` con `changed: ["blockers" | "openWork" | "targetRoles"]`, igual que en el doc 79.
+  - **Fase 2:** `openWork` incluye `keepOrigin`, los ítems (con `updatedAt`, título y subtítulo), `required` y los candidatos; cambiar `keepOrigin` entre la vista previa y el mover también da `changed: ["openWork"]`. `blockers` incluye los roles de origen y si ya es miembro del destino.
+  - **Fase 2:** el token se revisa antes que los bloqueos. Por eso una caja abierta después de la vista previa da 409 `CONFLICT` con `changed: ["blockers"]`, y la vista previa siguiente da 422 `MOVE_BLOCKED`. Un token vencido da 409 `MOVE_TOKEN_EXPIRED` y uno inválido 400 `MOVE_TOKEN_INVALID` (los códigos del doc 79).
+- **Fase 2:** la vista previa pide `read:TenantMembership` en el guard, igual que la elegibilidad. `keepOrigin` es opcional (omitido = `false`).
 
 ### 3.3 Mover
 
@@ -141,6 +159,12 @@ En una transacción:
 5. guarda el rastro `StaffMove` (§3.5);
 6. avisa a quienes tienen `move:User` en las dos sucursales y a la persona movida.
 
+**Fase 2 — desvíos:**
+- **Paso 4 no se hace todavía.** Cerrar un chat en vivo de forma segura necesita el orden de bloqueos y el aviso al bot del módulo de solicitudes del bot (solicitud → conversación → feed → grupo → tiempo real al final), que está fuera de esta fase. La vista previa avisa con `LIVE_CHAT_WILL_END` (chats `STARTING` o `ACTIVE` que atiende en el origen, solo con `keepOrigin: false`). Después de moverla ya no puede responder, y el chat se cierra solo por inactividad. Mejor terminarlo antes.
+- **Paso 6 es de la fase 4** (aviso `STAFF_MOVED`).
+- Reasignar una solicitud del bot escribe lo mismo que el `reassign` de hoy: asignado, `claimedAt` = ahora, `version` + 1 y el evento `REASSIGNED` (con `staffMove: true` en `data`). No se envía el aviso «te reasignaron» ni se pasa la sesión en vivo a la otra persona.
+- `targetRoleIds` repetidos se toman una vez. Una entrada de `resolutions` repetida o mal formada da 400 `INVALID_ARGUMENT`.
+
 Orden de bloqueos: clave advisory `staff-move:<userId>`, luego el usuario con `FOR UPDATE` (el mismo bloqueo que usa la edición de membresías, para no cruzarse con un PATCH o DELETE simultáneo), luego sus cajas (se vuelve a revisar `OPEN_TILL`) y luego las filas de trabajo ordenadas por id.
 
 Respuesta 201:
@@ -165,6 +189,7 @@ Errores:
 | `ROLE_NOT_GRANTABLE` | 403 | un rol que no podés otorgar |
 | `ACTIVE_ROUTE_REQUIRES_REASSIGN` | 422 | una ruta en curso sin reasignar; trae `{kind, id}` |
 | `INVALID_REASSIGNEE` | 400 | `toUserId` no figura en los candidatos de su grupo; trae `{kind, id}` |
+| `MOVE_TOKEN_EXPIRED` / `MOVE_TOKEN_INVALID` | 409 / 400 | **Fase 2:** token vencido (más de 10 minutos) o inválido, como en el doc 79 |
 
 Repetir la misma llave con el mismo cuerpo devuelve el mismo 201.
 
@@ -186,6 +211,11 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   - `GET /auth/me`.
 
   Si se quitó la membresía sin un movimiento (un DELETE normal), todo sigue como hoy (`INSUFFICIENT_PERMISSIONS`).
+
+  **Fase 2 — cómo se decide:** la sucursal del JWT no tiene membresía de la persona y el movimiento más reciente que toca esa sucursal es uno que la sacó de ahí (`fromTenantId` = esa sucursal, `keepOrigin: false`). Si después la movieron de vuelta, ese movimiento es el más reciente y no sale el 403.
+  - En el guard solo se consulta cuando la petición ya iba a ser rechazada: una petición permitida no hace ninguna consulta extra.
+  - El refresh rechazado no rota el refresh token.
+  - Límite conocido: si la volvieron a agregar con `POST /tenants/:id/members` y después la quitaron con un DELETE normal, todavía responde `MEMBERSHIP_MOVED` con el movimiento viejo (no hay historial de membresías para distinguirlo).
 - El FE, ante `MEMBERSHIP_MOVED`:
   1. muestra «Te movieron a Norte»;
   2. llama `POST /auth/switch-tenant { "tenantId": "norte" }` (ya es miembro allá) y guarda los tokens nuevos;
@@ -200,6 +230,7 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 - Modelo nuevo `StaffMove`:
   - campos: `id`, `userId`, `fromTenantId`, `toTenantId`, `keepOrigin`, `fromRoleNames[]`, `toRoleNames[]`, `reason`, `resolutionsJson`, `movedById`, `movedAt` e `idempotencyKey`;
   - es único por `(fromTenantId, idempotencyKey)`.
+  - **Fase 2:** migración `20270114000000_staff_move` (solo agrega la tabla `staff_moves`). `fromRoleNames` / `toRoleNames` son los nombres al momento de mover. `resolutionsJson` guarda lo reasignado, lo que se quedó, la huella del pedido y la respuesta 201 para repetirla. Las referencias a la persona y a quien movió son `Restrict` (rastro de auditoría); borrar una sucursal borra sus movimientos.
 - `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha.
 - Aviso `STAFF_MOVED`, enviado a quienes tienen `move:User` en las dos sucursales y a la persona.
 - En el origen, la lista de miembros no muestra a la persona si salió. Su nombre en ventas y cortes viejos sigue igual.
@@ -292,11 +323,24 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
 
 - `GET /customers/:id` del origen (archivado) agrega `movedTo { tenantId, tenantName, customerId, movedAt, reason, movedBy }`. El destino agrega `movedFrom` con la misma forma.
 - Desarchivar un cliente movido responde 409 `CUSTOMER_MOVED`, porque se trabaja con el del destino.
-- **Búsqueda del POS** (cambio del 2026-12-15): la búsqueda de clientes del POS del origen sí devuelve a los clientes archivados **por un movimiento** (los archivados a mano siguen ocultos), con `movedTo { tenantId, name }`, para mostrar «Se movió a Norte» y evitar darlo de alta otra vez. Asignarlo a una venta, cotización o borrador responde 409 `CUSTOMER_MOVED`.
+- **Búsqueda del POS** (cambio del 2026-12-15): `GET /customers?search=` (el buscador del POS) del origen sí devuelve a los clientes archivados **por un movimiento** cuando hay `search` (los archivados a mano siguen ocultos). Cada fila trae `movedTo { tenantId, name, customerId }` o `null`, para mostrar «Se movió a Norte» y evitar darlo de alta otra vez.
+- **No se le puede vender:** asignarlo a una venta, cotización o borrador **y cobrar un borrador que ya lo tenía** antes del movimiento responden 409 `CUSTOMER_MOVED`; el FE ofrece cambiar o quitar el cliente del borrador. Cuerpo (formato de errores de dominio):
+
+  ```json
+  { "statusCode": 409, "error": "CUSTOMER_MOVED", "message": "Este cliente se movió a Norte.",
+    "movedTo": { "tenantId": "norte", "name": "Norte", "customerId": "…" }, "timestamp": "…" }
+  ```
 - En la ficha del destino, «Ventas en Centro» se lee con `GET /customers/:id/linked/:tenantId/sales?cursor=`:
-  - es solo lectura y sale paginado;
-  - devuelve las ventas del cliente vinculado en esa sucursal;
-  - requiere ser miembro allá con `read:Sale`; si no, 403 `NOT_A_MEMBER` o `NO_PERMISSION`, y el FE muestra solo el conteo de `GET /customers/:id/linked`;
+  - es solo lectura y sale paginado (`?cursor=&limit=`, 20 por omisión, máximo 100), de la más nueva a la más vieja;
+  - devuelve las ventas del cliente vinculado en esa sucursal (sin borradores):
+
+    ```json
+    { "items": [ { "id": "…", "folio": "A-202612-000045", "status": "CONFIRMED", "paymentStatus": "PAID",
+                   "totalCents": 125000, "confirmedAt": "…", "createdAt": "…" } ],
+      "nextCursor": "…", "total": 12 }
+    ```
+    `nextCursor` es `null` en la última página; `confirmedAt` es `null` si nunca se confirmó (por ejemplo una cancelada antes de confirmar);
+  - requiere ser miembro allá con `read:Sale`; si no, 403 `NOT_A_MEMBER` o `NO_PERMISSION`, y el FE muestra qué acceso falta («Necesitás acceso a ventas de Centro»), sin conteo;
   - sirve para cualquier cliente vinculado, no solo los movidos.
 - El historial de vínculos (doc 76 §7.1) registra el evento `MOVED`.
 
@@ -350,7 +394,7 @@ Entran las sucursales activas donde tenés `create:TenantMembership`. La actual 
 ## 7. Decisiones del dueño (2026-12-15)
 
 1. **Moverse a uno mismo:** se bloquea con `SELF` (aceptado).
-2. **`ACCOUNT_MANAGED_ELSEWHERE`:** «Sí: puede quien tenga permiso en todas (Recomendado)». La regla cuenta solo las sucursales donde quien edita **no** tiene `update:TenantMembership`. Se aplica a la edición y al borrado de membresías (`PATCH`/`DELETE /tenants/:tenantId/members/:membershipId`) y al bloqueo de §3.1, donde la condición es no tener `move:User`. Se implementa en la fase 2.
+2. **`ACCOUNT_MANAGED_ELSEWHERE`:** «Sí: puede quien tenga permiso en todas (Recomendado)». La regla cuenta solo las sucursales donde quien edita **no** tiene `update:TenantMembership`. Se aplica a la edición y al borrado de membresías (`PATCH`/`DELETE /tenants/:tenantId/members/:membershipId`) y al bloqueo de §3.1, donde la condición es no tener `move:User`. Implementado en la fase 2: «tener el permiso» allá es ser miembro de una sucursal **activa** con ese permiso; `INSUFFICIENT_RANK` no cambia. La edición de la cuenta en «Usuarios» (contraseña, desactivar) mantiene la regla estricta de hoy.
 3. **Efectivo de reparto en mano:** bloquea con `CASH_IN_HANDS` (aceptado).
 4. **El chatbot y el cliente movido:** «Aqui hay algo que aun no se decide, dejemoslo pendiente por favor.» Queda **fuera de alcance**: no se implementa nada para el bot.
 5. **Permiso `manage`:** «Sí, y se aclara en la pantalla de roles». `manage:User` y `manage:Customer` incluyen «Mover»; el FE agrega la aclaración.
