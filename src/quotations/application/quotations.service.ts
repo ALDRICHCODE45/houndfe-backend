@@ -108,6 +108,7 @@ import type { QuotationPromotionNoticeDto } from '../dto/quotation-response.dto'
 import { resolveQuotationExpiry } from '../domain/quotation-expiry';
 import { toQuotationPdfView } from '../domain/quotation-pdf-view';
 import { PdfGenerationService } from '../../pdf-generation/pdf-generation.service';
+import { assertCustomerNotMoved } from '../../customers/domain/customer-moved.error';
 import {
   QuotationEmail,
   type QuotationEmailProps,
@@ -2093,11 +2094,19 @@ export class QuotationsService {
     const prisma = this.tenantPrisma.getClient();
     const row = await prisma.customer.findUnique({
       where: { id: customerId },
-      select: { id: true, globalPriceListId: true },
+      select: { id: true, globalPriceListId: true, movedToTenantId: true },
     });
     if (!row) {
       throw new EntityNotFoundError('Customer', customerId);
     }
+    // move-user-customer / T7 (doc 80 §4.4) — a customer moved to another
+    // sucursal cannot be put on a quotation: 409 CUSTOMER_MOVED.
+    if (row.movedToTenantId)
+      await assertCustomerNotMoved(
+        prisma,
+        customerId,
+        this.tenantPrisma.getTenantId(),
+      );
     return {
       id: row.id,
       globalPriceListId: row.globalPriceListId ?? null,

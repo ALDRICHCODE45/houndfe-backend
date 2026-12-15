@@ -134,6 +134,8 @@ function buildHarness(options: { withoutLedger?: boolean } = {}) {
           // bot-sale-cancel / T3 — a settled refund looks for its bot sale
           // (refund.settled); none here.
           saleRefund: { findFirst: jest.fn().mockResolvedValue(null) },
+          // move-user-customer / T7 — the charge's CUSTOMER_MOVED check.
+          customer: { findFirst: jest.fn().mockResolvedValue(null) },
         }) as never,
     ),
     isInTransaction: jest.fn(() => ambientDepth > 0),

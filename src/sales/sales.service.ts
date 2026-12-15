@@ -301,6 +301,7 @@ import {
 } from '../customers/store-credit/store-credit-ledger';
 import { overdueCutoff } from '../customers/listing/customer-sales-metrics.sql';
 import { SaleCreditService } from './credit/sale-credit.service';
+import { assertCustomerNotMoved } from '../customers/domain/customer-moved.error';
 import {
   creditPinRequired,
   dueDateWarning,
@@ -3408,6 +3409,14 @@ export class SalesService {
       approval?: { approverUserId: string; pin: string };
     };
   }): Promise<Sale> {
+    // move-user-customer / T7 (doc 80 §4.4) — a quotation of a customer
+    // moved to another sucursal cannot open a sale (409 CUSTOMER_MOVED).
+    if (input.customerId)
+      await assertCustomerNotMoved(
+        this.tenantPrisma.getClient(),
+        input.customerId,
+        this.tenantPrisma.getTenantId(),
+      );
     const saleId = randomUUID();
     const lines = input.lines.map(
       ({
@@ -5436,6 +5445,15 @@ export class SalesService {
         'CUSTOMER_NOT_FOUND',
       );
     }
+    // move-user-customer / T7 (doc 80 §4.4) — a customer moved to another
+    // sucursal cannot be sold to: 409 CUSTOMER_MOVED with `movedTo`, also
+    // when it is already this draft's customer.
+    if (customer.movedToTenantId)
+      await assertCustomerNotMoved(
+        prisma,
+        dto.customerId,
+        this.tenantPrisma.getTenantId(),
+      );
     // audit-fixes D14 — an archived customer cannot be put on a POS draft
     // (409 CUSTOMER_ARCHIVED; restore it first). The customer ALREADY on this
     // draft (archived meanwhile) may be re-sent, e.g. to change the address.
@@ -6083,6 +6101,17 @@ export class SalesService {
       ) {
         throw new ConcurrentLockConflictError();
       }
+      // move-user-customer / T7 (doc 80 §4.4, owner «No se le puede
+      // vender») — a draft whose customer was moved to another sucursal is
+      // not charged: 409 CUSTOMER_MOVED (the FE offers to change or remove
+      // the customer). Read after the customer row lock above; the move
+      // takes that row FOR UPDATE, so the two serialize.
+      if (sale.customerId)
+        await assertCustomerNotMoved(
+          this.tenantPrisma.getClient(),
+          sale.customerId,
+          tenantId,
+        );
       // pos-orders-shipping / T3 (contract §3.1, §3.3) — an order draft
       // («Pasar a pedido»): the legacy `delivery` flag conflicts with its
       // method; customer, selection and quote expiry are checked before any

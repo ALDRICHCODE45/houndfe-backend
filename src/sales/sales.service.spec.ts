@@ -312,6 +312,9 @@ describe('SalesService', () => {
                 .fn()
                 .mockResolvedValue({ shippingChargeCents: 0, paidCents: 0 }),
             },
+            // move-user-customer / T7 — the charge's CUSTOMER_MOVED check
+            // (a customer that was not moved).
+            customer: { findFirst: jest.fn().mockResolvedValue(null) },
           }) as never,
       ),
     };
@@ -4372,6 +4375,8 @@ describe('SalesService', () => {
               globalPriceList: {
                 findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
               },
+              // move-user-customer / T7 — the charge's CUSTOMER_MOVED check.
+              customer: { findFirst: jest.fn().mockResolvedValue(null) },
             }) as never,
         );
       });

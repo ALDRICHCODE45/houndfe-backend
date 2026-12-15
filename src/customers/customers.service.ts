@@ -22,6 +22,7 @@ import {
 import { safeTimeZone } from './credit/customer-credit';
 import { readCustomerCreditBlocks } from './credit/customer-credit.reader';
 import { SharedCreditBlockReader } from '../customer-links/shared-money/shared-credit-block.reader';
+import { assertCustomerNotMoved } from './domain/customer-moved.error';
 import { LinkedStoreCreditReader } from '../customer-links/shared-money/linked-store-credit.reader';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
@@ -209,9 +210,16 @@ export class CustomersService {
         orderBy: { createdAt: 'desc' },
         include,
       });
-      return customers.map((c) => this.toListItem(c, null));
+      return customers.map((c) => ({
+        ...this.toListItem(c, null),
+        movedTo: null,
+      }));
     }
 
+    // move-user-customer / T7 (doc 80 §4.4) — with a search, a customer
+    // archived BY A MOVE is listed too (with `movedTo`), so the POS shows
+    // «Se movió a Norte» instead of creating it again; one archived by hand
+    // stays hidden.
     const ownIds = await this.ownMatchIds(term);
     const ownWhere: Prisma.CustomerWhereInput = { id: { in: [...ownIds] } };
     const petKey = petNameKey(term);
@@ -221,7 +229,8 @@ export class CustomersService {
     };
     const customers = await prisma.customer.findMany({
       where: {
-        ...active,
+        // Active, or archived by a move (never archived by hand).
+        NOT: { archivedAt: { not: null }, movedToTenantId: null },
         ...(petKey
           ? { OR: [ownWhere, { pets: { some: petMatch } }] }
           : ownWhere),
@@ -238,15 +247,105 @@ export class CustomersService {
       },
     });
 
+    const movedNames = await this.tenantNames(
+      customers.map((c) => c.movedToTenantId),
+    );
     return customers.map((c) => {
       const { pets, ...rest } = c;
       const viaPetOnly = pets.length > 0 && !ownIds.has(c.id);
-      return this.toListItem(rest, viaPetOnly ? pets[0].name : null);
+      return {
+        ...this.toListItem(rest, viaPetOnly ? pets[0].name : null),
+        movedTo:
+          c.movedToTenantId && c.movedToCustomerId
+            ? {
+                tenantId: c.movedToTenantId,
+                name: movedNames.get(c.movedToTenantId) ?? '',
+                customerId: c.movedToCustomerId,
+              }
+            : null,
+      };
     });
   }
 
+  /** Names of the given sucursales (one query; nulls ignored). */
+  private async tenantNames(
+    ids: ReadonlyArray<string | null>,
+  ): Promise<Map<string, string>> {
+    const unique = [...new Set(ids.filter((id): id is string => !!id))];
+    if (!unique.length) return new Map();
+    const rows = await this.tenantPrisma.getClient().tenant.findMany({
+      where: { id: { in: unique } },
+      select: { id: true, name: true },
+    });
+    return new Map(rows.map((r) => [r.id, r.name]));
+  }
+
+  /**
+   * move-user-customer / T7 (doc 80 §4.4) — `movedTo` (this customer was
+   * moved out: the latest CustomerMove from it) and `movedFrom` (it received
+   * a moved customer: the latest CustomerMove to it), each
+   * `{ tenantId, tenantName, customerId, movedAt, reason, movedBy }` or null.
+   */
+  private async moveLinks(customerId: string) {
+    const tenantId = this.tenantPrisma.getTenantId();
+    const prisma = this.tenantPrisma.getClient();
+    const select = {
+      fromTenantId: true,
+      fromCustomerId: true,
+      toTenantId: true,
+      toCustomerId: true,
+      movedAt: true,
+      reason: true,
+      movedBy: { select: { id: true, name: true } },
+    } as const;
+    const order = [{ movedAt: 'desc' as const }, { id: 'desc' as const }];
+    const [out, into] = await Promise.all([
+      prisma.customerMove.findFirst({
+        where: { fromTenantId: tenantId, fromCustomerId: customerId },
+        orderBy: order,
+        select,
+      }),
+      prisma.customerMove.findFirst({
+        where: { toTenantId: tenantId, toCustomerId: customerId },
+        orderBy: order,
+        select,
+      }),
+    ]);
+    const names = await this.tenantNames([
+      out?.toTenantId ?? null,
+      into?.fromTenantId ?? null,
+    ]);
+    const view = (
+      move: NonNullable<typeof out>,
+      side: { tenantId: string; customerId: string },
+    ) => ({
+      tenantId: side.tenantId,
+      tenantName: names.get(side.tenantId) ?? '',
+      customerId: side.customerId,
+      movedAt: move.movedAt.toISOString(),
+      reason: move.reason,
+      movedBy: { id: move.movedBy.id, name: move.movedBy.name },
+    });
+    return {
+      movedTo: out
+        ? view(out, { tenantId: out.toTenantId, customerId: out.toCustomerId })
+        : null,
+      movedFrom: into
+        ? view(into, {
+            tenantId: into.fromTenantId,
+            customerId: into.fromCustomerId,
+          })
+        : null,
+    };
+  }
+
   async findOne(id: string, options: CustomerReadOptions = {}) {
-    return this.buildFullResponse(id, { ...options, withPetCount: true });
+    const detail = await this.buildFullResponse(id, {
+      ...options,
+      withPetCount: true,
+    });
+    // move-user-customer / T7 (doc 80 §4.4) — only the detail read.
+    return { ...detail, ...(await this.moveLinks(id)) };
   }
 
   async update(
@@ -352,10 +451,19 @@ export class CustomersService {
     return this.buildFullResponse(id, { withPetCount: true });
   }
 
-  /** audit-fixes D14 — back to the lists; restoring an active one is a no-op. */
+  /**
+   * audit-fixes D14 — back to the lists; restoring an active one is a no-op.
+   * move-user-customer / T7 (doc 80 §4.4) — a customer archived by a move
+   * answers 409 CUSTOMER_MOVED (one works with the target's customer).
+   */
   async restore(id: string) {
     const customer = await this.customerRepo.findById(id);
     if (!customer) throw new EntityNotFoundError('Customer', id);
+    await assertCustomerNotMoved(
+      this.tenantPrisma.getClient(),
+      id,
+      this.tenantPrisma.getTenantId(),
+    );
     await this.tenantPrisma.getClient().customer.updateMany({
       where: { id, archivedAt: { not: null } },
       data: { archivedAt: null, archivedBy: null },
@@ -459,8 +567,8 @@ export class CustomersService {
   // ==================== Helpers ====================
 
   /**
-   * Ids of the tenant's active customers matching `term` through their own
-   * fields — the same SQL as `GET /customers/listing` (raw SQL is not
+   * Ids of the tenant's active (or moved, doc 80 §4.4) customers matching
+   * `term` through their own fields — the same SQL as `GET /customers/listing` (raw SQL is not
    * tenant-scoped by the Prisma extension: the tenant is explicit).
    */
   private async ownMatchIds(term: string): Promise<Set<string>> {
@@ -470,7 +578,7 @@ export class CustomersService {
     >(Prisma.sql`
       SELECT c."id" FROM "customers" c
       WHERE c."tenantId" = ${tenantId}
-        AND c."archivedAt" IS NULL
+        AND (c."archivedAt" IS NULL OR c."movedToTenantId" IS NOT NULL)
         AND ${customerOwnSearchSql(term, 'c')}`);
     return new Set(rows.map((row) => row.id));
   }

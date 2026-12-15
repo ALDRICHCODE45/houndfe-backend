@@ -42,7 +42,11 @@ function fixture() {
     product: {
       findUnique: jest.fn().mockResolvedValue({ hasVariants: false }),
     },
-    customer: { findUnique: jest.fn().mockResolvedValue({ id: 'customer-1' }) },
+    customer: {
+      findUnique: jest.fn().mockResolvedValue({ id: 'customer-1' }),
+      // move-user-customer / T7 — the charge's CUSTOMER_MOVED check.
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
     customerAddress: { findUnique: findAddress },
     // audit D9: a $0 charge writes a ZERO_TOTAL approval row in the same tx.
     saleManualPriceAudit: { create: jest.fn().mockResolvedValue({}) },

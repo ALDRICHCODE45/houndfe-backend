@@ -222,7 +222,8 @@ describe('QuotationsService — WU2', () => {
 
       expect(prisma.getClient().customer.findUnique).toHaveBeenCalledWith({
         where: { id: customerId },
-        select: { id: true, globalPriceListId: true },
+        // move-user-customer / T7 — movedToTenantId: the CUSTOMER_MOVED check.
+        select: { id: true, globalPriceListId: true, movedToTenantId: true },
       });
       const saved = (repo.save as jest.Mock).mock.calls[0][0] as Quotation;
       expect(saved.customerId).toBe(customerId);
@@ -320,7 +321,8 @@ describe('QuotationsService — WU2', () => {
 
       expect(prisma.getClient().customer.findUnique).toHaveBeenCalledWith({
         where: { id: customerId },
-        select: { id: true, globalPriceListId: true },
+        // move-user-customer / T7 — movedToTenantId: the CUSTOMER_MOVED check.
+        select: { id: true, globalPriceListId: true, movedToTenantId: true },
       });
       expect(draft.customerId).toBe(customerId);
       expect(draft.globalPriceListId).toBe('gpl-mayoreo');

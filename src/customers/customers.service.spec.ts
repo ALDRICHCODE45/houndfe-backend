@@ -38,6 +38,8 @@ function makeService() {
     customer: {
       findMany: jest.fn(),
       findUnique: jest.fn(),
+      // move-user-customer / T7 — restore's CUSTOMER_MOVED check.
+      findFirst: jest.fn().mockResolvedValue(null),
     },
     customerAddress: {
       findMany: jest.fn(),
@@ -45,6 +47,9 @@ function makeService() {
       update: jest.fn(),
       delete: jest.fn(),
     },
+    // move-user-customer / T7 — detail movedTo / movedFrom (none here).
+    customerMove: { findFirst: jest.fn().mockResolvedValue(null) },
+    tenant: { findMany: jest.fn().mockResolvedValue([]) },
   };
 
   const customerRepo = {
@@ -526,6 +531,8 @@ describe('CustomersService isTrusted (customers-listing T4, contract §6, §6.1)
     'addresses',
     'matchedPetName',
     'linkedBranchCount',
+    // move-user-customer / T7 (doc 80 §4.4) — null unless moved.
+    'movedTo',
   ].sort();
 
   const row = (over: Record<string, unknown> = {}) => ({
@@ -816,7 +823,13 @@ describe('CustomersService D14 — archive / restore', () => {
       const [args] = tenantClient.customer.findMany.mock.calls[0] as [
         { where: unknown },
       ];
-      expect(JSON.stringify(args.where)).toContain('"archivedAt":null');
+      // move-user-customer / T7 (doc 80 §4.4) — with a search, only the
+      // customers archived BY A MOVE come back; archived by hand never.
+      expect(JSON.stringify(args.where)).toContain(
+        search
+          ? '"NOT":{"archivedAt":{"not":null},"movedToTenantId":null}'
+          : '"archivedAt":null',
+      );
     },
   );
 });

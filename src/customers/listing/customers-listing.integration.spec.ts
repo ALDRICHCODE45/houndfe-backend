@@ -831,8 +831,10 @@ describeIfDb('GET /customers/listing (PostgreSQL)', () => {
         'addresses',
         'matchedPetName',
         'linkedBranchCount', // linked-customers / T2 (doc 76 §3.2)
+        'movedTo', // move-user-customer / T7 (doc 80 §4.4), null unless moved
       ]);
       expect(res.body[1].addresses).toHaveLength(1);
+      expect(res.body[1].movedTo).toBeNull();
     });
   });
 
