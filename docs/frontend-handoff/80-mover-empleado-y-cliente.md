@@ -1,6 +1,6 @@
 # 80 — Mover un empleado o un cliente a otra sucursal
 
-Estado: **diseño acordado, sin implementar** (decisiones del dueño sobre los puntos abiertos en §7). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
+Estado: **diseño aprobado por el dueño (2026-12-15), sin implementar**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
 
 Sirve para corregir a una persona que quedó registrada en la sucursal equivocada. Reusa el patrón del doc 79 (mover venta): **elegibilidad → vista previa con token → mover** en una sola operación de todo o nada, con `Idempotency-Key`, un motivo obligatorio y un rastro visible en las dos sucursales. Además, «Crear usuario» deja elegir la sucursal (o varias) para que el error no vuelva a ocurrir.
 
@@ -106,6 +106,7 @@ Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION`
 | `DELIVERY_ROUTE` | rutas `DRAFT` o `ACTIVE` donde es repartidor | `driverUserId` | los que pueden ser repartidores (mismo criterio que el selector de repartidor de hoy) |
 | `CHATBOT_REQUEST` | solicitudes `NEW` o `IN_PROGRESS` asignadas a ella | asignado; `claimedAt` se reinicia | con permiso para atender solicitudes |
 
+- **Ruta en curso** (cambio del 2026-12-15): con `keepOrigin: false`, cada ítem de `DELIVERY_ROUTE` en estado `ACTIVE` viene con `"required": true` y solo admite `REASSIGN`. Los demás ítems (y las rutas `DRAFT`) traen `required: false`.
 - Con `keepOrigin: true` el trabajo abierto se lista igual (puede quedarse como está). Con `false`, lo que quede como está queda a nombre de alguien que ya no es miembro, y la vista previa lo avisa con `warnings: ORPHANED_WORK`.
 - El `token` vale 10 minutos y resume el estado. Si al mover algo cambió (otra caja abierta, un borrador nuevo, un rol que ya no se puede otorgar), la respuesta es 409 `CONFLICT` con `changed: ["blockers" | "openWork" | "targetRoles"]`, igual que en el doc 79.
 
@@ -130,6 +131,7 @@ Bloqueos del destino: `NOT_A_MEMBER` (vos no sos miembro allá), `NO_PERMISSION`
 - `reason` es obligatorio: se recorta y debe quedar entre 3 y 500 caracteres; si no, 400 `INVALID_ARGUMENT`.
 - `targetRoleIds` necesita al menos un rol; todos deben ser del destino y poder otorgarse.
 - Un ítem de `openWork` que no aparece en `resolutions` se toma como `KEEP`. Un `id` que no estaba en la vista previa da `CONFLICT`.
+- Un ítem con `required: true` (ruta `ACTIVE` con `keepOrigin: false`) sin `REASSIGN`, o con `KEEP`, da 422 `ACTIVE_ROUTE_REQUIRES_REASSIGN` con `{kind, id}`.
 
 En una transacción:
 1. crea los roles del destino (o reemplaza los que ya tenía allá);
@@ -161,6 +163,7 @@ Errores:
 | `TARGET_ROLES_REQUIRED` | 400 | sin roles de destino |
 | `ROLE_TENANT_MISMATCH` | 400 | un rol no es del destino |
 | `ROLE_NOT_GRANTABLE` | 403 | un rol que no podés otorgar |
+| `ACTIVE_ROUTE_REQUIRES_REASSIGN` | 422 | una ruta en curso sin reasignar; trae `{kind, id}` |
 | `INVALID_REASSIGNEE` | 400 | `toUserId` no figura en los candidatos de su grupo; trae `{kind, id}` |
 
 Repetir la misma llave con el mismo cuerpo devuelve el mismo 201.
@@ -200,6 +203,8 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 - `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha.
 - Aviso `STAFF_MOVED`, enviado a quienes tienen `move:User` en las dos sucursales y a la persona.
 - En el origen, la lista de miembros no muestra a la persona si salió. Su nombre en ventas y cortes viejos sigue igual.
+- **Filtro «Movidos a otra sucursal»** (cambio del 2026-12-15): `GET /admin/users?moved=out` lista a quienes salieron de la sucursal actual por un movimiento (`keepOrigin: false`) y no volvieron a ser miembros. Cada fila agrega `movedTo { tenantId, name }`, `movedAt` y `movedBy { id, name }` (el movimiento más reciente). Sin `moved`, la lista sigue como hoy.
+- `GET /admin/users/:id` de una persona de esa lista responde en **solo lectura** (`readOnly: true`, con `movedTo`, `movedAt` y `movedBy`). Editarla desde el origen sigue respondiendo como hoy (no es miembro).
 
 ## 4. Mover cliente
 
@@ -217,7 +222,8 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 }
 ```
 
-- `mode` vale `MOVE` o `COPY_AND_LINK`:
+- `mode` vale `MOVE`, `USE_LINKED` o `COPY_AND_LINK`:
+  - `USE_LINKED` (cambio del 2026-12-15) cuando el cliente ya está vinculado a un cliente del destino (`targets[].linkedCustomerId`) y no tiene deuda ni saldo: no se crea nada; las cotizaciones `DRAFT`/`SENT` pasan a ese cliente con folio nuevo y el de origen se archiva con `movedTo`;
   - `COPY_AND_LINK` cuando `openDebtCents > 0` o `storeCreditCents > 0`, calculados igual que al borrar un cliente;
   - en ese caso `canMove` es falso, `blockers` trae `CUSTOMER_HAS_OPEN_DEBT {cents}` y/o `CUSTOMER_HAS_STORE_CREDIT {cents}`, y el FE ofrece «Copiar a Norte y vincular» con `POST /customer-links/copies` (doc 76 §4.1). No hay un endpoint nuevo para eso.
 - Bloqueos del cliente:
@@ -228,9 +234,7 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 | `ARCHIVED` | ya está archivado |
 | `ALREADY_MOVED` | ya se movió; trae `movedTo` |
 
-- Bloqueos del destino: `NOT_A_MEMBER`, `NO_PERMISSION`, `TARGET_INACTIVE`, `SAME_BRANCH` y `ALREADY_LINKED_IN_TARGET`:
-  - `ALREADY_LINKED_IN_TARGET` aparece cuando el cliente ya está vinculado a un cliente del destino; `linkedCustomerId` dice cuál;
-  - en ese caso no hay nada que crear: el FE puede ofrecer «Archivar aquí» (`archive` de hoy) y abrir el del destino.
+- Bloqueos del destino: `NOT_A_MEMBER`, `NO_PERMISSION`, `TARGET_INACTIVE` y `SAME_BRANCH`. Ya estar vinculado en el destino no bloquea: es el modo `USE_LINKED` (por destino: `targets[].mode`).
 
 ### 4.2 Vista previa
 
@@ -268,6 +272,7 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
 { "token": "…", "targetTenantId": "norte", "reason": "…", "onDuplicate": { "action": "CREATE_NEW" } }
 ```
 
+- En modo `USE_LINKED`, `copies` y `targetMatches` vienen vacíos y `onDuplicate` no se manda (si llega, 400).
 - `onDuplicate` acepta `{ "action": "CREATE_NEW" }` o `{ "action": "LINK_EXISTING", "customerId": "…" }`. `LINK_EXISTING` no copia datos: vincula, pasa las cotizaciones y archiva en el origen.
 - El motivo sigue la misma regla de 3 a 500 caracteres.
 
@@ -287,6 +292,7 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
 
 - `GET /customers/:id` del origen (archivado) agrega `movedTo { tenantId, tenantName, customerId, movedAt, reason, movedBy }`. El destino agrega `movedFrom` con la misma forma.
 - Desarchivar un cliente movido responde 409 `CUSTOMER_MOVED`, porque se trabaja con el del destino.
+- **Búsqueda del POS** (cambio del 2026-12-15): la búsqueda de clientes del POS del origen sí devuelve a los clientes archivados **por un movimiento** (los archivados a mano siguen ocultos), con `movedTo { tenantId, name }`, para mostrar «Se movió a Norte» y evitar darlo de alta otra vez. Asignarlo a una venta, cotización o borrador responde 409 `CUSTOMER_MOVED`.
 - En la ficha del destino, «Ventas en Centro» se lee con `GET /customers/:id/linked/:tenantId/sales?cursor=`:
   - es solo lectura y sale paginado;
   - devuelve las ventas del cliente vinculado en esa sucursal;
@@ -329,8 +335,8 @@ Entran las sucursales activas donde tenés `create:TenantMembership`. La actual 
 ## 6. Errores y avisos nuevos
 
 - Códigos de error nuevos:
-  - de bloqueo: `SELF`, `SUPER_ADMIN`, `NOT_IN_BRANCH`, `OPEN_TILL`, `CASH_IN_HANDS`, `ALREADY_LINKED_IN_TARGET`, `ALREADY_MOVED`;
-  - de respuesta: `TARGET_ROLES_REQUIRED`, `ROLE_NOT_GRANTABLE`, `INVALID_REASSIGNEE`, `MEMBERSHIP_MOVED`, `CUSTOMER_MOVED`.
+  - de bloqueo: `SELF`, `SUPER_ADMIN`, `NOT_IN_BRANCH`, `OPEN_TILL`, `CASH_IN_HANDS`, `ALREADY_MOVED`;
+  - de respuesta: `ACTIVE_ROUTE_REQUIRES_REASSIGN`, `TARGET_ROLES_REQUIRED`, `ROLE_NOT_GRANTABLE`, `INVALID_REASSIGNEE`, `MEMBERSHIP_MOVED`, `CUSTOMER_MOVED`.
 - Avisos que nunca bloquean: `ORPHANED_WORK`, `LIVE_CHAT_WILL_END` y `OPEN_DRAFTS_STAY`.
 - Los demás códigos se reusan de los docs 76 y 79.
 
@@ -346,5 +352,5 @@ Entran las sucursales activas donde tenés `create:TenantMembership`. La actual 
 
 1. Claves `move:User` y `move:Customer` (seed, script para las bases existentes y defaults de Manager), más `create-options` y `POST /admin/users` con `memberships` en una transacción.
 2. Mover empleado: elegibilidad, vista previa, mover, `StaffMove`, `MEMBERSHIP_MOVED` en el guard, el refresh y `/auth/me`, y la regla nueva de `ACCOUNT_MANAGED_ELSEWHERE` (§7.2).
-3. Mover cliente: elegibilidad, vista previa, mover, cotizaciones con folio nuevo, archivado con `movedTo` y `CustomerMove`.
-4. Lecturas: `GET /customers/:id/linked/:tenantId/sales`, `GET /users/:userId/moves`, avisos `STAFF_MOVED` y `CUSTOMER_MOVED`, y el evento `MOVED` en el historial de vínculos.
+3. Mover cliente: elegibilidad, vista previa, mover (modos `MOVE` y `USE_LINKED`), cotizaciones con folio nuevo, archivado con `movedTo`, `CustomerMove` y clientes movidos en la búsqueda del POS con `CUSTOMER_MOVED` al venderles.
+4. Lecturas: `GET /customers/:id/linked/:tenantId/sales`, `GET /users/:userId/moves`, `GET /admin/users?moved=out` con detalle en solo lectura, avisos `STAFF_MOVED` y `CUSTOMER_MOVED`, y el evento `MOVED` en el historial de vínculos.
