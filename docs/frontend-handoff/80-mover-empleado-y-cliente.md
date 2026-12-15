@@ -1,6 +1,6 @@
 # 80 — Mover un empleado o un cliente a otra sucursal
 
-Estado: **diseño aprobado por el dueño (2026-12-15); fase 1 implementada (§8.1: claves `move:User` / `move:Customer`, `create-options` y `POST /admin/users` con `memberships`); fase 2 implementada (§3, §7.2; las aclaraciones y desvíos de la implementación van marcados «Fase 2»); fases 3-4 sin implementar**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
+Estado: **diseño aprobado por el dueño (2026-12-15); fase 1 implementada (§8.1: claves `move:User` / `move:Customer`, `create-options` y `POST /admin/users` con `memberships`); fase 2 implementada (§3, §7.2; las aclaraciones y desvíos de la implementación van marcados «Fase 2»); fase 3 implementada (§4, marcada «Fase 3»); fase 4 implementada (§3.5, §4.3 y §4.4, marcada «Fase 4»)**; decisiones sobre los puntos abiertos en §7 y cambios pedidos por el FE el mismo día (ruta en curso obligatoria de reasignar, modo `USE_LINKED`, filtro «Movidos a otra sucursal», clientes movidos en la búsqueda del POS). Origen: `frontend-houndfe/odd/tasks/move-user-customer.md` (S1-S9, decisiones del dueño del 2026-12-15) y `odd/tasks/move-user-customer.md` del backend (S5 afinado por el dueño el 2026-12-15).
 
 Sirve para corregir a una persona que quedó registrada en la sucursal equivocada. Reusa el patrón del doc 79 (mover venta): **elegibilidad → vista previa con token → mover** en una sola operación de todo o nada, con `Idempotency-Key`, un motivo obligatorio y un rastro visible en las dos sucursales. Además, «Crear usuario» deja elegir la sucursal (o varias) para que el error no vuelva a ocurrir.
 
@@ -163,7 +163,7 @@ En una transacción:
 
 **Fase 2 — desvíos:**
 - **Paso 4 no se hace todavía.** Cerrar un chat en vivo de forma segura necesita el orden de bloqueos y el aviso al bot del módulo de solicitudes del bot (solicitud → conversación → feed → grupo → tiempo real al final), que está fuera de esta fase. La vista previa avisa con `LIVE_CHAT_WILL_END` (chats `STARTING` o `ACTIVE` que atiende en el origen, solo con `keepOrigin: false`). Después de moverla ya no puede responder, y el chat se cierra solo por inactividad. Mejor terminarlo antes.
-- **Paso 6 es de la fase 4** (aviso `STAFF_MOVED`).
+- **Paso 6 (fase 4, implementado):** el aviso `STAFF_MOVED` se escribe en la misma transacción del mover (§3.5); una repetición con la misma llave no avisa otra vez.
 - Reasignar una solicitud del bot escribe lo mismo que el `reassign` de hoy: asignado, `claimedAt` = ahora, `version` + 1 y el evento `REASSIGNED` (con `staffMove: true` en `data`). No se envía el aviso «te reasignaron» ni se pasa la sesión en vivo a la otra persona.
 - `targetRoleIds` repetidos se toman una vez. Una entrada de `resolutions` repetida o mal formada da 400 `INVALID_ARGUMENT`.
 
@@ -255,7 +255,7 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   - campos: `id`, `userId`, `fromTenantId`, `toTenantId`, `keepOrigin`, `fromRoleNames[]`, `toRoleNames[]`, `reason`, `resolutionsJson`, `movedById`, `movedAt` e `idempotencyKey`;
   - es único por `(fromTenantId, idempotencyKey)`.
   - **Fase 2:** migración `20270114000000_staff_move` (solo agrega la tabla `staff_moves`). `fromRoleNames` / `toRoleNames` son los nombres al momento de mover. `resolutionsJson` guarda lo reasignado, lo que se quedó, la huella del pedido y la respuesta 201 para repetirla. Las referencias a la persona y a quien movió son `Restrict` (rastro de auditoría); borrar una sucursal borra sus movimientos.
-- `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha. **Fase 4** (forma acordada el 2026-12-15, todavía no implementada):
+- `GET /users/:userId/moves`: los movimientos de esa persona que tocan la sucursal actual, del más nuevo al más viejo. Sirve para el «Historial» de la ficha. **Fase 4** (forma acordada el 2026-12-15, implementada):
 
   ```json
   {
@@ -278,11 +278,38 @@ Se resuelve con **un código nuevo más un cambio de sucursal hecho por el FE**.
   ```
 
   No se expone la `idempotencyKey`. Si se perdió la respuesta del mover, se repite `POST /users/:userId/move` con la misma `Idempotency-Key` y el mismo cuerpo, y vuelve el mismo 201 (§3.3).
+
+  **Fase 4 (implementado):**
+  - Pide `read:TenantMembership` en la sucursal actual (como la elegibilidad), con `Cache-Control: no-store`.
+  - Solo trae movimientos con `from` o `to` igual a la sucursal actual (la del JWT). Un movimiento entre otras dos sucursales nunca aparece, aunque sea de la misma persona: desde Centro, un Norte → Sur no se ve.
+  - Orden: `movedAt` y luego `id`, del más nuevo al más viejo. `name` es el nombre actual de cada sucursal.
+  - `reassigned` / `kept`: cuántos ítems se reasignaron y cuántos se quedaron como estaban en ese movimiento.
+  - Una persona sin movimientos que toquen la sucursal (o que no existe) responde `{ "items": [] }`, no 404.
 - Aviso `STAFF_MOVED`, enviado a quienes tienen `move:User` en las dos sucursales y a la persona.
+
+  **Fase 4 (implementado):**
+  - Es un aviso de la bandeja (`GET /notifications`), sin correo, igual que `SALE_MOVED` del doc 79. El mover escribe un aviso por sucursal en su misma transacción: si el mover falla no hay aviso, y una repetición con la misma llave no avisa otra vez.
+  - En cada sucursal lo reciben quienes tienen `move:User` allá al momento de entregarlo. En el destino también lo recibe la persona movida, si sigue siendo miembro allá, con su propio texto. Lo ve al entrar a la sucursal nueva.
+  - `type: "STAFF_MOVED"`. Textos:
+    - quienes administran: título «Empleado movido a otra sucursal» (origen) o «Empleado movido desde otra sucursal» (destino); cuerpo «Ana López: de Centro a Norte, por Luis · Motivo: …», con «· Se queda en las dos sucursales» cuando `keepOrigin` es verdadero;
+    - la persona: título «Te movieron a Norte» («Ahora también trabajas en Norte» con `keepOrigin`), cuerpo «Luis te movió de Centro a Norte · Motivo: …».
+  - El aviso no trae ids nuevos en la vista (`requestId`, `saleId`, `customerId` y `folio` vienen en `null`). Para abrir la ficha, el FE usa el historial de la persona.
 - En el origen, la lista de miembros no muestra a la persona si salió. Su nombre en ventas y cortes viejos sigue igual.
 - **Filtro «Movidos a otra sucursal»** (cambio del 2026-12-15): `GET /admin/users?moved=out` lista a quienes salieron de la sucursal actual por un movimiento (`keepOrigin: false`) y no volvieron a ser miembros. Cada fila agrega `movedTo { tenantId, name }`, `movedAt` y `movedBy { id, name }` (el movimiento más reciente). Sin `moved`, la lista sigue como hoy.
-  - **Fase 4** (forma acordada el 2026-12-15, todavía no implementada): cada fila es la de hoy más `moveId`, `movedTo { tenantId, name }`, `movedAt`, `movedBy { id, name }` y `readOnly: true`.
+  - **Fase 4** (forma acordada el 2026-12-15): cada fila es la de hoy más `moveId`, `movedTo { tenantId, name }`, `movedAt`, `movedBy { id, name }` y `readOnly: true`.
 - `GET /admin/users/:id` de una persona de esa lista responde en **solo lectura** (`readOnly: true`, con `movedTo`, `movedAt` y `movedBy`). Editarla desde el origen sigue respondiendo como hoy (no es miembro).
+
+  **Fase 4 (implementado):**
+  - Mismo permiso que la lista de hoy: `read:User` en la sucursal actual. `moved` solo acepta `out`; otro valor da 400.
+  - Quién entra: la misma regla que el 403 `MEMBERSHIP_MOVED` (§3.4). El movimiento más reciente de la persona que toca la sucursal actual la sacó de ahí (`keepOrigin: false`) y hoy no es miembro. Por eso no entran:
+    - quien volvió a ser miembro (por `POST /tenants/:id/members` o porque la movieron de regreso);
+    - quien se movió con «Se queda en las dos»;
+    - quien solo se movió entre otras sucursales.
+  - Los datos del movimiento (`moveId`, `movedTo`, `movedAt`, `movedBy`) son del movimiento que la sacó, el más reciente. `movedTo` es el destino de ese movimiento; no sigue la cadena como `MEMBERSHIP_MOVED`.
+  - `roles` viene `[]`, porque ya no tiene roles en la sucursal. Los nombres que tenía al moverla están en `GET /users/:userId/moves` (`fromRoleNames`).
+  - `search` busca por nombre y correo, no por rol. `sortBy`, `sortOrder`, `page` y `limit` funcionan como hoy, y `meta` cuenta solo a las personas movidas.
+  - Sin sucursal (super admin en la vista global), `moved=out` responde la lista vacía.
+  - Detalle: `{ user, roles: [], readOnly: true, moveId, movedTo, movedAt, movedBy }`. Un miembro responde igual que hoy, sin `readOnly`. Alguien que no es miembro y que no salió por un movimiento sigue dando 404.
 
 ## 4. Mover cliente
 
@@ -399,8 +426,13 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
 - La copia lleva direcciones y mascotas activas (las mascotas se crean por el mismo camino que `POST /customers/:id/pets`). Si los datos del cliente no caben en el alta del destino, la respuesta es 422 `CUSTOMER_COPY_INVALID` y no se mueve nada.
 - Cotización movida: mismo estado, vigencia, notas, totales y líneas (con el producto y la variante del destino). La lista de precios por producto se traduce a la del producto del destino con la misma lista global; si el destino no la tiene, o si la lista del origen ya no existe, queda `null` (nunca se toma otra lista del producto). Las promociones son de cada sucursal: se quita su id y se conservan los montos de descuento. El vendedor se conserva si es miembro del destino; si no, queda quien movió.
 - Cotización original: `CANCELLED` con `cancelReason: "OTHER"`, y el texto «Movida a Norte — C-…» se guarda en la columna nueva `quotations.cancelNote`. **Pendiente:** las lecturas de cotizaciones todavía no devuelven `cancelNote`.
-- El paso 6 (aviso `CUSTOMER_MOVED`) es de la fase 4.
-- Asignar un cliente (cotización nueva o existente, borrador del POS) y convertir una cotización en venta revisan «no se movió» con la fila del cliente bloqueada (`FOR KEY SHARE`) en la misma transacción que escribe: si un movimiento está en curso, esperan a que termine y responden 409 `CUSTOMER_MOVED`. Crear o asignar una cotización bloquea primero al cliente y luego la cotización (el mismo orden que el movimiento). La conversión bloquea primero la cotización, así que con un movimiento al mismo tiempo puede responder 409 `CONCURRENT_UPDATE_CONFLICT` (se reintenta con la misma llave).
+- El paso 6 (aviso `CUSTOMER_MOVED`) quedó en la fase 4 y ya está implementado:
+  - es un aviso de la bandeja, sin correo; el mover escribe uno por sucursal en su misma transacción (si falla no hay aviso, y una repetición con la misma llave no avisa otra vez);
+  - lo reciben quienes tienen `move:Customer` en cada sucursal al momento de entregarlo;
+  - `type: "CUSTOMER_MOVED"`, con `customerId` = el cliente de esa sucursal (el archivado en el origen, el de allá en el destino);
+  - título «Cliente movido a otra sucursal» (origen) o «Cliente movido desde otra sucursal» (destino); cuerpo «Juan Pérez: de Centro a Norte, por Luis · 2 cotizaciones pasaron con folio nuevo · Motivo: …»;
+  - no confundir con el error 409 `CUSTOMER_MOVED` (§4.4), que usa la misma palabra.
+- Asignar un cliente (cotización nueva o existente, borrador del POS) y convertir una cotización en venta revisan «no se movió» con la fila del cliente bloqueada (`FOR KEY SHARE`) en la misma transacción que escribe: si un movimiento está en curso, esperan a que termine y responden 409 `CUSTOMER_MOVED`. Crear o asignar una cotización bloquea primero al cliente y luego la cotización (el mismo orden que el movimiento). La conversión bloquea primero la cotización, así que con un movimiento al mismo tiempo puede responder 409 `CONCURRENT_UPDATE_CONFLICT` (se reintenta con la misma llave). **Fase 4:** el bloqueo mutuo (deadlock) de la conversión ya responde ese 409, y antes respondía 500. La conversión no deja nada: ni venta ni llave usada.
 - Modelo `CustomerMove` (`fromTenantId`, `fromCustomerId`, `toTenantId`, `toCustomerId`, `mode`, `reason`, `resultJson`, `movedById`, `movedAt`, `idempotencyKey`; único por `(fromTenantId, idempotencyKey)`) y, en `customers`, las columnas `movedToTenantId`, `movedToCustomerId` y `movedAt`. Migración `20270115000000_customer_move` (solo agrega).
 
 ### 4.4 Lecturas después de mover
@@ -428,12 +460,26 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
   - sirve para cualquier cliente vinculado, no solo los movidos.
 - El historial de vínculos (doc 76 §7.1) registra el evento `MOVED`.
 
+**Fase 4 — `GET /customers/:id/linked/:tenantId/sales` (implementado):**
+- `:id` es el cliente de la sucursal actual. Se pide `read:Customer` aquí (en el guard) y además, en `:tenantId`, ser miembro con `read:Sale`. Se revisa la habilidad de **esa** sucursal, nunca la de la sesión: tener `read:Sale` aquí no alcanza.
+- Errores, en este orden:
+  1. `:id` no es un cliente de la sucursal actual → 404;
+  2. no eres miembro de `:tenantId` → 403 `NOT_A_MEMBER` («No eres miembro de esa sucursal.»);
+  3. esa sucursal está desactivada → 403 `TENANT_INACTIVE` (desvío: código adicional al contrato);
+  4. te falta `read:Sale` allá → 403 `NO_PERMISSION` («Necesitas acceso a ventas de esa sucursal.»);
+  5. el cliente de `:tenantId` no está en el mismo grupo de vínculos que `:id` → 404. Lo mismo si `:tenantId` es la sucursal actual o si el grupo no tiene cliente allá.
+- Los 403 traen `{ statusCode, error, code, message }`. No traen conteo ni datos de las ventas.
+- Entran las ventas de cualquier estado menos `DRAFT` (`CONFIRMED`, `CANCELED`, `MOVED`). El orden es `createdAt` y luego `id`, de la más nueva a la más vieja.
+- `total` cuenta todas, no solo la página.
+- `nextCursor` es opaco. `limit` fuera de 1-100 o un `cursor` inválido dan 400.
+- La respuesta lleva `Cache-Control: no-store`.
+
 **Fase 3 — aclaraciones de la implementación:**
 - `GET /customers/:id` siempre trae `movedTo` y `movedFrom` (`null` si no hay). `movedBy` es `{ id, name }`. Si un cliente recibió más de un movimiento, `movedFrom` es el más reciente.
 - `GET /customers` (con o sin `search`) trae `movedTo` en cada fila (`null` si no se movió). Sin `search` los movidos siguen ocultos, como todos los archivados.
 - `CUSTOMER_MOVED` sale en: `PUT /sales/drafts/:id/customer` (también si ya era el cliente de ese borrador), `POST /sales/drafts/:id/charge`, crear cotización con `customerId`, asignar cliente a una cotización y convertir en venta una cotización de un cliente movido (las que se quedaron en el origen). Las rutas del bot no cambian (§7.4).
 - Desarchivar (`POST /customers/:id/restore`) un cliente movido → 409 `CUSTOMER_MOVED` con el mismo cuerpo. Un cliente archivado a mano se restaura como siempre.
-- El evento `MOVED` del historial de vínculos ya se registra en la fase 3 (`op: "MOVED"`, `status: "MOVED"`, origen → destino), en la misma transacción. `GET /customers/:id/linked/:tenantId/sales` y el aviso siguen en la fase 4.
+- El evento `MOVED` del historial de vínculos ya se registra en la fase 3 (`op: "MOVED"`, `status: "MOVED"`, origen → destino), en la misma transacción. `GET /customers/:id/linked/:tenantId/sales` y el aviso quedaron en la fase 4 (implementados, ver abajo y §4.3).
 - **Pendiente** (conocido, fuera de esta fase):
   - las rutas del bot no revisan `CUSTOMER_MOVED` (decisión del dueño, §7.4): un cobro del bot todavía puede dejar deuda en el cliente archivado del origen;
   - mover una venta (doc 79) puede asignarla en el destino a un cliente vinculado que está archivado por un movimiento;
@@ -499,4 +545,4 @@ Entran las sucursales activas donde tenés `create:TenantMembership`. La actual 
 1. Claves `move:User` y `move:Customer` (seed, script para las bases existentes y defaults de Manager), más `create-options` y `POST /admin/users` con `memberships` en una transacción.
 2. Mover empleado: elegibilidad, vista previa, mover, `StaffMove`, `MEMBERSHIP_MOVED` en el guard, el refresh y `/auth/me`, y la regla nueva de `ACCOUNT_MANAGED_ELSEWHERE` (§7.2).
 3. Mover cliente: elegibilidad, vista previa, mover (modos `MOVE` y `USE_LINKED`), cotizaciones con folio nuevo, archivado con `movedTo`, `CustomerMove` y clientes movidos en la búsqueda del POS con `CUSTOMER_MOVED` al venderles.
-4. Lecturas: `GET /customers/:id/linked/:tenantId/sales`, `GET /users/:userId/moves`, `GET /admin/users?moved=out` con detalle en solo lectura, avisos `STAFF_MOVED` y `CUSTOMER_MOVED`, y el evento `MOVED` en el historial de vínculos.
+4. Lecturas: `GET /customers/:id/linked/:tenantId/sales`, `GET /users/:userId/moves`, `GET /admin/users?moved=out` con detalle en solo lectura, avisos `STAFF_MOVED` y `CUSTOMER_MOVED`, y el evento `MOVED` en el historial de vínculos (este último ya salió en la fase 3). **Implementada.** También responde 409 `CONCURRENT_UPDATE_CONFLICT`, en lugar de 500, cuando la conversión de una cotización choca con un movimiento de cliente (§4.3).
