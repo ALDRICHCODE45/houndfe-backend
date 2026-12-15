@@ -1,4 +1,11 @@
+import type { ExecutionContext, INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import { PermissionsGuard } from '../../auth/authorization/guards/permissions.guard';
+import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
+import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
 import { PERMISSIONS_KEY } from '../../auth/authorization/decorators/require-permissions.decorator';
 import type { AuthenticatedUser } from '../../auth/interfaces/jwt-payload.interface';
 import { StaffMoveService } from '../application/staff-move.service';
@@ -41,6 +48,45 @@ describe('StaffMovesController (doc 80 §3)', () => {
       items: [],
     });
     expect(moves.history).toHaveBeenCalledWith('centro', 'ana');
+  });
+
+  it('phase 4 polish — GET /users/:userId/moves: a malformed userId → 400 before the service (never a 500)', async () => {
+    const moves = { history: jest.fn().mockResolvedValue({ items: [] }) };
+    const allow = {
+      canActivate: (ctx: ExecutionContext) => {
+        ctx.switchToHttp().getRequest<{ user?: AuthenticatedUser }>().user =
+          user;
+        return true;
+      },
+    };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [StaffMovesController],
+      providers: [{ provide: StaffMoveService, useValue: moves }],
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue(allow)
+      .overrideGuard(TenantContextGuard)
+      .useValue(allow)
+      .overrideGuard(PermissionsGuard)
+      .useValue(allow)
+      .compile();
+    const app: INestApplication = moduleRef.createNestApplication();
+    await app.init();
+    try {
+      const server = app.getHttpServer() as App;
+      for (const bad of ['not-a-uuid', '123', "1' OR '1'='1"]) {
+        const res = await request(server).get(
+          `/users/${encodeURIComponent(bad)}/moves`,
+        );
+        expect(res.status).toBe(400);
+      }
+      expect(moves.history).not.toHaveBeenCalled();
+      const id = '3f2c1d8e-9b7a-4c5d-8e6f-1a2b3c4d5e6f';
+      await request(server).get(`/users/${id}/moves`).expect(200);
+      expect(moves.history).toHaveBeenCalledWith('centro', id);
+    } finally {
+      await app.close();
+    }
   });
 
   it('passes the JWT mover and origin; keepOrigin defaults to false', async () => {

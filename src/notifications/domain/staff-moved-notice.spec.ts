@@ -70,6 +70,15 @@ describe('STAFF_MOVED notice (doc 80 §3.5)', () => {
       { userId: 'u-ana', self: true },
       { userId: 'u-luis', self: false },
     ]);
+    // Phase 4 polish: `self` only on the target side — in the origin (e.g.
+    // «Se queda en las dos», still holding move:User there) the moved
+    // person gets the staff notice, never «Te movieron a …».
+    expect(
+      staffMovedRecipients(['u-ana', 'u-luis'], 'u-ana', 'ORIGIN', true),
+    ).toEqual([
+      { userId: 'u-ana', self: false },
+      { userId: 'u-luis', self: false },
+    ]);
   });
 
   it('text (neutral «tú»): staff line, the moved person line, «se queda en las dos»; odd payload never throws', () => {

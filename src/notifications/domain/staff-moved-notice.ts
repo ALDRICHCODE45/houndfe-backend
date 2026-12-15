@@ -12,7 +12,8 @@
  *     managers);
  *   - target only: the moved person, while still an active member there
  *     («Te movieron a Norte»; flagged `self`). A holder who is the moved
- *     person gets one row, flagged `self`.
+ *     person gets one row, flagged `self` in the target only (in the origin
+ *     it is the staff notice).
  *
  * In-app only (no email); `requestId` null; one notice per move and branch
  * (`dedupKey` = the move id), so a replayed row never notifies twice. Branch
@@ -103,8 +104,13 @@ export function staffMovedRecipients(
   movedIsMember: boolean,
 ): StaffMovedRecipient[] {
   const byUser = new Map<string, StaffMovedRecipient>();
+  // `self` («Te movieron a …») only in the target: in the origin the moved
+  // person, if still a holder there, gets the staff notice (phase 4 polish).
   for (const userId of grantHolders)
-    byUser.set(userId, { userId, self: userId === movedUserId });
+    byUser.set(userId, {
+      userId,
+      self: side === 'TARGET' && userId === movedUserId,
+    });
   if (side === 'TARGET' && movedIsMember)
     byUser.set(movedUserId, { userId: movedUserId, self: true });
   return [...byUser.values()];

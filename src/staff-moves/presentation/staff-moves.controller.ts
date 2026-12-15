@@ -11,7 +11,8 @@
  * and in the target, the membership and the rank rules are blockers
  * (eligibility) or 422 MOVE_BLOCKED (preview), and are re-checked inside the
  * move's transaction. The mover and the origin come only from the JWT.
- * User ids are opaque TEXT (never parsed as UUID).
+ * User ids are opaque TEXT (never parsed as UUID), except the read-only
+ * history, which answers 400 for a malformed id (phase 4 polish).
  */
 import {
   Body,
@@ -23,6 +24,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   UseGuards,
@@ -61,7 +63,8 @@ export class StaffMovesController {
   @Header('Cache-Control', 'no-store')
   @RequirePermissions(['read', 'TenantMembership'])
   history(
-    @Param('userId') userId: string,
+    // Phase 4 polish: a malformed id is 400, never a 500 from the read.
+    @Param('userId', ParseUUIDPipe) userId: string,
     @CurrentUser() user: AuthenticatedUser,
   ): Promise<StaffMoveHistoryView> {
     if (!user.tenantId) throw new ForbiddenException('Tenant context required');
