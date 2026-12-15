@@ -30,6 +30,7 @@ import {
   worldPrisma,
   ZoneWorld,
 } from '../delivery-zones/test-support/delivery-zone-world';
+import { PrismaQuotationRepository } from '../quotations/infrastructure/prisma-quotation.repository';
 import { PrismaSaleRepository } from '../sales/infrastructure/prisma-sale.repository';
 import { SalesController } from '../sales/sales.controller';
 import { SalesService } from '../sales/sales.service';
@@ -1959,6 +1960,226 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
         .set(auth(admin.token))
         .expect(204);
       expect(await prisma.customer.count({ where: { id: manual.id } })).toBe(0);
+    });
+
+    // ── T10 (doc 80 §4.3 / §4.4) ──────────────────────────────────────────
+
+    it('quotation reads: the original cancelled by the move shows cancelNote (detail and list); a normal cancelled one shows null', async () => {
+      const w = await world2();
+      const croq = await linkedProduct(w.a, w.b, 'Croqueta 2 kg');
+      const movable = await quotation(w.a, w.mover.userId, w.juan.id, [
+        { productId: croq.origin, name: 'Croqueta 2 kg', cents: 340000 },
+      ]);
+      const other = await customer(w.a, { firstName: 'Rosa' });
+      const plain = await quotation(w.a, w.mover.userId, other.id, [
+        { productId: croq.origin, name: 'Croqueta 2 kg', cents: 1000 },
+      ]);
+      await prisma.quotation.update({
+        where: { id: plain.id },
+        data: {
+          status: 'CANCELLED',
+          cancelReason: 'CUSTOMER_REQUEST',
+          canceledAt: new Date(),
+        },
+      });
+      const { res } = await previewAndMove(w, w.juan.id);
+      expect(res.status).toBe(201);
+      const toFolio = res.body.quotationsMoved[0].toFolio as string;
+
+      const repo = new PrismaQuotationRepository(app.get(TenantPrismaService));
+      const cls = app.get<ClsService<TenantClsStore>>(ClsService);
+      const read = await cls.run(async () => {
+        cls.set('tenantId', w.a);
+        cls.set('userId', w.mover.userId);
+        cls.set('isSuperAdmin', false);
+        const one = await repo.findById(movable.id);
+        const normal = await repo.findById(plain.id);
+        const list = await repo.findAll({ page: 1, limit: 50 });
+        return {
+          one: one?.toResponse(),
+          normal: normal?.toResponse(),
+          list: list.data.map((q) => q.toResponse()),
+        };
+      });
+      expect(read.one).toEqual(
+        expect.objectContaining({
+          status: 'CANCELLED',
+          cancelReason: 'OTHER',
+          cancelNote: expect.stringMatching(
+            new RegExp(`^Movida a Norte .* — ${toFolio}$`),
+          ),
+        }),
+      );
+      expect(read.normal).toEqual(
+        expect.objectContaining({
+          status: 'CANCELLED',
+          cancelReason: 'CUSTOMER_REQUEST',
+          cancelNote: null,
+        }),
+      );
+      expect(
+        Object.fromEntries(read.list.map((q) => [q.id, q.cancelNote])),
+      ).toEqual({
+        [movable.id]: read.one?.cancelNote,
+        [plain.id]: null,
+      });
+    });
+
+    const CLABE = '012180001234567899';
+    async function creditCashier(tenantId: string) {
+      return world.member(tenantId, 'Cajero', [
+        'CustomerStoreCredit:read',
+        'CustomerStoreCredit:update',
+      ]);
+    }
+    const adjust = (token: string, customerId: string, key = randomUUID()) =>
+      request(server())
+        .post(`/customers/${customerId}/store-credit/adjustments`)
+        .set(auth(token))
+        .set('Idempotency-Key', key)
+        .send({ amountCents: 500, reason: 'Ajuste de prueba' });
+    const payout = (token: string, customerId: string, key = randomUUID()) =>
+      request(server())
+        .post(`/customers/${customerId}/store-credit/payouts`)
+        .set(auth(token))
+        .set('Idempotency-Key', key)
+        .send({
+          amountCents: 100,
+          reason: 'Devolución por transferencia',
+          destination: {
+            type: 'BANK_TRANSFER',
+            clabe: CLABE,
+            holderName: 'Juan Pérez',
+          },
+        });
+
+    it('store credit adjustment / payout of a moved customer → 409 CUSTOMER_MOVED, nothing written (no slot kept); a normal customer is adjusted as before', async () => {
+      const w = await movedWorld();
+      const cashier = await creditCashier(w.a);
+      const key = randomUUID();
+      const res = await adjust(cashier.token, w.juan.id, key);
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual(movedBody(w));
+      const paid = await payout(cashier.token, w.juan.id);
+      expect(paid.status).toBe(409);
+      expect(paid.body).toEqual(movedBody(w));
+      expect(
+        (await prisma.customer.findUniqueOrThrow({ where: { id: w.juan.id } }))
+          .storeCreditBalanceCents,
+      ).toBe(0);
+      expect(
+        await prisma.customerStoreCreditMovement.count({
+          where: { customerId: w.juan.id },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.saleRefund.count({ where: { customerId: w.juan.id } }),
+      ).toBe(0);
+      expect(
+        await prisma.saleIdempotency.count({ where: { tenantId: w.a, key } }),
+      ).toBe(0);
+
+      const normal = await customer(w.a, { firstName: 'Rosa' });
+      const ok = await adjust(cashier.token, normal.id);
+      expect(ok.status).toBe(200);
+      expect(ok.body.balanceCents).toBe(500);
+      const okPayout = await payout(cashier.token, normal.id);
+      expect(okPayout.status).toBe(200);
+      expect(okPayout.body.balanceCents).toBe(400);
+    });
+
+    /**
+     * A transaction standing in for the move's write: it takes the customer
+     * row FOR UPDATE (the move's lock), archives it with `movedTo` and then
+     * waits for `release()` before committing.
+     */
+    function holdMoveLock(customerId: string, b: string, toCustomerId: string) {
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let ready!: (pid: number) => void;
+      const held = new Promise<number>((r) => (ready = r));
+      const done = prisma.$transaction(
+        async (tx) => {
+          const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`
+            SELECT pg_backend_pid()::int AS pid`;
+          await tx.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${customerId} FOR UPDATE`;
+          await tx.customer.update({
+            where: { id: customerId },
+            data: {
+              archivedAt: new Date(),
+              movedToTenantId: b,
+              movedToCustomerId: toCustomerId,
+              movedAt: new Date(),
+            },
+          });
+          ready(pid);
+          await released;
+        },
+        { maxWait: 10_000, timeout: 30_000 },
+      );
+      return { held, release, done };
+    }
+
+    /** Whether some session waits on a lock held by the holder's `pid`. */
+    async function blockedBy(pid: number, ms = 5_000): Promise<boolean> {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        const [row] = await prisma.$queryRaw<Array<{ n: number }>>`
+          SELECT count(*)::int AS n FROM pg_locks l
+           WHERE NOT l.granted AND ${pid}::int = ANY(pg_blocking_pids(l.pid))`;
+        if (row.n > 0) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    }
+
+    it('PATCH waiting on a move holding the customer FOR UPDATE ends 409 CUSTOMER_MOVED, nothing written', async () => {
+      const w = await world2();
+      const target = await customer(w.b);
+      const holder = holdMoveLock(w.juan.id, w.b, target.id);
+      const pid = await holder.held;
+      const patching = request(server())
+        .patch(`/customers/${w.juan.id}`)
+        .set(auth(w.mover.token))
+        .send({ firstName: 'Juanito', comments: 'no' })
+        .then((r) => r);
+      const waited = await blockedBy(pid);
+      holder.release();
+      await holder.done;
+      const res = await patching;
+      expect({ waited, status: res.status }).toEqual({
+        waited: true,
+        status: 409,
+      });
+      expect(res.body).toEqual(movedBody({ b: w.b, toCustomerId: target.id }));
+      const row = await prisma.customer.findUniqueOrThrow({
+        where: { id: w.juan.id },
+      });
+      expect(row.firstName).toBe('Juan');
+      expect(row.comments).toBeNull();
+    });
+
+    it('a store credit adjustment waiting on a move holding the customer FOR UPDATE ends 409 CUSTOMER_MOVED, no movement', async () => {
+      const w = await world2();
+      const cashier = await creditCashier(w.a);
+      const target = await customer(w.b);
+      const holder = holdMoveLock(w.juan.id, w.b, target.id);
+      const pid = await holder.held;
+      const adjusting = adjust(cashier.token, w.juan.id).then((r) => r);
+      const waited = await blockedBy(pid);
+      holder.release();
+      await holder.done;
+      const res = await adjusting;
+      expect({ waited, status: res.status }).toEqual({
+        waited: true,
+        status: 409,
+      });
+      expect(res.body.error).toBe('CUSTOMER_MOVED');
+      expect(
+        await prisma.customerStoreCreditMovement.count({
+          where: { customerId: w.juan.id },
+        }),
+      ).toBe(0);
     });
 
     it('«Copiar a» (POST /customer-links/copies) of a moved customer → 409 CUSTOMER_MOVED, nothing copied; one archived by hand answers 200 as before', async () => {

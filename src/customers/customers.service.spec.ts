@@ -85,6 +85,8 @@ function makeService() {
   const tenantPrisma = {
     getClient: jest.fn().mockReturnValue(tenantClient),
     getTenantId: jest.fn().mockReturnValue('tenant-1'),
+    // move-user-customer / T10 — PATCH runs in one transaction (ambient here).
+    runInTransaction: jest.fn((work: () => Promise<unknown>) => work()),
   };
 
   // Only delegates exercised by this unit suite are represented by the doubles.
@@ -803,18 +805,17 @@ describe('CustomersService D14 — archive / restore', () => {
     },
   );
 
-  it('move-user-customer / T8: PATCH of a customer archived by a move → 409 CUSTOMER_MOVED, nothing saved', async () => {
-    const { service, customerRepo, tenantClient } = makeService();
+  it('move-user-customer / T8 + T10: PATCH of a customer archived by a move → 409 CUSTOMER_MOVED read on the locked row (same transaction), nothing saved', async () => {
+    const { service, customerRepo, tenantClient, tenantPrisma } = makeService();
     customerRepo.findById.mockResolvedValue(
       Customer.fromPersistence({
         ...makeCustomerRecord('cust-1'),
         preferredPaymentMethod: null,
       }),
     );
-    tenantClient.customer.findFirst.mockResolvedValue({
-      movedToTenantId: 'norte',
-      movedToCustomerId: 'c-norte',
-    });
+    tenantClient.$queryRaw.mockResolvedValueOnce([
+      { movedToTenantId: 'norte', movedToCustomerId: 'c-norte' },
+    ]);
     (tenantClient.tenant as unknown as Record<string, unknown>).findUnique =
       jest.fn().mockResolvedValue({ name: 'Norte' });
 
@@ -828,10 +829,11 @@ describe('CustomersService D14 — archive / restore', () => {
         movedTo: { tenantId: 'norte', name: 'Norte', customerId: 'c-norte' },
       },
     });
-    expect(tenantClient.customer.findFirst).toHaveBeenCalledWith({
-      where: { id: 'cust-1', tenantId: 'tenant-1' },
-      select: { movedToTenantId: true, movedToCustomerId: true },
-    });
+    expect(tenantPrisma.runInTransaction).toHaveBeenCalledTimes(1);
+    const [sql] = tenantClient.$queryRaw.mock.calls[0] as [
+      TemplateStringsArray,
+    ];
+    expect(sql.join('?')).toContain('FOR NO KEY UPDATE');
     expect(customerRepo.save).not.toHaveBeenCalled();
   });
 

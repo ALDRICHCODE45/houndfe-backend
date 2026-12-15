@@ -22,7 +22,10 @@ import {
 import { safeTimeZone } from './credit/customer-credit';
 import { readCustomerCreditBlocks } from './credit/customer-credit.reader';
 import { SharedCreditBlockReader } from '../customer-links/shared-money/shared-credit-block.reader';
-import { assertCustomerNotMoved } from './domain/customer-moved.error';
+import {
+  assertCustomerNotMoved,
+  customerMovedError,
+} from './domain/customer-moved.error';
 import { LinkedStoreCreditReader } from '../customer-links/shared-money/linked-store-credit.reader';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
@@ -353,16 +356,49 @@ export class CustomersService {
     dto: UpdateCustomerDto,
     options: CustomerReadOptions = {},
   ) {
-    const customer = await this.customerRepo.findById(id);
-    if (!customer) throw new EntityNotFoundError('Customer', id);
-    // move-user-customer / T8 (doc 80 §4.4) — a moved customer is read-only
-    // here: one works with the target's customer.
-    await assertCustomerNotMoved(
-      this.tenantPrisma.getClient(),
-      id,
-      this.tenantPrisma.getTenantId(),
-    );
+    // move-user-customer / T10 (doc 80 §4.4) — one transaction: the customer
+    // row is locked FOR NO KEY UPDATE first (it waits for a move holding it
+    // FOR UPDATE), the aggregate is read under that lock, the CUSTOMER_MOVED
+    // check reads the locked row (like DELETE), then the save.
+    await this.tenantPrisma.runInTransaction(async () => {
+      const tx = this.tenantPrisma.getClient();
+      const tenantId = this.tenantPrisma.getTenantId();
+      const locked = await tx.$queryRaw<
+        Array<{
+          movedToTenantId: string | null;
+          movedToCustomerId: string | null;
+        }>
+      >`
+        SELECT "movedToTenantId", "movedToCustomerId" FROM customers WHERE id = ${id} AND "tenantId" = ${tenantId} FOR NO KEY UPDATE
+      `;
+      const customer = await this.customerRepo.findById(id);
+      if (!customer) throw new EntityNotFoundError('Customer', id);
+      // move-user-customer / T8 (doc 80 §4.4) — a moved customer is
+      // read-only here: one works with the target's customer.
+      const moved = locked?.[0];
+      if (moved?.movedToTenantId && moved.movedToCustomerId) {
+        const target = await tx.tenant.findUnique({
+          where: { id: moved.movedToTenantId },
+          select: { name: true },
+        });
+        throw customerMovedError({
+          tenantId: moved.movedToTenantId,
+          name: target?.name ?? '',
+          customerId: moved.movedToCustomerId,
+        });
+      }
+      await this.applyUpdate(id, customer, dto);
+    });
 
+    return this.buildFullResponse(id, options);
+  }
+
+  /** The PATCH body onto the locked aggregate, then the save (same tx). */
+  private async applyUpdate(
+    id: string,
+    customer: Customer,
+    dto: UpdateCustomerDto,
+  ): Promise<void> {
     if (dto.firstName !== undefined) {
       const trimmed = dto.firstName.trim();
       if (!trimmed)
@@ -413,22 +449,16 @@ export class CustomersService {
       customer.billingState = dto.billingState || null;
 
     customer.updatedAt = new Date();
+    await this.customerRepo.save(customer);
     const credit = creditOverrideData(dto);
-    if (Object.keys(credit).length === 0) {
-      await this.customerRepo.save(customer);
-    } else {
+    if (Object.keys(credit).length > 0) {
       // customer-credit / T1 (S2) — the override columns live outside the
       // aggregate; written in the same transaction as the profile.
-      await this.tenantPrisma.runInTransaction(async () => {
-        await this.customerRepo.save(customer);
-        await this.tenantPrisma.getClient().customer.update({
-          where: { id },
-          data: credit,
-        });
+      await this.tenantPrisma.getClient().customer.update({
+        where: { id },
+        data: credit,
       });
     }
-
-    return this.buildFullResponse(id, options);
   }
 
   /**
