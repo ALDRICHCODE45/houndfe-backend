@@ -428,7 +428,8 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
 - Permisos: alcanza con `move:Customer` en las dos sucursales (§2). `CREATE_NEW` y `LINK_EXISTING` no piden además `create:Customer` / `update:Customer`, a diferencia de «Copiar a».
 - La copia lleva direcciones y mascotas activas (las mascotas se crean por el mismo camino que `POST /customers/:id/pets`). Si los datos del cliente no caben en el alta del destino, la respuesta es 422 `CUSTOMER_COPY_INVALID` y no se mueve nada.
 - Cotización movida: mismo estado, vigencia, notas, totales y líneas (con el producto y la variante del destino). La lista de precios por producto se traduce a la del producto del destino con la misma lista global; si el destino no la tiene, o si la lista del origen ya no existe, queda `null` (nunca se toma otra lista del producto). Las promociones son de cada sucursal: se quita su id y se conservan los montos de descuento. El vendedor se conserva si es miembro del destino; si no, queda quien movió.
-- Cotización original: `CANCELLED` con `cancelReason: "OTHER"`, y el texto «Movida a Norte — C-…» se guarda en la columna nueva `quotations.cancelNote`. **Pendiente:** las lecturas de cotizaciones todavía no devuelven `cancelNote`.
+- Cotización original: `CANCELLED` con `cancelReason: "OTHER"`, y el texto «Movida a Norte — C-…» se guarda en la columna nueva `quotations.cancelNote`.
+- **`cancelNote` en las lecturas (implementado, 2026-12-15):** `GET /quotations/:id` y cada fila de `GET /quotations` traen `cancelNote` (texto o `null`). La llave va justo después de `canceledAt`; las demás llaves no cambian. Solo el movimiento la llena; una cotización cancelada a mano trae `null`.
 - El paso 6 (aviso `CUSTOMER_MOVED`) quedó en la fase 4 y ya está implementado:
   - es un aviso de la bandeja, sin correo; el mover escribe uno por sucursal en su misma transacción (si falla no hay aviso, y una repetición con la misma llave no avisa otra vez);
   - lo reciben quienes tienen `move:Customer` en cada sucursal al momento de entregarlo;
@@ -466,9 +467,10 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
 **Fase 4 — lista de Clientes y cliente movido de solo lectura (implementado, 2026-12-15):**
 - `GET /customers/listing` trae `movedTo` en cada fila, también en la pestaña «Archivados» (`archived=only` o `include`). Tiene la misma forma que `GET /customers?search=`: `{ tenantId, name, customerId }` si un movimiento lo archivó, o `null`. Un cliente archivado a mano trae `null`. `name` es el nombre actual de la sucursal destino. La llave va después de `linkedBranchCount`, y no cambian los filtros, el orden ni `filterSummary`.
 - Un cliente movido es de **solo lectura** en el origen. Se trabaja con el cliente del destino. Estas rutas responden 409 `CUSTOMER_MOVED`, con el mismo cuerpo que arriba (`movedTo { tenantId, name, customerId }`):
-  - `PATCH /customers/:id` (editar). No escribe nada.
+  - `PATCH /customers/:id` (editar). No escribe nada. Se revisa con la fila del cliente bloqueada, en la misma transacción que guarda: si un movimiento está en curso, la edición espera a que termine y responde 409 (antes podía guardar sobre el cliente recién movido).
   - `DELETE /customers/:id` (eliminar). Se revisa con la fila bloqueada, antes que la deuda, el saldo a favor y los backorders. No borra nada.
   - `POST /customers/:id/restore` (desarchivar), como ya estaba.
+  - Saldo a favor: `POST /customers/:id/store-credit/adjustments` (ajuste) y `POST /customers/:id/store-credit/payouts` (devolver por transferencia). Se revisa con la fila del cliente bloqueada, con el mismo bloqueo del saldo: si un movimiento está en curso, espera y responde 409. No se escribe nada: ni movimiento, ni devolución, ni llave de idempotencia usada (se puede reintentar con la misma llave). `GET …/store-credit/movements` sigue respondiendo.
   - «Copiar a» (`POST /customer-links/copies`): si **cualquier** `sourceCustomerId` del pedido es un cliente movido, todo el pedido responde 409 y no copia nada. `movedTo` es el del primero en el orden del pedido.
   - «¿Aplicar también en…?» desde el cliente movido (`POST /customers/:id/linked/preview` y `/linked/apply`): 409.
 - «¿Aplicar también en…?» desde otro cliente del grupo, por ejemplo desde el de Norte hacia el archivado de Centro:
@@ -477,7 +479,7 @@ Respuesta 201: `{ "moveId", "fromCustomerId", "toCustomerId", "toTenantId", "quo
   - Es un valor nuevo de `skipReason` / `reason` (doc 76 §6).
 - Las lecturas siguen igual: el detalle, la lista, el historial de vínculos, las direcciones y las ventas del cliente archivado.
 - El FE oculta Editar, Copiar, Restaurar y Eliminar cuando `movedTo` no es `null`. El 409 es la red de seguridad.
-- **Pendiente** (fuera de esta fase): agregar, editar o borrar direcciones (`/customers/:id/addresses…`) y mascotas de un cliente movido no responde 409. Tampoco desvincularlo (`DELETE /customers/:id/link`). «Copiar a» revisa antes de copiar, sin bloqueo: un movimiento que termina justo en medio de la copia no se detecta.
+- **Pendiente** (fuera de esta fase): agregar, editar o borrar direcciones (`/customers/:id/addresses…`) y mascotas de un cliente movido no responde 409. Tampoco desvincularlo (`DELETE /customers/:id/link`). «Copiar a» revisa antes de copiar, sin bloqueo: un movimiento que termina justo en medio de la copia no se detecta. Vincular un pedido del bot a un cliente (`POST /chatbot-requests/:id/link-customer`) acepta a un cliente movido si el teléfono coincide; queda así por la decisión del dueño sobre el bot (§7.4).
 
 **Fase 4 — `GET /customers/:id/linked/:tenantId/sales` (implementado):**
 - `:id` es el cliente de la sucursal actual. Se pide `read:Customer` aquí (en el guard) y además, en `:tenantId`, ser miembro con `read:Sale`. Se revisa la habilidad de **esa** sucursal, nunca la de la sesión: tener `read:Sale` aquí no alcanza.
