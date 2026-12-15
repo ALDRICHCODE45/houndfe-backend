@@ -1,0 +1,104 @@
+/**
+ * move-user-customer / T6 (doc 80 §3.1-§3.3) — move a staff member:
+ *
+ *   GET  /users/:userId/move/eligibility?targetTenantId=  read:TenantMembership
+ *   POST /users/:userId/move/preview { targetTenantId, keepOrigin }
+ *                                                         read:TenantMembership
+ *   POST /users/:userId/move  (Idempotency-Key)           move:User — 201
+ *
+ * The guard checks the session (origin) branch; `move:User` in the origin
+ * and in the target, the membership and the rank rules are blockers
+ * (eligibility) or 422 MOVE_BLOCKED (preview), and are re-checked inside the
+ * move's transaction. The mover and the origin come only from the JWT.
+ * User ids are opaque TEXT (never parsed as UUID).
+ */
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import { RequirePermissions } from '../../auth/authorization/decorators/require-permissions.decorator';
+import { PermissionsGuard } from '../../auth/authorization/guards/permissions.guard';
+import { CurrentUser } from '../../auth/decorators/current-user.decorator';
+import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
+import type { AuthenticatedUser } from '../../auth/interfaces/jwt-payload.interface';
+import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
+import {
+  StaffMoveService,
+  type StaffMoveEligibilityView,
+  type StaffMovePreviewView,
+  type StaffMoveResult,
+} from '../application/staff-move.service';
+import {
+  StaffMoveDto,
+  StaffMoveEligibilityQueryDto,
+  StaffMovePreviewDto,
+} from './staff-move.dto';
+
+@Controller('users')
+@UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
+export class StaffMovesController {
+  constructor(private readonly moves: StaffMoveService) {}
+
+  @Get(':userId/move/eligibility')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'TenantMembership'])
+  eligibility(
+    @Param('userId') userId: string,
+    @Query() query: StaffMoveEligibilityQueryDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<StaffMoveEligibilityView> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.moves.eligibility(
+      user.userId,
+      user.tenantId,
+      userId,
+      query.targetTenantId,
+    );
+  }
+
+  @Post(':userId/move/preview')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'TenantMembership'])
+  preview(
+    @Param('userId') userId: string,
+    @Body() body: StaffMovePreviewDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<StaffMovePreviewView> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.moves.preview(user.userId, user.tenantId, userId, {
+      targetTenantId: body.targetTenantId,
+      keepOrigin: body.keepOrigin === true,
+    });
+  }
+
+  @Post(':userId/move')
+  @HttpCode(HttpStatus.CREATED)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['move', 'User'])
+  move(
+    @Param('userId') userId: string,
+    @Body() body: StaffMoveDto,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<StaffMoveResult> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.moves.move({
+      actorId: user.userId,
+      originTenantId: user.tenantId,
+      userId,
+      idempotencyKey,
+      body: { ...body, keepOrigin: body.keepOrigin === true },
+    });
+  }
+}

@@ -575,6 +575,9 @@ model Tenant {
   // move-sale / T1 (doc 79) — sales moved out of / into this sucursal.
   saleMovesOut                     SaleMove[] @relation("SaleMoveOriginTenant")
   saleMovesIn                      SaleMove[] @relation("SaleMoveTargetTenant")
+  // move-user-customer / T6 (doc 80 §3.5) — staff moved out of / into here.
+  staffMovesOut                    StaffMove[] @relation("StaffMoveFromTenant")
+  staffMovesIn                     StaffMove[] @relation("StaffMoveToTenant")
   saleCancellationRequests  SaleCancellationRequest[]
   saleComments              SaleComment[]
   saleIdempotencies         SaleIdempotency[]
@@ -3086,6 +3089,10 @@ model User {
   interBranchStoreCreditMovements InterBranchStoreCreditMovement[]
   // move-sale / T1 — who moved a sale (Restrict: audit).
   saleMoves                       SaleMove[]
+  // move-user-customer / T6 (doc 80 §3.5) — moves of this person and the
+  // moves this person made (Restrict: audit).
+  staffMoves                      StaffMove[] @relation("StaffMoveUser")
+  staffMovesMade                  StaffMove[] @relation("StaffMoveMovedBy")
 
   @@map("users")
 }
@@ -7425,4 +7432,38 @@ model SaleMove {
   @@index([originCashSessionId])
   @@index([targetCashSessionId])
   @@map("sale_moves")
+}
+
+// move-user-customer / T6 (doc 80 §3.5) — the trail of a staff move: the
+// person's memberships went from `fromTenantId` (the session branch of the
+// mover) to `toTenantId`, the origin kept (`keepOrigin`) or not. Role names
+// are snapshots (roles can be renamed / deleted later). `resolutionsJson`
+// holds the open-work resolutions as applied, the request hash and the 201
+// body for an idempotent replay. A `keepOrigin = false` row is what makes a
+// stale session of the person answer 403 MEMBERSHIP_MOVED (§3.4).
+model StaffMove {
+  id              String   @id @default(uuid())
+  userId          String
+  fromTenantId    String
+  toTenantId      String
+  keepOrigin      Boolean
+  fromRoleNames   String[]
+  toRoleNames     String[]
+  reason          String
+  resolutionsJson Json
+  movedById       String
+  movedAt         DateTime @default(now())
+  idempotencyKey  String
+
+  user       User   @relation("StaffMoveUser", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  fromTenant Tenant @relation("StaffMoveFromTenant", fields: [fromTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  toTenant   Tenant @relation("StaffMoveToTenant", fields: [toTenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  movedBy    User   @relation("StaffMoveMovedBy", fields: [movedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([fromTenantId, idempotencyKey])
+  @@index([userId, movedAt])
+  @@index([fromTenantId, movedAt])
+  @@index([toTenantId, movedAt])
+  @@index([movedById])
+  @@map("staff_moves")
 }
