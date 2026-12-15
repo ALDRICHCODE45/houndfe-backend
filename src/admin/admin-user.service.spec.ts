@@ -74,7 +74,11 @@ describe('AdminUserService', () => {
         }),
       } as any,
       {} as any,
-      { user: { findUnique: jest.fn() } } as any,
+      {
+        user: { findUnique: jest.fn() },
+        // move-user-customer / T8 — no staff move took them out of it.
+        staffMove: { findMany: jest.fn().mockResolvedValue([]) },
+      } as any,
       { getClient: jest.fn().mockReturnValue(tenantPrismaClient) } as any,
       {
         get: jest

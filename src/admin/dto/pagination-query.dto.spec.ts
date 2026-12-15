@@ -45,4 +45,15 @@ describe('PaginationQueryDto', () => {
     expect(dto.sortBy).toBe('name');
     expect(dto.sortOrder).toBe('asc');
   });
+
+  it('move-user-customer / T8 — moved accepts only `out` (absent = the list of today)', async () => {
+    expect(
+      await validate(plainToInstance(PaginationQueryDto, { moved: 'out' })),
+    ).toHaveLength(0);
+    expect(plainToInstance(PaginationQueryDto, {}).moved).toBeUndefined();
+    const errors = await validate(
+      plainToInstance(PaginationQueryDto, { moved: 'in' }),
+    );
+    expect(errors.filter((e) => e.property === 'moved')).toHaveLength(1);
+  });
 });

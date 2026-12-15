@@ -53,14 +53,32 @@ type TenantMembershipWithUser = Prisma.TenantMembershipGetPayload<{
   include: { user: true; role: { select: { id: true; name: true } } };
 }>;
 
+/**
+ * move-user-customer / T8 (doc 80 §3.5) — the read-only fields of a person
+ * who left the session branch by a staff move (the latest move touching
+ * the branch took them out, keepOrigin=false, and they are not a member).
+ */
+export interface MovedOutFields {
+  moveId: string;
+  movedTo: { tenantId: string; name: string };
+  movedAt: string;
+  movedBy: { id: string; name: string };
+  readOnly: true;
+}
+
 type AdminUserListResponse = {
   data: Array<
     ReturnType<User['toResponse']> & {
       roles: Array<{ id: string; name: string }>;
-    }
+    } & Partial<MovedOutFields>
   >;
   meta: { total: number; page: number; limit: number; totalPages: number };
 };
+
+type AdminUserDetail = {
+  user: ReturnType<User['toResponse']>;
+  roles: Array<{ id: string; name: string }>;
+} & Partial<MovedOutFields>;
 
 /**
  * move-user-customer / T5 (doc 80 §5.2) — per-sucursal error codes of
@@ -156,6 +174,46 @@ export class AdminUserService {
     const orderBy: Prisma.UserOrderByWithRelationInput = {
       [sortBy]: sortOrder,
     };
+
+    if (query.moved === 'out') {
+      // The global super-admin view has no branch to have left.
+      if (!tenantId)
+        return { data: [], meta: { total: 0, page, limit, totalPages: 0 } };
+      const moves = await this.movedOutOf(tenantId);
+      const where: Prisma.UserWhereInput = {
+        id: { in: [...moves.keys()] },
+        ...(typeof search === 'string' && search.length >= 2
+          ? {
+              OR: [
+                { name: { contains: search, mode: 'insensitive' } },
+                { email: { contains: search, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
+      };
+      const [users, total] = await Promise.all([
+        this.prisma.user.findMany({
+          where,
+          orderBy: [orderBy, { id: 'asc' }],
+          skip,
+          take: limit,
+        }),
+        this.prisma.user.count({ where }),
+      ]);
+      return {
+        data: users.map((u) => ({
+          ...User.fromPersistence({
+            ...u,
+            hashedRefreshToken: u.hashedRefreshToken ?? null,
+          }).toResponse(),
+          // No roles in this branch any more (the names at the move are in
+          // GET /users/:userId/moves).
+          roles: [],
+          ...moves.get(u.id)!,
+        })),
+        meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      };
+    }
 
     if (isSuperAdmin && tenantId === null) {
       // Global branch: NO tenant scoping. `search` matches the user's name,
@@ -273,10 +331,7 @@ export class AdminUserService {
     };
   }
 
-  async findOne(id: string): Promise<{
-    user: ReturnType<User['toResponse']>;
-    roles: Array<{ id: string; name: string }>;
-  }> {
+  async findOne(id: string): Promise<AdminUserDetail> {
     const { tenantId, isSuperAdmin } = this.cls.get();
     const tenantPrisma = this.tenantPrisma.getClient();
     const result = await this.userRepo.findByIdWithRoles(id);
@@ -295,7 +350,14 @@ export class AdminUserService {
     });
 
     if (!membership) {
-      throw new EntityNotFoundError('User', id);
+      // move-user-customer / T8 (doc 80 §3.5) — a person moved out of this
+      // branch reads in read-only mode (same read:User guard as the list);
+      // anyone else outside the branch is still 404.
+      const moved = tenantId
+        ? (await this.movedOutOf(tenantId, id)).get(id)
+        : undefined;
+      if (!moved) throw new EntityNotFoundError('User', id);
+      return { user: result.user.toResponse(), roles: [], ...moved };
     }
 
     const memberships = await tenantPrisma.tenantMembership.findMany({
@@ -310,6 +372,67 @@ export class AdminUserService {
         name: tenantMembership.role.name,
       })),
     };
+  }
+
+  /**
+   * move-user-customer / T8 (doc 80 §3.5) — who left `tenantId` by a staff
+   * move and is not back, with that move: per person, the LATEST move
+   * touching the branch (from or to it; movedAt then id, newest first) must
+   * have taken them out (`fromTenantId` = the branch, keepOrigin=false), and
+   * they hold no membership there now. Same rule as 403 MEMBERSHIP_MOVED
+   * (§3.4): a later move back in, or a membership (re-added), clears it; a
+   * move between two other branches is never read. Root client: the trail
+   * and the memberships are filtered by the branch explicitly.
+   */
+  private async movedOutOf(
+    tenantId: string,
+    userId?: string,
+  ): Promise<Map<string, MovedOutFields>> {
+    const rows = await this.prisma.staffMove.findMany({
+      where: {
+        ...(userId ? { userId } : {}),
+        OR: [{ fromTenantId: tenantId }, { toTenantId: tenantId }],
+      },
+      orderBy: [{ movedAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        userId: true,
+        fromTenantId: true,
+        keepOrigin: true,
+        movedAt: true,
+        toTenant: { select: { id: true, name: true } },
+        movedBy: { select: { id: true, name: true } },
+      },
+    });
+    const latest = new Map<string, (typeof rows)[number]>();
+    for (const row of rows)
+      if (!latest.has(row.userId)) latest.set(row.userId, row);
+    const out = [...latest.values()].filter(
+      (row) => row.fromTenantId === tenantId && !row.keepOrigin,
+    );
+    if (out.length === 0) return new Map();
+    const members = new Set(
+      (
+        await this.prisma.tenantMembership.findMany({
+          where: { tenantId, userId: { in: out.map((row) => row.userId) } },
+          select: { userId: true },
+        })
+      ).map((m) => m.userId),
+    );
+    return new Map(
+      out
+        .filter((row) => !members.has(row.userId))
+        .map((row) => [
+          row.userId,
+          {
+            moveId: row.id,
+            movedTo: { tenantId: row.toTenant.id, name: row.toTenant.name },
+            movedAt: row.movedAt.toISOString(),
+            movedBy: { id: row.movedBy.id, name: row.movedBy.name },
+            readOnly: true as const,
+          },
+        ]),
+    );
   }
 
   /**
