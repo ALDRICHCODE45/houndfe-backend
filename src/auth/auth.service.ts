@@ -19,7 +19,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import * as bcrypt from 'bcrypt';
+import { hashRefreshToken, verifyRefreshToken } from './refresh-token-hash';
 import type { IUserRepository } from './domain/user.repository';
 import { USER_REPOSITORY } from './domain/user.repository';
 import { User } from './domain/user.entity';
@@ -45,6 +45,10 @@ import type { SelectTenantDto } from './dto/select-tenant.dto';
 import type { SwitchTenantDto } from './dto/switch-tenant.dto';
 import { LoginOtpService, type LoginOtpEnvelope } from './login-otp.service';
 import { isFinalJwtPayload } from './infrastructure/strategies/jwt.strategy';
+import {
+  findMembershipMove,
+  membershipMovedError,
+} from './authorization/membership-moved';
 import type { VerifyLoginOtpDto } from './dto/verify-login-otp.dto';
 import type { ResendLoginOtpDto } from './dto/resend-login-otp.dto';
 
@@ -117,9 +121,6 @@ function uniqueByTenant<T extends { tenant: { id: string } }>(rows: T[]): T[] {
     return true;
   });
 }
-
-/** Bcrypt salt rounds for refresh token hashing. */
-const REFRESH_TOKEN_SALT_ROUNDS = 10;
 
 @Injectable()
 export class AuthService {
@@ -393,6 +394,7 @@ export class AuthService {
   private async switchTenantAsMember(
     currentUser: AuthenticatedUser,
     dto: SwitchTenantDto,
+    opts: { inactiveAsDenied?: boolean } = {},
   ): Promise<AuthTokens> {
     if (!dto.tenantId) {
       throw new ForbiddenException('SUPER_ADMIN_REQUIRED');
@@ -407,8 +409,11 @@ export class AuthService {
     });
 
     if (!membership) throw new ForbiddenException('TENANT_ACCESS_DENIED');
+    // The refresh recovery (doc 80 §3.4) answers only TENANT_ACCESS_DENIED.
     if (!membership.tenant.isActive)
-      throw new ForbiddenException('TENANT_INACTIVE');
+      throw new ForbiddenException(
+        opts.inactiveAsDenied ? 'TENANT_ACCESS_DENIED' : 'TENANT_INACTIVE',
+      );
 
     const authContext: AuthContext = {
       tenantId: membership.tenant.id,
@@ -426,7 +431,23 @@ export class AuthService {
     return tokens;
   }
 
-  async refreshTokens(refreshToken: string): Promise<RefreshResponse> {
+  /**
+   * `targetTenantId` (doc 80 §3.4, S7 recovery once the access token
+   * expired) is read ONLY where this refresh answers 403 MEMBERSHIP_MOVED:
+   * a member of that active branch gets the switch-tenant answer (tokens for
+   * it, the refresh hash rotated); anyone else 403 TENANT_ACCESS_DENIED. On
+   * the normal path it is ignored (the token's branch is re-signed as
+   * always): it never widens what a valid refresh token can do.
+   */
+  refreshTokens(refreshToken: string): Promise<RefreshResponse>;
+  refreshTokens(
+    refreshToken: string,
+    targetTenantId?: string,
+  ): Promise<RefreshResponse | AuthTokens>;
+  async refreshTokens(
+    refreshToken: string,
+    targetTenantId?: string,
+  ): Promise<RefreshResponse | AuthTokens> {
     let payload: JwtTokenPayload;
     try {
       payload = await this.jwtService.verifyAsync<JwtTokenPayload>(
@@ -446,8 +467,37 @@ export class AuthService {
       throw new InvalidCredentialsError();
     }
 
-    const isValid = await bcrypt.compare(refreshToken, user.hashedRefreshToken);
+    const isValid = await verifyRefreshToken(
+      refreshToken,
+      user.hashedRefreshToken,
+    );
     if (!isValid) throw new InvalidCredentialsError();
+
+    // move-user-customer / T6 (doc 80 §3.4) — moved out of the token's
+    // branch: 403 MEMBERSHIP_MOVED instead of re-signing the stale branch
+    // (the refresh token is not rotated; the FE switches tenant). A removal
+    // without a move keeps the pre-existing behaviour below.
+    if (payload.tenantId && !payload.isSuperAdmin) {
+      const move = await findMembershipMove(
+        this.prisma,
+        user.id,
+        payload.tenantId,
+      );
+      if (move && targetTenantId === undefined)
+        throw membershipMovedError(move);
+      if (move)
+        return this.switchTenantAsMember(
+          {
+            userId: user.id,
+            email: user.email.value,
+            tenantId: payload.tenantId,
+            tenantSlug: payload.tenantSlug,
+            isSuperAdmin: false,
+          },
+          { tenantId: targetTenantId },
+          { inactiveAsDenied: true },
+        );
+    }
 
     const authContext: AuthContext = {
       tenantId: payload.tenantId,
@@ -530,6 +580,17 @@ export class AuthService {
       slug: membership.tenant.slug,
     }));
 
+    // move-user-customer / T6 (doc 80 §3.4) — the session's branch has no
+    // membership (only then: no extra query for a member) and a staff move
+    // took the person out of it: 403 MEMBERSHIP_MOVED.
+    if (
+      tenantId != null &&
+      !memberships.some((membership) => membership.tenant.id === tenantId)
+    ) {
+      const move = await findMembershipMove(this.prisma, userId, tenantId);
+      if (move) throw membershipMovedError(move);
+    }
+
     const currentTenant =
       tenantId == null
         ? null
@@ -555,6 +616,20 @@ export class AuthService {
     );
 
     if (!permissions) throw new EntityNotFoundError('User', user.userId);
+
+    // move-user-customer / T6 (S7) — same rule as GET /auth/me: the JWT
+    // branch has no membership and a staff move took the person out of it
+    // → 403 MEMBERSHIP_MOVED. Only checked on an empty list (no extra query
+    // for a member with permissions); findMembershipMove re-checks the
+    // membership, so a member whose roles grant nothing still gets `[]`.
+    if (permissions.length === 0 && user.tenantId != null) {
+      const move = await findMembershipMove(
+        this.prisma,
+        user.userId,
+        user.tenantId,
+      );
+      if (move) throw membershipMovedError(move);
+    }
 
     const permissionCodes = permissions.map((p) => `${p.action}:${p.subject}`);
 
@@ -654,7 +729,7 @@ export class AuthService {
     userId: string,
     refreshToken: string,
   ): Promise<void> {
-    const hash = await bcrypt.hash(refreshToken, REFRESH_TOKEN_SALT_ROUNDS);
+    const hash = await hashRefreshToken(refreshToken);
     const user = await this.userRepo.findById(userId);
     if (!user) throw new EntityNotFoundError('User', userId);
 

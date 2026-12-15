@@ -55,3 +55,44 @@ it('D-2 — DELETE passes the trusted actor and ability to deactivate', async ()
     request.ability,
   );
 });
+
+/**
+ * move-user-customer / T5 (S8; doc 80 §5.1) — GET /admin/users/create-options
+ * has the same guard as POST /admin/users (create:User) and is declared
+ * before GET /:id so the literal path is never parsed as an id.
+ */
+describe('GET /admin/users/create-options', () => {
+  const proto = AdminUserController.prototype as unknown as Record<
+    string,
+    (...args: unknown[]) => unknown
+  >;
+
+  it('asks create:User, like POST /admin/users', () => {
+    expect(
+      Reflect.getMetadata('required_permissions', proto.createOptions),
+    ).toEqual([['create', 'User']]);
+    expect(Reflect.getMetadata('required_permissions', proto.create)).toEqual([
+      ['create', 'User'],
+    ]);
+    expect(Reflect.getMetadata('path', proto.createOptions)).toBe(
+      'create-options',
+    );
+  });
+
+  it('is declared before GET /:id', () => {
+    const names = Object.getOwnPropertyNames(AdminUserController.prototype);
+    expect(names.indexOf('createOptions')).toBeGreaterThan(-1);
+    expect(names.indexOf('createOptions')).toBeLessThan(
+      names.indexOf('findOne'),
+    );
+  });
+
+  it('delegates to the service', async () => {
+    const options = { branches: [] };
+    const service = { createOptions: jest.fn().mockResolvedValue(options) };
+    const controller = new AdminUserController(
+      service as unknown as AdminUserService,
+    );
+    await expect(controller.createOptions()).resolves.toBe(options);
+  });
+});

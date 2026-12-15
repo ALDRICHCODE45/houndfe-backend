@@ -38,6 +38,8 @@ function makeService() {
     customer: {
       findMany: jest.fn(),
       findUnique: jest.fn(),
+      // move-user-customer / T7 — restore's CUSTOMER_MOVED check.
+      findFirst: jest.fn().mockResolvedValue(null),
     },
     customerAddress: {
       findMany: jest.fn(),
@@ -45,6 +47,9 @@ function makeService() {
       update: jest.fn(),
       delete: jest.fn(),
     },
+    // move-user-customer / T7 — detail movedTo / movedFrom (none here).
+    customerMove: { findFirst: jest.fn().mockResolvedValue(null) },
+    tenant: { findMany: jest.fn().mockResolvedValue([]) },
   };
 
   const customerRepo = {
@@ -80,6 +85,8 @@ function makeService() {
   const tenantPrisma = {
     getClient: jest.fn().mockReturnValue(tenantClient),
     getTenantId: jest.fn().mockReturnValue('tenant-1'),
+    // move-user-customer / T10 — PATCH runs in one transaction (ambient here).
+    runInTransaction: jest.fn((work: () => Promise<unknown>) => work()),
   };
 
   // Only delegates exercised by this unit suite are represented by the doubles.
@@ -526,6 +533,8 @@ describe('CustomersService isTrusted (customers-listing T4, contract §6, §6.1)
     'addresses',
     'matchedPetName',
     'linkedBranchCount',
+    // move-user-customer / T7 (doc 80 §4.4) — null unless moved.
+    'movedTo',
   ].sort();
 
   const row = (over: Record<string, unknown> = {}) => ({
@@ -796,6 +805,38 @@ describe('CustomersService D14 — archive / restore', () => {
     },
   );
 
+  it('move-user-customer / T8 + T10: PATCH of a customer archived by a move → 409 CUSTOMER_MOVED read on the locked row (same transaction), nothing saved', async () => {
+    const { service, customerRepo, tenantClient, tenantPrisma } = makeService();
+    customerRepo.findById.mockResolvedValue(
+      Customer.fromPersistence({
+        ...makeCustomerRecord('cust-1'),
+        preferredPaymentMethod: null,
+      }),
+    );
+    tenantClient.$queryRaw.mockResolvedValueOnce([
+      { movedToTenantId: 'norte', movedToCustomerId: 'c-norte' },
+    ]);
+    (tenantClient.tenant as unknown as Record<string, unknown>).findUnique =
+      jest.fn().mockResolvedValue({ name: 'Norte' });
+
+    await expect(
+      service.update('cust-1', { firstName: 'Otro' }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        error: 'CUSTOMER_MOVED',
+        message: 'Este cliente se movió a Norte.',
+        movedTo: { tenantId: 'norte', name: 'Norte', customerId: 'c-norte' },
+      },
+    });
+    expect(tenantPrisma.runInTransaction).toHaveBeenCalledTimes(1);
+    const [sql] = tenantClient.$queryRaw.mock.calls[0] as [
+      TemplateStringsArray,
+    ];
+    expect(sql.join('?')).toContain('FOR NO KEY UPDATE');
+    expect(customerRepo.save).not.toHaveBeenCalled();
+  });
+
   it('GET /customers/:id exposes archivedAt/archivedBy (null when active)', async () => {
     const { service, tenantClient } = makeService();
     tenantClient.customer.findUnique.mockResolvedValue(
@@ -816,7 +857,13 @@ describe('CustomersService D14 — archive / restore', () => {
       const [args] = tenantClient.customer.findMany.mock.calls[0] as [
         { where: unknown },
       ];
-      expect(JSON.stringify(args.where)).toContain('"archivedAt":null');
+      // move-user-customer / T7 (doc 80 §4.4) — with a search, only the
+      // customers archived BY A MOVE come back; archived by hand never.
+      expect(JSON.stringify(args.where)).toContain(
+        search
+          ? '"NOT":{"archivedAt":{"not":null},"movedToTenantId":null}'
+          : '"archivedAt":null',
+      );
     },
   );
 });

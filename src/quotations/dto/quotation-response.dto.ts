@@ -206,6 +206,12 @@ export class QuotationResponseDto {
   expiresAt: Date | null;
   cancelReason: string | null;
   canceledAt: Date | null;
+  /**
+   * move-user-customer / T10 (doc 80 §4.3) — note of the cancellation:
+   * «Movida a Norte — C-202612-000003» on the original of a quotation that
+   * a customer move took to another sucursal. Null otherwise.
+   */
+  cancelNote: string | null;
   subtotalCents: number;
   discountCents: number;
   totalCents: number;

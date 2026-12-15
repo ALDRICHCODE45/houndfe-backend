@@ -67,6 +67,9 @@ const LEGACY_LIST_KEYS = [
   'addresses',
   'matchedPetName',
   'linkedBranchCount',
+  // move-user-customer / T7 (f338300e, doc 80 §4.4) — `{ tenantId, name,
+  // customerId }` or null, after linkedBranchCount.
+  'movedTo',
 ];
 
 describeIfDb('PATCH /customers/:id isTrusted (PostgreSQL)', () => {

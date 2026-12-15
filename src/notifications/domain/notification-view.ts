@@ -52,6 +52,16 @@ import {
   type SaleMovedPayload,
 } from './sale-moved-notice';
 import {
+  STAFF_MOVED_NOTICE,
+  staffMovedNoticeText,
+  type StaffMovedPayload,
+} from './staff-moved-notice';
+import {
+  CUSTOMER_MOVED_NOTICE,
+  customerMovedNoticeText,
+  type CustomerMovedPayload,
+} from './customer-moved-notice';
+import {
   isRefundNoticeType,
   refundNoticeText,
   type RefundBotCancelPendingPayload,
@@ -144,6 +154,8 @@ export function toNotificationView(row: NotificationViewRow): NotificationView {
   if (isSaleCancelApprovalNoticeType(row.type))
     return toSaleCancelApprovalView(row);
   if (row.type === SALE_MOVED_NOTICE) return toSaleMovedView(row);
+  if (row.type === STAFF_MOVED_NOTICE) return toStaffMovedView(row);
+  if (row.type === CUSTOMER_MOVED_NOTICE) return toCustomerMovedView(row);
   const payload = payloadOf(row.payload);
   const reason = (NOTICE_REASONS as readonly unknown[]).includes(
     payload?.reason,
@@ -203,6 +215,67 @@ function toSaleMovedView(row: NotificationViewRow): NotificationView {
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
     folio: typeof payload.saleFolio === 'string' ? payload.saleFolio : null,
+    subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/**
+ * move-user-customer / T8: `STAFF_MOVED`. Text only (the moved person's id
+ * stays in the stored payload); no request / sale / customer fields.
+ */
+function toStaffMovedView(row: NotificationViewRow): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<StaffMovedPayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...staffMovedNoticeText(payload),
+    requestId: null,
+    saleId: null,
+    backorderId: null,
+    transferId: null,
+    customerId: null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: null,
+    subtype: null,
+    cause: null,
+    reason: null,
+    requestOpen: null,
+    level: null,
+  };
+}
+
+/**
+ * move-user-customer / T8: `CUSTOMER_MOVED`. `customerId` is this branch's
+ * customer (the archived origin one, or the one of the target).
+ */
+function toCustomerMovedView(row: NotificationViewRow): NotificationView {
+  const payload = (payloadOf(row.payload) ??
+    {}) as unknown as Partial<CustomerMovedPayload>;
+  return {
+    id: row.id,
+    type: row.type,
+    ...customerMovedNoticeText(payload),
+    requestId: null,
+    saleId: null,
+    backorderId: null,
+    transferId: null,
+    customerId:
+      typeof payload.customerId === 'string' ? payload.customerId : null,
+    refundId: null,
+    amountCents: null,
+    canceledVia: null,
+    createdAt: row.createdAt.toISOString(),
+    readAt: row.readAt?.toISOString() ?? null,
+    folio: null,
     subtype: null,
     cause: null,
     reason: null,

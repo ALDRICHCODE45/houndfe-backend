@@ -18,7 +18,10 @@ import type {
 } from '../auth/authorization/domain/permission';
 import {
   assertAccountManageable,
+  assertManagedEverywhere,
   assertRolesGrantable,
+  grantsHeld,
+  type ElsewhereClient,
   type RankActor,
   type RankClient,
 } from '../auth/authorization/account-rank';
@@ -36,6 +39,13 @@ import type {
   TenantMembershipDetailedDto,
 } from './dto/tenant-membership-detailed.dto';
 import { UpdateMembershipDto } from './dto/update-membership.dto';
+import type { MemberCreateOptionsDto } from './dto/member-create-options.dto';
+
+/**
+ * The actor in a TARGET sucursal and its ability there (null for a super
+ * admin, who bypasses every check). Returned by `assertCanManageTenant`.
+ */
+export type MembershipGate = { actor: RankActor; ability: AppAbility | null };
 
 @Injectable()
 export class TenantsMembershipService {
@@ -50,13 +60,16 @@ export class TenantsMembershipService {
 
   /**
    * Returns the actor in the TARGET tenant and its ability there (null for a
-   * super admin, who bypasses every check).
+   * super admin, who bypasses every check). 403 TENANT_ACCESS_DENIED without
+   * a membership there; 403 INSUFFICIENT_PERMISSIONS_IN_TARGET_TENANT without
+   * `action:subject` there. Public for AdminUserService.create (doc 80 §5.2),
+   * which gates every requested sucursal with these same checks.
    */
-  private async assertCanManageTenant(
+  async assertCanManageTenant(
     tenantId: string,
     action: AppActions,
     subject: AppSubjects = 'TenantMembership',
-  ): Promise<{ actor: RankActor; ability: AppAbility | null }> {
+  ): Promise<MembershipGate> {
     const { isSuperAdmin, userId } = this.cls.get();
     const actor: RankActor = { userId, tenantId, isSuperAdmin };
 
@@ -92,20 +105,47 @@ export class TenantsMembershipService {
     await assertRolesGrantable(client, gate.actor, gate.ability, roleIds);
   }
 
-  /** Takeover guard: managed only here, and strictly outranked by the actor. */
+  /**
+   * Takeover guard: every other sucursal of the person is one where the
+   * editor may also edit members (doc 80 §7.2, owner 2026-12-15: «puede
+   * quien tenga permiso en todas» — an active membership there with
+   * `update:TenantMembership`, for PATCH and DELETE alike; else 403
+   * ACCOUNT_MANAGED_ELSEWHERE), and the person is strictly outranked by the
+   * actor here (INSUFFICIENT_RANK, unchanged).
+   */
   private async assertMemberManageable(
     gate: { actor: RankActor; ability: AppAbility | null },
     targetUserId: string,
-    client: RankClient = this.prisma,
+    client: RankClient & ElsewhereClient = this.prisma,
   ): Promise<void> {
     if (!gate.ability) return;
+    await assertManagedEverywhere(client, gate.actor, targetUserId, (other) =>
+      this.mayEditMembersIn(gate.actor.userId, other),
+    );
     await assertAccountManageable(
       client,
       gate.actor,
       gate.ability,
       targetUserId,
-      { elsewhere: true, rank: true },
+      { rank: true },
     );
+  }
+
+  /** doc 80 §7.2 — active member of that sucursal with update:TenantMembership. */
+  private async mayEditMembersIn(
+    userId: string,
+    tenantId: string,
+  ): Promise<boolean> {
+    const member = await this.prisma.tenantMembership.findFirst({
+      where: { userId, tenantId, tenant: { isActive: true } },
+      select: { id: true },
+    });
+    if (!member) return false;
+    const ability = await this.caslAbilityFactory.createForUser(userId, {
+      tenantId,
+      isSuperAdmin: false,
+    });
+    return ability.can('update', 'TenantMembership');
   }
 
   /**
@@ -144,6 +184,91 @@ export class TenantsMembershipService {
     ) {
       throw new BadRequestException('ROLE_TENANT_MISMATCH');
     }
+  }
+
+  /**
+   * The role checks of `create` for one sucursal, inside the caller's
+   * transaction: every role exists and belongs to it (400
+   * ROLE_TENANT_MISMATCH) and only carries permissions the actor holds there
+   * (403 INSUFFICIENT_RANK). Used by AdminUserService.create (doc 80 §5.2).
+   */
+  async assertRolesAssignable(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    gate: MembershipGate,
+    roleIds: string[],
+  ): Promise<void> {
+    await this.assertTenantRoles(tx, tenantId, roleIds);
+    await this.assertRoleSetGrantable(gate, roleIds, tx);
+  }
+
+  /**
+   * move-user-customer / T5 (S8; doc 80 §5.1) — the sucursales where the
+   * caller may create members, for «Crear usuario»: active ones where they
+   * hold `create:TenantMembership` (every active one for a super admin), the
+   * session sucursal first with `isCurrent: true`, then by name. Each lists
+   * its roles with `grantable` = the grant rule of `assertRolesGrantable`.
+   */
+  async createOptions(): Promise<MemberCreateOptionsDto> {
+    const { userId, tenantId: current, isSuperAdmin } = this.cls.get();
+    const tenants = await this.prisma.tenant.findMany({
+      where: {
+        isActive: true,
+        ...(isSuperAdmin ? {} : { memberships: { some: { userId } } }),
+      },
+      select: {
+        id: true,
+        name: true,
+        roles: {
+          select: {
+            id: true,
+            name: true,
+            permissions: {
+              select: {
+                permission: { select: { subject: true, action: true } },
+              },
+            },
+          },
+          orderBy: [{ name: 'asc' }, { id: 'asc' }],
+        },
+      },
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
+    });
+
+    const branches: MemberCreateOptionsDto['branches'] = [];
+    for (const tenant of tenants) {
+      const actor: RankActor = { userId, tenantId: tenant.id, isSuperAdmin };
+      let ability: AppAbility | null = null;
+      if (!isSuperAdmin) {
+        ability = await this.caslAbilityFactory.createForUser(userId, {
+          tenantId: tenant.id,
+          isSuperAdmin: false,
+        });
+        if (!ability.can('create', 'TenantMembership')) continue;
+      }
+      branches.push({
+        tenantId: tenant.id,
+        name: tenant.name,
+        isCurrent: tenant.id === current,
+        roles: tenant.roles.map((role) => ({
+          id: role.id,
+          name: role.name,
+          grantable:
+            !ability ||
+            grantsHeld(
+              actor,
+              ability,
+              role.permissions.map((row) => row.permission),
+            ),
+        })),
+      });
+    }
+    return {
+      branches: [
+        ...branches.filter((branch) => branch.isCurrent),
+        ...branches.filter((branch) => !branch.isCurrent),
+      ],
+    };
   }
 
   /** Current member view (all role rows of the person in the sucursal). */

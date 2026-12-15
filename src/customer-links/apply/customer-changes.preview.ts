@@ -146,6 +146,8 @@ export class LinkedCustomerChangesPreview {
     );
     // Deleted since the group was read: nothing to show.
     if (!target) return none('NO_PERMISSION');
+    // move-user-customer / T8 — apply never writes a customer moved away.
+    const moved = await this.store.movedTo(member.tenantId, member.customerId);
 
     const targetPhone = access.ability.can('read', 'CustomerPhone');
     const views = fieldViews(changes, target, targetPhone);
@@ -171,7 +173,11 @@ export class LinkedCustomerChangesPreview {
       customerId: target.customer.customerId,
       customerName: target.customer.name,
       archived: target.customer.archived,
-      ...(allowed ? {} : { skipReason: 'NO_PERMISSION' as const }),
+      ...(moved
+        ? { skipReason: 'CUSTOMER_MOVED' as const }
+        : allowed
+          ? {}
+          : { skipReason: 'NO_PERMISSION' as const }),
       token: linkedCustomerToken(
         member.tenantId,
         target.customer.customerId,

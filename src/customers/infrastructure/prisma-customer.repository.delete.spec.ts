@@ -107,6 +107,43 @@ describe('PrismaCustomerRepository.delete — backorders (T1b)', () => {
     expect(values).toEqual(['cust-1', 'tenant-1']);
   });
 
+  it('move-user-customer / T8: a customer archived by a move → 409 CUSTOMER_MOVED on the locked row, before any other check; nothing deleted', async () => {
+    const { repo, client, calls } = makeRepo(null);
+    client.$queryRaw.mockImplementationOnce(() => {
+      calls.push('lock');
+      return Promise.resolve([
+        {
+          id: 'cust-1',
+          storeCreditBalanceCents: 0,
+          movedToTenantId: 'norte',
+          movedToCustomerId: 'c-norte',
+        },
+      ]);
+    });
+    const tenant = {
+      findUnique: jest.fn().mockResolvedValue({ name: 'Norte' }),
+    };
+    (client as unknown as Record<string, unknown>).tenant = tenant;
+
+    await expect(repo.delete('cust-1')).rejects.toMatchObject({
+      status: 409,
+      response: {
+        error: 'CUSTOMER_MOVED',
+        movedTo: { tenantId: 'norte', name: 'Norte', customerId: 'c-norte' },
+      },
+    });
+    const [strings] = client.$queryRaw.mock.calls[0];
+    expect(strings.join('?')).toMatch(
+      /"movedToTenantId", "movedToCustomerId" FROM customers .* FOR UPDATE/,
+    );
+    expect(tenant.findUnique).toHaveBeenCalledWith({
+      where: { id: 'norte' },
+      select: { name: true },
+    });
+    expect(calls).toEqual(['begin', 'lock']);
+    expect(client.customer.delete).not.toHaveBeenCalled();
+  });
+
   it('throws CUSTOMER_HAS_ACTIVE_BACKORDERS and deletes nothing when one is WAITING/RESERVED', async () => {
     const { repo, client } = makeRepo({ id: 'bo-1' });
 

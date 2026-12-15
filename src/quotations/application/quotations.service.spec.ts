@@ -92,6 +92,9 @@ const makeTenantPrisma = (
     getClient: jest.fn(
       () =>
         ({
+          // move-user-customer / T7 — the CUSTOMER_MOVED re-check under
+          // FOR KEY SHARE when a customer is put on a quotation (not moved).
+          $queryRaw: jest.fn(async () => []),
           customer: { findUnique: jest.fn(async () => null) },
           globalPriceList: {
             findFirst: jest.fn(async () => null),
@@ -108,6 +111,7 @@ const makeTenantPrisma = (
         }) as never,
     ),
     getTenantId: jest.fn(() => tenantId),
+    runInTransaction: jest.fn(async <T>(fn: () => Promise<T>) => fn()),
   }) as never;
 
 const makeProductsService = (): jest.Mocked<
@@ -222,7 +226,8 @@ describe('QuotationsService — WU2', () => {
 
       expect(prisma.getClient().customer.findUnique).toHaveBeenCalledWith({
         where: { id: customerId },
-        select: { id: true, globalPriceListId: true },
+        // move-user-customer / T7 — movedToTenantId: the CUSTOMER_MOVED check.
+        select: { id: true, globalPriceListId: true, movedToTenantId: true },
       });
       const saved = (repo.save as jest.Mock).mock.calls[0][0] as Quotation;
       expect(saved.customerId).toBe(customerId);
@@ -320,7 +325,8 @@ describe('QuotationsService — WU2', () => {
 
       expect(prisma.getClient().customer.findUnique).toHaveBeenCalledWith({
         where: { id: customerId },
-        select: { id: true, globalPriceListId: true },
+        // move-user-customer / T7 — movedToTenantId: the CUSTOMER_MOVED check.
+        select: { id: true, globalPriceListId: true, movedToTenantId: true },
       });
       expect(draft.customerId).toBe(customerId);
       expect(draft.globalPriceListId).toBe('gpl-mayoreo');

@@ -42,7 +42,14 @@ function fixture() {
     product: {
       findUnique: jest.fn().mockResolvedValue({ hasVariants: false }),
     },
-    customer: { findUnique: jest.fn().mockResolvedValue({ id: 'customer-1' }) },
+    customer: {
+      findUnique: jest.fn().mockResolvedValue({ id: 'customer-1' }),
+      // move-user-customer / T7 — the charge's CUSTOMER_MOVED check.
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
+    // move-user-customer / T7 — the assign's CUSTOMER_MOVED re-check under
+    // FOR KEY SHARE (a customer that was not moved).
+    $queryRaw: jest.fn().mockResolvedValue([]),
     customerAddress: { findUnique: findAddress },
     // audit D9: a $0 charge writes a ZERO_TOTAL approval row in the same tx.
     saleManualPriceAudit: { create: jest.fn().mockResolvedValue({}) },
@@ -63,7 +70,11 @@ function fixture() {
   const service = Object.create(SalesService.prototype) as SalesService;
   Object.assign(service, {
     saleRepo: repo,
-    tenantPrisma: { getTenantId: () => 'tenant-1', getClient: () => client },
+    tenantPrisma: {
+      getTenantId: () => 'tenant-1',
+      getClient: () => client,
+      runInTransaction: (work: () => Promise<unknown>) => work(),
+    },
     eventEmitter: { emit: jest.fn() },
     recomputePricingAndPromotions: jest.fn().mockResolvedValue({
       promotionCapacityDemands: [],

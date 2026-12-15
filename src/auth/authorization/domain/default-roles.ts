@@ -167,6 +167,11 @@ export const MANAGER_DEFAULT_GRANTS: readonly RoleGrant[] = [
   // (needed in both). «Se asigna de fábrica al rol Gerente»; removable from
   // Admin → Roles.
   ...g('Sale', 'move'),
+  // move-user-customer / T5 (S6; doc 80 §2) — move a staff user or a customer
+  // to another sucursal (needed in both). Manager only by default; removable
+  // from Admin → Roles.
+  ...g('User', 'move'),
+  ...g('Customer', 'move'),
 ];
 
 export const CASHIER_DEFAULT_GRANTS: readonly RoleGrant[] = [
@@ -441,6 +446,20 @@ export const MOVE_SALE_GRANTS: Readonly<Record<string, readonly RoleGrant[]>> =
   {
     Manager: [...g('Sale', 'move')],
   };
+
+/**
+ * move-user-customer / T5 delta for EXISTING databases (S6; doc 80 §2: «Por
+ * omisión solo las tiene Manager») = new defaults − move-sale defaults
+ * (pinned by default-roles.spec.ts). Additive only. Applied by
+ * scripts/ops/grant-move-user-customer-permissions.cjs AFTER the move-sale
+ * script; same role matching. The Manager is the top factory role, so
+ * nothing propagates (custom roles above it are reported).
+ */
+export const MOVE_USER_CUSTOMER_GRANTS: Readonly<
+  Record<string, readonly RoleGrant[]>
+> = {
+  Manager: [...g('User', 'move'), ...g('Customer', 'move')],
+};
 
 /**
  * ROLES-19 — `Order` is a dead subject (no route checks it; the role editor

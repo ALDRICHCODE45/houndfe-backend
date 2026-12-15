@@ -52,6 +52,10 @@ interface PageRecord extends Partial<CustomerSalesMetricsRecord> {
   matchedAddressId?: string | null;
   /** linked-customers / T2 (absent in older unit doubles → 0). */
   linkedBranchCount?: number | null;
+  /** move-user-customer / T8 (absent in older unit doubles → null). */
+  movedToTenantId?: string | null;
+  movedToCustomerId?: string | null;
+  movedToTenantName?: string | null;
 }
 
 /**
@@ -176,6 +180,15 @@ function toRow(
     petSpecies: row.petSpecies,
     matchedPetName: row.matchedPetName,
     linkedBranchCount: Number(row.linkedBranchCount ?? 0),
+    // move-user-customer / T8 (doc 80 §4.4) — same shape as GET /customers.
+    movedTo:
+      row.movedToTenantId && row.movedToCustomerId
+        ? {
+            tenantId: row.movedToTenantId,
+            name: row.movedToTenantName ?? '',
+            customerId: row.movedToCustomerId,
+          }
+        : null,
     // §4.4: only when a location filter is active; every listed row then
     // has a matching address (the filter is an EXISTS over the same ones).
     ...(withMatchedAddress && row.matchedAddressId

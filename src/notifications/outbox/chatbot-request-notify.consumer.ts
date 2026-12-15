@@ -79,6 +79,19 @@ import {
   type SaleMovedPayload,
 } from '../domain/sale-moved-notice';
 import {
+  STAFF_MOVED_GRANTS,
+  asStaffMovedNotice,
+  staffMovedRecipients,
+  type StaffMovedNotice,
+  type StaffMovedPayload,
+} from '../domain/staff-moved-notice';
+import {
+  CUSTOMER_MOVED_GRANTS,
+  asCustomerMovedNotice,
+  type CustomerMovedNotice,
+  type CustomerMovedPayload,
+} from '../domain/customer-moved-notice';
+import {
   emailDisabledAmong,
   resolveRecipients,
   usersWithGrants,
@@ -201,6 +214,16 @@ export class ChatbotRequestNotifyConsumer {
     const movedNotice = asSaleMovedNotice(row.payload);
     if (movedNotice) {
       await this.applySaleMovedNotice(tx, row, movedNotice);
+      return;
+    }
+    const staffMoved = asStaffMovedNotice(row.payload);
+    if (staffMoved) {
+      await this.applyStaffMovedNotice(tx, row, staffMoved);
+      return;
+    }
+    const customerMoved = asCustomerMovedNotice(row.payload);
+    if (customerMoved) {
+      await this.applyCustomerMovedNotice(tx, row, customerMoved);
       return;
     }
     const notice = parseNotice(row.payload);
@@ -508,6 +531,147 @@ export class ChatbotRequestNotifyConsumer {
         publishedAt: new Date(),
         lastError: null,
       },
+    });
+  }
+
+  /** Both branch names of a move, resolved at delivery. */
+  private async branchNames(
+    tx: Prisma.TransactionClient,
+    ids: string[],
+  ): Promise<(id: string) => string | null> {
+    const branches = await tx.tenant.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true },
+    });
+    return (id) => branches.find((branch) => branch.id === id)?.name ?? null;
+  }
+
+  /**
+   * move-user-customer / T8 (doc 80 §3.5): `STAFF_MOVED`, one row per
+   * branch of a move. Recipients in the row's branch: `move:User` holders,
+   * plus (target only) the moved person while still an active member there,
+   * flagged `self`. Per-person payload, no email, idempotent per `dedupKey`
+   * (one per move and branch), realtime hook, row PUBLISHED.
+   */
+  private async applyStaffMovedNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: StaffMovedNotice,
+  ): Promise<void> {
+    const sideTenant =
+      notice.side === 'ORIGIN' ? notice.fromTenantId : notice.toTenantId;
+    // The row must belong to the branch it names (never notify another one).
+    if (row.tenantId !== sideTenant)
+      throw new Error('staff moved notice written for another branch');
+    const holders = await usersWithGrants(tx, row.tenantId, STAFF_MOVED_GRANTS);
+    const movedIsMember =
+      notice.side === 'TARGET' &&
+      (await tx.tenantMembership.count({
+        where: {
+          tenantId: row.tenantId,
+          userId: notice.userId,
+          user: { isActive: true },
+        },
+      })) > 0;
+    const recipients = staffMovedRecipients(
+      holders,
+      notice.userId,
+      notice.side,
+      movedIsMember,
+    );
+    if (recipients.length > 0) {
+      const nameOf = await this.branchNames(tx, [
+        notice.fromTenantId,
+        notice.toTenantId,
+      ]);
+      const base: StaffMovedPayload = {
+        side: notice.side,
+        moveId: notice.moveId,
+        userId: notice.userId,
+        userName: notice.userName,
+        fromBranchName: nameOf(notice.fromTenantId),
+        toBranchName: nameOf(notice.toTenantId),
+        keepOrigin: notice.keepOrigin,
+        movedByName: notice.movedByName,
+        reason: notice.reason,
+      };
+      const created = await tx.notification.createManyAndReturn({
+        data: recipients.map((recipient) => ({
+          tenantId: row.tenantId,
+          userId: recipient.userId,
+          type: notice.type,
+          requestId: null,
+          // SAFETY: the payload holds only strings, null, a boolean and `true`.
+          payload: {
+            ...base,
+            ...(recipient.self ? { self: true } : {}),
+          } as unknown as Prisma.InputJsonObject,
+          dedupKey: notice.dedupKey,
+        })),
+        skipDuplicates: true,
+        select: { id: true, userId: true, type: true },
+      });
+      const events = created.map((item) => ({
+        tenantId: row.tenantId,
+        userId: item.userId,
+        notificationId: item.id,
+        type: item.type,
+        requestId: null,
+      }));
+      if (this.events.publishCreatedMany) {
+        await this.events.publishCreatedMany(tx, events);
+      } else {
+        for (const event of events) {
+          await this.events.publishCreated(tx, event);
+        }
+      }
+    }
+    await tx.outboxEvent.update({
+      where: { id: row.id },
+      data: {
+        status: OutboxEventStatus.PUBLISHED,
+        publishedAt: new Date(),
+        lastError: null,
+      },
+    });
+  }
+
+  /**
+   * move-user-customer / T8 (doc 80 §4.3): `CUSTOMER_MOVED`, one row per
+   * branch of a move. Recipients: `move:Customer` holders of the row's
+   * branch; the payload points at that branch's customer. Same delivery as
+   * the other staff notices (no email, idempotent per `dedupKey`).
+   */
+  private async applyCustomerMovedNotice(
+    tx: Prisma.TransactionClient,
+    row: NotifyRow,
+    notice: CustomerMovedNotice,
+  ): Promise<void> {
+    const sideTenant =
+      notice.side === 'ORIGIN' ? notice.fromTenantId : notice.toTenantId;
+    if (row.tenantId !== sideTenant)
+      throw new Error('customer moved notice written for another branch');
+    const nameOf = await this.branchNames(tx, [
+      notice.fromTenantId,
+      notice.toTenantId,
+    ]);
+    const payload: CustomerMovedPayload = {
+      side: notice.side,
+      moveId: notice.moveId,
+      customerId: notice.customerId,
+      customerName: notice.customerName,
+      fromBranchName: nameOf(notice.fromTenantId),
+      toBranchName: nameOf(notice.toTenantId),
+      quotationsMoved: notice.quotationsMoved,
+      movedByName: notice.movedByName,
+      reason: notice.reason,
+    };
+    await this.deliverStaffNotice(tx, row, {
+      type: notice.type,
+      grants: CUSTOMER_MOVED_GRANTS,
+      // SAFETY: the payload holds only strings, null and a number.
+      payload: payload as unknown as Prisma.InputJsonObject,
+      dedupKey: notice.dedupKey,
     });
   }
 

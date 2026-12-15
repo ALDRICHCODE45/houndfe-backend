@@ -9,7 +9,10 @@
  */
 import { Quotation } from './quotation.entity';
 import { QuotationItem } from './quotation-item.entity';
-import { InvalidArgumentError, BusinessRuleViolationError } from '../../shared/domain/domain-error';
+import {
+  InvalidArgumentError,
+  BusinessRuleViolationError,
+} from '../../shared/domain/domain-error';
 
 const TENANT = 'tenant-1';
 const SELLER = 'seller-1';
@@ -17,7 +20,10 @@ const SELLER = 'seller-1';
 const newQuotationId = () => 'q-' + Math.random().toString(36).slice(2, 10);
 const newItemId = () => 'item-' + Math.random().toString(36).slice(2, 10);
 
-const validItemProps = (id = newItemId(), overrides: Record<string, unknown> = {}) => ({
+const validItemProps = (
+  id = newItemId(),
+  overrides: Record<string, unknown> = {},
+) => ({
   id,
   quotationId: 'ignored-by-entity',
   productId: 'prod-001',
@@ -33,7 +39,10 @@ const validItemProps = (id = newItemId(), overrides: Record<string, unknown> = {
 describe('Quotation Entity', () => {
   describe('create — factory validation (T001)', () => {
     it('should create a DRAFT quotation with defaults', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
 
       expect(q.id).toBeDefined();
       expect(q.sellerUserId).toBe(SELLER);
@@ -62,9 +71,9 @@ describe('Quotation Entity', () => {
     });
 
     it('should throw InvalidArgumentError when id is empty', () => {
-      expect(() =>
-        Quotation.create({ id: '', sellerUserId: SELLER }),
-      ).toThrow(InvalidArgumentError);
+      expect(() => Quotation.create({ id: '', sellerUserId: SELLER })).toThrow(
+        InvalidArgumentError,
+      );
     });
 
     it('should throw InvalidArgumentError when sellerUserId is empty', () => {
@@ -160,7 +169,10 @@ describe('Quotation Entity', () => {
 
   describe('lifecycle — addItem / removeItem / clearItems / updateItemQuantity (T004)', () => {
     it('addItem appends a new item to an empty draft', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addItem(validItemProps('item-1'));
 
       expect(q.items).toHaveLength(1);
@@ -168,7 +180,10 @@ describe('Quotation Entity', () => {
     });
 
     it('addItem stacks quantities when product+variant matches', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addItem(validItemProps('item-1', { quantity: 2 }));
       q.addItem(validItemProps('item-2', { quantity: 3 }));
 
@@ -177,7 +192,10 @@ describe('Quotation Entity', () => {
     });
 
     it('updateItemQuantity changes the quantity of an existing item', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addItem(validItemProps('item-1', { quantity: 2 }));
       q.updateItemQuantity('item-1', 7);
 
@@ -185,7 +203,10 @@ describe('Quotation Entity', () => {
     });
 
     it('updateItemQuantity throws when new qty < 1', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addItem(validItemProps('item-1'));
 
       expect(() => q.updateItemQuantity('item-1', 0)).toThrow(
@@ -194,14 +215,20 @@ describe('Quotation Entity', () => {
     });
 
     it('updateItemQuantity throws when item is not found', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       expect(() => q.updateItemQuantity('missing', 5)).toThrow(
         BusinessRuleViolationError,
       );
     });
 
     it('removeItem removes the matching item', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addItem(validItemProps('item-1'));
       q.addItem(validItemProps('item-2', { productId: 'prod-002' }));
 
@@ -212,12 +239,18 @@ describe('Quotation Entity', () => {
     });
 
     it('removeItem throws when item is not found', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       expect(() => q.removeItem('missing')).toThrow(BusinessRuleViolationError);
     });
 
     it('clearItems empties the items array', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addItem(validItemProps('item-1'));
       q.addItem(validItemProps('item-2'));
       q.clearItems();
@@ -227,7 +260,10 @@ describe('Quotation Entity', () => {
 
   describe('lifecycle — cancel + idempotency (T004)', () => {
     it('cancel flips a DRAFT quotation to CANCELLED with the given reason', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       const canceledAt = new Date('2026-07-15T10:00:00Z');
 
       const cancelled = q.cancel('CUSTOMER_REQUEST', canceledAt);
@@ -240,8 +276,14 @@ describe('Quotation Entity', () => {
     });
 
     it('cancel is idempotent when called twice on the same quotation', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
-      const once = q.cancel('PRICE_OBJECTION', new Date('2026-07-15T10:00:00Z'));
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
+      const once = q.cancel(
+        'PRICE_OBJECTION',
+        new Date('2026-07-15T10:00:00Z'),
+      );
       const twice = once.cancel('OTHER', new Date('2026-07-16T10:00:00Z'));
 
       // First cancel sets the canonical cancelReason and canceledAt
@@ -323,7 +365,10 @@ describe('Quotation Entity', () => {
 
   describe('lifecycle — assignCustomer + setGlobalPriceList', () => {
     it('assignCustomer sets customerId and (optionally) auto-seeds price list', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.assignCustomer('cust-1', 'pl-1');
       expect(q.customerId).toBe('cust-1');
       expect(q.globalPriceListId).toBe('pl-1');
@@ -331,7 +376,10 @@ describe('Quotation Entity', () => {
     });
 
     it('assignCustomer preserves cashier-explicit price list (does NOT re-seed)', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.setGlobalPriceList('pl-X', true);
       q.assignCustomer('cust-1', 'pl-1'); // cashier override in effect
 
@@ -340,7 +388,10 @@ describe('Quotation Entity', () => {
     });
 
     it('clearCustomer resets customer and price list when not explicitly set', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.assignCustomer('cust-1', 'pl-1');
       q.clearCustomer();
 
@@ -349,7 +400,10 @@ describe('Quotation Entity', () => {
     });
 
     it('setGlobalPriceList with explicit=true records the cashier override', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.setGlobalPriceList('pl-2', true);
       expect(q.globalPriceListId).toBe('pl-2');
       expect(q.priceListExplicitlySet).toBe(true);
@@ -381,33 +435,48 @@ describe('Quotation Entity', () => {
 
   describe('lifecycle — promotion veto / opt-in cross-clear (T004)', () => {
     it('addVetoedPromotion adds a promotion id to the veto set', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addVetoedPromotion('promo-A');
       expect(q.vetoedPromotionIds).toEqual(['promo-A']);
     });
 
     it('addVetoedPromotion is idempotent', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addVetoedPromotion('promo-A');
       q.addVetoedPromotion('promo-A');
       expect(q.vetoedPromotionIds).toEqual(['promo-A']);
     });
 
     it('removeVetoedPromotion drops the id from the veto set', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addVetoedPromotion('promo-A');
       q.removeVetoedPromotion('promo-A');
       expect(q.vetoedPromotionIds).toEqual([]);
     });
 
     it('optInManualPromotion adds a promotion id to the opted-in set', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.optInManualPromotion('promo-M');
       expect(q.optedInManualPromotionIds).toEqual(['promo-M']);
     });
 
     it('optInManualPromotion cross-clears the veto set (reactivation path)', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.addVetoedPromotion('promo-X');
       q.optInManualPromotion('promo-X');
       expect(q.optedInManualPromotionIds).toEqual(['promo-X']);
@@ -415,7 +484,10 @@ describe('Quotation Entity', () => {
     });
 
     it('addVetoedPromotion cross-clears the opt-in set (veto wins)', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.optInManualPromotion('promo-X');
       q.addVetoedPromotion('promo-X');
       expect(q.optedInManualPromotionIds).toEqual([]);
@@ -423,7 +495,10 @@ describe('Quotation Entity', () => {
     });
 
     it('optOutManualPromotion removes the id from the opted-in set', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.optInManualPromotion('promo-M');
       q.optOutManualPromotion('promo-M');
       expect(q.optedInManualPromotionIds).toEqual([]);
@@ -432,14 +507,20 @@ describe('Quotation Entity', () => {
 
   describe('lifecycle — expiry + lazy status (T004)', () => {
     it('setExpiry updates the expiry date on DRAFT', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       const expiry = new Date('2026-12-31T00:00:00Z');
       q.setExpiry(expiry);
       expect(q.expiresAt).toEqual(expiry);
     });
 
     it('setExpiry(null) clears the expiry', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.setExpiry(new Date('2026-12-31T00:00:00Z'));
       q.setExpiry(null);
       expect(q.expiresAt).toBeNull();
@@ -467,7 +548,10 @@ describe('Quotation Entity', () => {
     });
 
     it('getEffectiveStatus returns DRAFT when no expiry is set', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       const now = new Date('2026-07-15T12:00:00Z');
       expect(q.getEffectiveStatus(now)).toBe('DRAFT');
     });
@@ -490,7 +574,9 @@ describe('Quotation Entity', () => {
         createdAt: new Date(),
         updatedAt: new Date(),
       });
-      expect(q.getEffectiveStatus(new Date('2026-07-15T12:00:00Z'))).toBe('SENT');
+      expect(q.getEffectiveStatus(new Date('2026-07-15T12:00:00Z'))).toBe(
+        'SENT',
+      );
     });
 
     it('getEffectiveStatus flips to EXPIRED when expiry is in the past', () => {
@@ -563,7 +649,10 @@ describe('Quotation Entity', () => {
 
   describe('recomputeTotals', () => {
     it('returns subtotal=0 / discount=0 / total=0 on an empty draft', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       const totals = q.recomputeTotals();
       expect(totals).toEqual({
         subtotalCents: 0,
@@ -573,13 +662,20 @@ describe('Quotation Entity', () => {
     });
 
     it('returns subtotal = Σ (unitPrice × qty), discount = Σ discountAmountCents, total = subtotal - discount', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
-      q.addItem(validItemProps('item-1', { quantity: 2, unitPriceCents: 5000 }));
-      q.addItem(validItemProps('item-2', {
-        productId: 'prod-002',
-        quantity: 3,
-        unitPriceCents: 1000,
-      }));
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
+      q.addItem(
+        validItemProps('item-1', { quantity: 2, unitPriceCents: 5000 }),
+      );
+      q.addItem(
+        validItemProps('item-2', {
+          productId: 'prod-002',
+          quantity: 3,
+          unitPriceCents: 1000,
+        }),
+      );
 
       const totals = q.recomputeTotals();
       expect(totals.subtotalCents).toBe(2 * 5000 + 3 * 1000); // 13000
@@ -588,8 +684,13 @@ describe('Quotation Entity', () => {
     });
 
     it('is idempotent — running twice yields the same totals', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
-      q.addItem(validItemProps('item-1', { quantity: 2, unitPriceCents: 5000 }));
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
+      q.addItem(
+        validItemProps('item-1', { quantity: 2, unitPriceCents: 5000 }),
+      );
 
       const a = q.recomputeTotals();
       const b = q.recomputeTotals();
@@ -597,8 +698,13 @@ describe('Quotation Entity', () => {
     });
 
     it('WU3 — incorporates per-line discountAmountCents into subtotal + discount', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
-      q.addItem(validItemProps('item-1', { quantity: 2, unitPriceCents: 5000 }));
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
+      q.addItem(
+        validItemProps('item-1', { quantity: 2, unitPriceCents: 5000 }),
+      );
       // Apply a 10% discount to item-1 (engine-driven).
       const item = q.items[0];
       item.applyDiscount({
@@ -620,8 +726,13 @@ describe('Quotation Entity', () => {
 
   describe('WU3 — overrideItemPrice (T025)', () => {
     it('marks the line sticky (CUSTOM) and clears prior discount fields', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
-      q.addItem(validItemProps('item-1', { quantity: 1, unitPriceCents: 1000 }));
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
+      q.addItem(
+        validItemProps('item-1', { quantity: 1, unitPriceCents: 1000 }),
+      );
       // Apply a discount first to verify the override clears it.
       q.items[0].applyDiscount({
         type: 'percentage',
@@ -681,7 +792,9 @@ describe('Quotation Entity', () => {
         customerId: 'cust-1',
         globalPriceListId: 'pl-1',
       });
-      q.addItem(validItemProps('item-1', { quantity: 1, unitPriceCents: 5000 }));
+      q.addItem(
+        validItemProps('item-1', { quantity: 1, unitPriceCents: 5000 }),
+      );
 
       const response = q.toResponse();
       expect(response).toMatchObject({
@@ -749,6 +862,53 @@ describe('Quotation Entity', () => {
       expect(persisted().markConvertedToSale('sale-1').folio).toBe(
         'C-202612-000045',
       );
+    });
+  });
+
+  // ── move-user-customer / T10 (doc 80 §4.3) — cancelNote ──────────────
+
+  describe('cancelNote (move-user-customer T10)', () => {
+    const persisted = (overrides: Record<string, unknown> = {}) =>
+      Quotation.fromPersistence({
+        id: 'q-note',
+        sellerUserId: SELLER,
+        customerId: null,
+        globalPriceListId: null,
+        priceListExplicitlySet: false,
+        status: 'CANCELLED',
+        expiresAt: null,
+        cancelReason: 'OTHER',
+        canceledAt: new Date('2026-12-15T10:00:00Z'),
+        manuallyEnded: false,
+        items: [validItemProps('item-1')],
+        vetoedPromotionIds: [],
+        optedInManualPromotionIds: [],
+        folio: 'C-202612-000045',
+        createdAt: new Date('2026-12-04T10:00:00Z'),
+        updatedAt: new Date('2026-12-15T10:00:00Z'),
+        ...overrides,
+      });
+
+    it('a quotation cancelled by a customer move shows its note on the wire, right after canceledAt', () => {
+      const wire = persisted({
+        cancelNote: 'Movida a Norte — C-202612-000003',
+      }).toResponse();
+      expect(wire.cancelNote).toBe('Movida a Norte — C-202612-000003');
+      const keys = Object.keys(wire);
+      expect(keys.indexOf('cancelNote')).toBe(keys.indexOf('canceledAt') + 1);
+    });
+
+    it('a normal cancelled quotation (and a legacy row without the column) shows null', () => {
+      expect(
+        persisted({ cancelNote: null }).toResponse().cancelNote,
+      ).toBeNull();
+      expect(persisted().toResponse().cancelNote).toBeNull();
+    });
+
+    it('cancel() of a draft and a new draft carry no note', () => {
+      const draft = Quotation.create({ id: 'q-new', sellerUserId: SELLER });
+      expect(draft.toResponse().cancelNote).toBeNull();
+      expect(draft.cancel('OTHER').toResponse().cancelNote).toBeNull();
     });
   });
 
@@ -854,7 +1014,10 @@ describe('Quotation Entity', () => {
       });
 
     it('mutates sellerUserId on a DRAFT quotation', () => {
-      const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
+      const q = Quotation.create({
+        id: newQuotationId(),
+        sellerUserId: SELLER,
+      });
       q.assignSeller('seller-2');
       expect(q.sellerUserId).toBe('seller-2');
     });
@@ -1325,7 +1488,9 @@ describe('T9 / S14 — root totals always equal recomputeTotals()', () => {
     const q = Quotation.create({ id: newQuotationId(), sellerUserId: SELLER });
     const discounted = newItemId();
     const rewarded = newItemId();
-    q.addItem(validItemProps(discounted, { quantity: 2, unitPriceCents: 5000 }));
+    q.addItem(
+      validItemProps(discounted, { quantity: 2, unitPriceCents: 5000 }),
+    );
     q.addItem(
       validItemProps(rewarded, {
         productId: 'prod-002',
@@ -1457,7 +1622,9 @@ describe('T9 / S14 — root totals always equal recomputeTotals()', () => {
     expect(totalsOf(sent)).toEqual(expected);
     expect(totalsOf(sent.cancel('OTHER'))).toEqual(expected);
     expect(
-      totalsOf(sent.markConvertedToSale('sale-1', new Date('2026-12-06T11:00:00Z'))),
+      totalsOf(
+        sent.markConvertedToSale('sale-1', new Date('2026-12-06T11:00:00Z')),
+      ),
     ).toEqual(expected);
   });
 });

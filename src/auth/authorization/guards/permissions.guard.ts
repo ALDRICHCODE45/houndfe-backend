@@ -37,12 +37,24 @@
  * The guard also attaches `request.ability` (backward-compatible
  * addition) so the service layer can perform list-scope filtering
  * (driver-only vs route-manager discriminator).
+ *
+ * move-user-customer / T6 (doc 80 §3.4) — on the DENIAL path only (no extra
+ * query for an allowed request): when the JWT branch has no membership for
+ * the person and a staff move took them out of it, the answer is 403
+ * MEMBERSHIP_MOVED instead of INSUFFICIENT_PERMISSIONS. `MembershipMoves` is
+ * exported by AuthModule (every module using this guard imports it); it is
+ * optional so test modules that build the guard with a mocked factory keep
+ * today's answer. If that lookup itself throws (anything but the
+ * MEMBERSHIP_MOVED 403), the guard logs a warning and answers
+ * INSUFFICIENT_PERMISSIONS (L6): the request was denied either way.
  */
 
 import {
   Injectable,
   CanActivate,
   ExecutionContext,
+  Logger,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -51,16 +63,44 @@ import { CaslAbilityFactory } from '../casl-ability.factory';
 import { PERMISSIONS_KEY } from '../decorators/require-permissions.decorator';
 import { ANY_PERMISSIONS_KEY } from '../decorators/require-any-permission.decorator';
 import { SubjectInstanceResolverRegistry } from '../subject-instance-resolver';
+import { isMembershipMovedError, MembershipMoves } from '../membership-moved';
 import { InsufficientPermissionsError } from '../../../shared/domain/domain-error';
 import type { AuthenticatedUser } from '../../interfaces/jwt-payload.interface';
 import type { AppActions, AppSubjects } from '../domain/permission';
 
 @Injectable()
 export class PermissionsGuard implements CanActivate {
+  private readonly logger = new Logger(PermissionsGuard.name);
+
   constructor(
     private readonly reflector: Reflector,
     private readonly caslAbilityFactory: CaslAbilityFactory,
+    @Optional() private readonly membershipMoves?: MembershipMoves,
   ) {}
+
+  /**
+   * The 403 of a denied request: MEMBERSHIP_MOVED when the person was moved
+   * out of the JWT branch (doc 80 §3.4), INSUFFICIENT_PERMISSIONS otherwise.
+   */
+  private async deny(user: AuthenticatedUser): Promise<never> {
+    if (this.membershipMoves && user.tenantId && !user.isSuperAdmin) {
+      try {
+        await this.membershipMoves.assertNotMovedOut(
+          user.userId,
+          user.tenantId,
+        );
+      } catch (error) {
+        if (isMembershipMovedError(error)) throw error;
+        // L6 — the extra lookup failing must not turn a denial into a 500.
+        this.logger.warn(
+          `MEMBERSHIP_MOVED lookup failed for user ${user.userId} in tenant ${user.tenantId}; answering INSUFFICIENT_PERMISSIONS: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    throw new InsufficientPermissionsError();
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     // 1. Get required permissions from decorator metadata
@@ -113,7 +153,7 @@ export class PermissionsGuard implements CanActivate {
       //     is exactly the gap ADR-5 fixes in the next step).
       if (!ability.can(action, subject)) {
         // User lacks this permission → 403
-        throw new InsufficientPermissionsError();
+        return this.deny(user);
       }
 
       // 6b. delivery-routes / WU2 — instance-scoped subject condition
@@ -146,7 +186,7 @@ export class PermissionsGuard implements CanActivate {
       // `detectSubjectType` and the conditions matcher evaluates the
       // `{ driverUserId }` mongo query against the instance).
       if (!ability.can(action, typedSubject as unknown as AppSubjects)) {
-        throw new InsufficientPermissionsError();
+        return this.deny(user);
       }
     }
 
@@ -157,7 +197,7 @@ export class PermissionsGuard implements CanActivate {
         ability.can(action, subject),
       )
     ) {
-      throw new InsufficientPermissionsError();
+      return this.deny(user);
     }
 
     // 7. All permissions present → allow

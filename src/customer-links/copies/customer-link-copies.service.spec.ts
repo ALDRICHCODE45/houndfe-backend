@@ -91,6 +91,8 @@ const FULL = ['create:Customer', 'read:Customer', 'update:Customer'];
 function setup() {
   const store = {
     loadSource: jest.fn().mockResolvedValue(sourceCustomer()),
+    // move-user-customer / T8 — no source archived by a move.
+    movedSource: jest.fn().mockResolvedValue(null),
     findGroup: jest.fn().mockResolvedValue(null),
     findDuplicates: jest.fn().mockResolvedValue([]),
     finishCopyInTx: jest
@@ -817,5 +819,32 @@ describe('CustomerLinkCopies.copyItems', () => {
       sourceCustomerId: 'c-src',
       results: [{ tenantId: 'norte', status: 'CREATED' }],
     });
+  });
+
+  it('a source archived by a move → 409 CUSTOMER_MOVED before anything is read or copied (move-user-customer T8)', async () => {
+    const t = setup();
+    t.store.movedSource.mockResolvedValue({
+      tenantId: 'norte',
+      name: 'Norte',
+      customerId: 'c-norte',
+    });
+    await expect(
+      t.service.copyItems(ACTOR, 'centro', [
+        { sourceCustomerId: 'c-ok', targets: [{ tenantId: 'sur' }] },
+        { sourceCustomerId: 'c-moved', targets: [{ tenantId: 'sur' }] },
+      ]),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        error: 'CUSTOMER_MOVED',
+        movedTo: { tenantId: 'norte', name: 'Norte', customerId: 'c-norte' },
+      },
+    });
+    expect(t.store.movedSource).toHaveBeenCalledWith('centro', [
+      'c-ok',
+      'c-moved',
+    ]);
+    expect(t.store.loadSource).not.toHaveBeenCalled();
+    expect(t.customers.create).not.toHaveBeenCalled();
   });
 });

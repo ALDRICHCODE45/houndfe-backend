@@ -78,6 +78,8 @@ function makeService(reader?: { read: jest.Mock }) {
         },
       ]),
     ),
+    // move-user-customer / T7 — detail movedTo / movedFrom (none here).
+    customerMove: { findFirst: jest.fn(() => Promise.resolve(null)) },
   };
   const tenantPrisma = {
     getClient: () => tenantClient,

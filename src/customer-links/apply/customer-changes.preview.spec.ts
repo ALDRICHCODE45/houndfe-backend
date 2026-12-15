@@ -45,12 +45,21 @@ describe('LinkedCustomerChangesPreview', () => {
       ),
     ),
   };
+  const moved = new Set<string>();
   const store = {
     snapshot: jest.fn((tenantId: string) =>
       Promise.resolve(snapshots[tenantId] ?? null),
     ),
     recordEvent: jest.fn(),
     recordEventInTx: jest.fn(),
+    // move-user-customer / T8 — the customers archived by a move.
+    movedTo: jest.fn((tenantId: string, customerId: string) =>
+      Promise.resolve(
+        moved.has(`${tenantId}|${customerId}`)
+          ? { tenantId: 'otra', name: 'Otra', customerId: 'c-otra' }
+          : null,
+      ),
+    ),
   };
   const authority = {
     accessIn: jest.fn((_u: string, tenantId: string) => {
@@ -72,6 +81,7 @@ describe('LinkedCustomerChangesPreview', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    moved.clear();
     sessionGrants = FULL;
     access = { 't-a': FULL, 't-b': FULL };
     members = [
@@ -250,5 +260,21 @@ describe('LinkedCustomerChangesPreview', () => {
     await expect(run(['comments'])).rejects.toMatchObject({
       code: 'ENTITY_NOT_FOUND',
     });
+  });
+
+  it('move-user-customer / T8: the source moved → 409 CUSTOMER_MOVED; a branch whose customer moved away → skipReason CUSTOMER_MOVED (wins over NO_PERMISSION)', async () => {
+    moved.add(`${SESSION}|c-src`);
+    await expect(run(['comments'])).rejects.toMatchObject({
+      status: 409,
+      response: { error: 'CUSTOMER_MOVED' },
+    });
+    moved.clear();
+    moved.add('t-a|c-a');
+    access['t-a'] = [['read', 'Customer']];
+    const out = await run(['comments']);
+    expect(out.branches.map((b) => [b.tenantId, b.skipReason])).toEqual([
+      ['t-a', 'CUSTOMER_MOVED'],
+      ['t-b', undefined],
+    ]);
   });
 });

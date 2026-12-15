@@ -266,7 +266,10 @@ describe('SalesService', () => {
   let outboxWriter: ReturnType<typeof makeMockOutboxWriter>;
   let saleCommentRepo: ReturnType<typeof makeMockSaleCommentRepo>;
   let posEvaluateUseCase: ReturnType<typeof makeMockPosEvaluateUseCase>;
-  let tenantPrisma: Pick<TenantPrismaService, 'getTenantId' | 'getClient'>;
+  let tenantPrisma: Pick<
+    TenantPrismaService,
+    'getTenantId' | 'getClient' | 'runInTransaction'
+  >;
   // Custom Payment Methods (custom-payment-methods / WU2 — D3): the
   // Symbol-injected `IPaymentMethodResolver` mock. Stored at the
   // top level so new WU2 tests can assert calls / override behavior
@@ -287,6 +290,9 @@ describe('SalesService', () => {
     promotionUsageRepo = makeMockPromotionUsageRepo();
     tenantPrisma = {
       getTenantId: jest.fn(() => 'tenant-1'),
+      // move-user-customer / T7 — assignCustomer saves in a transaction
+      // after the CUSTOMER_MOVED re-check ($queryRaw below: not moved).
+      runInTransaction: jest.fn(<T>(work: () => Promise<T>) => work()),
       getClient: jest.fn(
         () =>
           ({
@@ -312,6 +318,9 @@ describe('SalesService', () => {
                 .fn()
                 .mockResolvedValue({ shippingChargeCents: 0, paidCents: 0 }),
             },
+            // move-user-customer / T7 — the charge's CUSTOMER_MOVED check
+            // (a customer that was not moved).
+            customer: { findFirst: jest.fn().mockResolvedValue(null) },
           }) as never,
       ),
     };
@@ -1798,6 +1807,7 @@ describe('SalesService', () => {
       const sale = makeDraftSale();
       saleRepo.findById.mockResolvedValue(sale);
       const prismaClient = {
+        $queryRaw: jest.fn().mockResolvedValue([]), // T7 — not moved
         customer: {
           findUnique: jest
             .fn()
@@ -1878,6 +1888,7 @@ describe('SalesService', () => {
       const sale = makeDraftSale({ customerId: draftResponse.customer.id });
       saleRepo.findById.mockResolvedValue(sale);
       const prismaClient = {
+        $queryRaw: jest.fn().mockResolvedValue([]), // T7 — not moved
         customer: {
           findUnique: jest.fn().mockResolvedValue({
             id: draftResponse.customer.id,
@@ -2182,6 +2193,7 @@ describe('SalesService', () => {
         tenantPrisma.getClient = jest.fn(
           () =>
             ({
+              $queryRaw: jest.fn().mockResolvedValue([]), // T7 — not moved
               customer: {
                 findUnique: jest.fn().mockResolvedValue({ id: OTHER }),
               },
@@ -2216,6 +2228,7 @@ describe('SalesService', () => {
         tenantPrisma.getClient = jest.fn(
           () =>
             ({
+              $queryRaw: jest.fn().mockResolvedValue([]), // T7 — not moved
               customer: {
                 findUnique: jest.fn().mockResolvedValue({ id: CUSTOMER }),
               },
@@ -4372,6 +4385,8 @@ describe('SalesService', () => {
               globalPriceList: {
                 findFirst: jest.fn().mockResolvedValue({ id: 'gpl-publico' }),
               },
+              // move-user-customer / T7 — the charge's CUSTOMER_MOVED check.
+              customer: { findFirst: jest.fn().mockResolvedValue(null) },
             }) as never,
         );
       });
@@ -10923,6 +10938,7 @@ describe('SalesService', () => {
 
       // Customer exists in the tenant prisma (assignCustomer preloads it).
       (tenantPrisma.getClient as jest.Mock).mockReturnValue({
+        $queryRaw: jest.fn().mockResolvedValue([]), // T7 — not moved
         customer: {
           findUnique: jest.fn().mockResolvedValue({ id: customerId }),
         },
@@ -15404,6 +15420,7 @@ describe('SalesService', () => {
       customerRow: { id: string; globalPriceListId?: string | null } | null,
     ) {
       return {
+        $queryRaw: jest.fn().mockResolvedValue([]), // T7 — not moved
         customer: {
           findUnique: jest.fn().mockResolvedValue(customerRow),
         },

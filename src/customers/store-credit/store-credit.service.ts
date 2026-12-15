@@ -23,6 +23,10 @@
  * customer row (ledger) → refund insert.
  *
  * Unknown customer (or of another sucursal) → 404 CUSTOMER_NOT_FOUND.
+ * move-user-customer / T10 (doc 80 §4.4) — a customer archived by a move →
+ * 409 CUSTOMER_MOVED {movedTo}, read on the customer row under the ledger
+ * lock (so it serializes with the move, which takes it FOR UPDATE); the
+ * idempotency slot rolls back with it.
  */
 import {
   BadRequestException,
@@ -45,7 +49,7 @@ import {
 } from '../../sales/refunds/refund-view';
 import {
   applyStoreCreditMovement,
-  lockStoreCreditBalance,
+  lockStoreCreditBalanceNotMoved,
   storeCreditInsufficient,
   toMovementViews,
   type StoreCreditMovementView,
@@ -204,6 +208,9 @@ export class StoreCreditService {
       requestHash,
       customerId,
       async (tx, tenantId) => {
+        // move-user-customer / T10 — 409 CUSTOMER_MOVED on the locked row
+        // (the ledger's lock, taken again below as a no-op).
+        await lockStoreCreditBalanceNotMoved(tx, tenantId, customerId);
         const row = await applyStoreCreditMovement(tx, tenantId, {
           customerId,
           type: 'MANUAL_ADJUST',
@@ -246,8 +253,9 @@ export class StoreCreditService {
       customerId,
       async (tx, tenantId) => {
         // Customer row first (the ledger lock), then the refund insert.
+        // move-user-customer / T10 — 409 CUSTOMER_MOVED on that locked row.
         const available =
-          (await lockStoreCreditBalance(tx, tenantId, customerId)) ?? 0;
+          (await lockStoreCreditBalanceNotMoved(tx, tenantId, customerId)) ?? 0;
         if (dto.amountCents > available) {
           throw storeCreditInsufficient(available);
         }

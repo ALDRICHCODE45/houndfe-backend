@@ -6,6 +6,7 @@
  */
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
+import { TenantsModule } from '../tenants/tenants.module';
 import { AdminUserController } from './admin-user.controller';
 import { AdminRoleController } from './admin-role.controller';
 import { AdminPermissionController } from './admin-permission.controller';
@@ -18,6 +19,7 @@ import { AdminPaymentMethodModule } from './payment-methods/admin-payment-method
 @Module({
   imports: [
     AuthModule, // Provides repository tokens, guards, ability factory
+    TenantsModule, // move-user-customer / T5 — membership checks (POST, create-options)
     AdminPaymentDetailModule, // Q1 / WU1 — nested PaymentDetail CRUD
     AdminPaymentMethodModule, // custom-payment-methods / WU1 — tender-method catalog CRUD; exports PAYMENT_METHOD_RESOLVER
   ],

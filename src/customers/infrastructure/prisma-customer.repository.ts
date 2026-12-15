@@ -7,6 +7,7 @@ import { CustomerHasActiveBackordersError } from '../domain/customer-has-active-
 import { CustomerHasOpenDebtError } from '../domain/customer-has-open-debt.error';
 import { CustomerHasStoreCreditError } from '../domain/customer-has-store-credit.error';
 import { mapDeadlockToConflict } from '../domain/concurrent-lock-conflict.error';
+import { customerMovedError } from '../domain/customer-moved.error';
 
 /** Backorders that still hold a place in the queue or a reservation. */
 const ACTIVE_BACKORDER_STATUSES = ['WAITING', 'RESERVED'] as const;
@@ -16,6 +17,47 @@ const TERMINAL_BACKORDER_STATUSES = [
   'EXPIRED',
   'CANCELLED',
 ] as const;
+
+/**
+ * audit-fixes D14 — a customer's open debt: Σ `openDebtCents` of its
+ * CONFIRMED sales (the listing metrics definition). The ONE place of that
+ * rule: the DELETE refusal below and the customer move (doc 80 §4.1,
+ * CUSTOMER_HAS_OPEN_DEBT) both read it here. `tenantId` is required on an
+ * unscoped client (the move); a tenant-scoped client already filters.
+ */
+export async function customerOpenDebtCents(
+  db: {
+    sale: {
+      aggregate(args: {
+        where: Prisma.SaleWhereInput;
+        _sum: { openDebtCents: true };
+      }): PromiseLike<{ _sum: { openDebtCents: number | null } }>;
+    };
+  },
+  customerId: string,
+  tenantId?: string,
+): Promise<number> {
+  const debt = await db.sale.aggregate({
+    where: {
+      ...(tenantId ? { tenantId } : {}),
+      customerId,
+      status: 'CONFIRMED',
+    },
+    _sum: { openDebtCents: true },
+  });
+  return debt._sum.openDebtCents ?? 0;
+}
+
+/**
+ * bot-sale-cancel / S11 — the customer's store credit («saldo a favor»):
+ * the balance column of its row, read under the row lock by whoever must
+ * not race the ledger (DELETE, the customer move).
+ */
+export function customerStoreCreditCents(
+  row: { storeCreditBalanceCents: number | bigint | null } | undefined,
+): number {
+  return Number(row?.storeCreditBalanceCents ?? 0);
+}
 
 @Injectable()
 export class PrismaCustomerRepository implements ICustomerRepository {
@@ -145,10 +187,30 @@ export class PrismaCustomerRepository implements ICustomerRepository {
         // the store credit ledger locks the same row first, so no credit can
         // land after the check.
         const locked = await tx.$queryRaw<
-          Array<{ id: string; storeCreditBalanceCents: number }>
+          Array<{
+            id: string;
+            storeCreditBalanceCents: number;
+            movedToTenantId?: string | null;
+            movedToCustomerId?: string | null;
+          }>
         >`
-        SELECT id, "storeCreditBalanceCents" FROM customers WHERE id = ${id} AND "tenantId" = ${tenantId} FOR UPDATE
+        SELECT id, "storeCreditBalanceCents", "movedToTenantId", "movedToCustomerId" FROM customers WHERE id = ${id} AND "tenantId" = ${tenantId} FOR UPDATE
       `;
+        // move-user-customer / T8 (doc 80 §4.4) — a customer archived by a
+        // move is never deleted (its trail and the target's movedFrom point
+        // at it). Read on the locked row: the move takes it FOR UPDATE too.
+        const moved = locked?.[0];
+        if (moved?.movedToTenantId && moved.movedToCustomerId) {
+          const target = await tx.tenant.findUnique({
+            where: { id: moved.movedToTenantId },
+            select: { name: true },
+          });
+          throw customerMovedError({
+            tenantId: moved.movedToTenantId,
+            name: target?.name ?? '',
+            customerId: moved.movedToCustomerId,
+          });
+        }
         // customer-pets / T3 — the cascades below SET NULL the customer's sales
         // and delete its pets (which SET NULL their sale lines). POS draft writes
         // lock sales row → pets → lines, so take the same order up front instead
@@ -160,16 +222,10 @@ export class PrismaCustomerRepository implements ICustomerRepository {
         await tx.$queryRaw`
         SELECT id FROM customer_pets WHERE "customerId" = ${id} AND "tenantId" = ${tenantId} ORDER BY id FOR UPDATE
       `;
-        const debt = await tx.sale.aggregate({
-          where: { customerId: id, status: 'CONFIRMED' },
-          _sum: { openDebtCents: true },
-        });
-        if ((debt._sum.openDebtCents ?? 0) > 0) {
+        if ((await customerOpenDebtCents(tx, id)) > 0) {
           throw new CustomerHasOpenDebtError();
         }
-        const storeCreditCents = Number(
-          locked?.[0]?.storeCreditBalanceCents ?? 0,
-        );
+        const storeCreditCents = customerStoreCreditCents(locked?.[0]);
         if (storeCreditCents > 0) {
           throw new CustomerHasStoreCreditError(storeCreditCents);
         }

@@ -64,6 +64,8 @@ describe('PERMISSION_REGISTRY — export:Customer (customers bulk export)', () =
       'delete',
       'manage',
       'export',
+      // move-user-customer / T5 (S6; doc 80 §2): additive move:Customer.
+      'move',
     ]);
   });
 

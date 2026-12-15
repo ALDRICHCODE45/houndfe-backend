@@ -24,6 +24,7 @@
 import { Prisma, type StoreCreditMovementType } from '@prisma/client';
 import { BusinessRuleViolationError } from '../../shared/domain/domain-error';
 import type { TenantPrismaService } from '../../shared/prisma/tenant-prisma.service';
+import { customerMovedError } from '../domain/customer-moved.error';
 
 type TenantClient = ReturnType<TenantPrismaService['getClient']>;
 
@@ -89,6 +90,47 @@ export async function lockStoreCreditBalance(
     WHERE "id" = ${customerId} AND "tenantId" = ${tenantId}
     FOR NO KEY UPDATE`);
   return rows.length === 0 ? null : Number(rows[0].balance);
+}
+
+/**
+ * move-user-customer / T10 (doc 80 §4.4) — the staff store-credit routes
+ * (adjustment, payout) refuse a customer archived by a move with 409
+ * CUSTOMER_MOVED. Takes the ledger's own lock (`FOR NO KEY UPDATE`, which
+ * waits for a move holding the row `FOR UPDATE`) and reads `movedTo` on the
+ * locked row, so a move can neither slip in after the check nor be missed.
+ * Returns the balance like `lockStoreCreditBalance` (null = no row); the
+ * ledger write that follows re-locks in the same transaction (a no-op).
+ */
+export async function lockStoreCreditBalanceNotMoved(
+  tx: TenantClient,
+  tenantId: string,
+  customerId: string,
+): Promise<number | null> {
+  const rows = await tx.$queryRaw<
+    Array<{
+      balance: number;
+      movedToTenantId: string | null;
+      movedToCustomerId: string | null;
+    }>
+  >(Prisma.sql`
+    SELECT "storeCreditBalanceCents" AS "balance", "movedToTenantId", "movedToCustomerId"
+    FROM "customers"
+    WHERE "id" = ${customerId} AND "tenantId" = ${tenantId}
+    FOR NO KEY UPDATE`);
+  const row = rows[0];
+  if (!row) return null;
+  if (row.movedToTenantId && row.movedToCustomerId) {
+    const target = await tx.tenant.findUnique({
+      where: { id: row.movedToTenantId },
+      select: { name: true },
+    });
+    throw customerMovedError({
+      tenantId: row.movedToTenantId,
+      name: target?.name ?? '',
+      customerId: row.movedToCustomerId,
+    });
+  }
+  return Number(row.balance);
 }
 
 /**

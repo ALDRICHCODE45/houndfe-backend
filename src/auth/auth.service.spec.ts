@@ -87,6 +87,11 @@ describe('AuthService - login multi-tenant flow', () => {
       role: {
         findFirst: jest.fn(),
       },
+      // doc 80 §3.4 — refresh asks whether the token's branch was left by a
+      // staff move (none here: today's behaviour).
+      staffMove: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
     };
 
     const otp = {
@@ -923,6 +928,11 @@ describe('AuthService - switchTenant', () => {
       },
       role: {
         findFirst: jest.fn(),
+      },
+      // doc 80 §3.4 — refresh asks whether the token's branch was left by a
+      // staff move (none here: today's behaviour).
+      staffMove: {
+        findFirst: jest.fn().mockResolvedValue(null),
       },
     };
 

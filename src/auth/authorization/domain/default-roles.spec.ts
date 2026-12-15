@@ -17,6 +17,7 @@ import {
   DEFAULT_TENANT_ROLES,
   LINKED_CUSTOMER_MONEY_GRANTS,
   MOVE_SALE_GRANTS,
+  MOVE_USER_CUSTOMER_GRANTS,
   DRIVER_DEFAULT_GRANTS,
   MANAGER_DEFAULT_GRANTS,
   OBSOLETE_ROLE_GRANTS,
@@ -207,6 +208,7 @@ describe('scripts/ops/grant-audit-wave1-permissions.cjs mirrors the definitions'
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
           ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
           ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -353,6 +355,7 @@ describe('D-3 — (old seed − obsolete) + wave-1 delta + r2 delta + barcode de
         ...keys(BOT_SALE_CANCEL_GRANTS[name] ?? []),
         ...keys(LINKED_CUSTOMER_MONEY_GRANTS[name] ?? []),
         ...keys(MOVE_SALE_GRANTS[name] ?? []),
+        ...keys(MOVE_USER_CUSTOMER_GRANTS[name] ?? []),
       ]);
       expect([...result].sort()).toEqual(keys(role.grants).sort());
     },
@@ -623,6 +626,7 @@ describe('po-receiving — procurement receiving grants', () => {
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
           ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
           ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -718,6 +722,7 @@ describe('branch-transfers — transfer grants', () => {
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
           ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
           ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -806,6 +811,7 @@ describe('customer-credit — credit grants', () => {
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
           ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
           ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -905,6 +911,7 @@ describe('bot-sale-cancel — refund deduction and cancellation approval grants'
           ...keys(BOT_SALE_CANCEL_GRANTS[r.name] ?? []),
           ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
           ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -1003,6 +1010,7 @@ describe('linked-customers — shared money grants', () => {
         const delta = new Set([
           ...keys(LINKED_CUSTOMER_MONEY_GRANTS[r.name] ?? []),
           ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
         ]);
         return {
           name: r.name,
@@ -1040,11 +1048,11 @@ describe('move-sale — move:Sale grant', () => {
     ).toEqual({ Manager: NEW_KEYS });
   });
 
-  it('it is the only registered `move` permission', () => {
+  it('it is the only registered `move` permission on Sale', () => {
     expect(
-      PERMISSION_REGISTRY.filter((p) => String(p.action) === 'move').map(
-        grantKey,
-      ),
+      PERMISSION_REGISTRY.filter(
+        (p) => String(p.action) === 'move' && p.subject === 'Sale',
+      ).map(grantKey),
     ).toEqual(NEW_KEYS);
   });
 
@@ -1081,7 +1089,91 @@ describe('move-sale — move:Sale grant', () => {
       })),
     ).toEqual(
       DEFAULT_TENANT_ROLES.map((r) => {
-        const delta = new Set(keys(MOVE_SALE_GRANTS[r.name] ?? []));
+        const delta = new Set([
+          ...keys(MOVE_SALE_GRANTS[r.name] ?? []),
+          ...keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []),
+        ]);
+        return {
+          name: r.name,
+          grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
+        };
+      }),
+    );
+  });
+});
+
+/**
+ * move-user-customer / T5 (S6; doc 80 §2) — move:User («Mover empleado») and
+ * move:Customer («Mover cliente»), needed in BOTH sucursales (origin and
+ * target). The factory Manager gets them (top factory role: no rank
+ * propagation); nobody else. Existing databases:
+ * scripts/ops/grant-move-user-customer-permissions.cjs, run after the
+ * move-sale script.
+ */
+describe('move-user-customer — move:User and move:Customer grants', () => {
+  const moveScript =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../../../scripts/ops/grant-move-user-customer-permissions.cjs') as {
+      ROLE_GRANTS: Record<string, Array<{ subject: string; action: string }>>;
+      FACTORY_PRE_MOVE_USER_CUSTOMER_ROLES: Array<{
+        name: string;
+        grants: Array<{ subject: string; action: string }>;
+      }>;
+    };
+  const NEW_KEYS = ['User:move', 'Customer:move'];
+
+  it('the delta is exactly move:User and move:Customer, Manager only', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(MOVE_USER_CUSTOMER_GRANTS).map(([k, v]) => [k, keys(v)]),
+      ),
+    ).toEqual({ Manager: NEW_KEYS });
+  });
+
+  it('the registered `move` permissions are move:Sale, move:User and move:Customer, with Spanish labels', () => {
+    const rows = PERMISSION_REGISTRY.filter((p) => String(p.action) === 'move');
+    expect(rows.map(grantKey)).toEqual(['Sale:move', ...NEW_KEYS]);
+    expect(
+      rows
+        .filter((p) => p.subject !== 'Sale')
+        .map((p) => p.description.split(' (')[0]),
+    ).toEqual(['Mover empleado', 'Mover cliente']);
+  });
+
+  it('only the factory Manager holds them', () => {
+    for (const role of DEFAULT_TENANT_ROLES) {
+      const held = keys(role.grants);
+      for (const key of NEW_KEYS)
+        expect(held.includes(key)).toBe(role.name === 'Manager');
+    }
+  });
+
+  it('prisma/seed.ts gives the Manager move:User and move:Customer', () => {
+    const manager = seedArray('managerPermissionKeys');
+    for (const key of NEW_KEYS) expect(manager).toContain(key);
+  });
+
+  it('the ops script mirrors MOVE_USER_CUSTOMER_GRANTS', () => {
+    expect(moveScript.ROLE_GRANTS).toEqual(
+      Object.fromEntries(
+        Object.entries(MOVE_USER_CUSTOMER_GRANTS).map(([k, v]) => [
+          k,
+          v.map(({ subject, action }) => ({ subject, action })),
+        ]),
+      ),
+    );
+  });
+
+  it('the script pre-move-user-customer baseline = DEFAULT_TENANT_ROLES minus this delta', () => {
+    const toSorted = (list: string[]) => [...new Set(list)].sort();
+    expect(
+      moveScript.FACTORY_PRE_MOVE_USER_CUSTOMER_ROLES.map((r) => ({
+        name: r.name,
+        grants: toSorted(r.grants.map((gr) => `${gr.subject}:${gr.action}`)),
+      })),
+    ).toEqual(
+      DEFAULT_TENANT_ROLES.map((r) => {
+        const delta = new Set(keys(MOVE_USER_CUSTOMER_GRANTS[r.name] ?? []));
         return {
           name: r.name,
           grants: toSorted(keys(r.grants).filter((k) => !delta.has(k))),
