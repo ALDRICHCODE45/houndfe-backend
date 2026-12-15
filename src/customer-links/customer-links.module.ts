@@ -36,6 +36,8 @@ import { LinkedCustomersPreferenceController } from './linked-customers-preferen
 import { LinkedCustomersController } from './linked-read/linked-customers.controller';
 import { LinkedCustomersReader } from './linked-read/linked-customers.reader';
 import { LinkedCustomersRepository } from './linked-read/linked-customers.repository';
+import { LinkedSalesController } from './linked-read/linked-sales.controller';
+import { LinkedSalesReader } from './linked-read/linked-sales.reader';
 
 @Module({
   // T8: preview / apply of linked edits (§6, apply/), in its own module.
@@ -44,10 +46,13 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
   // T5: duplicate check (§5.1, duplicates/), pair decisions and inbox
   // (§5.2, §5.4, decisions/), `POST /customer-links` (§5.5, link/).
   // T10: `GET /customers/:id/link-history` (§7, history/).
+  // move-user-customer / T8: `GET /customers/:id/linked/:tenantId/sales`
+  // (doc 80 §4.4, linked-read/).
   controllers: [
     CustomerLinksController,
     LinkedCustomersPreferenceController,
     LinkedCustomersController,
+    LinkedSalesController,
     DuplicateCheckController,
     CustomerDecisionsController,
     CustomerLinkController,
@@ -59,6 +64,7 @@ import { LinkedCustomersRepository } from './linked-read/linked-customers.reposi
     LinkedCustomersPreference,
     LinkedCustomersRepository,
     LinkedCustomersReader,
+    LinkedSalesReader,
     CustomerLinkStore,
     CustomerLinker,
     DuplicateCheckStore,
