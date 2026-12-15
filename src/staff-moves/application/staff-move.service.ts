@@ -802,7 +802,7 @@ export class StaffMoveService {
       blockers.push(
         blocker(
           'NO_PERMISSION',
-          'No tenés permiso para mover empleados en esta sucursal.',
+          'No tienes permiso para mover empleados en esta sucursal.',
         ),
       );
     const [user, originRoles] = await Promise.all([
@@ -827,7 +827,7 @@ export class StaffMoveService {
     }
     const name = firstName(user.name);
     if (userId === actorId)
-      blockers.push(blocker('SELF', 'No te podés mover a vos.'));
+      blockers.push(blocker('SELF', 'No puedes mover tu propia cuenta.'));
     if (await this.reader.isSuperAdmin(db, userId))
       blockers.push(
         blocker('SUPER_ADMIN', 'Las cuentas globales no se mueven.'),
@@ -851,7 +851,7 @@ export class StaffMoveService {
         blockers.push(
           blocker(
             'INSUFFICIENT_RANK',
-            `${name} tiene permisos que vos no tenés.`,
+            `${name} tiene permisos que tú no tienes.`,
           ),
         );
       }
@@ -863,7 +863,7 @@ export class StaffMoveService {
         blockers.push(
           blocker(
             'ACCOUNT_MANAGED_ELSEWHERE',
-            `${name} también trabaja en una sucursal donde no podés mover empleados.`,
+            `${name} también trabaja en una sucursal donde no puedes mover empleados.`,
             { tenantIds: unmanaged },
           ),
         );
@@ -980,7 +980,7 @@ export class StaffMoveService {
     if (access.kind === 'NOT_A_MEMBER')
       return {
         view: view(null, [
-          blocker('NOT_A_MEMBER', 'No sos miembro de esa sucursal.'),
+          blocker('NOT_A_MEMBER', 'No eres miembro de esa sucursal.'),
         ]),
         ability: null,
       };
@@ -997,7 +997,7 @@ export class StaffMoveService {
         view: view(name, [
           blocker(
             'NO_PERMISSION',
-            'No tenés permiso para mover empleados en esa sucursal.',
+            'No tienes permiso para mover empleados en esa sucursal.',
           ),
         ]),
         ability: null,
@@ -1027,7 +1027,7 @@ export class StaffMoveService {
         rank.push(
           blocker(
             'INSUFFICIENT_RANK',
-            'En esa sucursal tiene permisos que vos no tenés.',
+            'En esa sucursal tiene permisos que tú no tienes.',
           ),
         );
       }

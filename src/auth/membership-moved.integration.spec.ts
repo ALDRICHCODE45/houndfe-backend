@@ -230,6 +230,40 @@ describeDb('MEMBERSHIP_MOVED (PostgreSQL)', () => {
     ).toBe(true);
   });
 
+  it('GET /auth/me/permissions answers 403 MEMBERSHIP_MOVED after a move out (same body as /auth/me)', async () => {
+    const s = await seed();
+    await moved(s);
+    await expect(auth.getUserPermissions(s.principal)).rejects.toEqual(
+      movedTo(s.norte.id),
+    );
+  });
+
+  it('GET /auth/me/permissions: a normal member, a plain DELETE and a global super admin keep today behaviour (regression)', async () => {
+    const s = await seed();
+    await expect(auth.getUserPermissions(s.principal)).resolves.toEqual({
+      permissions: [{ action: 'read', subject: 'Product' }],
+      permissionCodes: ['read:Product'],
+    });
+    await expect(
+      auth.getUserPermissions({
+        ...s.principal,
+        tenantId: null,
+        tenantSlug: null,
+        isSuperAdmin: true,
+      }),
+    ).resolves.toEqual({
+      permissions: [{ action: 'manage', subject: 'all' }],
+      permissionCodes: ['manage:all'],
+    });
+    await db.tenantMembership.deleteMany({
+      where: { userId: s.ana, tenantId: s.centro.id },
+    });
+    await expect(auth.getUserPermissions(s.principal)).resolves.toEqual({
+      permissions: [],
+      permissionCodes: [],
+    });
+  });
+
   it('switch-tenant to the new branch works after the move (regression)', async () => {
     const s = await seed();
     await moved(s);

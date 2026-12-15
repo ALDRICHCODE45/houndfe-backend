@@ -617,6 +617,20 @@ export class AuthService {
 
     if (!permissions) throw new EntityNotFoundError('User', user.userId);
 
+    // move-user-customer / T6 (S7) — same rule as GET /auth/me: the JWT
+    // branch has no membership and a staff move took the person out of it
+    // → 403 MEMBERSHIP_MOVED. Only checked on an empty list (no extra query
+    // for a member with permissions); findMembershipMove re-checks the
+    // membership, so a member whose roles grant nothing still gets `[]`.
+    if (permissions.length === 0 && user.tenantId != null) {
+      const move = await findMembershipMove(
+        this.prisma,
+        user.userId,
+        user.tenantId,
+      );
+      if (move) throw membershipMovedError(move);
+    }
+
     const permissionCodes = permissions.map((p) => `${p.action}:${p.subject}`);
 
     return { permissions, permissionCodes };
