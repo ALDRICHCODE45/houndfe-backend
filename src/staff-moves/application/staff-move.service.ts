@@ -48,7 +48,12 @@
  * realtime last) and its bot feed; that code is outside this module, so the
  * preview only warns (LIVE_CHAT_WILL_END) and the session ends through the
  * live-session idle sweep once the person (no longer a member) stops
- * answering. Notices (STAFF_MOVED) are phase 4.
+ * answering.
+ *
+ * Phase 4 (§3.3 step 6, §3.5): the STAFF_MOVED notice of each branch is an
+ * outbox row written in the move's transaction (like SALE_MOVED, doc 79):
+ * a rollback leaves none and a replay (which returns before any write)
+ * writes none. `history` reads the trail of one person for one branch.
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -68,6 +73,7 @@ import {
 import type { AppAbility } from '../../auth/authorization/domain/permission';
 import { applyRequestPatch } from '../../chatbot-requests/infrastructure/chatbot-request-writes';
 import type { TenantClient } from '../../chatbot-requests/infrastructure/chatbot-request-writes';
+import { enqueueStaffMovedNotices } from '../../notifications/infrastructure/move-notices.writer';
 import { BranchAuthority } from '../../product-links/branch-authority';
 import { PrismaService } from '../../shared/prisma/prisma.service';
 import {
@@ -143,6 +149,25 @@ export interface StaffMoveResult {
   kept: number;
   movedAt: string;
   movedBy: { id: string; name: string };
+}
+
+/** §3.5 — one entry of GET /users/:userId/moves. */
+export interface StaffMoveHistoryItem {
+  id: string;
+  from: { tenantId: string; name: string };
+  to: { tenantId: string; name: string };
+  keepOrigin: boolean;
+  fromRoleNames: string[];
+  toRoleNames: string[];
+  reason: string;
+  reassigned: number;
+  kept: number;
+  movedAt: string;
+  movedBy: { id: string; name: string };
+}
+
+export interface StaffMoveHistoryView {
+  items: StaffMoveHistoryItem[];
 }
 
 interface PersonAssessment {
@@ -234,6 +259,64 @@ export class StaffMoveService {
   ) {}
 
   // ── §3.1 ────────────────────────────────────────────────────────────────
+  /**
+   * §3.5 (phase 4) — the person's moves that touch the session branch
+   * (from or to it), newest first: the «Historial» of the profile. A move
+   * between two other branches is never read (the WHERE names this branch),
+   * so nothing of another branch's trail leaks. `reassigned` / `kept` come
+   * from the stored plan; the idempotency key and the request hash are never
+   * exposed. Unknown person or no moves → `{ items: [] }`.
+   */
+  async history(
+    sessionTenantId: string,
+    userId: string,
+  ): Promise<StaffMoveHistoryView> {
+    const rows = await this.prisma.staffMove.findMany({
+      where: {
+        userId,
+        OR: [
+          { fromTenantId: sessionTenantId },
+          { toTenantId: sessionTenantId },
+        ],
+      },
+      orderBy: [{ movedAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        keepOrigin: true,
+        fromRoleNames: true,
+        toRoleNames: true,
+        reason: true,
+        resolutionsJson: true,
+        movedAt: true,
+        fromTenant: { select: { id: true, name: true } },
+        toTenant: { select: { id: true, name: true } },
+        movedBy: { select: { id: true, name: true } },
+      },
+    });
+    const count = (value: unknown) => (Array.isArray(value) ? value.length : 0);
+    return {
+      items: rows.map((row) => {
+        const json = (row.resolutionsJson ?? {}) as {
+          reassigned?: unknown;
+          kept?: unknown;
+        };
+        return {
+          id: row.id,
+          from: { tenantId: row.fromTenant.id, name: row.fromTenant.name },
+          to: { tenantId: row.toTenant.id, name: row.toTenant.name },
+          keepOrigin: row.keepOrigin,
+          fromRoleNames: row.fromRoleNames,
+          toRoleNames: row.toRoleNames,
+          reason: row.reason,
+          reassigned: count(json.reassigned),
+          kept: count(json.kept),
+          movedAt: row.movedAt.toISOString(),
+          movedBy: { id: row.movedBy.id, name: row.movedBy.name },
+        };
+      }),
+    };
+  }
+
   async eligibility(
     actorId: string,
     originTenantId: string,
@@ -515,6 +598,19 @@ export class StaffMoveService {
       movedBy: { id: actorId, name: actorName },
     };
     const nameOf = new Map(roles.map((r) => [r.id, r.name]));
+    // 6) Phase 4 (§3.3 step 6) — STAFF_MOVED for both branches, in this
+    // transaction (a rollback or a replay writes none; delivered later).
+    await enqueueStaffMovedNotices(tx, {
+      moveId,
+      userId,
+      userName: current.person.user.name,
+      fromTenantId: originTenantId,
+      toTenantId: targetTenantId,
+      keepOrigin,
+      movedByUserId: actorId,
+      movedByName: actorName,
+      reason: input.reason,
+    });
     await this.record(tx, {
       id: moveId,
       userId,

@@ -26,6 +26,23 @@ describe('StaffMovesController (doc 80 §3)', () => {
     expect(perms('move')).toEqual([['move', 'User']]);
   });
 
+  it('phase 4 — GET /users/:userId/moves: read:TenantMembership in the session branch, no-store, origin from the JWT', async () => {
+    expect(perms('history')).toEqual([['read', 'TenantMembership']]);
+    const headers = Reflect.getMetadata(
+      '__headers__',
+      StaffMovesController.prototype.history as object,
+    ) as unknown;
+    expect(headers).toEqual([{ name: 'Cache-Control', value: 'no-store' }]);
+    const moves = { history: jest.fn().mockResolvedValue({ items: [] }) };
+    const controller = new StaffMovesController(
+      moves as unknown as StaffMoveService,
+    );
+    await expect(controller.history('ana', user)).resolves.toEqual({
+      items: [],
+    });
+    expect(moves.history).toHaveBeenCalledWith('centro', 'ana');
+  });
+
   it('passes the JWT mover and origin; keepOrigin defaults to false', async () => {
     const moves = {
       eligibility: jest.fn().mockResolvedValue({}),

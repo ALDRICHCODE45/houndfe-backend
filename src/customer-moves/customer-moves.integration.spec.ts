@@ -39,6 +39,8 @@ import type { TenantClsStore } from '../shared/tenant/tenant-cls-store.interface
 import { CustomerMoveService } from './application/customer-move.service';
 import { CustomerMovesModule } from './customer-moves.module';
 import { CustomerMoveReader } from './infrastructure/customer-move.reader';
+import { ChatbotRequestNotifyConsumer } from '../notifications/outbox/chatbot-request-notify.consumer';
+import type { PrismaService } from '../shared/prisma/prisma.service';
 
 const describeIfDb = SKIP_DB_INTEGRATION ? describe.skip : describe;
 const jwt = new JwtService({
@@ -1061,6 +1063,15 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
       expect(
         await prisma.customerMove.count({ where: { fromTenantId: w.a } }),
       ).toBe(0);
+      // T8 — the CUSTOMER_MOVED notices ride the same transaction.
+      expect(
+        await prisma.outboxEvent.count({
+          where: {
+            tenantId: { in: [w.a, w.b] },
+            eventType: 'chatbot_request.notify',
+          },
+        }),
+      ).toBe(0);
     });
 
     it('permissions: no move:Customer in the origin → 403 at the guard; lost in the target after the preview → 409 CONFLICT blockers', async () => {
@@ -1109,14 +1120,16 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
     ) {
       let release!: () => void;
       const released = new Promise<void>((r) => (release = r));
-      let ready!: () => void;
-      const held = new Promise<void>((r) => (ready = r));
+      let ready!: (pid: number) => void;
+      const held = new Promise<number>((r) => (ready = r));
       const done = prisma.$transaction(
         async (tx) => {
+          const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`
+            SELECT pg_backend_pid()::int AS pid`;
           for (const key of [...keys].sort())
             await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))::text`;
           await work(tx);
-          ready();
+          ready(pid);
           await released;
         },
         { maxWait: 10_000, timeout: 30_000 },
@@ -1124,13 +1137,18 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
       return { held, release, done };
     }
 
-    /** Whether some session waits for an advisory lock (bounded poll). */
-    async function advisoryWaiter(ms = 5_000): Promise<boolean> {
+    /**
+     * Whether some session waits for an advisory lock held by the holder's
+     * backend `pid` (bounded poll). Scoped to that pid so an unrelated
+     * waiter elsewhere on the shared test database never counts.
+     */
+    async function advisoryWaiter(pid: number, ms = 5_000): Promise<boolean> {
       const until = Date.now() + ms;
       while (Date.now() < until) {
         const [row] = await prisma.$queryRaw<Array<{ n: number }>>`
-          SELECT count(*)::int AS n FROM pg_locks
-           WHERE locktype = 'advisory' AND NOT granted`;
+          SELECT count(*)::int AS n FROM pg_locks l
+           WHERE l.locktype = 'advisory' AND NOT l.granted
+             AND ${pid}::int = ANY(pg_blocking_pids(l.pid))`;
         if (row.n > 0) return true;
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -1153,12 +1171,12 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
       const w = await world2();
       const p = await preview(w.mover.token, w.juan.id, w.b);
       const holder = holdLinkKeys([linkKey(w.a, w.juan.id)]);
-      await holder.held;
+      const pid = await holder.held;
       const moving = move(w.mover.token, w.juan.id, {
         token: p.body.token,
         targetTenantId: w.b,
       }).then((r) => r);
-      const waited = await advisoryWaiter();
+      const waited = await advisoryWaiter(pid);
       // While the move waits for the key, the customer row is not locked.
       const free = await rowFree(w.juan.id);
       holder.release();
@@ -1172,13 +1190,13 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
       const twin = await customer(w.b, { phone: w.juan.phone as string });
       const p = await preview(w.mover.token, w.juan.id, w.b);
       const holder = holdLinkKeys([linkKey(w.b, twin.id)]);
-      await holder.held;
+      const pid = await holder.held;
       const moving = move(w.mover.token, w.juan.id, {
         token: p.body.token,
         targetTenantId: w.b,
         onDuplicate: { action: 'LINK_EXISTING', customerId: twin.id },
       }).then((r) => r);
-      const waited = await advisoryWaiter();
+      const waited = await advisoryWaiter(pid);
       const free = await rowFree(w.juan.id);
       holder.release();
       await holder.done;
@@ -1203,12 +1221,12 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
           where: { tenantId: w.b, customerId: there.id },
         });
       });
-      await holder.held;
+      const pid = await holder.held;
       const moving = move(w.mover.token, w.juan.id, {
         token: p.body.token,
         targetTenantId: w.b,
       }).then((r) => r);
-      const waited = await advisoryWaiter();
+      const waited = await advisoryWaiter(pid);
       const free = await rowFree(w.juan.id);
       holder.release();
       await holder.done;
@@ -1239,7 +1257,7 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
       expect(p.body.quotations[0].movable).toBe(true);
       const original = CustomerMoveReader.prototype.lineTargets;
       let calls = 0;
-      jest
+      const spy = jest
         .spyOn(CustomerMoveReader.prototype, 'lineTargets')
         .mockImplementation(async function (
           this: CustomerMoveReader,
@@ -1250,10 +1268,16 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
           if (calls === 2) await change();
           return original.apply(this, args);
         });
-      return move(w.mover.token, w.juan.id, {
-        token: p.body.token,
-        targetTenantId: w.b,
-      });
+      try {
+        return await move(w.mover.token, w.juan.id, {
+          token: p.body.token,
+          targetTenantId: w.b,
+        });
+      } finally {
+        // The prototype is shared by every later test: restore it here,
+        // not only in afterEach.
+        spy.mockRestore();
+      }
     }
 
     it.each([
@@ -1644,6 +1668,135 @@ describeIfDb('customer move (PostgreSQL, doc 80 §4)', () => {
           response: expect.objectContaining({ error: 'CUSTOMER_MOVED' }),
         }),
       );
+    });
+  });
+
+  // ── phase 4: the CUSTOMER_MOVED notice (§4.3 step 6) ───────────────────────
+  describe('phase 4 — CUSTOMER_MOVED notice (§4.3)', () => {
+    async function deliverNotices(tenantIds: string[]) {
+      const consumer = new ChatbotRequestNotifyConsumer(
+        prisma as unknown as PrismaService,
+        { publishCreated: async () => undefined },
+        () => new Date(),
+        25,
+        3,
+      );
+      for (let i = 0; i < 200; i++) {
+        const pending = await prisma.outboxEvent.count({
+          where: {
+            tenantId: { in: tenantIds },
+            eventType: 'chatbot_request.notify',
+            status: 'PENDING',
+          },
+        });
+        if (pending === 0) return;
+        if (!(await consumer.processOne())) return;
+      }
+    }
+
+    const noticesOf = async (tenantId: string) =>
+      (
+        await prisma.notification.findMany({
+          where: { tenantId, type: 'CUSTOMER_MOVED' },
+        })
+      ).map((n) => ({
+        userId: n.userId,
+        payload: n.payload as Record<string, unknown>,
+      }));
+
+    it('one outbox row per branch in the move transaction; delivered to the move:Customer holders of each branch, pointing at that branch customer', async () => {
+      const w = await world2();
+      const norteBoss = await world.member(w.b, 'Gerente Norte', [
+        'Customer:read',
+        'Customer:move',
+      ]);
+      const centroReader = await world.member(w.a, 'Lectora', [
+        'Customer:read',
+      ]);
+      const croq = await linkedProduct(w.a, w.b, 'Croqueta 2 kg');
+      await quotation(w.a, w.mover.userId, w.juan.id, [
+        { productId: croq.origin, name: 'Croqueta 2 kg', cents: 1000 },
+      ]);
+      const { res } = await previewAndMove(w, w.juan.id);
+      expect(res.status).toBe(201);
+      const rows = await prisma.outboxEvent.findMany({
+        where: {
+          tenantId: { in: [w.a, w.b] },
+          eventType: 'chatbot_request.notify',
+        },
+      });
+      expect(
+        rows
+          .map((r) => ({
+            tenantId: r.tenantId,
+            type: (r.payload as Body).type,
+            side: (r.payload as Body).side,
+            customerId: (r.payload as Body).customerId,
+            dedupKey: (r.payload as Body).dedupKey,
+          }))
+          .sort((x, y) => String(x.side).localeCompare(String(y.side))),
+      ).toEqual([
+        {
+          tenantId: w.a,
+          type: 'CUSTOMER_MOVED',
+          side: 'ORIGIN',
+          customerId: w.juan.id,
+          dedupKey: `customer-moved:${res.body.moveId}`,
+        },
+        {
+          tenantId: w.b,
+          type: 'CUSTOMER_MOVED',
+          side: 'TARGET',
+          customerId: res.body.toCustomerId,
+          dedupKey: `customer-moved:${res.body.moveId}`,
+        },
+      ]);
+
+      await deliverNotices([w.a, w.b]);
+      const origin = await noticesOf(w.a);
+      expect(origin.map((n) => n.userId)).toEqual([w.mover.userId]);
+      expect(origin.map((n) => n.userId)).not.toContain(centroReader.userId);
+      expect(origin[0].payload).toEqual(
+        expect.objectContaining({
+          side: 'ORIGIN',
+          moveId: res.body.moveId,
+          customerId: w.juan.id,
+          customerName: 'Juan Pérez',
+          fromBranchName: expect.stringContaining('Centro'),
+          toBranchName: expect.stringContaining('Norte'),
+          quotationsMoved: 1,
+          movedByName: 'Gerente',
+          reason: 'Se dio de alta en Centro por error',
+        }),
+      );
+      const target = await noticesOf(w.b);
+      expect(target.map((n) => n.userId).sort()).toEqual(
+        [w.mover.userId, norteBoss.userId].sort(),
+      );
+      expect(target[0].payload.customerId).toBe(res.body.toCustomerId);
+    });
+
+    it('an idempotent replay writes no second notice', async () => {
+      const w = await world2();
+      const key = randomUUID();
+      const first = await previewAndMove(w, w.juan.id, {}, key);
+      expect(first.res.status).toBe(201);
+      const again = await move(
+        w.mover.token,
+        w.juan.id,
+        { token: first.preview.token, targetTenantId: w.b },
+        key,
+      );
+      expect(again.status).toBe(201);
+      expect(again.body).toEqual(first.res.body);
+      expect(
+        await prisma.outboxEvent.count({
+          where: {
+            tenantId: { in: [w.a, w.b] },
+            eventType: 'chatbot_request.notify',
+          },
+        }),
+      ).toBe(2);
     });
   });
 });

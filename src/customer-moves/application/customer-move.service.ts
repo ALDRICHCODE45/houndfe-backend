@@ -57,7 +57,10 @@
  * folio, same lines with the target product ids, same prices; the original
  * CANCELLED «Movida a Norte — C-…»), the origin archived with `movedTo`, the
  * MOVED link-history event, the CustomerMove trail (with the replay answer).
- * Notices (CUSTOMER_MOVED) are phase 4.
+ * Phase 4 (§4.3 step 6): the CUSTOMER_MOVED notice of each branch is an
+ * outbox row written in the move's transaction (like SALE_MOVED, doc 79): a
+ * rollback leaves none and a replay (which returns before any write) writes
+ * none.
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -75,6 +78,7 @@ import {
 import { copyMatchKeys } from '../../customer-links/copies/customer-copy-payload';
 import { CustomerLinkCopyStore } from '../../customer-links/copies/customer-link-copy.store';
 import type { MatchedBy } from '../../customer-links/copies/customer-copy.types';
+import { enqueueCustomerMovedNotices } from '../../notifications/infrastructure/move-notices.writer';
 import { BranchAuthority } from '../../product-links/branch-authority';
 import { allocateQuotationFolio } from '../../quotations/infrastructure/quotation-folio.allocator';
 import { MoveTenantScope } from '../../sale-moves/infrastructure/move-tenant-scope';
@@ -611,6 +615,24 @@ export class CustomerMoveService {
       quotationsKept: current.quotations.length - movable.length,
       movedAt: now.toISOString(),
     };
+    // e) Phase 4 (§4.3 step 6) — CUSTOMER_MOVED for both branches, in this
+    // transaction (a rollback or a replay writes none; delivered later).
+    const mover = await db.user.findUnique({
+      where: { id: actorId },
+      select: { name: true },
+    });
+    await enqueueCustomerMovedNotices(db, {
+      moveId,
+      customerName: customerName(current.customer),
+      fromTenantId: originTenantId,
+      fromCustomerId: customerId,
+      toTenantId: targetTenantId,
+      toCustomerId,
+      quotationsMoved: quotationsMoved.length,
+      movedByUserId: actorId,
+      movedByName: mover?.name ?? null,
+      reason: input.reason,
+    });
     await this.record(db, {
       id: moveId,
       fromTenantId: originTenantId,

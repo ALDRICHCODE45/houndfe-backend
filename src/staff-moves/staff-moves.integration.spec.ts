@@ -16,6 +16,7 @@ import { CaslAbilityFactory } from '../auth/authorization/casl-ability.factory';
 import { PERMISSION_REGISTRY } from '../auth/authorization/domain/permission';
 import { BranchAuthority } from '../product-links/branch-authority';
 import { PrismaTenantRepository } from '../tenants/infrastructure/prisma-tenant.repository';
+import { ChatbotRequestNotifyConsumer } from '../notifications/outbox/chatbot-request-notify.consumer';
 import { StaffMoveService } from './application/staff-move.service';
 import { StaffMoveTokenSigner } from './domain/staff-move-token';
 import type { StaffMoveRequest } from './domain/staff-move-rules';
@@ -287,7 +288,9 @@ describeDb('staff move (PostgreSQL)', () => {
       const view = await service.eligibility(w.actor, w.a, w.actor);
       expect(codes(view.blockers)).toContain('SELF');
       expect(view.blockers).toContainEqual(
-        expect.objectContaining({ message: 'No puedes mover tu propia cuenta.' }),
+        expect.objectContaining({
+          message: 'No puedes mover tu propia cuenta.',
+        }),
       );
     });
 
@@ -1179,6 +1182,267 @@ describeDb('staff move (PostgreSQL)', () => {
       ).toBe(w.ana);
       expect(await rolesOf(w.ana, w.a)).toEqual(['Cashier']);
       expect(await rolesOf(w.ana, w.b)).toEqual([]);
+    });
+  });
+
+  // ── phase 4: reads and notices (§3.3 step 6, §3.5) ──────────────────────
+  describe('phase 4 — GET /users/:userId/moves and STAFF_MOVED (§3.5)', () => {
+    /** A move of `userId` from `origin` to `target` by `actor` (Cashier there). */
+    async function moveBetween(
+      actor: string,
+      origin: string,
+      target: string,
+      userId: string,
+      extra: Partial<StaffMoveRequest> = {},
+    ) {
+      const preview = await service.preview(actor, origin, userId, {
+        targetTenantId: target,
+        keepOrigin: extra.keepOrigin ?? false,
+      });
+      const cashier = await roleOf(target, 'Cashier');
+      return service.move({
+        actorId: actor,
+        originTenantId: origin,
+        userId,
+        idempotencyKey: randomUUID(),
+        body: body(preview.token, target, [cashier.id], extra),
+      });
+    }
+
+    const nameOf = async (tenantId: string) =>
+      (await db.tenant.findUniqueOrThrow({ where: { id: tenantId } })).name;
+
+    /** Drains the notify outbox rows of these branches (bounded). */
+    async function deliverNotices(tenantIds: string[]) {
+      const consumer = new ChatbotRequestNotifyConsumer(
+        db as unknown as PrismaService,
+        { publishCreated: async () => undefined },
+        () => new Date(),
+        25,
+        3,
+      );
+      for (let i = 0; i < 200; i++) {
+        const pending = await db.outboxEvent.count({
+          where: {
+            tenantId: { in: tenantIds },
+            eventType: 'chatbot_request.notify',
+            status: 'PENDING',
+          },
+        });
+        if (pending === 0) return;
+        if (!(await consumer.processOne())) return;
+      }
+    }
+
+    const noticesOf = async (tenantId: string) =>
+      (
+        await db.notification.findMany({
+          where: { tenantId, type: 'STAFF_MOVED' },
+        })
+      ).map((n) => ({
+        userId: n.userId,
+        payload: n.payload as Record<string, unknown>,
+      }));
+
+    it('history: the moves of the person touching the session branch, newest first, in the §3.5 shape', async () => {
+      const w = await world();
+      const sur = await branch('Sur');
+      await grant(w.actor, sur, 'Manager');
+      const first = await moveBetween(w.actor, w.a, w.b, w.ana);
+      const draft = await draftSale(w.b, w.ana);
+      const preview = await service.preview(w.actor, w.b, w.ana, {
+        targetTenantId: sur,
+        keepOrigin: true,
+      });
+      const second = await service.move({
+        actorId: w.actor,
+        originTenantId: w.b,
+        userId: w.ana,
+        idempotencyKey: randomUUID(),
+        body: body(preview.token, sur, [(await roleOf(sur, 'Cashier')).id], {
+          keepOrigin: true,
+          reason: 'Apoyo en Sur',
+        }),
+      });
+      expect(second.kept).toBe(1);
+      expect(draft.id).toBeDefined();
+
+      const inNorte = await service.history(w.b, w.ana);
+      expect(inNorte.items.map((i) => i.id)).toEqual([
+        second.moveId,
+        first.moveId,
+      ]);
+      expect(inNorte.items[1]).toEqual({
+        id: first.moveId,
+        from: { tenantId: w.a, name: await nameOf(w.a) },
+        to: { tenantId: w.b, name: await nameOf(w.b) },
+        keepOrigin: false,
+        fromRoleNames: ['Cashier'],
+        toRoleNames: ['Cashier'],
+        reason: 'Se dio de alta en Centro por error',
+        reassigned: 0,
+        kept: 0,
+        movedAt: first.movedAt,
+        movedBy: { id: w.actor, name: 'Gerente' },
+      });
+      expect(inNorte.items[0]).toEqual(
+        expect.objectContaining({
+          from: { tenantId: w.b, name: await nameOf(w.b) },
+          to: { tenantId: sur, name: await nameOf(sur) },
+          keepOrigin: true,
+          reason: 'Apoyo en Sur',
+          reassigned: 0,
+          kept: 1,
+        }),
+      );
+      // No idempotency key (or the stored request) is ever exposed.
+      expect(Object.keys(inNorte.items[0]).sort()).toEqual(
+        [
+          'from',
+          'fromRoleNames',
+          'id',
+          'keepOrigin',
+          'kept',
+          'movedAt',
+          'movedBy',
+          'reason',
+          'reassigned',
+          'to',
+          'toRoleNames',
+        ].sort(),
+      );
+    });
+
+    it('history never shows a move between two other branches', async () => {
+      const w = await world();
+      const sur = await branch('Sur');
+      await grant(w.actor, sur, 'Manager');
+      const first = await moveBetween(w.actor, w.a, w.b, w.ana);
+      const later = await moveBetween(w.actor, w.b, sur, w.ana);
+      // From Centro only Centro → Norte; Norte → Sur does not touch Centro.
+      expect(
+        (await service.history(w.a, w.ana)).items.map((i) => i.id),
+      ).toEqual([first.moveId]);
+      expect(
+        (await service.history(sur, w.ana)).items.map((i) => i.id),
+      ).toEqual([later.moveId]);
+      // A person never moved through the branch: empty, not an error.
+      expect(await service.history(w.a, w.luis)).toEqual({ items: [] });
+      const other = await branch('Otra');
+      expect(await service.history(other, w.ana)).toEqual({ items: [] });
+    });
+
+    it('STAFF_MOVED: one outbox row per branch in the move transaction; delivered to move:User holders of each branch and to the moved person in the target', async () => {
+      const w = await world();
+      const norteManager = await person('Gerente Norte', [[w.b, 'Manager']]);
+      const result = await moveBetween(w.actor, w.a, w.b, w.ana);
+      const rows = await db.outboxEvent.findMany({
+        where: {
+          tenantId: { in: [w.a, w.b] },
+          eventType: 'chatbot_request.notify',
+        },
+      });
+      expect(
+        rows
+          .map((r) => ({
+            tenantId: r.tenantId,
+            side: (r.payload as { side: string }).side,
+            type: (r.payload as { type: string }).type,
+            dedupKey: (r.payload as { dedupKey: string }).dedupKey,
+          }))
+          .sort((x, y) => x.side.localeCompare(y.side)),
+      ).toEqual([
+        {
+          tenantId: w.a,
+          side: 'ORIGIN',
+          type: 'STAFF_MOVED',
+          dedupKey: `staff-moved:${result.moveId}`,
+        },
+        {
+          tenantId: w.b,
+          side: 'TARGET',
+          type: 'STAFF_MOVED',
+          dedupKey: `staff-moved:${result.moveId}`,
+        },
+      ]);
+
+      await deliverNotices([w.a, w.b]);
+      const origin = await noticesOf(w.a);
+      // Centro: only move:User holders (the Cashiers do not hold it).
+      expect(origin.map((n) => n.userId)).toEqual([w.actor]);
+      expect(origin[0].payload).toEqual(
+        expect.objectContaining({
+          side: 'ORIGIN',
+          moveId: result.moveId,
+          userId: w.ana,
+          userName: 'Ana López',
+          fromBranchName: await nameOf(w.a),
+          toBranchName: await nameOf(w.b),
+          movedByName: 'Gerente',
+          reason: 'Se dio de alta en Centro por error',
+        }),
+      );
+      expect(origin[0].payload.self).toBeUndefined();
+      const target = await noticesOf(w.b);
+      expect(target.map((n) => n.userId).sort()).toEqual(
+        [w.actor, norteManager, w.ana].sort(),
+      );
+      expect(target.find((n) => n.userId === w.ana)?.payload.self).toBe(true);
+
+      // Delivered once: a replayed row never notifies twice.
+      await db.outboxEvent.updateMany({
+        where: { id: { in: rows.map((r) => r.id) } },
+        data: { status: 'PENDING' },
+      });
+      await deliverNotices([w.a, w.b]);
+      expect((await noticesOf(w.b)).length).toBe(3);
+    });
+
+    it('an idempotent replay writes no second notice; a rolled-back move writes none', async () => {
+      const w = await world();
+      const key = randomUUID();
+      const cashier = (await roleOf(w.b, 'Cashier')).id;
+      const first = await previewAndMove(w, w.ana, {}, key);
+      const count = () =>
+        db.outboxEvent.count({
+          where: {
+            tenantId: { in: [w.a, w.b] },
+            eventType: 'chatbot_request.notify',
+          },
+        });
+      expect(await count()).toBe(2);
+      // Replay of Ana's move: same key, same body → the same 201, no notice.
+      const replay = await service.move({
+        actorId: w.actor,
+        originTenantId: w.a,
+        userId: w.ana,
+        idempotencyKey: key,
+        body: body(first.preview.token, w.b, [cashier]),
+      });
+      expect(replay).toEqual(first.result);
+      expect(await count()).toBe(2);
+      const preview = await service.preview(w.actor, w.a, w.luis, {
+        targetTenantId: w.b,
+        keepOrigin: false,
+      });
+      jest
+        .spyOn(
+          StaffMoveService.prototype as unknown as {
+            record: (...args: unknown[]) => Promise<void>;
+          },
+          'record',
+        )
+        .mockRejectedValueOnce(new Error('trail write failed'));
+      await expect(
+        service.move({
+          actorId: w.actor,
+          originTenantId: w.a,
+          userId: w.luis,
+          idempotencyKey: randomUUID(),
+          body: body(preview.token, w.b, [cashier]),
+        }),
+      ).rejects.toThrow('trail write failed');
+      expect(await count()).toBe(2);
     });
   });
 });

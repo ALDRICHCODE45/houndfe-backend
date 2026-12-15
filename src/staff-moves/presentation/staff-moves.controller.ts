@@ -5,6 +5,7 @@
  *   POST /users/:userId/move/preview { targetTenantId, keepOrigin }
  *                                                         read:TenantMembership
  *   POST /users/:userId/move  (Idempotency-Key)           move:User — 201
+ *   GET  /users/:userId/moves (phase 4, §3.5)            read:TenantMembership
  *
  * The guard checks the session (origin) branch; `move:User` in the origin
  * and in the target, the membership and the rank rules are blockers
@@ -35,6 +36,7 @@ import { TenantContextGuard } from '../../shared/tenant/tenant-context.guard';
 import {
   StaffMoveService,
   type StaffMoveEligibilityView,
+  type StaffMoveHistoryView,
   type StaffMovePreviewView,
   type StaffMoveResult,
 } from '../application/staff-move.service';
@@ -48,6 +50,23 @@ import {
 @UseGuards(JwtAuthGuard, TenantContextGuard, PermissionsGuard)
 export class StaffMovesController {
   constructor(private readonly moves: StaffMoveService) {}
+
+  /**
+   * §3.5 (phase 4) — the «Historial»: the person's moves touching the
+   * session branch, newest first. Same guard as the eligibility
+   * (`read:TenantMembership` in the session branch); the branch comes only
+   * from the JWT, so a move between two other branches is never listed.
+   */
+  @Get(':userId/moves')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermissions(['read', 'TenantMembership'])
+  history(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<StaffMoveHistoryView> {
+    if (!user.tenantId) throw new ForbiddenException('Tenant context required');
+    return this.moves.history(user.tenantId, userId);
+  }
 
   @Get(':userId/move/eligibility')
   @Header('Cache-Control', 'no-store')
