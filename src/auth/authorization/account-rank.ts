@@ -3,7 +3,13 @@
  * and AdminRoleService (audit wave 1 security fixes D-1 and re-verification).
  *
  *  - ACCOUNT_MANAGED_ELSEWHERE — accounts are global; a tenant actor may not
- *    touch a person who is also a member of another sucursal.
+ *    touch a person who is also a member of another sucursal. The strict form
+ *    (`elsewhere: true`, any other sucursal) stays for the account itself
+ *    (AdminUserService). move-user-customer / T6 (doc 80 §7.2, owner
+ *    2026-12-15: «puede quien tenga permiso en todas») adds
+ *    `assertManagedEverywhere`: only the other sucursales where the editor is
+ *    NOT allowed count (membership PATCH / DELETE: `update:TenantMembership`;
+ *    staff move: `move:User`).
  *  - INSUFFICIENT_RANK (strict) — a tenant actor may touch another person only
  *    if that person's permissions in this sucursal are a STRICT subset of the
  *    actor's: every target permission passes the actor's ability AND the
@@ -58,6 +64,59 @@ async function tenantGrants(
     select: { permission: { select: { subject: true, action: true } } },
   });
   return rows.map((row) => row.permission);
+}
+
+/** Minimal Prisma surface of the §7.2 rule (root client or transaction). */
+export type ElsewhereClient = {
+  tenantMembership: {
+    findMany(args: {
+      where: { userId: string; tenantId: { not: string } };
+      distinct: ['tenantId'];
+      select: { tenantId: true };
+      orderBy: { tenantId: 'asc' };
+    }): Promise<Array<{ tenantId: string }>>;
+  };
+};
+
+/** Whether the editor may manage the person in that sucursal. */
+export type ManagedIn = (tenantId: string) => Promise<boolean>;
+
+/**
+ * doc 80 §7.2 — the target's OTHER sucursales (not `actor.tenantId`) where
+ * `managedIn` says no, sorted by id. Empty for a super admin, for one's own
+ * account and without a session sucursal (the same exemptions as
+ * `assertAccountManageable`).
+ */
+export async function unmanagedBranches(
+  client: ElsewhereClient,
+  actor: RankActor,
+  targetId: string,
+  managedIn: ManagedIn,
+): Promise<string[]> {
+  const { tenantId } = actor;
+  if (actor.isSuperAdmin || !tenantId || actor.userId === targetId) return [];
+  const others = await client.tenantMembership.findMany({
+    where: { userId: targetId, tenantId: { not: tenantId } },
+    distinct: ['tenantId'],
+    select: { tenantId: true },
+    orderBy: { tenantId: 'asc' },
+  });
+  const out: string[] = [];
+  for (const { tenantId: other } of others)
+    if (!(await managedIn(other))) out.push(other);
+  return out;
+}
+
+/** doc 80 §7.2 — 403 ACCOUNT_MANAGED_ELSEWHERE when any branch says no. */
+export async function assertManagedEverywhere(
+  client: ElsewhereClient,
+  actor: RankActor,
+  targetId: string,
+  managedIn: ManagedIn,
+): Promise<void> {
+  const unmanaged = await unmanagedBranches(client, actor, targetId, managedIn);
+  if (unmanaged.length)
+    throw new ForbiddenException('ACCOUNT_MANAGED_ELSEWHERE');
 }
 
 export async function assertAccountManageable(

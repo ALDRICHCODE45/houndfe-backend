@@ -12,6 +12,8 @@ describe('TenantsMembershipService', () => {
     memberships?: Array<{ id: string }>;
     can?: boolean | ((action: string, subject: string) => boolean);
     elsewhere?: boolean;
+    /** doc 80 §7.2 — the editor's `update:TenantMembership` in that branch. */
+    elsewhereCan?: boolean;
     actorGrants?: Array<{ subject: string; action: string }>;
     targetGrants?: Array<{ subject: string; action: string }>;
     roleGrants?: Array<{ subject: string; action: string }>;
@@ -69,16 +71,25 @@ describe('TenantsMembershipService', () => {
             where.tenantId ? 0 : (options?.targetMemberships ?? 1),
           ),
         ),
-        findMany: jest.fn().mockResolvedValue([
-          {
-            id: 'membership-1',
-            userId: 'u-2',
-            tenantId,
-            roleId: 'r-old',
-            createdAt: new Date(0),
-            role: { id: 'r-old', name: 'Old' },
-          },
-        ]),
+        // doc 80 §7.2 — the target's OTHER branches (`tenantId: { not }`).
+        findMany: jest.fn(({ where }: { where: { tenantId?: unknown } }) =>
+          Promise.resolve(
+            typeof where.tenantId === 'object'
+              ? options?.elsewhere
+                ? [{ tenantId: 'tenant-other' }]
+                : []
+              : [
+                  {
+                    id: 'membership-1',
+                    userId: 'u-2',
+                    tenantId,
+                    roleId: 'r-old',
+                    createdAt: new Date(0),
+                    role: { id: 'r-old', name: 'Old' },
+                  },
+                ],
+          ),
+        ),
         createMany: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockResolvedValue({ id: 'membership-1' }),
         deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -110,7 +121,14 @@ describe('TenantsMembershipService', () => {
     );
 
     const caslAbilityFactory = {
-      createForUser: jest.fn().mockResolvedValue(ability),
+      createForUser: jest.fn(
+        (_user: string, context: { tenantId: string | null }) =>
+          Promise.resolve(
+            context.tenantId === 'tenant-other'
+              ? { can: () => options?.elsewhereCan ?? false }
+              : ability,
+          ),
+      ),
     } as any;
 
     const findMany = jest.fn().mockResolvedValue([]);
@@ -442,6 +460,36 @@ describe('TenantsMembershipService', () => {
         });
       },
     );
+
+    it.each(['update', 'remove'] as const)(
+      'doc 80 §7.2 — %s is allowed when the editor also has update:TenantMembership in that other sucursal',
+      async (op) => {
+        const { service, prisma } = createService({
+          elsewhere: true,
+          elsewhereCan: true,
+        });
+        const call =
+          op === 'update'
+            ? service.update(tenantId, 'membership-1', { roleId: 'r-2' })
+            : service.remove(tenantId, 'membership-1');
+        await expect(call).resolves.not.toThrow();
+        if (op === 'remove')
+          expect(prisma.tenantMembership.deleteMany).toHaveBeenCalled();
+      },
+    );
+
+    it('doc 80 §7.2 — the relaxed rule keeps INSUFFICIENT_RANK for a peer', async () => {
+      const peer = [{ subject: 'TenantMembership', action: 'update' }];
+      const { service } = createService({
+        elsewhere: true,
+        elsewhereCan: true,
+        actorGrants: peer,
+        targetGrants: peer,
+      });
+      await expect(
+        service.update(tenantId, 'membership-1', { roleId: 'r-2' }),
+      ).rejects.toMatchObject({ message: 'INSUFFICIENT_RANK' });
+    });
   });
 
   describe('L9 — orphan accounts, enumeration and lock', () => {

@@ -2,7 +2,10 @@ import { ForbiddenException } from '@nestjs/common';
 import {
   assertAccountManageable,
   assertGrantsHeld,
+  assertManagedEverywhere,
   assertRolesGrantable,
+  unmanagedBranches,
+  type ElsewhereClient,
   type RankClient,
 } from './account-rank';
 import type { AppAbility } from './domain/permission';
@@ -129,6 +132,72 @@ describe('account rank (strict)', () => {
         { elsewhere: true, rank: true },
       ),
     ).resolves.toBeUndefined();
+  });
+
+  /**
+   * move-user-customer / T6 (doc 80 §7.2, owner 2026-12-15) — «puede quien
+   * tenga permiso en todas»: only the OTHER branches where the editor is NOT
+   * allowed count.
+   */
+  describe('ACCOUNT_MANAGED_ELSEWHERE (§7.2)', () => {
+    const client = (tenantIds: string[]): ElsewhereClient => ({
+      tenantMembership: {
+        findMany: jest
+          .fn()
+          .mockResolvedValue(tenantIds.map((tenantId) => ({ tenantId }))),
+      },
+    });
+
+    it('allows a person whose other branches all let the editor manage them', async () => {
+      const c = client(['t-2', 't-3']);
+      const managedIn = jest.fn().mockResolvedValue(true);
+      await expect(
+        assertManagedEverywhere(c, actor, 'target', managedIn),
+      ).resolves.toBeUndefined();
+      expect(managedIn.mock.calls.map(([t]) => t)).toEqual(['t-2', 't-3']);
+      expect(c.tenantMembership.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { userId: 'target', tenantId: { not: 't-1' } },
+        }),
+      );
+    });
+
+    it('still refuses when ONE other branch does not let the editor manage them', async () => {
+      const managedIn = jest.fn((t: string) => Promise.resolve(t === 't-2'));
+      await expect(
+        assertManagedEverywhere(
+          client(['t-2', 't-3']),
+          actor,
+          'target',
+          managedIn,
+        ),
+      ).rejects.toMatchObject({
+        status: 403,
+        message: 'ACCOUNT_MANAGED_ELSEWHERE',
+      });
+      await expect(
+        unmanagedBranches(client(['t-2', 't-3']), actor, 'target', managedIn),
+      ).resolves.toEqual(['t-3']);
+    });
+
+    it('exempts self, super admins and a person only in this branch', async () => {
+      const managedIn = jest.fn().mockResolvedValue(false);
+      await expect(
+        assertManagedEverywhere(client(['t-2']), actor, 'actor', managedIn),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertManagedEverywhere(
+          client(['t-2']),
+          { ...actor, isSuperAdmin: true },
+          'target',
+          managedIn,
+        ),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertManagedEverywhere(client([]), actor, 'target', managedIn),
+      ).resolves.toBeUndefined();
+      expect(managedIn).not.toHaveBeenCalled();
+    });
   });
 
   it('assertGrantsHeld / assertRolesGrantable refuse a stronger role', async () => {

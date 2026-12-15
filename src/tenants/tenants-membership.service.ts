@@ -18,8 +18,10 @@ import type {
 } from '../auth/authorization/domain/permission';
 import {
   assertAccountManageable,
+  assertManagedEverywhere,
   assertRolesGrantable,
   grantsHeld,
+  type ElsewhereClient,
   type RankActor,
   type RankClient,
 } from '../auth/authorization/account-rank';
@@ -103,20 +105,47 @@ export class TenantsMembershipService {
     await assertRolesGrantable(client, gate.actor, gate.ability, roleIds);
   }
 
-  /** Takeover guard: managed only here, and strictly outranked by the actor. */
+  /**
+   * Takeover guard: every other sucursal of the person is one where the
+   * editor may also edit members (doc 80 §7.2, owner 2026-12-15: «puede
+   * quien tenga permiso en todas» — an active membership there with
+   * `update:TenantMembership`, for PATCH and DELETE alike; else 403
+   * ACCOUNT_MANAGED_ELSEWHERE), and the person is strictly outranked by the
+   * actor here (INSUFFICIENT_RANK, unchanged).
+   */
   private async assertMemberManageable(
     gate: { actor: RankActor; ability: AppAbility | null },
     targetUserId: string,
-    client: RankClient = this.prisma,
+    client: RankClient & ElsewhereClient = this.prisma,
   ): Promise<void> {
     if (!gate.ability) return;
+    await assertManagedEverywhere(client, gate.actor, targetUserId, (other) =>
+      this.mayEditMembersIn(gate.actor.userId, other),
+    );
     await assertAccountManageable(
       client,
       gate.actor,
       gate.ability,
       targetUserId,
-      { elsewhere: true, rank: true },
+      { rank: true },
     );
+  }
+
+  /** doc 80 §7.2 — active member of that sucursal with update:TenantMembership. */
+  private async mayEditMembersIn(
+    userId: string,
+    tenantId: string,
+  ): Promise<boolean> {
+    const member = await this.prisma.tenantMembership.findFirst({
+      where: { userId, tenantId, tenant: { isActive: true } },
+      select: { id: true },
+    });
+    if (!member) return false;
+    const ability = await this.caslAbilityFactory.createForUser(userId, {
+      tenantId,
+      isSuperAdmin: false,
+    });
+    return ability.can('update', 'TenantMembership');
   }
 
   /**
