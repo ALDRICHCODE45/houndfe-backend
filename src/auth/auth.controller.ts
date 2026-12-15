@@ -146,8 +146,11 @@ export class AuthController {
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  refresh(@Body() dto: RefreshTokenDto): Promise<RefreshResponse> {
-    return this.authService.refreshTokens(dto.refreshToken);
+  refresh(@Body() dto: RefreshTokenDto): Promise<RefreshResponse | AuthTokens> {
+    return this.authService.refreshTokens(
+      dto.refreshToken,
+      dto.targetTenantId ?? undefined,
+    );
   }
 
   @Get('me')

@@ -397,6 +397,7 @@ export class AuthService {
   private async switchTenantAsMember(
     currentUser: AuthenticatedUser,
     dto: SwitchTenantDto,
+    opts: { inactiveAsDenied?: boolean } = {},
   ): Promise<AuthTokens> {
     if (!dto.tenantId) {
       throw new ForbiddenException('SUPER_ADMIN_REQUIRED');
@@ -411,8 +412,11 @@ export class AuthService {
     });
 
     if (!membership) throw new ForbiddenException('TENANT_ACCESS_DENIED');
+    // The refresh recovery (doc 80 §3.4) answers only TENANT_ACCESS_DENIED.
     if (!membership.tenant.isActive)
-      throw new ForbiddenException('TENANT_INACTIVE');
+      throw new ForbiddenException(
+        opts.inactiveAsDenied ? 'TENANT_ACCESS_DENIED' : 'TENANT_INACTIVE',
+      );
 
     const authContext: AuthContext = {
       tenantId: membership.tenant.id,
@@ -430,7 +434,23 @@ export class AuthService {
     return tokens;
   }
 
-  async refreshTokens(refreshToken: string): Promise<RefreshResponse> {
+  /**
+   * `targetTenantId` (doc 80 §3.4, S7 recovery once the access token
+   * expired) is read ONLY where this refresh answers 403 MEMBERSHIP_MOVED:
+   * a member of that active branch gets the switch-tenant answer (tokens for
+   * it, the refresh hash rotated); anyone else 403 TENANT_ACCESS_DENIED. On
+   * the normal path it is ignored (the token's branch is re-signed as
+   * always): it never widens what a valid refresh token can do.
+   */
+  refreshTokens(refreshToken: string): Promise<RefreshResponse>;
+  refreshTokens(
+    refreshToken: string,
+    targetTenantId?: string,
+  ): Promise<RefreshResponse | AuthTokens>;
+  async refreshTokens(
+    refreshToken: string,
+    targetTenantId?: string,
+  ): Promise<RefreshResponse | AuthTokens> {
     let payload: JwtTokenPayload;
     try {
       payload = await this.jwtService.verifyAsync<JwtTokenPayload>(
@@ -463,7 +483,20 @@ export class AuthService {
         user.id,
         payload.tenantId,
       );
-      if (move) throw membershipMovedError(move);
+      if (move && targetTenantId === undefined)
+        throw membershipMovedError(move);
+      if (move)
+        return this.switchTenantAsMember(
+          {
+            userId: user.id,
+            email: user.email.value,
+            tenantId: payload.tenantId,
+            tenantSlug: payload.tenantSlug,
+            isSuperAdmin: false,
+          },
+          { tenantId: targetTenantId },
+          { inactiveAsDenied: true },
+        );
     }
 
     const authContext: AuthContext = {
